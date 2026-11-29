@@ -56,7 +56,8 @@ listens on `127.0.0.1:8080` unless told otherwise. In a container,
 give `--listen 0.0.0.0:8080`, as the [quick start](quick-start.md) and
 the chart do. Then decide in front of Straum who reaches it: a
 Kubernetes NetworkPolicy that admits only the apps that ask, a proxy
-that authenticates and ends TLS, or a service mesh.
+that authenticates and ends TLS ([example](#a-proxy-in-front)), or a
+service mesh.
 
 `POST /ask` refuses a request without `Content-Type: application/json`
 ([errors](asks.md#errors)), so a page on another site can't make a
@@ -82,6 +83,42 @@ So give `--allow-hosts` there, as the Compose files do for their
 `127.0.0.1:8080:8080`. The chart gives none, since pods reach Straum
 by whatever name the Service has; while a `kubectl port-forward` to it
 runs, a rebound page in a browser on that machine can read it.
+
+### A proxy in front
+
+Straum does not end TLS on its HTTP port, and it will not. A proxy gives
+what Straum does not: sign-in, TLS and a limit on slow clients. Straum cuts a connection that sends no request head. It also
+cuts an ask body that does not come whole in 10 s. A proxy that buffers
+each request body sends Straum only whole asks. A proxy that buffers
+each answer reads it at once, so a client that does not read keeps its
+answer in the proxy and not in Straum.
+
+This nginx server block signs in each client, ends TLS, cuts slow
+clients and refuses a body of more than 1 MiB. nginx buffers requests
+and answers by default.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name straum.example.com;
+    ssl_certificate     /etc/nginx/tls/tls.crt;
+    ssl_certificate_key /etc/nginx/tls/tls.key;
+
+    client_header_timeout 5s;
+    client_body_timeout   10s;
+    client_max_body_size  1m;
+
+    auth_basic           "straum";
+    auth_basic_user_file /etc/nginx/htpasswd;
+
+    location / {
+        proxy_pass http://straum:8080;
+    }
+}
+```
+
+Point the proxy at the main port only. Keep the health port inside the
+pod, where the probes reach it.
 
 ## Connections
 
