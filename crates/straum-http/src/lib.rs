@@ -203,9 +203,10 @@ struct Served {
     /// done, so asks without end can't keep the writer from the store's
     /// lock, which a waiting writer would hold every new reader behind.
     turns: Arc<Semaphore>,
-    /// One per byte of [`ServeLimits::max_answer_bytes`]: an answer holds
-    /// one per byte of its body until hyper sends the last byte, and an
-    /// ask one per byte of its body until it is parsed.
+    /// One per byte of [`ServeLimits::max_answer_bytes`]: an answer takes
+    /// one per byte of its body as the writer builds it, and holds them
+    /// until hyper sends the last byte, and an ask one per byte of its
+    /// body until it is parsed.
     answer_bytes: Arc<Semaphore>,
     /// The most bytes one answer may hold: the permits that `answer_bytes`
     /// starts with, at most a `u32`. A writer stops at the first row past it.

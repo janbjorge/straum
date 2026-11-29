@@ -130,6 +130,31 @@ impl fmt::Display for TooBig {
     }
 }
 
+/// Why a writer stopped before the end of an answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// The answer passes the bytes one answer may hold: no retry fits it.
+    TooBig(TooBig),
+    /// Other answers hold the bytes this one needs, `needs` at least: a
+    /// retry may fit it.
+    NoBytes { needs: usize },
+}
+
+impl From<TooBig> for Stopped {
+    fn from(error: TooBig) -> Stopped {
+        Stopped::TooBig(error)
+    }
+}
+
+/// Says that the body now holds `bytes`, and refuses when they are not free.
+// Generic: the caller's reservation and the tests' free memory are closures.
+fn holds(hold: &mut impl FnMut(usize) -> bool, bytes: usize) -> Result<(), Stopped> {
+    if hold(bytes) {
+        return Ok(());
+    }
+    Err(Stopped::NoBytes { needs: bytes })
+}
+
 /// Refuses an answer of which `written` bytes pass `max_bytes`.
 fn within(written: usize, max_bytes: usize) -> Result<(), TooBig> {
     if written > max_bytes {
@@ -140,8 +165,17 @@ fn within(written: usize, max_bytes: usize) -> Result<(), TooBig> {
 
 /// The answer as a JSON body, ending in a newline as `--json` prints
 /// it; the LSN is the caller's to send. Past `max_bytes` it stops at
-/// the row that passed them.
-pub(crate) fn write(answered: &Answered, max_bytes: usize) -> Result<Vec<u8>, TooBig> {
+/// the row that passed them. The body tells `hold` how many bytes it
+/// holds as it grows, and the writer stops at the first row for which
+/// `hold` says they are not free. A body holds its written bytes, which
+/// is the memory it takes, but for the copy that growing makes: a body
+/// that grows by doubling may take twice its bytes while it is copied.
+// Generic: the caller's reservation and the tests' free memory are closures.
+pub(crate) fn write(
+    answered: &Answered,
+    max_bytes: usize,
+    hold: &mut impl FnMut(usize) -> bool,
+) -> Result<Vec<u8>, Stopped> {
     let Answered { answer, as_of, .. } = answered;
     let mut names = Vec::with_capacity(answer.columns.len());
     for column in &answer.columns {
@@ -164,9 +198,13 @@ pub(crate) fn write(answered: &Answered, max_bytes: usize) -> Result<Vec<u8>, To
             let rows_to_come = (out.len() - start + 1).saturating_mul(answer.rows.len() - 1);
             out.reserve(rows_to_come.min(MAX_RESERVE).min(max_bytes));
         }
+        // The bytes written, not the capacity: the system gives a page only
+        // when it is written, so reserved space costs no memory.
+        holds(hold, out.len())?;
     }
     out.push_str("]}\n");
     within(out.len(), max_bytes)?;
+    holds(hold, out.len())?;
     Ok(out.into_bytes())
 }
 
@@ -253,7 +291,13 @@ struct Cell {
 /// quotes. An answer cut to a window says how many rows there are and
 /// from which row it starts. Past `max_bytes` it stops at the row that
 /// passed them: each cell's text is in the table, so the cells count too.
-pub(crate) fn table(answered: &Answered, max_bytes: usize) -> Result<String, TooBig> {
+/// `hold` is told the bytes held, as for [`write`].
+// Generic: the caller's reservation and the tests' free memory are closures.
+pub(crate) fn table(
+    answered: &Answered,
+    max_bytes: usize,
+    hold: &mut impl FnMut(usize) -> bool,
+) -> Result<String, Stopped> {
     let Answered {
         answer, as_of, cut, ..
     } = answered;
@@ -265,6 +309,7 @@ pub(crate) fn table(answered: &Answered, max_bytes: usize) -> Result<String, Too
             cell_bytes += cell.text.len();
         }
         within(cell_bytes, max_bytes)?;
+        holds(hold, cell_bytes)?;
         lines.push(cells);
     }
     let widths = column_widths(&lines);
@@ -276,10 +321,13 @@ pub(crate) fn table(answered: &Answered, max_bytes: usize) -> Result<String, Too
             out.push_str(&rule(&widths));
         }
         within(out.len(), max_bytes)?;
+        // The cells stay until the table is written.
+        holds(hold, cell_bytes + out.len())?;
     }
     let rows = row_count(*cut);
     let _ = writeln!(out, "{rows}, as of {}", as_of_text(*as_of));
     within(out.len(), max_bytes)?;
+    holds(hold, cell_bytes + out.len())?;
     Ok(out)
 }
 
@@ -556,14 +604,19 @@ mod tests {
         assert!(short.ends_with(b"]}\n"));
     }
 
+    /// Memory with no limit: every byte is free.
+    fn free(_: usize) -> bool {
+        true
+    }
+
     /// The answer as JSON with no limit on its bytes.
     fn whole_json(answered: &Answered) -> Vec<u8> {
-        write(answered, usize::MAX).unwrap()
+        write(answered, usize::MAX, &mut free).unwrap()
     }
 
     /// The answer as a table with no limit on its bytes.
     fn whole_table(answered: &Answered) -> String {
-        table(answered, usize::MAX).unwrap()
+        table(answered, usize::MAX, &mut free).unwrap()
     }
 
     /// A writer stops at the first row past the bytes one answer may hold.
@@ -577,10 +630,10 @@ mod tests {
         }
         let answered = answered(rows);
         let max_bytes = 10_000;
-        let Err(json) = write(&answered, max_bytes) else {
+        let Err(Stopped::TooBig(json)) = write(&answered, max_bytes, &mut free) else {
             panic!("the JSON writer passed the limit");
         };
-        let Err(text) = table(&answered, max_bytes) else {
+        let Err(Stopped::TooBig(text)) = table(&answered, max_bytes, &mut free) else {
             panic!("the table writer passed the limit");
         };
         assert_eq!(json.max_bytes, max_bytes);
@@ -610,12 +663,77 @@ mod tests {
             rows.push(row(Datum::Null, Value::Int(1)));
         }
         let max_bytes = 50_000;
-        let Err(too_big) = table(&answered(rows), max_bytes) else {
+        let Err(Stopped::TooBig(too_big)) = table(&answered(rows), max_bytes, &mut free) else {
             panic!("the table writer passed the limit");
         };
         // The whole table is about 3 MB.
         assert!(too_big.written > max_bytes, "{too_big}");
         assert!(too_big.written < max_bytes + 2 * wide.len(), "{too_big}");
+    }
+
+    /// A writer holds the bytes of its body as the body grows, and stops at
+    /// the first row for which they are not free. Before, a body took its
+    /// bytes only once it was built: at the same time, as many bodies as
+    /// there are cores could each build as much as the whole budget.
+    #[test]
+    fn a_writer_stops_when_the_bytes_it_needs_are_not_free() {
+        let key = "x".repeat(3_000);
+        // A short first row reserves little, so the body grows by doubling.
+        let mut rows = vec![row(Datum::Bool(true), Value::Int(1))];
+        for _ in 0..1_000 {
+            rows.push(row(Datum::Text(key.as_str().into()), Value::Int(1)));
+        }
+        let answered = answered(rows);
+        let free_bytes = 100_000;
+        let mut last = 0;
+        let mut hold = |bytes: usize| {
+            last = bytes;
+            bytes <= free_bytes
+        };
+        let Err(Stopped::NoBytes { needs }) = write(&answered, usize::MAX, &mut hold) else {
+            panic!("the JSON writer held bytes that were not free");
+        };
+        // It stopped at the first row past the free bytes, long before the
+        // 3 MB body was built.
+        assert!(
+            needs > free_bytes && needs < free_bytes + 2 * key.len(),
+            "{needs}"
+        );
+        assert_eq!(last, needs);
+        let mut hold = |bytes: usize| bytes <= free_bytes;
+        let Err(Stopped::NoBytes { needs }) = table(&answered, usize::MAX, &mut hold) else {
+            panic!("the table writer held bytes that were not free");
+        };
+        assert!(
+            needs > free_bytes && needs < free_bytes + 2 * key.len(),
+            "{needs}"
+        );
+    }
+
+    /// What a body holds at the end is the body itself, and never more
+    /// than `max_bytes`.
+    #[test]
+    fn a_body_ends_holding_its_own_bytes() {
+        let rows = vec![
+            row(Datum::Bool(true), Value::Int(123_456)),
+            row(Datum::Null, Value::Null),
+        ];
+        let answered = answered(rows);
+        let mut most = 0;
+        let mut hold = |bytes: usize| {
+            most = most.max(bytes);
+            true
+        };
+        let json = write(&answered, usize::MAX, &mut hold).unwrap();
+        assert_eq!(most, json.len());
+        let capped = json.len() + 1;
+        let mut most = 0;
+        let mut hold = |bytes: usize| {
+            most = most.max(bytes);
+            true
+        };
+        write(&answered, capped, &mut hold).unwrap();
+        assert!(most <= capped, "{most}");
     }
 
     /// An answer of exactly the limit is written; one byte less refuses it.
@@ -627,11 +745,13 @@ mod tests {
         ];
         let answered = answered(rows);
         let json = whole_json(&answered);
-        assert_eq!(write(&answered, json.len()), Ok(json.clone()));
-        assert!(write(&answered, json.len() - 1).is_err());
+        assert_eq!(write(&answered, json.len(), &mut free), Ok(json.clone()));
+        assert!(write(&answered, json.len() - 1, &mut free).is_err());
         let text = whole_table(&answered);
-        assert_eq!(table(&answered, text.len()), Ok(text.clone()));
-        let refused = table(&answered, text.len() - 1).unwrap_err();
+        assert_eq!(table(&answered, text.len(), &mut free), Ok(text.clone()));
+        let Err(Stopped::TooBig(refused)) = table(&answered, text.len() - 1, &mut free) else {
+            panic!("the table writer passed the limit");
+        };
         assert_eq!(
             refused.to_string(),
             format!(

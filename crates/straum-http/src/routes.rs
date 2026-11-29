@@ -221,6 +221,46 @@ fn take_bytes(answer_bytes: &Arc<Semaphore>, count: usize) -> Option<OwnedSemaph
     Arc::clone(answer_bytes).try_acquire_many_owned(count).ok()
 }
 
+/// The bytes of the budget that one answer holds: the writer takes more as
+/// the body grows, so no answer builds beyond the bytes it holds, and
+/// `trim_to` gives back what the finished body does not need.
+struct Reservation {
+    permit: OwnedSemaphorePermit,
+    answer_bytes: Arc<Semaphore>,
+}
+
+impl Reservation {
+    /// A reservation of no bytes.
+    fn new(answer_bytes: &Arc<Semaphore>) -> Reservation {
+        Reservation {
+            permit: take_bytes(answer_bytes, 0).expect("no bytes are always free"),
+            answer_bytes: Arc::clone(answer_bytes),
+        }
+    }
+
+    /// Holds `total` bytes in all, taking the ones it lacks; `false` when
+    /// they are not free. A reservation never gives back here.
+    fn hold(&mut self, total: usize) -> bool {
+        let held = self.permit.num_permits();
+        if total <= held {
+            return true;
+        }
+        let Some(more) = take_bytes(&self.answer_bytes, total - held) else {
+            return false;
+        };
+        self.permit.merge(more);
+        true
+    }
+
+    /// Gives back all but `total` bytes.
+    fn trim_to(&mut self, total: usize) {
+        let held = self.permit.num_permits();
+        if held > total {
+            drop(self.permit.split(held - total));
+        }
+    }
+}
+
 /// An answer's body and its bytes of the budget, which go back when hyper
 /// drops the last of the body.
 struct Unread {
@@ -232,16 +272,6 @@ impl AsRef<[u8]> for Unread {
     fn as_ref(&self) -> &[u8] {
         &self.body
     }
-}
-
-/// The reply when the answers that clients have not read leave too few
-/// bytes for this one.
-fn no_bytes(format: Format, count: usize) -> Reply {
-    let error = format!(
-        "busy: unread answers hold the memory that this answer of {count} bytes needs; \
-         ask again shortly, or narrow the ask"
-    );
-    format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
 }
 
 /// The reply when the asks and answers in flight leave too few bytes for
@@ -487,11 +517,19 @@ enum Unwritten {
     },
     /// The answer passes the bytes one answer may hold.
     TooBig(answer::TooBig),
+    /// The answers that clients have not read, and the answers being
+    /// built, leave too few bytes for this one: `needs` at least.
+    NoBytes {
+        needs: usize,
+    },
 }
 
-impl From<answer::TooBig> for Unwritten {
-    fn from(error: answer::TooBig) -> Unwritten {
-        Unwritten::TooBig(error)
+impl From<answer::Stopped> for Unwritten {
+    fn from(stopped: answer::Stopped) -> Unwritten {
+        match stopped {
+            answer::Stopped::TooBig(error) => Unwritten::TooBig(error),
+            answer::Stopped::NoBytes { needs } => Unwritten::NoBytes { needs },
+        }
     }
 }
 
@@ -511,6 +549,11 @@ impl Display for Unwritten {
                  narrow the ask: a shorter range, fewer keys or a filter"
             ),
             Unwritten::TooBig(error) => error.fmt(formatter),
+            Unwritten::NoBytes { needs } => write!(
+                formatter,
+                "busy: unread answers hold the memory that this answer of at least {needs} \
+                 bytes needs; ask again shortly, or narrow the ask"
+            ),
         }
     }
 }
@@ -558,8 +601,9 @@ async fn answer(
 
 /// The answer that `read` gives, on a blocking thread, holding `turn`
 /// till it is written: a client that hangs up stops neither, so the turn
-/// is not freed while the store is still being read. The written answer
-/// then holds its bytes of the budget until hyper sends it.
+/// is not freed while the store is still being read. The answer holds
+/// its bytes of the budget as the writer builds it, and, once written,
+/// until hyper sends it.
 async fn reply(
     served: &Served,
     read: impl FnOnce(&App) -> Result<Answered, Unwritten> + Send + 'static,
@@ -570,22 +614,21 @@ async fn reply(
 ) -> Reply {
     let app = served.app.clone();
     let max_bytes = served.max_answer_bytes;
+    let mut reservation = Reservation::new(&served.answer_bytes);
     // A big ask reads every cell of a fact, so it runs off the async
     // threads.
     let answered = tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        answer_timed(&app, read, format, max_bytes)
+        let timed = answer_timed(&app, read, format, max_bytes, &mut reservation);
+        (timed, reservation)
     })
     .await;
     match answered {
-        Ok(Ok(timed)) => {
-            let count = timed.body.len();
-            let Some(bytes) = take_bytes(&served.answer_bytes, count) else {
-                return no_bytes(format, count);
-            };
-            answered_reply(timed, bytes, format, parse_time, start)
+        Ok((Ok(timed), mut reservation)) => {
+            reservation.trim_to(timed.body.len());
+            answered_reply(timed, reservation.permit, format, parse_time, start)
         }
-        Ok(Err(error)) => answer_error(&error, served.syntax.describe, format),
+        Ok((Err(error), _)) => answer_error(&error, served.syntax.describe, format),
         // A panic is not the ask's error: pass it on, and send no reply.
         Err(error) => panic::resume_unwind(error.into_panic()),
     }
@@ -599,19 +642,24 @@ struct Timed {
     write_time: Duration,
 }
 
-/// The answer that `read` gives, written; it stops past `max_bytes`.
+/// The answer that `read` gives, written; it stops past `max_bytes`, and
+/// at the first row for which `reservation` cannot hold the body's bytes.
+// Generic: the app's read and the asks' reads are closures.
 fn answer_timed(
     app: &App,
     read: impl FnOnce(&App) -> Result<Answered, Unwritten>,
     format: Format,
     max_bytes: usize,
+    reservation: &mut Reservation,
 ) -> Result<Timed, Unwritten> {
     let answering = Instant::now();
     let answered = read(app)?;
     let written_from = Instant::now();
     let body = match format {
-        Format::Json => answer::write(&answered, max_bytes)?,
-        Format::Text => answer::table(&answered, max_bytes)?.into_bytes(),
+        Format::Json => answer::write(&answered, max_bytes, &mut |bytes| reservation.hold(bytes))?,
+        Format::Text => {
+            answer::table(&answered, max_bytes, &mut |bytes| reservation.hold(bytes))?.into_bytes()
+        }
     };
     Ok(Timed {
         applied: answered.applied,
@@ -685,7 +733,7 @@ fn answer_error(error: &Unwritten, describe: DescribeAskError, format: Format) -
             }
             format.errors(StatusCode::BAD_REQUEST, &lines)
         }
-        Unwritten::App(AnswerError::NotReady) => {
+        Unwritten::App(AnswerError::NotReady) | Unwritten::NoBytes { .. } => {
             format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
         }
         Unwritten::TooManyRows { .. } | Unwritten::TooBig(_) => {
@@ -879,6 +927,126 @@ mod tests {
         drop(copy);
         assert_eq!(answer_bytes.available_permits(), 3);
         assert!(take_bytes(&answer_bytes, 0).is_some());
+    }
+
+    /// A reservation takes the bytes it lacks as its body grows, never
+    /// gives back while it builds, and gives back the surplus at the end.
+    #[test]
+    fn a_reservation_grows_with_its_body_and_is_trimmed_at_the_end() {
+        let answer_bytes = Arc::new(Semaphore::new(10));
+        let mut reservation = Reservation::new(&answer_bytes);
+        assert!(reservation.hold(4));
+        assert_eq!(answer_bytes.available_permits(), 6);
+        assert!(reservation.hold(3), "a smaller total takes no more");
+        assert_eq!(answer_bytes.available_permits(), 6);
+        assert!(reservation.hold(10));
+        assert_eq!(answer_bytes.available_permits(), 0);
+        reservation.trim_to(2);
+        assert_eq!(answer_bytes.available_permits(), 8);
+        reservation.trim_to(5);
+        assert_eq!(answer_bytes.available_permits(), 8, "trim never takes");
+        drop(reservation);
+        assert_eq!(answer_bytes.available_permits(), 10);
+    }
+
+    /// Two answers in the making cannot hold more than the budget: the one
+    /// that finds too few bytes free stops, and keeps what it had.
+    #[test]
+    fn a_reservation_refuses_bytes_that_others_hold() {
+        let answer_bytes = Arc::new(Semaphore::new(10));
+        let mut first = Reservation::new(&answer_bytes);
+        let mut second = Reservation::new(&answer_bytes);
+        assert!(first.hold(6));
+        assert!(!second.hold(5));
+        assert!(second.hold(4));
+        assert_eq!(answer_bytes.available_permits(), 0);
+        assert!(!first.hold(7));
+        assert_eq!(answer_bytes.available_permits(), 0);
+        drop(second);
+        assert!(first.hold(10));
+    }
+
+    /// An answer of many rows, `need` bytes of JSON in all.
+    fn wide_answer() -> Answered {
+        let mut rows = Vec::new();
+        for _ in 0..500 {
+            rows.push(straum_domain::AnswerRow {
+                keys: vec![straum_domain::Datum::Text(
+                    "x".repeat(2_000).as_str().into(),
+                )],
+                values: Vec::new(),
+            });
+        }
+        Answered {
+            answer: straum_domain::Answer {
+                columns: vec![straum_domain::AnswerColumn {
+                    name: "key".to_owned(),
+                    scale: 0,
+                    is_time: false,
+                }],
+                rows,
+            },
+            cut: Cut::whole(500),
+            applied: Lsn(0),
+            as_of: std::time::UNIX_EPOCH,
+        }
+    }
+
+    /// Answers built at once, none sent yet, hold no more than the budget
+    /// between them. Before, each built as much as the whole budget, and
+    /// took its bytes only when it was done: as many answers as there are
+    /// cores could be in memory at once, and the budget saw none of them.
+    #[test]
+    fn answers_built_at_once_never_hold_more_than_the_budget() {
+        const ASKS: usize = 8;
+        let answered = Arc::new(wide_answer());
+        let need = answer::write(&answered, usize::MAX, &mut |_| true)
+            .unwrap()
+            .len();
+        let budget = need * 5 / 2;
+        let answer_bytes = Arc::new(Semaphore::new(budget));
+        let start = Arc::new(std::sync::Barrier::new(ASKS));
+        let mut builders = Vec::new();
+        for _ in 0..ASKS {
+            let (answered, answer_bytes, start) = (
+                Arc::clone(&answered),
+                Arc::clone(&answer_bytes),
+                Arc::clone(&start),
+            );
+            builders.push(std::thread::spawn(move || {
+                let mut reservation = Reservation::new(&answer_bytes);
+                start.wait();
+                let body = answer::write(&answered, budget, &mut |bytes| reservation.hold(bytes));
+                // An answer that stops gives its bytes back at once, as
+                // the reply does; one that is built keeps them till all
+                // are built, as an answer that waits for its client does.
+                if body.is_err() {
+                    drop(reservation);
+                    return (body, None);
+                }
+                (body, Some(reservation))
+            }));
+        }
+        let built: Vec<_> = builders
+            .into_iter()
+            .map(|builder| builder.join().unwrap())
+            .collect();
+        let mut held_bytes = 0;
+        let mut refused = 0;
+        for (body, _) in &built {
+            match body {
+                Ok(body) => held_bytes += body.len(),
+                Err(answer::Stopped::NoBytes { .. }) => refused += 1,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        // Which answers stop depends on who takes the bytes first, but
+        // never more than the budget fits are built.
+        assert!(held_bytes <= budget, "{held_bytes} bytes built of {budget}");
+        assert!(refused >= ASKS - 2, "{refused} of {ASKS} answers stopped");
+        assert_eq!(answer_bytes.available_permits(), budget - held_bytes);
+        drop(built);
+        assert_eq!(answer_bytes.available_permits(), budget);
     }
 
     #[test]

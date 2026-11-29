@@ -389,7 +389,7 @@ fn an_ask_past_the_bytes_of_unread_answers_is_refused() {
         refused.body.len()
     );
     // Its own answer's length can differ from the first's by a few bytes.
-    let error = "busy: unread answers hold the memory that this answer of ";
+    let error = "busy: unread answers hold the memory that this answer of at least ";
     assert!(
         refused
             .body

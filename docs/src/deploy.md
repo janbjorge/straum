@@ -97,14 +97,15 @@ Straum stops it ([States](#states)).
 
 Straum writes each answer in memory. It keeps the answer until it sends
 the last byte, so a client that does not read keeps its answer in
-Straum. The answers that Straum has not sent yet may hold a quarter of
-`--max-memory`, or `--max-stream-memory` without `--max-memory`
-([straum run](cli.md#straum-run)). An answer gets 503 busy when too few
-of these bytes are free. An answer larger than all of them, or of 4 GiB
-or more, gets 400 ([Errors](asks.md#errors)). Straum stops the write at
-the first row past that size, so it does not build the rest. The bytes
-come back when the client reads its answer, or when its connection
-closes.
+Straum. The answers that Straum builds or has not sent yet may hold a
+quarter of `--max-memory`, or `--max-stream-memory` without
+`--max-memory` ([straum run](cli.md#straum-run)). Straum takes these
+bytes as it builds an answer. An answer gets 503 busy at the first row
+for which too few of these bytes are free. An answer larger than all of
+them, or of 4 GiB or more, gets 400 ([Errors](asks.md#errors)). Straum
+stops the write at the first row past that size, so it does not build
+the rest. The bytes come back when the client reads its answer, or when
+its connection closes.
 
 An ask body of up to 1 MiB holds its bytes of the same budget while
 Straum reads it. A body without a `Content-Length` holds 1 MiB. An ask

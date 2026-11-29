@@ -356,13 +356,17 @@ An ask without `HAVING` merges the cells of at most that many groups.
 Past them it only counts the groups. Then it reads the cells again and
 merges only the cells of the groups of the rows it builds.
 
-The turn ends when the answer is written, before hyper sends it. Then
-the answer takes one permit for each of its bytes from a second
+The answer takes one permit for each of its bytes from a second
 semaphore. That semaphore holds a quarter of `--max-memory`, or
-`--max-stream-memory` without it. The answer is 503 busy when too few
-permits are free. The writer stops at the first row past all the
+`--max-stream-memory` without it. The writer takes the permits as the
+body grows, so asks that run at once never build more than the
+semaphore holds. The answer is 503 busy at the first row for which too
+few permits are free. The writer stops at the first row past all the
 permits, or past a `u32`, which one take of permits counts: that answer
-is 400.
+is 400. A body that grows may take twice its bytes for a moment, while
+the system copies it. When the body is complete, the writer gives back
+the permits that the body does not need. The turn ends when the answer is written,
+before hyper sends it.
 The permits go in the body's `Bytes`, because hyper drops the body once
 it queues the last frame. They come back when hyper sends the last byte
 or drops the connection, so a client that does not read holds its
