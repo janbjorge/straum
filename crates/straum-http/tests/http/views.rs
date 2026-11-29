@@ -294,7 +294,13 @@ fn a_view_s_rows_are_not_refused_while_the_horizon_moves() {
     let server = serve(writer.app().clone());
     let (address, done) = (server.address, Arc::new(AtomicBool::new(false)));
     let mut askers = Vec::new();
-    for _ in 0..8 {
+    // One turn fewer than cores: a refusal for no free turn is not the horizon's.
+    for _ in 0..thread::available_parallelism()
+        .unwrap()
+        .get()
+        .saturating_sub(1)
+        .max(1)
+    {
         let done = Arc::clone(&done);
         askers.push(thread::spawn(move || {
             let mut refused = Vec::new();
