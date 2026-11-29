@@ -6,10 +6,13 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use straum_app::{AnswerError, App, HeldKept, Step, Writer};
-use straum_domain::{AnswerRow, Ask, AskError, AskKey, Spec, Store, Value, Width};
+use straum_domain::{AnswerRow, Ask, AskError, AskKey, Spec, Start, Store, Value, Width, Window};
 
 use crate::common::{DAY, LIMITS, database, insert, int, row};
 use crate::fake::{Fake, Write, id};
@@ -230,4 +233,58 @@ fn the_rows_ask_starts_at_the_horizon_of_the_view_s_width() {
         ..asked
     };
     assert_eq!(refusal(app, &open), past(9 * DAY));
+}
+
+/// The rows ask reads the horizon and answers under one lock, so no commit
+/// moves the horizon between the two. Here each commit moves the horizon
+/// one day while askers read the rows. After each commit the test waits
+/// for an answer, so each commit meets a read. No answer is a refusal.
+#[test]
+fn the_rows_are_not_refused_while_the_horizon_moves() {
+    const COMMITS: u64 = 300;
+    let database = database();
+    let mut writer = writer_of(Fake::new(&database));
+    assert!(matches!(writer.step(), Ok(Step::Started(_))));
+    let app = writer.app().clone();
+    let (done, answers) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let askers: Vec<_> = (0..4)
+        .map(|_| {
+            let (app, done, answers) = (app.clone(), Arc::clone(&done), Arc::clone(&answers));
+            thread::spawn(move || {
+                let all = Window {
+                    start: Start::FromFirst(0),
+                    count: usize::MAX,
+                };
+                let mut refused = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    if let Err(error) = app.rows("trips", all).unwrap() {
+                        refused.push(error);
+                    }
+                    answers.fetch_add(1, Ordering::Relaxed);
+                }
+                refused
+            })
+        })
+        .collect();
+    for day in 1..=COMMITS {
+        database.borrow_mut().clock = days(day);
+        database.borrow_mut().commit(vec![trip_at(
+            day.cast_signed(),
+            (day * 86_400).cast_signed(),
+        )]);
+        assert!(matches!(writer.step(), Ok(Step::Applied(_))));
+        let seen = answers.load(Ordering::Relaxed);
+        while answers.load(Ordering::Relaxed) == seen {
+            thread::yield_now();
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let refused: Vec<_> = askers
+        .into_iter()
+        .flat_map(|asker| asker.join().unwrap())
+        .collect();
+    assert_eq!(refused.len(), 0, "{:?}", refused.first());
 }
