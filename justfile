@@ -116,11 +116,6 @@ wal-bench: (test "straum-pg" "--release" "physical_wal_bench" "--" "--ignored" "
 [group('bench')]
 cost-bench: (test "straum-domain" "--release" "--test" "cost" "--" "--ignored" "--nocapture")
 
-# Check the trigger outbox of ADR-0018 on the taxi trips, then time it
-[group('bench')]
-outbox:
-    bench/outbox.py
-
 # Run Straum on a copy from straum plan --copy: just try SPEC --data DIR
 [group('try')]
 [no-cd]
