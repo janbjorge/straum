@@ -13,8 +13,8 @@ use std::panic;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Body, Bytes, Incoming};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use straum_app::{AnswerError, Answered, App, Lsn};
@@ -278,7 +278,7 @@ impl AsRef<[u8]> for Unread {
 /// this ask's body.
 fn no_ask_bytes(format: Format, count: usize) -> Reply {
     let error = format!(
-        "busy: asks and unread answers hold the memory that this ask of {count} bytes needs; \
+        "busy: asks and unread answers hold the memory that this ask of at least {count} bytes needs; \
          ask again shortly"
     );
     format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
@@ -336,14 +336,11 @@ async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
     let format = writing.format;
     let start = Instant::now();
     // A body sits in memory as an answer does, so it holds its bytes of
-    // the same budget till it is read: else slow bodies fill the pod.
-    // One without a length may come to MAX_ASK_BYTES.
-    let length = body.size_hint().upper().unwrap_or(u64::MAX);
-    let count = usize::try_from(length).map_or(MAX_ASK_BYTES, |length| length.min(MAX_ASK_BYTES));
-    let Some(bytes) = take_bytes(&served.answer_bytes, count) else {
-        return no_ask_bytes(format, count);
-    };
-    let collected = Limited::new(body, MAX_ASK_BYTES).collect();
+    // the same budget till it is read: else slow bodies fill the pod. It
+    // holds the bytes that have come, not the length it declared: a
+    // client that declares 1 MiB and sends nothing holds nothing.
+    let mut bytes = Reservation::new(&served.answer_bytes);
+    let collected = read_ask_body(body, &mut bytes);
     let Ok(collected) = tokio::time::timeout(BODY_TIMEOUT, collected).await else {
         let error = format!(
             "the ask's body did not come whole within {} s",
@@ -352,12 +349,13 @@ async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
         return format.errors(StatusCode::REQUEST_TIMEOUT, &[error]);
     };
     let body = match collected {
-        Ok(body) => body.to_bytes(),
-        Err(error) if error.is::<LengthLimitError>() => {
+        Ok(body) => body,
+        Err(BodyStopped::TooBig) => {
             let error = format!("an ask is at most {MAX_ASK_BYTES} bytes");
             return format.errors(StatusCode::PAYLOAD_TOO_LARGE, &[error]);
         }
-        Err(error) => {
+        Err(BodyStopped::NoBytes(count)) => return no_ask_bytes(format, count),
+        Err(BodyStopped::Failed(error)) => {
             let error = format!("reading the ask: {error}");
             return format.errors(StatusCode::BAD_REQUEST, &[error]);
         }
@@ -382,6 +380,37 @@ async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
     };
     let parse_time = parsing.elapsed();
     answer(served, asked, writing, parse_time, start, turn).await
+}
+
+/// Why an ask's body was not read whole.
+enum BodyStopped {
+    /// It is past [`MAX_ASK_BYTES`].
+    TooBig,
+    /// Too few bytes of the budget are free for the at least this many
+    /// that it has.
+    NoBytes(usize),
+    Failed(hyper::Error),
+}
+
+/// An ask's body, whole. `bytes` holds one byte of the budget for each
+/// byte that has come, so it holds no more than the client sent.
+async fn read_ask_body(mut body: Incoming, bytes: &mut Reservation) -> Result<Bytes, BodyStopped> {
+    let mut read = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(BodyStopped::Failed)?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        let total = read.len() + data.len();
+        if total > MAX_ASK_BYTES {
+            return Err(BodyStopped::TooBig);
+        }
+        if !bytes.hold(total) {
+            return Err(BodyStopped::NoBytes(total));
+        }
+        read.extend_from_slice(data);
+    }
+    Ok(Bytes::from(read))
 }
 
 /// The ask a body holds, or every error in it.

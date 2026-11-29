@@ -144,10 +144,11 @@ stops the write at the first row past that size, so it does not build
 the rest. The bytes come back when the client reads its answer, or when
 its connection closes.
 
-An ask body of up to 1 MiB holds its bytes of the same budget while
-Straum reads it. A body without a `Content-Length` holds 1 MiB. An ask
-gets 503 busy when too few bytes are free, so slow bodies cannot fill
-the memory.
+An ask body of up to 1 MiB holds one byte of the same budget for each
+byte that has come, while Straum reads it. A body holds nothing for the
+length that its `Content-Length` declares and that has not come. An ask
+gets 503 busy at the byte for which too few bytes are free, so slow
+bodies cannot fill the memory and cannot lock out other asks.
 
 A client that opens more than about 197 idle connections each second
 still holds the limit. Then a health check on that port gets no

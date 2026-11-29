@@ -435,37 +435,73 @@ fn an_answer_past_the_whole_answer_budget_is_refused_with_400() {
 /// What the stalled body below says it holds: all of the budget.
 const BODY_BUDGET: usize = 10_000;
 
-/// An ask's body holds its bytes of the budget while Straum reads it, as
-/// an unread answer does. So a body that stalls leaves them to no other
-/// ask, and they are free again once Straum gives up on it.
-#[test]
-fn an_ask_body_holds_its_bytes_until_it_is_read() {
-    let server = serve_limited(loaded().app().clone(), answer_budget(BODY_BUDGET));
-    let mut stalled = TcpStream::connect(server.address).unwrap();
-    stalled.set_read_timeout(Some(HANG_GUARD)).unwrap();
-    // hyper sends 100 Continue once Straum starts to read the body.
+/// A body that has started: its head says it is `declared` bytes long, and
+/// `sent` of them have come. hyper sends `100 Continue` once Straum
+/// polls the body, so the stream returns after Straum began to read it.
+fn stalled_body(address: SocketAddr, declared: usize, sent: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
     let head = format!(
-        "POST /ask HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n\
-         expect: 100-continue\r\ncontent-length: {BODY_BUDGET}\r\n\r\n",
-        server.address
+        "POST /ask HTTP/1.1\r\nhost: {address}\r\ncontent-type: application/json\r\n\
+         expect: 100-continue\r\ncontent-length: {declared}\r\n\r\n"
     );
-    stalled.write_all(head.as_bytes()).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
     let continued = b"HTTP/1.1 100 Continue\r\n\r\n";
     let mut read = [0; 25];
-    stalled.read_exact(&mut read).unwrap();
+    stream.read_exact(&mut read).unwrap();
     assert_eq!(&read, continued);
-    stalled.write_all(b"{").unwrap();
+    stream.write_all(sent).unwrap();
+    stream
+}
 
+/// The reply to `ask` when too few bytes of the budget are free for it.
+fn busy_for_bytes(count: usize) -> String {
+    format!(
+        "{{\"errors\":[\"busy: asks and unread answers hold the memory that this ask of at \
+         least {count} bytes needs; ask again shortly\"]}}"
+    )
+}
+
+/// An ask's body holds one byte of the budget for each byte that has
+/// come. A client that declares the whole budget and sends nothing holds
+/// none, however many such clients there are: they cannot lock out the
+/// asks that come whole.
+#[test]
+fn a_body_that_has_not_come_holds_no_bytes() {
+    let server = serve_limited(loaded().app().clone(), answer_budget(BODY_BUDGET));
+    let stalled: Vec<TcpStream> = (0..8)
+        .map(|_| stalled_body(server.address, BODY_BUDGET, b"{"))
+        .collect();
+
+    let answered = call(server.address, "POST", "/ask", &first_hour());
+    assert_eq!(answered.status, 200, "{}", answered.body);
+    drop(stalled);
+    server.stop();
+}
+
+/// The bytes of a body that has come are held, as an unread answer's are,
+/// so a body that stalls leaves them to no other ask, and they are free
+/// again once Straum gives up on it.
+#[test]
+fn a_body_holds_the_bytes_that_have_come_until_it_is_read() {
+    let server = serve_limited(loaded().app().clone(), answer_budget(BODY_BUDGET));
     let ask = first_hour();
-    let refused = call(server.address, "POST", "/ask", &ask);
-    let error = format!(
-        "busy: asks and unread answers hold the memory that this ask of {} bytes needs; \
-         ask again shortly",
-        ask.len()
-    );
+    let came = BODY_BUDGET - ask.len() + 1;
+    let mut stalled = stalled_body(server.address, BODY_BUDGET, &vec![b' '; came]);
+
+    // Straum reads the bytes some time after they are sent.
+    let clock = Instant::now();
+    let refused = loop {
+        let reply = call(server.address, "POST", "/ask", &ask);
+        if reply.status != 200 {
+            break reply;
+        }
+        assert!(clock.elapsed() < HANG_GUARD, "the bytes are never held");
+        thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(
         (refused.status, refused.body),
-        (503, format!("{{\"errors\":[\"{error}\"]}}"))
+        (503, busy_for_bytes(ask.len()))
     );
 
     // A body cut short is an error, and its bytes are free again.
@@ -473,5 +509,20 @@ fn an_ask_body_holds_its_bytes_until_it_is_read() {
     assert_eq!(read_reply(&mut stalled).status, 400);
     let answered = call(server.address, "POST", "/ask", &ask);
     assert_eq!(answered.status, 200, "{}", answered.body);
+    server.stop();
+}
+
+/// A body that outgrows the free bytes as it comes is refused when it
+/// does, not once its declared length is free.
+#[test]
+fn a_body_that_outgrows_the_free_bytes_is_refused_as_it_comes() {
+    let server = serve_limited(loaded().app().clone(), answer_budget(BODY_BUDGET));
+    let mut growing = stalled_body(server.address, 2 * BODY_BUDGET, &vec![b' '; BODY_BUDGET]);
+    growing.write_all(b" ").unwrap();
+    let reply = read_reply(&mut growing);
+    assert_eq!(
+        (reply.status, reply.body),
+        (503, busy_for_bytes(BODY_BUDGET + 1))
+    );
     server.stop();
 }
