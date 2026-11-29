@@ -471,7 +471,9 @@ fn run(
     let report = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         report(info);
-        process::abort();
+        if ends_straum(thread::current().name()) {
+            process::abort();
+        }
     }));
 
     let app = App::new(spec, limits);
@@ -528,6 +530,13 @@ fn run(
     // Leaving closes the replication connections, and PostgreSQL drops
     // their temporary slots.
     Ok(())
+}
+
+/// Whether a panic on the thread named `thread` ends Straum. Only the
+/// writer writes the store, so a panic on an HTTP thread, which only reads
+/// it, ends one connection. A panic on any other thread ends Straum.
+fn ends_straum(thread: Option<&str>) -> bool {
+    thread != Some(straum_http::THREAD_NAME)
 }
 
 /// The bytes that ask bodies and unread answers may hold: a quarter of
@@ -645,6 +654,24 @@ mod tests {
     use super::*;
     use crate::client::Output;
     use crate::testing::{GET_VIEWS, POST_ASK, answering, args, server};
+
+    #[test]
+    fn a_panic_on_an_http_thread_does_not_end_straum() {
+        assert!(!ends_straum(Some(straum_http::THREAD_NAME)));
+    }
+
+    #[test]
+    fn a_panic_on_any_other_thread_ends_straum() {
+        for name in [
+            "straum-writer",
+            "straum-memory",
+            "straum-http-writer",
+            "main",
+        ] {
+            assert!(ends_straum(Some(name)), "{name}");
+        }
+        assert!(ends_straum(None));
+    }
 
     #[test]
     fn reads_asks_as_straum_sql() {

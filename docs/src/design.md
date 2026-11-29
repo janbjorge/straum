@@ -58,7 +58,9 @@ through the app.
 
 `run` in the binary reads the spec and the data source name (DSN),
 binds the listener and sets a panic hook that aborts the process, since
-after a panic the store may be half written. It builds an `App` around
+after a panic the store may be half written. The hook spares a panic on
+an HTTP thread, which only reads the store and loses one connection
+(ADR-0002). It builds an `App` around
 an empty `Store` and the `Limits`. It then starts the memory watch
 (`memory.rs`): a thread that reads the process's resident memory every
 second, from `/proc/self/status` on Linux and from `ps` where that file

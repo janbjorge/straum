@@ -92,6 +92,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 /// How long a stop waits for the requests in flight: inside the 30 s a
 /// Kubernetes pod gets before it is killed.
 pub const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+/// The name of each thread that serves HTTP: the runtime's workers and the
+/// blocking threads that read asks and write answers. A panic on one ends
+/// its connection and not Straum, since only the writer writes the store
+/// (ADR-0002); the binary's panic hook reads this name.
+pub const THREAD_NAME: &str = "straum-http";
 /// The open files Straum lives in: the soft limit that a container gets
 /// by default. Straum neither reads nor raises it (ADR-0021).
 pub const OPEN_FILES: usize = 1024;
@@ -398,9 +403,7 @@ pub fn serve_until_signal(
     limits: ServeLimits,
     stopping: fn(),
 ) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = runtime()?;
     // Signals register with the runtime, so they need it entered. Each
     // pair hears every signal: the first pair stops the server, the
     // second counts two.
@@ -437,6 +440,15 @@ pub fn serve_until_signal(
     // An answer still running on a blocking thread is not waited for.
     runtime.shutdown_background();
     result
+}
+
+/// The runtime that `serve_until_signal` runs on, its threads named
+/// [`THREAD_NAME`].
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name(THREAD_NAME)
+        .build()
 }
 
 /// What `first` gives, or what `second` gives if it completes first.
@@ -559,6 +571,20 @@ fn is_true(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panic hook of the binary tells these threads from the writer's
+    /// by their name.
+    #[test]
+    fn every_thread_of_the_runtime_is_named_for_http() {
+        fn name() -> Option<String> {
+            thread::current().name().map(str::to_owned)
+        }
+        let runtime = runtime().unwrap();
+        let worker = runtime.block_on(async { tokio::spawn(async { name() }).await });
+        let blocking = runtime.block_on(async { tokio::task::spawn_blocking(name).await });
+        assert_eq!(worker.unwrap().as_deref(), Some(THREAD_NAME));
+        assert_eq!(blocking.unwrap().as_deref(), Some(THREAD_NAME));
+    }
 
     #[test]
     fn a_query_error_names_its_line_when_known() {

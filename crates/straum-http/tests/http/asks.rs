@@ -4,7 +4,7 @@
 //! other than Straum SQL. Each test
 //! starts a server over the fake in `fake.rs`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::num::NonZero;
 use std::thread;
@@ -838,5 +838,42 @@ fn a_range_past_jiff_from_a_reader_is_refused() {
         "{}",
         reply.body
     );
+    server.stop();
+}
+
+/// Reads the query `panic` with a panic, and any other as
+/// `read_every_trip` does.
+fn read_or_panic(query: &str, parameters: &[Literal]) -> Result<Ask, Vec<QueryError>> {
+    assert_ne!(query, "panic", "planted: the reader panics");
+    read_every_trip(query, parameters)
+}
+
+/// A panic while an ask is read closes that connection with no reply. It
+/// frees the ask's turn and bytes too: more panics than cores leave the
+/// next ask answered, not 503. ADR-0002 lets a panic on an HTTP thread end
+/// no more than this.
+#[test]
+fn an_ask_that_panics_closes_its_connection_and_leaves_straum_serving() {
+    let writer = loaded();
+    let server = serve_with(writer.app().clone(), read_or_panic);
+    let cores = thread::available_parallelism().map_or(1, NonZero::get);
+    let body = ask("panic", "[]");
+    for _ in 0..=cores {
+        let mut stream = TcpStream::connect(server.address).unwrap();
+        let length = body.len();
+        let head = format!(
+            "POST /ask HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\
+             content-type: application/json\r\ncontent-length: {length}\r\n\r\n",
+            server.address
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).ok();
+        assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+    }
+    assert_eq!(call(server.address, "GET", "/livez", "").status, 200);
+    let reply = call(server.address, "POST", "/ask", ANY_QUERY);
+    assert_eq!(reply.status, 200, "{}", reply.body);
     server.stop();
 }

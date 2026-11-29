@@ -296,9 +296,10 @@ write is in, so give up after a timeout or fall back to `as_of`.
 | 503 | `{"errors": ["busy: unread answers hold the memory that this answer of at least N bytes needs; ask again shortly, or narrow the ask"]}`: the answers that Straum builds or has not sent yet hold all the bytes that they may hold ([Connections](deploy.md#connections)). `GET /views/NAME` counts too. Retry. |
 | 503 | `{"errors": ["busy: asks and unread answers hold the memory that this ask of N bytes needs; ask again shortly"]}`: an ask's body holds its bytes of the same budget while Straum reads it ([Connections](deploy.md#connections)). Retry. |
 
-No ask is answered 500: a panic in Straum ends the process rather than
-answering from a store it may have left half written, and the client
-sees the connection close.
+No ask is answered 500. A panic while Straum reads or answers an ask
+closes that connection, and the client sees it close. Straum goes on,
+because an ask only reads the store. A panic on any other thread ends
+the process rather than answering from a store that may be half written.
 
 ```json
 {"errors": ["unknown measure amout; did you mean amount?"]}

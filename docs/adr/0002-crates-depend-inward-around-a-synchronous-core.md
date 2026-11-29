@@ -1,6 +1,6 @@
 # ADR-0002: Crates depend inward around a synchronous core
 
-Status: Accepted 2026-11-10; revised 2026-11-28
+Status: Accepted 2026-11-10; revised 2026-11-29
 
 ## Context
 
@@ -60,8 +60,10 @@ the last two are the next step if the lock ever matters.
 - `AskError` has no `Display`: the crate that knows the syntax says it.
 - Readers never wait on PostgreSQL, and asks on other tables go on
   during a load.
-- A panic aborts the process, since the store may be half written. A
-  failed step ends it with exit 1 (ADR-0009).
+- A panic aborts the process, since the store may be half written,
+  except on an HTTP thread (`straum_http::THREAD_NAME`). Only the writer
+  writes the store, so a panic on an HTTP thread closes one connection.
+  A failed step ends the process with exit 1 (ADR-0009).
 - A long ask delays the writer, which shows as lag: an ask over every
   15-minute bucket of the taxi month holds the lock 2.4 to 3.0 s.
   After one wait for the lock, the writer applies every commit that
