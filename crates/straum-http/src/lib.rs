@@ -4,7 +4,8 @@
 //! each request to `routes.rs`, and on shutdown finishes the requests in
 //! flight. The other
 //! files each write one kind of reply: `answer.rs` an answer, `views.rs`
-//! the views, `status.rs` the status. `ask.rs` reads an ask; `json.rs`
+//! the views, `status.rs` the status. `events.rs` holds the body of a
+//! reply that does not end at once. `ask.rs` reads an ask; `json.rs`
 //! parses JSON for it and writes the strings and nulls of every reply;
 //! `time.rs` writes times as RFC 3339.
 //!
@@ -52,6 +53,14 @@
 
 mod answer;
 mod ask;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only its tests use it until POST /subscribe (ADR-0022)"
+    )
+)]
+mod events;
 mod host;
 mod json;
 mod routes;

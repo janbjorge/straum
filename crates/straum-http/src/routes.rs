@@ -13,7 +13,7 @@ use std::panic;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Either, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -21,6 +21,7 @@ use straum_app::{AnswerError, Answered, App, Lsn};
 use straum_domain::{Ask, Cut, Definition, Start, Window};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::events::Events;
 use crate::json::quoted;
 use crate::{AskSyntax, DescribeAskError, Served, answer, ask, status, views};
 
@@ -56,8 +57,9 @@ const OPENAPI: &str = include_str!("../openapi.json");
 const JSON: &str = "application/json";
 const TEXT: &str = "text/plain; charset=utf-8";
 
-/// A reply as hyper sends it: a status, headers and the whole body.
-type Reply = Response<Full<Bytes>>;
+/// A reply as hyper sends it: a status, headers and the body. The body is
+/// whole, or it is events that a task sends until it finishes (ADR-0022).
+type Reply = Response<Either<Full<Bytes>, Events>>;
 
 /// How a reply is written: JSON for programs, or plain text for people.
 #[derive(Clone, Copy)]
@@ -718,7 +720,7 @@ fn answered_reply(
         body: timed.body,
         _bytes: bytes,
     };
-    *reply.body_mut() = Full::new(Bytes::from_owner(unread));
+    *reply.body_mut() = Either::Left(Full::new(Bytes::from_owner(unread)));
     let lsn = HeaderValue::try_from(timed.applied.to_string()).expect("an LSN is ASCII");
     reply.headers_mut().insert(LSN, lsn);
     // total also holds reading the body and the hops to and from the
@@ -838,7 +840,7 @@ fn text(status: StatusCode, body: String) -> Reply {
 }
 
 fn respond(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Reply {
-    let mut reply = Response::new(Full::new(Bytes::from(body)));
+    let mut reply = Response::new(Either::Left(Full::new(Bytes::from(body))));
     *reply.status_mut() = status;
     let headers = reply.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
