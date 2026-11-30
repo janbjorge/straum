@@ -1,6 +1,6 @@
 # ADR-0003: Straum holds cells and nothing else
 
-Status: Accepted 2026-11-10; revised 2026-11-27
+Status: Accepted 2026-11-10; revised 2026-11-30
 
 ## Context
 
@@ -13,9 +13,11 @@ lone min cannot.
 ## Decision
 
 Straum keeps aggregate cells keyed by rollup key and bucket, and
-nothing else: no raw rows, no column store. Beside them sits only what
-a join needs of a dim (ADR-0006) and, in physical mode, page state
-(ADR-0008).
+nothing else: no raw rows, no column store, no log of changes. Beside
+them sits only what a join needs of a dim (ADR-0006) and, in physical
+mode, page state (ADR-0008). Outside the store, each subscription keeps
+the row key and a 64-bit hash of each row that it sent, but not the
+rows (ADR-0022).
 
 Cell state is per input column, shared by measures, one enum with no
 accumulator trait. Sum and avg share a sum and a null count; the
@@ -93,3 +95,5 @@ the column's scale for a variance and past its scale for a deviation.
   cells marks their values in a set of bits from the least to the
   greatest, or sorts them when they lie too far apart.
   Text, uuid, date and boolean keep the map; its memory is open.
+- With no log of changes, a subscription cannot resume from an LSN. A
+  client that connects again receives all rows (ADR-0022).

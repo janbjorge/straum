@@ -1,0 +1,288 @@
+//! The tests of `routes.rs`: the parts of a request that the routes
+//! read, and the bytes and rows that an answer may hold.
+
+use super::*;
+
+fn window(start: Start, count: usize) -> Window {
+    Window { start, count }
+}
+
+fn content_type(value: &'static str) -> HeaderValue {
+    HeaderValue::from_static(value)
+}
+
+#[test]
+fn an_ask_is_json_whatever_its_parameters_or_case() {
+    for value in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "Application/JSON",
+        " application/json ;charset=UTF-8",
+    ] {
+        assert!(is_json(Some(&content_type(value))), "{value}");
+    }
+}
+
+#[test]
+fn an_ask_in_any_other_media_type_is_not_json() {
+    assert!(!is_json(None));
+    for value in [
+        "",
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+        "application/jsonx",
+        "application/json-seq",
+        "text/plain; application/json",
+    ] {
+        assert!(!is_json(Some(&content_type(value))), "{value}");
+    }
+    let not_text = HeaderValue::from_bytes(b"application/json\xff").unwrap();
+    assert!(!is_json(Some(&not_text)));
+}
+
+#[test]
+fn a_query_string_picks_the_rows() {
+    let first = Start::FromFirst(0);
+    assert_eq!(rows_window(""), Ok(window(first, MAX_ROWS)));
+    assert_eq!(rows_window("&"), Ok(window(first, MAX_ROWS)));
+    assert_eq!(
+        rows_window("start=40"),
+        Ok(window(Start::FromFirst(40), MAX_ROWS))
+    );
+    assert_eq!(
+        rows_window("start=-20"),
+        Ok(window(Start::FromLast(20), MAX_ROWS))
+    );
+    assert_eq!(rows_window("start=-0"), Ok(window(first, MAX_ROWS)));
+    assert_eq!(
+        rows_window("count=5&start=3"),
+        Ok(window(Start::FromFirst(3), 5))
+    );
+    assert_eq!(rows_window("count=0"), Ok(window(first, 0)));
+    assert_eq!(rows_window("count=1000"), Ok(window(first, 1000)));
+    let far = i64::MIN.unsigned_abs();
+    let far = usize::try_from(far).unwrap_or(usize::MAX);
+    assert_eq!(
+        rows_window("start=-9223372036854775808"),
+        Ok(window(Start::FromLast(far), MAX_ROWS))
+    );
+}
+
+#[test]
+fn a_query_string_says_what_is_wrong_with_it() {
+    let wrong = [
+        (
+            "limit=5",
+            "GET /views/NAME takes start and count, not \"limit\"",
+        ),
+        ("start", "start is a row number, not \"\""),
+        ("start=x", "start is a row number, not \"x\""),
+        ("start=1.5", "start is a row number, not \"1.5\""),
+        ("start=1&start=2", "start is given twice"),
+        ("count=1001", "count is 0 to 1000, not \"1001\""),
+        ("count=-1", "count is 0 to 1000, not \"-1\""),
+        ("count=", "count is 0 to 1000, not \"\""),
+    ];
+    for (query, error) in wrong {
+        assert_eq!(rows_window(query), Err(error.to_owned()), "{query}");
+    }
+}
+
+#[test]
+fn an_answer_takes_its_bytes_while_they_are_free() {
+    let answer_bytes = Arc::new(Semaphore::new(3));
+    let taken = take_bytes(&answer_bytes, 3).unwrap();
+    assert_eq!(answer_bytes.available_permits(), 0);
+    assert!(take_bytes(&answer_bytes, 1).is_none());
+    // The bytes come back with the last of the body.
+    let body = Bytes::from_owner(Unread {
+        body: b"abc".to_vec(),
+        _bytes: taken,
+    });
+    let copy = body.clone();
+    drop(body);
+    assert_eq!(answer_bytes.available_permits(), 0);
+    assert_eq!(&copy[..], b"abc");
+    drop(copy);
+    assert_eq!(answer_bytes.available_permits(), 3);
+    assert!(take_bytes(&answer_bytes, 0).is_some());
+}
+
+/// A reservation takes the bytes it lacks as its body grows, never
+/// gives back while it builds, and gives back the surplus at the end.
+#[test]
+fn a_reservation_grows_with_its_body_and_is_trimmed_at_the_end() {
+    let answer_bytes = Arc::new(Semaphore::new(10));
+    let mut reservation = Reservation::new(&answer_bytes);
+    assert!(reservation.hold(4));
+    assert_eq!(answer_bytes.available_permits(), 6);
+    assert!(reservation.hold(3), "a smaller total takes no more");
+    assert_eq!(answer_bytes.available_permits(), 6);
+    assert!(reservation.hold(10));
+    assert_eq!(answer_bytes.available_permits(), 0);
+    reservation.trim_to(2);
+    assert_eq!(answer_bytes.available_permits(), 8);
+    reservation.trim_to(5);
+    assert_eq!(answer_bytes.available_permits(), 8, "trim never takes");
+    drop(reservation);
+    assert_eq!(answer_bytes.available_permits(), 10);
+}
+
+/// Two answers in the making cannot hold more than the budget: the one
+/// that finds too few bytes free stops, and keeps what it had.
+#[test]
+fn a_reservation_refuses_bytes_that_others_hold() {
+    let answer_bytes = Arc::new(Semaphore::new(10));
+    let mut first = Reservation::new(&answer_bytes);
+    let mut second = Reservation::new(&answer_bytes);
+    assert!(first.hold(6));
+    assert!(!second.hold(5));
+    assert!(second.hold(4));
+    assert_eq!(answer_bytes.available_permits(), 0);
+    assert!(!first.hold(7));
+    assert_eq!(answer_bytes.available_permits(), 0);
+    drop(second);
+    assert!(first.hold(10));
+}
+
+/// An answer of many rows, `need` bytes of JSON in all.
+fn wide_answer() -> Answered {
+    let mut rows = Vec::new();
+    for _ in 0..500 {
+        rows.push(straum_domain::AnswerRow {
+            keys: vec![straum_domain::Datum::Text(
+                "x".repeat(2_000).as_str().into(),
+            )],
+            values: Vec::new(),
+        });
+    }
+    Answered {
+        answer: straum_domain::Answer {
+            columns: vec![straum_domain::AnswerColumn {
+                name: "key".to_owned(),
+                scale: 0,
+                is_time: false,
+            }],
+            rows,
+        },
+        cut: Cut::whole(500),
+        applied: Lsn(0),
+        as_of: std::time::UNIX_EPOCH,
+    }
+}
+
+/// Answers built at once, none sent yet, hold no more than the budget
+/// between them. Before, each built as much as the whole budget, and
+/// took its bytes only when it was done: as many answers as there are
+/// cores could be in memory at once, and the budget saw none of them.
+#[test]
+fn answers_built_at_once_never_hold_more_than_the_budget() {
+    const ASKS: usize = 8;
+    let answered = Arc::new(wide_answer());
+    let need = answer::write(&answered, usize::MAX, &mut |_| true)
+        .unwrap()
+        .len();
+    let budget = need * 5 / 2;
+    let answer_bytes = Arc::new(Semaphore::new(budget));
+    let start = Arc::new(std::sync::Barrier::new(ASKS));
+    let mut builders = Vec::new();
+    for _ in 0..ASKS {
+        let (answered, answer_bytes, start) = (
+            Arc::clone(&answered),
+            Arc::clone(&answer_bytes),
+            Arc::clone(&start),
+        );
+        builders.push(std::thread::spawn(move || {
+            let mut reservation = Reservation::new(&answer_bytes);
+            start.wait();
+            let body = answer::write(&answered, budget, &mut |bytes| reservation.hold(bytes));
+            // An answer that stops gives its bytes back at once, as
+            // the reply does; one that is built keeps them till all
+            // are built, as an answer that waits for its client does.
+            if body.is_err() {
+                drop(reservation);
+                return (body, None);
+            }
+            (body, Some(reservation))
+        }));
+    }
+    let built: Vec<_> = builders
+        .into_iter()
+        .map(|builder| builder.join().unwrap())
+        .collect();
+    let mut held_bytes = 0;
+    let mut refused = 0;
+    for (body, _) in &built {
+        match body {
+            Ok(body) => held_bytes += body.len(),
+            Err(answer::Stopped::NoBytes { .. }) => refused += 1,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    // Which answers stop depends on who takes the bytes first, but
+    // never more than the budget fits are built.
+    assert!(held_bytes <= budget, "{held_bytes} bytes built of {budget}");
+    assert!(refused >= ASKS - 2, "{refused} of {ASKS} answers stopped");
+    assert_eq!(answer_bytes.available_permits(), budget - held_bytes);
+    drop(built);
+    assert_eq!(answer_bytes.available_permits(), budget);
+}
+
+#[test]
+fn an_answer_past_the_budget_or_a_u32_takes_no_bytes() {
+    let answer_bytes = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
+    assert!(take_bytes(&Arc::new(Semaphore::new(3)), 4).is_none());
+    let past_u32 = usize::try_from(u64::from(u32::MAX) + 1).unwrap();
+    assert!(take_bytes(&answer_bytes, past_u32).is_none());
+    assert!(take_bytes(&answer_bytes, Semaphore::MAX_PERMITS + 1).is_none());
+    assert!(take_bytes(&answer_bytes, usize::MAX).is_none());
+    assert_eq!(answer_bytes.available_permits(), Semaphore::MAX_PERMITS);
+}
+
+/// An answer within the bytes one answer may hold can take them all:
+/// past a `u32` it got 503, which no retry clears.
+#[test]
+fn an_answer_within_one_answers_bytes_can_take_them() {
+    let budget = Semaphore::MAX_PERMITS;
+    let max_bytes = one_answer_bytes(budget);
+    let answer_bytes = Arc::new(Semaphore::new(budget));
+    assert!(take_bytes(&answer_bytes, max_bytes).is_some());
+    assert_eq!(one_answer_bytes(1000), 1000);
+}
+
+/// An answer past the bytes one answer may hold gets 400: a retry
+/// cannot make it fit.
+#[test]
+fn an_answer_past_one_answers_bytes_is_refused_with_400() {
+    let too_big = answer::TooBig {
+        written: 5,
+        max_bytes: 4,
+    };
+    let describe: DescribeAskError = |_| String::new();
+    let reply = answer_error(&Unwritten::TooBig(too_big), describe, Format::Json);
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn an_answer_of_at_most_the_most_rows_is_written() {
+    let max_rows = 3;
+    for total in [0, 1, max_rows] {
+        let cut = Cut::of(Some(answer_window(max_rows)), total);
+        assert_eq!(within_answer_rows(cut, max_rows), Ok(()), "{total}");
+        assert_eq!(cut.count, total);
+    }
+}
+
+#[test]
+fn an_answer_of_more_rows_is_refused_naming_them() {
+    let max_rows = 100_000;
+    let total = max_rows + 1;
+    let refused = within_answer_rows(Cut::of(Some(answer_window(max_rows)), total), max_rows);
+    assert_eq!(refused, Err(Unwritten::TooManyRows { total, max_rows }));
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "the answer has 100001 rows, past the 100000 an ask may get; \
+         narrow the ask: a shorter range, fewer keys or a filter"
+    );
+}

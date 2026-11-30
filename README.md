@@ -121,7 +121,10 @@ curl --json '{
 }
 ```
 
-Every commit made before `as_of` is in the answer.
+Every commit made before `as_of` is in the answer. `POST /subscribe`
+takes the same ask, then pushes each change of the answer as
+Server-Sent Events
+([subscriptions](https://janbjorge.github.io/straum/asks.html#subscriptions)).
 
 ## What you get
 

@@ -1,6 +1,6 @@
 # ADR-0002: Crates depend inward around a synchronous core
 
-Status: Accepted 2026-11-10; revised 2026-11-29
+Status: Accepted 2026-11-10; revised 2026-11-30
 
 ## Context
 
@@ -45,9 +45,12 @@ has followed the source, cheap to clone. The writer takes the write
 lock only to apply commits it has already read, or to swap a table in
 or out: a load takes the table out and fills it outside the lock. How
 far it has followed, its lag and its WAL readings, sit behind a mutex
-of their own, so the status and the readings never wait on an ask. A
-lock per table, copy-on-write shards and `left-right` were passed over;
-the last two are the next step if the lock ever matters.
+of their own, so the status and the readings never wait on an ask.
+`App::applied` gives the applied LSN without the store's lock, so a
+subscription that looks for a new commit does not wait on an ask
+(ADR-0022). A lock per table, copy-on-write shards and `left-right`
+were passed over; the last two are the next step if the lock ever
+matters.
 
 ## Consequences
 
@@ -63,7 +66,10 @@ the last two are the next step if the lock ever matters.
 - A panic aborts the process, since the store may be half written,
   except on an HTTP thread (`straum_http::THREAD_NAME`). Only the writer
   writes the store, so a panic on an HTTP thread closes one connection.
-  A failed step ends the process with exit 1 (ADR-0009).
+  A panic in a subscription task closes the channel of its body with
+  no `end` event. The body then fails, so the client does not take the
+  panic for a normal end (ADR-0022). A failed step ends the process
+  with exit 1 (ADR-0009).
 - A long ask delays the writer, which shows as lag: an ask over every
   15-minute bucket of the taxi month holds the lock 2.4 to 3.0 s.
   After one wait for the lock, the writer applies every commit that

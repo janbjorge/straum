@@ -3,7 +3,9 @@
 //! 404 on the health listener to a route that is not a health check,
 //! picks the handler by method and path, and returns the reply.
 //! An ask sent as JSON goes body, then `ask.rs`, then the `AskSyntax`, then
-//! the app on a blocking thread, then `answer.rs`; the other routes read the app and
+//! the app on a blocking thread, then `answer.rs`. A subscription reads its
+//! ask the same way, then `routes/subscribe.rs` keeps it open. The other
+//! routes read the app and
 //! hand what they read to `status.rs`, `views.rs` or `llms.rs`, or reply with a
 //! view's definition as the spec wrote it, or with `openapi.json`.
 
@@ -19,12 +21,16 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use straum_app::{AnswerError, Answered, App, Held, Lsn};
-use straum_domain::{Ask, Cut, Definition, Start, Window};
+use straum_domain::{Ask, AskError, Cut, Definition, Start, Window};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::events::Events;
 use crate::json::quoted;
-use crate::{AskSyntax, DescribeAskError, Served, answer, ask, llms, status, views};
+use crate::{AskSyntax, DescribeAskError, Ends, Served, answer, ask, llms, status, views};
+
+mod subscribe;
+
+pub(crate) use subscribe::Shares;
 
 const LSN: HeaderName = HeaderName::from_static("straum-lsn");
 
@@ -128,6 +134,7 @@ impl Format {
 pub(crate) async fn handle(
     request: Request<Incoming>,
     served: Arc<Served>,
+    ends: Ends,
 ) -> Result<Reply, Infallible> {
     let Served {
         app,
@@ -157,19 +164,15 @@ pub(crate) async fn handle(
     } else {
         &parts.method
     };
+    let writing = Writing {
+        format: Format::of(accept, Format::Json),
+        max_rows: *max_answer_rows,
+    };
+    let sent_as = parts.headers.get(CONTENT_TYPE);
     let reply = match (method, parts.uri.path()) {
-        (&Method::POST, "/ask") => {
-            let format = Format::of(accept, Format::Json);
-            if is_json(parts.headers.get(CONTENT_TYPE)) {
-                let writing = Writing {
-                    format,
-                    max_rows: *max_answer_rows,
-                };
-                post_ask(body, &served, writing).await
-            } else {
-                let error = format!("an ask is JSON, sent with Content-Type: {JSON}");
-                format.errors(StatusCode::UNSUPPORTED_MEDIA_TYPE, &[error])
-            }
+        (&Method::POST, "/ask") => post_ask(body, sent_as, &served, writing).await,
+        (&Method::POST, "/subscribe") => {
+            subscribe::post(body, sent_as, &served, writing, ends).await
         }
         (_, "/") => llms::root(method, accept, app, turns).await,
         (&Method::GET, "/livez") => text(StatusCode::OK, "live\n".into()),
@@ -181,7 +184,7 @@ pub(crate) async fn handle(
             let format = Format::of(accept, Format::Text);
             read_off_async(app, turns, format, get_views).await
         }
-        (_, "/ask") => not_allowed("POST"),
+        (_, "/ask" | "/subscribe") => not_allowed("POST"),
         (_, "/livez" | "/llms.txt" | "/openapi.json" | "/readyz" | "/status" | "/views") => {
             not_allowed("GET, HEAD")
         }
@@ -347,9 +350,52 @@ pub(crate) fn weight(range: &str) -> Result<f64, ParseFloatError> {
     Ok(1.0)
 }
 
-async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
+async fn post_ask(
+    body: Incoming,
+    sent_as: Option<&HeaderValue>,
+    served: &Served,
+    writing: Writing,
+) -> Reply {
+    let parsed = match read_ask(body, sent_as, served, writing.format).await {
+        Ok(parsed) => parsed,
+        Err(refused) => return refused,
+    };
+    let Parsed {
+        asked,
+        turn,
+        parse_time,
+        start,
+    } = parsed;
+    answer(served, asked, writing, parse_time, start, turn).await
+}
+
+/// An ask read from its body, with a turn to answer it.
+struct Parsed {
+    asked: Ask,
+    turn: OwnedSemaphorePermit,
+    parse_time: Duration,
+    /// When the request came.
+    start: Instant,
+}
+
+/// The ask that `body` holds, parsed on a blocking thread, with a turn to
+/// answer it; else the reply that refuses it. `sent_as` is the
+/// `Content-Type` of the body.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the reply, made once for a request and not passed on"
+)]
+async fn read_ask(
+    body: Incoming,
+    sent_as: Option<&HeaderValue>,
+    served: &Served,
+    format: Format,
+) -> Result<Parsed, Reply> {
+    if !is_json(sent_as) {
+        let error = format!("an ask is JSON, sent with Content-Type: {JSON}");
+        return Err(format.errors(StatusCode::UNSUPPORTED_MEDIA_TYPE, &[error]));
+    }
     let syntax = served.syntax;
-    let format = writing.format;
     let start = Instant::now();
     // A body sits in memory as an answer does, so it holds its bytes of
     // the same budget till it is read: else slow bodies fill the pod. It
@@ -362,22 +408,22 @@ async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
             "the ask's body did not come whole within {} s",
             BODY_TIMEOUT.as_secs()
         );
-        return format.errors(StatusCode::REQUEST_TIMEOUT, &[error]);
+        return Err(format.errors(StatusCode::REQUEST_TIMEOUT, &[error]));
     };
     let body = match collected {
         Ok(body) => body,
         Err(BodyStopped::TooBig) => {
             let error = format!("an ask is at most {MAX_ASK_BYTES} bytes");
-            return format.errors(StatusCode::PAYLOAD_TOO_LARGE, &[error]);
+            return Err(format.errors(StatusCode::PAYLOAD_TOO_LARGE, &[error]));
         }
-        Err(BodyStopped::NoBytes(count)) => return no_ask_bytes(format, count),
+        Err(BodyStopped::NoBytes(count)) => return Err(no_ask_bytes(format, count)),
         Err(BodyStopped::Failed(error)) => {
             let error = format!("reading the ask: {error}");
-            return format.errors(StatusCode::BAD_REQUEST, &[error]);
+            return Err(format.errors(StatusCode::BAD_REQUEST, &[error]));
         }
     };
     let Some(turn) = take_turn(&served.turns) else {
-        return busy(format);
+        return Err(busy(format));
     };
     let parsing = Instant::now();
     // Reading a 1 MiB ask takes time an async thread can't spare: the
@@ -390,12 +436,16 @@ async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
     .await;
     let (asked, turn) = match read {
         Ok((Ok(asked), turn)) => (asked, turn),
-        Ok((Err(errors), _)) => return format.errors(StatusCode::BAD_REQUEST, &errors),
+        Ok((Err(errors), _)) => return Err(format.errors(StatusCode::BAD_REQUEST, &errors)),
         // A panic is not the ask's error: pass it on, and send no reply.
         Err(error) => panic::resume_unwind(error.into_panic()),
     };
-    let parse_time = parsing.elapsed();
-    answer(served, asked, writing, parse_time, start, turn).await
+    Ok(Parsed {
+        asked,
+        turn,
+        parse_time: parsing.elapsed(),
+        start,
+    })
 }
 
 /// Why an ask's body was not read whole.
@@ -632,16 +682,28 @@ async fn answer(
     turn: OwnedSemaphorePermit,
 ) -> Reply {
     let Writing { format, max_rows } = writing;
-    let range_errors = answer::range_errors(&asked);
-    if !range_errors.is_empty() {
-        return format.errors(StatusCode::BAD_REQUEST, &range_errors);
+    if let Some(refused) = range_refusal(&asked, format) {
+        return refused;
     }
-    let read = move |app: &App| {
-        let answered = app.ask_window(&asked, answer_window(max_rows))?;
-        within_answer_rows(answered.cut, max_rows)?;
-        Ok(answered)
-    };
+    let read = move |app: &App| every_row(app, &asked, max_rows);
     reply(served, read, format, parse_time, start, turn).await
+}
+
+/// The reply that refuses an ask whose range jiff cannot write, if any.
+fn range_refusal(asked: &Ask, format: Format) -> Option<Reply> {
+    let range_errors = answer::range_errors(asked);
+    if range_errors.is_empty() {
+        return None;
+    }
+    Some(format.errors(StatusCode::BAD_REQUEST, &range_errors))
+}
+
+/// The answer to `asked` of every row, refused past the `max_rows` an
+/// ask may get.
+fn every_row(app: &App, asked: &Ask, max_rows: usize) -> Result<Answered, Unwritten> {
+    let answered = app.ask_window(asked, answer_window(max_rows))?;
+    within_answer_rows(answered.cut, max_rows)?;
+    Ok(answered)
 }
 
 /// The answer that `read` gives, on a blocking thread, holding `turn`
@@ -764,26 +826,45 @@ fn answered_reply(
 }
 
 fn answer_error(error: &Unwritten, describe: DescribeAskError, format: Format) -> Reply {
-    match error {
-        Unwritten::App(AnswerError::Invalid(invalid)) => {
-            // An IN list of 100,000 wrong values gives as many errors.
-            let kept = invalid.len().min(ask::MAX_ERRORS);
-            let mut lines = Vec::with_capacity(kept + 1);
-            for ask_error in &invalid[..kept] {
-                lines.push(describe(ask_error));
-            }
-            let more = invalid.len() - kept;
-            if more > 0 {
-                lines.push(format!("and {more} more errors"));
-            }
-            format.errors(StatusCode::BAD_REQUEST, &lines)
-        }
+    let Refusal { status, lines } = refusal(error, describe);
+    format.errors(status, &lines)
+}
+
+/// The status and the error lines of a reply to an ask with no answer.
+struct Refusal {
+    status: StatusCode,
+    lines: Vec<String>,
+}
+
+fn refusal(error: &Unwritten, describe: DescribeAskError) -> Refusal {
+    let status = match error {
+        Unwritten::App(AnswerError::Invalid(invalid)) => return invalid_ask(invalid, describe),
         Unwritten::App(AnswerError::NotReady) | Unwritten::NoBytes { .. } => {
-            format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
+            StatusCode::SERVICE_UNAVAILABLE
         }
-        Unwritten::TooManyRows { .. } | Unwritten::TooBig(_) => {
-            format.errors(StatusCode::BAD_REQUEST, &[error])
-        }
+        Unwritten::TooManyRows { .. } | Unwritten::TooBig(_) => StatusCode::BAD_REQUEST,
+    };
+    Refusal {
+        status,
+        lines: vec![error.to_string()],
+    }
+}
+
+/// The refusal of an ask that does not fit its view: a line per error.
+fn invalid_ask(invalid: &[AskError], describe: DescribeAskError) -> Refusal {
+    // An IN list of 100,000 wrong values gives as many errors.
+    let kept = invalid.len().min(ask::MAX_ERRORS);
+    let mut lines = Vec::with_capacity(kept + 1);
+    for ask_error in &invalid[..kept] {
+        lines.push(describe(ask_error));
+    }
+    let more = invalid.len() - kept;
+    if more > 0 {
+        lines.push(format!("and {more} more errors"));
+    }
+    Refusal {
+        status: StatusCode::BAD_REQUEST,
+        lines,
     }
 }
 
@@ -879,290 +960,4 @@ pub(crate) fn respond(status: StatusCode, content_type: &'static str, body: Vec<
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn window(start: Start, count: usize) -> Window {
-        Window { start, count }
-    }
-
-    fn content_type(value: &'static str) -> HeaderValue {
-        HeaderValue::from_static(value)
-    }
-
-    #[test]
-    fn an_ask_is_json_whatever_its_parameters_or_case() {
-        for value in [
-            "application/json",
-            "application/json; charset=utf-8",
-            "Application/JSON",
-            " application/json ;charset=UTF-8",
-        ] {
-            assert!(is_json(Some(&content_type(value))), "{value}");
-        }
-    }
-
-    #[test]
-    fn an_ask_in_any_other_media_type_is_not_json() {
-        assert!(!is_json(None));
-        for value in [
-            "",
-            "text/plain",
-            "application/x-www-form-urlencoded",
-            "multipart/form-data; boundary=x",
-            "application/jsonx",
-            "application/json-seq",
-            "text/plain; application/json",
-        ] {
-            assert!(!is_json(Some(&content_type(value))), "{value}");
-        }
-        let not_text = HeaderValue::from_bytes(b"application/json\xff").unwrap();
-        assert!(!is_json(Some(&not_text)));
-    }
-
-    #[test]
-    fn a_query_string_picks_the_rows() {
-        let first = Start::FromFirst(0);
-        assert_eq!(rows_window(""), Ok(window(first, MAX_ROWS)));
-        assert_eq!(rows_window("&"), Ok(window(first, MAX_ROWS)));
-        assert_eq!(
-            rows_window("start=40"),
-            Ok(window(Start::FromFirst(40), MAX_ROWS))
-        );
-        assert_eq!(
-            rows_window("start=-20"),
-            Ok(window(Start::FromLast(20), MAX_ROWS))
-        );
-        assert_eq!(rows_window("start=-0"), Ok(window(first, MAX_ROWS)));
-        assert_eq!(
-            rows_window("count=5&start=3"),
-            Ok(window(Start::FromFirst(3), 5))
-        );
-        assert_eq!(rows_window("count=0"), Ok(window(first, 0)));
-        assert_eq!(rows_window("count=1000"), Ok(window(first, 1000)));
-        let far = i64::MIN.unsigned_abs();
-        let far = usize::try_from(far).unwrap_or(usize::MAX);
-        assert_eq!(
-            rows_window("start=-9223372036854775808"),
-            Ok(window(Start::FromLast(far), MAX_ROWS))
-        );
-    }
-
-    #[test]
-    fn a_query_string_says_what_is_wrong_with_it() {
-        let wrong = [
-            (
-                "limit=5",
-                "GET /views/NAME takes start and count, not \"limit\"",
-            ),
-            ("start", "start is a row number, not \"\""),
-            ("start=x", "start is a row number, not \"x\""),
-            ("start=1.5", "start is a row number, not \"1.5\""),
-            ("start=1&start=2", "start is given twice"),
-            ("count=1001", "count is 0 to 1000, not \"1001\""),
-            ("count=-1", "count is 0 to 1000, not \"-1\""),
-            ("count=", "count is 0 to 1000, not \"\""),
-        ];
-        for (query, error) in wrong {
-            assert_eq!(rows_window(query), Err(error.to_owned()), "{query}");
-        }
-    }
-
-    #[test]
-    fn an_answer_takes_its_bytes_while_they_are_free() {
-        let answer_bytes = Arc::new(Semaphore::new(3));
-        let taken = take_bytes(&answer_bytes, 3).unwrap();
-        assert_eq!(answer_bytes.available_permits(), 0);
-        assert!(take_bytes(&answer_bytes, 1).is_none());
-        // The bytes come back with the last of the body.
-        let body = Bytes::from_owner(Unread {
-            body: b"abc".to_vec(),
-            _bytes: taken,
-        });
-        let copy = body.clone();
-        drop(body);
-        assert_eq!(answer_bytes.available_permits(), 0);
-        assert_eq!(&copy[..], b"abc");
-        drop(copy);
-        assert_eq!(answer_bytes.available_permits(), 3);
-        assert!(take_bytes(&answer_bytes, 0).is_some());
-    }
-
-    /// A reservation takes the bytes it lacks as its body grows, never
-    /// gives back while it builds, and gives back the surplus at the end.
-    #[test]
-    fn a_reservation_grows_with_its_body_and_is_trimmed_at_the_end() {
-        let answer_bytes = Arc::new(Semaphore::new(10));
-        let mut reservation = Reservation::new(&answer_bytes);
-        assert!(reservation.hold(4));
-        assert_eq!(answer_bytes.available_permits(), 6);
-        assert!(reservation.hold(3), "a smaller total takes no more");
-        assert_eq!(answer_bytes.available_permits(), 6);
-        assert!(reservation.hold(10));
-        assert_eq!(answer_bytes.available_permits(), 0);
-        reservation.trim_to(2);
-        assert_eq!(answer_bytes.available_permits(), 8);
-        reservation.trim_to(5);
-        assert_eq!(answer_bytes.available_permits(), 8, "trim never takes");
-        drop(reservation);
-        assert_eq!(answer_bytes.available_permits(), 10);
-    }
-
-    /// Two answers in the making cannot hold more than the budget: the one
-    /// that finds too few bytes free stops, and keeps what it had.
-    #[test]
-    fn a_reservation_refuses_bytes_that_others_hold() {
-        let answer_bytes = Arc::new(Semaphore::new(10));
-        let mut first = Reservation::new(&answer_bytes);
-        let mut second = Reservation::new(&answer_bytes);
-        assert!(first.hold(6));
-        assert!(!second.hold(5));
-        assert!(second.hold(4));
-        assert_eq!(answer_bytes.available_permits(), 0);
-        assert!(!first.hold(7));
-        assert_eq!(answer_bytes.available_permits(), 0);
-        drop(second);
-        assert!(first.hold(10));
-    }
-
-    /// An answer of many rows, `need` bytes of JSON in all.
-    fn wide_answer() -> Answered {
-        let mut rows = Vec::new();
-        for _ in 0..500 {
-            rows.push(straum_domain::AnswerRow {
-                keys: vec![straum_domain::Datum::Text(
-                    "x".repeat(2_000).as_str().into(),
-                )],
-                values: Vec::new(),
-            });
-        }
-        Answered {
-            answer: straum_domain::Answer {
-                columns: vec![straum_domain::AnswerColumn {
-                    name: "key".to_owned(),
-                    scale: 0,
-                    is_time: false,
-                }],
-                rows,
-            },
-            cut: Cut::whole(500),
-            applied: Lsn(0),
-            as_of: std::time::UNIX_EPOCH,
-        }
-    }
-
-    /// Answers built at once, none sent yet, hold no more than the budget
-    /// between them. Before, each built as much as the whole budget, and
-    /// took its bytes only when it was done: as many answers as there are
-    /// cores could be in memory at once, and the budget saw none of them.
-    #[test]
-    fn answers_built_at_once_never_hold_more_than_the_budget() {
-        const ASKS: usize = 8;
-        let answered = Arc::new(wide_answer());
-        let need = answer::write(&answered, usize::MAX, &mut |_| true)
-            .unwrap()
-            .len();
-        let budget = need * 5 / 2;
-        let answer_bytes = Arc::new(Semaphore::new(budget));
-        let start = Arc::new(std::sync::Barrier::new(ASKS));
-        let mut builders = Vec::new();
-        for _ in 0..ASKS {
-            let (answered, answer_bytes, start) = (
-                Arc::clone(&answered),
-                Arc::clone(&answer_bytes),
-                Arc::clone(&start),
-            );
-            builders.push(std::thread::spawn(move || {
-                let mut reservation = Reservation::new(&answer_bytes);
-                start.wait();
-                let body = answer::write(&answered, budget, &mut |bytes| reservation.hold(bytes));
-                // An answer that stops gives its bytes back at once, as
-                // the reply does; one that is built keeps them till all
-                // are built, as an answer that waits for its client does.
-                if body.is_err() {
-                    drop(reservation);
-                    return (body, None);
-                }
-                (body, Some(reservation))
-            }));
-        }
-        let built: Vec<_> = builders
-            .into_iter()
-            .map(|builder| builder.join().unwrap())
-            .collect();
-        let mut held_bytes = 0;
-        let mut refused = 0;
-        for (body, _) in &built {
-            match body {
-                Ok(body) => held_bytes += body.len(),
-                Err(answer::Stopped::NoBytes { .. }) => refused += 1,
-                Err(other) => panic!("{other:?}"),
-            }
-        }
-        // Which answers stop depends on who takes the bytes first, but
-        // never more than the budget fits are built.
-        assert!(held_bytes <= budget, "{held_bytes} bytes built of {budget}");
-        assert!(refused >= ASKS - 2, "{refused} of {ASKS} answers stopped");
-        assert_eq!(answer_bytes.available_permits(), budget - held_bytes);
-        drop(built);
-        assert_eq!(answer_bytes.available_permits(), budget);
-    }
-
-    #[test]
-    fn an_answer_past_the_budget_or_a_u32_takes_no_bytes() {
-        let answer_bytes = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-        assert!(take_bytes(&Arc::new(Semaphore::new(3)), 4).is_none());
-        let past_u32 = usize::try_from(u64::from(u32::MAX) + 1).unwrap();
-        assert!(take_bytes(&answer_bytes, past_u32).is_none());
-        assert!(take_bytes(&answer_bytes, Semaphore::MAX_PERMITS + 1).is_none());
-        assert!(take_bytes(&answer_bytes, usize::MAX).is_none());
-        assert_eq!(answer_bytes.available_permits(), Semaphore::MAX_PERMITS);
-    }
-
-    /// An answer within the bytes one answer may hold can take them all:
-    /// past a `u32` it got 503, which no retry clears.
-    #[test]
-    fn an_answer_within_one_answers_bytes_can_take_them() {
-        let budget = Semaphore::MAX_PERMITS;
-        let max_bytes = one_answer_bytes(budget);
-        let answer_bytes = Arc::new(Semaphore::new(budget));
-        assert!(take_bytes(&answer_bytes, max_bytes).is_some());
-        assert_eq!(one_answer_bytes(1000), 1000);
-    }
-
-    /// An answer past the bytes one answer may hold gets 400: a retry
-    /// cannot make it fit.
-    #[test]
-    fn an_answer_past_one_answers_bytes_is_refused_with_400() {
-        let too_big = answer::TooBig {
-            written: 5,
-            max_bytes: 4,
-        };
-        let describe: DescribeAskError = |_| String::new();
-        let reply = answer_error(&Unwritten::TooBig(too_big), describe, Format::Json);
-        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn an_answer_of_at_most_the_most_rows_is_written() {
-        let max_rows = 3;
-        for total in [0, 1, max_rows] {
-            let cut = Cut::of(Some(answer_window(max_rows)), total);
-            assert_eq!(within_answer_rows(cut, max_rows), Ok(()), "{total}");
-            assert_eq!(cut.count, total);
-        }
-    }
-
-    #[test]
-    fn an_answer_of_more_rows_is_refused_naming_them() {
-        let max_rows = 100_000;
-        let total = max_rows + 1;
-        let refused = within_answer_rows(Cut::of(Some(answer_window(max_rows)), total), max_rows);
-        assert_eq!(refused, Err(Unwritten::TooManyRows { total, max_rows }));
-        assert_eq!(
-            refused.unwrap_err().to_string(),
-            "the answer has 100001 rows, past the 100000 an ask may get; \
-             narrow the ask: a shorter range, fewer keys or a filter"
-        );
-    }
-}
+mod tests;

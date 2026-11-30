@@ -1,6 +1,6 @@
 # ADR-0021: Straum lives inside 1024 open files
 
-Status: Accepted 2026-11-28
+Status: Accepted 2026-11-28; revised 2026-11-30
 
 ## Context
 
@@ -78,6 +78,8 @@ Straum does not take these alternatives:
   life of Straum measures `OWN_FILES` again.
 - Straum serves 984 connections, not 1024. More clients need another
   Straum.
+- A subscription holds its connection until its deadline or a stop,
+  so each open subscription takes one of the 984 (ADR-0022).
 - On a host with a higher limit, Straum still uses at most 1024 files.
 - A failed accept that is no client's stops Straum, and the supervisor's
   restart count shows it.

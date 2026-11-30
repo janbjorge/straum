@@ -1,0 +1,137 @@
+# ADR-0022: A subscription pushes the changes of an answer
+
+Status: Accepted 2026-11-30
+
+## Context
+
+An ask gives one answer. A client that wants a new answer must ask again. It
+cannot know when the answer changes.
+
+Only the writer changes the store, in `State::apply`. This includes dim
+changes and the move of a horizon. So the rows of an answer change only when
+the writer applies a commit.
+
+A view can have 100,000 rows. A client must not receive all of them at each
+change.
+
+Straum holds cells and has no log of changes (ADR-0003). Other systems push
+changes in three ways, as their documentation of 2026-11-30 describes.
+Materialize `SUBSCRIBE` sends rows with a diff over the PostgreSQL protocol
+(https://materialize.com/docs/sql/subscribe/). ElectricSQL sends a log with an
+offset over HTTP (https://electric.ax/docs/api/http). Hasura runs the query
+again and sends the result when it changes
+(https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/).
+
+## Decision
+
+A subscription is an ask that stays open. A client sends the body of
+`POST /ask` to `POST /subscribe`. The reply has the type `text/event-stream`
+(Server-Sent Events, SSE) and does not end. `EventSource` cannot send a POST,
+so a client uses `fetch`. There is no GET route.
+
+The route runs the first ask before it sends the 200. An error at that point
+has the status that `POST /ask` gives. Later errors are `error` events. The
+route refuses a range that jiff cannot write before it takes a turn of the
+subscriptions, as `POST /ask` does. The spec check is part of the ask, so it
+cannot come before that turn. While all of these turns are in use, an ask
+that the spec refuses receives 503 `busy`, and not 400.
+
+A task in `straum-http` keeps the subscription state. It repeats these steps:
+
+1. Wait for the gap, the stop or the deadline.
+2. Read the applied LSN. Go to step 1 if it did not move.
+3. Take an ask turn with `try_acquire`. Go to step 1 if none is free.
+4. Run the ask as `POST /ask` does. Compare its rows with the subscription
+   state.
+5. Send a `patch` event. Then change the subscription state.
+
+The row key is the `GROUP BY` columns of the ask. The rows of an answer are
+unique and sorted by row key. So one pass over two sorted lists finds each
+change.
+
+The subscription state is the row key and a 64-bit SipHash of the JSON of each
+row. It does not hold the rows. A hash collision hides one change until the
+row changes again.
+
+The state holds a reservation of the answer byte budget for the life of the
+subscription. Subscriptions share at most half of the ask turns and half of
+that budget. A request past a limit receives 503 `busy`. One event holds at
+most that half of the budget, so a first answer past it receives 400. The gap
+of 250 ms and these halves are first values, until a bench sets the final
+values.
+
+A run holds the state of the rows that the client has and the state of the
+new rows at the same time. A run that cannot hold these bytes and its event
+ends the subscription with an `error` event with the `busy` text. The client
+then opens a new subscription. If the task skipped that run, each later run
+could find the bytes full again. Then the client would receive no event, and
+each run would still use an ask turn.
+
+The events are `rows`, `patch`, `as_of`, `error` and `end`. The `id` of
+each is the applied LSN of the rows that the client has after it. An event
+shows the store at one LSN, so it never shows half of a transaction.
+
+A `rows` event can come at any time and replaces all rows. A client skips each
+event name and field that it does not know. With these rules, Straum can add
+events later.
+
+A slow client receives fewer events. The task sends through a channel of one
+event. If the client did not read the last event, the task skips the run.
+After a reconnect, the client receives a `rows` event. Straum does not use
+`Last-Event-ID`, because it has no log.
+
+The deadline of the connection and a stop both end a subscription. The service
+function gives the task the stop signal and the deadline, and the task sends
+`end`. ADR-0019 gives the drain rule. The client opens a new subscription at
+each deadline.
+
+The body is a small `Body` over a tokio channel, in `straum-http`. If the
+channel closes with no `end` or `error`, the body fails. So a panic never
+looks like a normal end (ADR-0002). `Reply` becomes
+`Response<Either<Full<Bytes>, Events>>`.
+
+Straum does not take these alternatives:
+
+- WebSocket: the handshake requires SHA-1 (RFC 6455), which `std` does not
+  have.
+- A log of changes with offsets, as ElectricSQL has: it requires storage that
+  ADR-0003 does not allow.
+- The whole answer at each change: it sends 100,000 rows for a view of that
+  size.
+- `Accept: text/event-stream` on `POST /ask`: a reply that does not end
+  requires its own route in `openapi.json`.
+- The `channel` feature of `http-body-util`: it ends the body cleanly when a
+  panic drops the sender.
+- Arrow Flight SQL: it requires HTTP/2 and gRPC. Straum builds hyper with
+  HTTP/1 only.
+
+This record does not decide these later changes. Each works behind the same
+events:
+
+- One run for all subscriptions that have the same ask text and parameters.
+- A list of the cells that each commit changed. A subscription then skips a
+  run that cannot change its answer. This changes the domain and requires its
+  own record.
+- A resume from an LSN, as a new field of the body.
+
+## Consequences
+
+- A client does not poll. It sees a change within the gap after the writer
+  applies the commit.
+- Each run costs the cells that the ask reads. The patch sends fewer bytes,
+  but it does not use less CPU time. A bench sets the final values of the gap
+  and the limits.
+- On a host with one core, the one turn of the subscriptions is also the only
+  ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
+  subscriptions, this can occur often.
+- The subscription state is outside the cells. A reconnect costs a `rows`
+  event.
+- `App::applied` is one new line in `straum-app`. It takes no store lock.
+- The commit that adds the route also changes `openapi.json` and the glossary.
+  It also changes ADR-0002, 0003, 0005, 0011, 0019 and 0021, and the ADR
+  README. `docs/src/asks.md` holds the fields of each event.
+- A browser opens six HTTP/1 connections to one origin. A proxy must not
+  buffer the reply. The guide says so.
+- A property test holds this rule. The `rows` event and all patches up to LSN
+  L give the rows of a new ask at L. A planted bug, such as a lost delete,
+  makes it fail.

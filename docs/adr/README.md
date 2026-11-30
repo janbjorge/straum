@@ -25,4 +25,5 @@ are never reused, so a dropped record leaves a gap.
 | [0019](0019-orchestrators-control-straum-through-flags-environment-probes-and-signals.md) | Flags and variables, stop, probes, what orchestrators get |
 | [0020](0020-prose-follows-asd-ste100-simplified-technical-english.md) | Prose in ASD-STE100, its scope and exceptions |
 | [0021](0021-straum-lives-inside-1024-open-files.md) | Open files, the connections they hold |
+| [0022](0022-a-subscription-pushes-the-changes-of-an-answer.md) | Subscriptions: the route, the events, the state and the limits |
 | [0023](0023-straum-tells-an-agent-how-to-ask-it-at-llms-txt.md) | The service's `/llms.txt`, markdown on `/` by `Accept` |

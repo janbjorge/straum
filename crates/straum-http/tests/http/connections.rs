@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Fires only if the server stalls: every wait below ends far sooner.
-const HANG_GUARD: Duration = Duration::from_secs(20);
+pub(crate) const HANG_GUARD: Duration = Duration::from_secs(20);
 
 /// How many replies the first connection gets while the second waits:
 /// a server that served the second would have answered it by then.
@@ -312,7 +312,7 @@ const KINDS: i64 = 4_000;
 const EVERY_ROW: &str = r#"{"query": "SELECT bucket, kind, zone_id, trips, fare FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY bucket, kind, zone_id", "parameters": ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]}"#;
 
 /// A trip for each hour of 2024-01-01 and each of [`KINDS`] kinds, loaded.
-fn many_rows() -> Writer<Fake> {
+pub(crate) fn many_rows() -> Writer<Fake> {
     let mut trips = Vec::new();
     for hour in 0..24 {
         for kind in 0..KINDS {
@@ -325,7 +325,7 @@ fn many_rows() -> Writer<Fake> {
 }
 
 /// `POST /ask` of [`EVERY_ROW`], closing the connection after the reply.
-fn ask_every_row(address: SocketAddr) -> String {
+pub(crate) fn ask_every_row(address: SocketAddr) -> String {
     format!(
         "POST /ask HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{EVERY_ROW}",
@@ -335,7 +335,7 @@ fn ask_every_row(address: SocketAddr) -> String {
 
 /// Reads a reply's head and no more of its body than comes with it; its
 /// status and its body's length.
-fn head_only(stream: &mut TcpStream) -> (u16, usize) {
+pub(crate) fn head_only(stream: &mut TcpStream) -> (u16, usize) {
     let mut read = Vec::new();
     let mut buffer = [0; 1024];
     loop {
@@ -350,7 +350,7 @@ fn head_only(stream: &mut TcpStream) -> (u16, usize) {
 }
 
 /// The limits with `bytes` for the answers that clients have not read.
-fn answer_budget(bytes: usize) -> ServeLimits {
+pub(crate) fn answer_budget(bytes: usize) -> ServeLimits {
     ServeLimits {
         max_answer_bytes: bytes,
         ..SERVE_LIMITS

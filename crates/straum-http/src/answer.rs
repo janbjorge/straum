@@ -156,7 +156,7 @@ fn holds(hold: &mut impl FnMut(usize) -> bool, bytes: usize) -> Result<(), Stopp
 }
 
 /// Refuses an answer of which `written` bytes pass `max_bytes`.
-fn within(written: usize, max_bytes: usize) -> Result<(), TooBig> {
+pub(crate) fn within(written: usize, max_bytes: usize) -> Result<(), TooBig> {
     if written > max_bytes {
         return Err(TooBig { written, max_bytes });
     }
@@ -176,19 +176,39 @@ pub(crate) fn write(
     max_bytes: usize,
     hold: &mut impl FnMut(usize) -> bool,
 ) -> Result<Vec<u8>, Stopped> {
+    let mut out = String::new();
+    write_open(&mut out, answered, max_bytes, hold, &mut |_, _| {})?;
+    out.push_str("}\n");
+    within(out.len(), max_bytes)?;
+    holds(hold, out.len())?;
+    Ok(out.into_bytes())
+}
+
+/// The answer as [`write`] writes it, at the end of `out`, but open
+/// after its rows: `{"as_of":"...","rows":[...]`. The caller adds the
+/// `}`, and checks the bytes of what it adds. `each_row` receives each
+/// row and its JSON as written.
+// Generic: the caller's reservation and the tests' free memory are
+// closures, and so is what a subscription keeps of each row.
+pub(crate) fn write_open(
+    out: &mut String,
+    answered: &Answered,
+    max_bytes: usize,
+    hold: &mut impl FnMut(usize) -> bool,
+    each_row: &mut impl FnMut(&AnswerRow, &str),
+) -> Result<(), Stopped> {
     let Answered { answer, as_of, .. } = answered;
-    let mut names = Vec::with_capacity(answer.columns.len());
-    for column in &answer.columns {
-        names.push(quoted(&column.name));
-    }
-    let mut out = format!("{{\"as_of\":{},\"rows\":[", quoted(&as_of_text(*as_of)));
-    let mut last_time = LastTime::default();
+    let mut rows = RowWriter::new(&answer.columns);
+    out.push_str("{\"as_of\":");
+    out.push_str(&quoted(&as_of_text(*as_of)));
+    out.push_str(",\"rows\":[");
     for (row_index, row) in answer.rows.iter().enumerate() {
         if row_index > 0 {
             out.push(',');
         }
         let start = out.len();
-        push_row_json(&mut out, &names, &answer.columns, row, &mut last_time);
+        rows.push_row(out, row);
+        each_row(row, &out[start..]);
         within(out.len(), max_bytes)?;
         if row_index == 0 {
             // The rows to come, at about the first one's length: growing
@@ -202,10 +222,48 @@ pub(crate) fn write(
         // when it is written, so reserved space costs no memory.
         holds(hold, out.len())?;
     }
-    out.push_str("]}\n");
-    within(out.len(), max_bytes)?;
-    holds(hold, out.len())?;
-    Ok(out.into_bytes())
+    out.push(']');
+    Ok(())
+}
+
+/// Writes the rows of one answer as JSON objects, one at a time, each
+/// value under the quoted name of its column.
+pub(crate) struct RowWriter {
+    columns: Vec<AnswerColumn>,
+    names: Vec<String>,
+    last_time: LastTime,
+}
+
+impl RowWriter {
+    pub(crate) fn new(columns: &[AnswerColumn]) -> RowWriter {
+        let mut names = Vec::with_capacity(columns.len());
+        for column in columns {
+            names.push(quoted(&column.name));
+        }
+        RowWriter {
+            columns: columns.to_vec(),
+            names,
+            last_time: LastTime::default(),
+        }
+    }
+
+    /// One row as an object, as an answer writes it.
+    pub(crate) fn push_row(&mut self, out: &mut String, row: &AnswerRow) {
+        push_row_json(out, &self.names, &self.columns, row, &mut self.last_time);
+    }
+
+    /// The row key of a row as an object: its key values alone.
+    pub(crate) fn push_key(&mut self, out: &mut String, keys: &[Datum]) {
+        out.push('{');
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            push_name(out, &self.names[index]);
+            push_key_json(out, &self.columns[index], key, &mut self.last_time);
+        }
+        out.push('}');
+    }
 }
 
 /// The time key written last, quoted: the rows of a bucket follow one
@@ -264,7 +322,7 @@ fn push_key_json(out: &mut String, column: &AnswerColumn, key: &Datum, last_time
     }
 }
 
-fn as_of_text(as_of: SystemTime) -> String {
+pub(crate) fn as_of_text(as_of: SystemTime) -> String {
     match rfc3339_of(as_of) {
         Some(text) => text,
         // Past jiff's year 9999, which only a broken clock gives; 1970 is

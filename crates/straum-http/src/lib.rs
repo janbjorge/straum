@@ -6,7 +6,8 @@
 //! files each write one kind of reply: `answer.rs` an answer, `views.rs`
 //! the views, `status.rs` the status, `llms.rs` how to ask for an agent.
 //! `events.rs` holds the body of a
-//! reply that does not end at once. `ask.rs` reads an ask; `json.rs`
+//! reply that does not end at once, and `routes/subscribe.rs` sends the
+//! events of a subscription through it. `ask.rs` reads an ask; `json.rs`
 //! parses JSON for it and writes the strings and nulls of every reply;
 //! `time.rs` writes times as RFC 3339.
 //!
@@ -32,6 +33,12 @@
 //!   lines, for people (ADR-0011).
 //! - `GET /`: the text of `GET /llms.txt` as markdown, to a client whose
 //!   `Accept` prefers markdown to HTML; 404 to any other.
+//! - `POST /subscribe`: the body of `POST /ask`, and an answer that stays
+//!   open (ADR-0022). The first ask runs before the reply, and refuses as
+//!   `POST /ask` refuses. Then the reply is `text/event-stream`: the rows,
+//!   then a patch of the changed rows after each commit. It ends with an
+//!   `end` event when Straum stops or the connection is at its deadline,
+//!   or with an `error` event.
 //! - `GET /livez`: 200 while the process serves.
 //! - `GET /llms.txt`: how to ask this Straum, for an agent: the rules in
 //!   short, the endpoints, and each view with an example ask. 503 until
@@ -59,13 +66,6 @@
 
 mod answer;
 mod ask;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only its tests use it until POST /subscribe (ADR-0022)"
-    )
-)]
 mod events;
 mod host;
 mod json;
@@ -101,6 +101,7 @@ use straum_domain::{Ask, AskError, Definition, Literal};
 
 use crate::host::Hosts;
 pub use crate::host::is_host;
+use crate::routes::Shares;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -235,6 +236,27 @@ struct Served {
     /// On the health listener: every route but `/livez`, `/readyz` and
     /// `/status` gets 404.
     health_only: bool,
+    /// The part of `turns` and `answer_bytes` that subscriptions may hold.
+    subscriptions: Shares,
+}
+
+impl Served {
+    /// What the health listener serves from: the same app, turns and
+    /// bytes, no views, and `hosts`.
+    fn health(&self, hosts: Hosts) -> Served {
+        Served {
+            app: self.app.clone(),
+            syntax: self.syntax,
+            definitions: Vec::new(),
+            hosts,
+            max_answer_rows: self.max_answer_rows,
+            turns: Arc::clone(&self.turns),
+            answer_bytes: Arc::clone(&self.answer_bytes),
+            max_answer_bytes: self.max_answer_bytes,
+            health_only: true,
+            subscriptions: self.subscriptions.clone(),
+        }
+    }
 }
 
 /// Serves `app` on `listeners`, and each view's `definitions`, until
@@ -271,21 +293,14 @@ pub async fn serve(
         answer_bytes: Arc::new(Semaphore::new(max_answer_bytes)),
         max_answer_bytes: routes::one_answer_bytes(max_answer_bytes),
         health_only: false,
+        subscriptions: Shares::new(cores, max_answer_bytes),
     };
     let (stop, stopping) = watch::channel(false);
     let health_connections = Arc::new(Semaphore::new(MAX_HEALTH_CONNECTIONS));
     let mut health_accepting = None;
     if let Some(health) = health {
         // Probes name the pod's address, not the names told for asks.
-        let health_served = Served {
-            app: served.app.clone(),
-            definitions: Vec::new(),
-            hosts: Hosts::of(health.local_addr()?, Vec::new()),
-            turns: Arc::clone(&served.turns),
-            answer_bytes: Arc::clone(&served.answer_bytes),
-            health_only: true,
-            ..served
-        };
+        let health_served = served.health(Hosts::of(health.local_addr()?, Vec::new()));
         health_accepting = Some(accept_until(
             to_tokio(health)?,
             Arc::clone(&health_connections),
@@ -521,6 +536,14 @@ struct Connection {
     stopping: watch::Receiver<bool>,
 }
 
+/// When a connection stops taking requests: when the server stops, and at
+/// its deadline. A subscription on it ends then too (ADR-0022).
+#[derive(Clone)]
+struct Ends {
+    stopping: watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+}
+
 /// Why a connection stopped serving.
 enum Ended {
     /// The client closed it, or hyper did.
@@ -542,9 +565,15 @@ fn spawn_connection(connection: Connection, served: &Arc<Served>) {
     // the first, which a client that delays acks makes 40 ms.
     stream.set_nodelay(true).ok();
     let served = Arc::clone(served);
+    let deadline = tokio::time::Instant::now() + deadline;
+    let ends = Ends {
+        stopping: stopping.clone(),
+        deadline,
+    };
     // hyper takes the handler as a closure; each request gets its own
-    // handle on what is served.
-    let service = service_fn(move |request| routes::handle(request, Arc::clone(&served)));
+    // handle on what is served, and on when the connection ends.
+    let service =
+        service_fn(move |request| routes::handle(request, Arc::clone(&served), ends.clone()));
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
@@ -555,7 +584,7 @@ fn spawn_connection(connection: Connection, served: &Arc<Served>) {
     tokio::spawn(async move {
         let _permit = permit;
         let mut connection = pin!(connection);
-        let mut deadline = pin!(tokio::time::sleep(deadline));
+        let mut deadline = pin!(tokio::time::sleep_until(deadline));
         let mut stop = pin!(stopping.wait_for(is_true));
         let ended = poll_fn(|context| {
             if connection.as_mut().poll(context).is_ready() {

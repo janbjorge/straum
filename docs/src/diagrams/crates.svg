@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="496" viewBox="0 0 720 496" role="img" aria-labelledby="t d">
   <title id="t">Crates depend inward only</title>
-  <desc id="d">Six crates. The straum binary depends on straum-pg, straum-http, straum-app and straum-notation. straum-pg and straum-http depend on straum-app, which holds the use cases and the one port, Source. straum-notation reads Straum SQL and depends only on straum-domain. Every crate depends on straum-domain, which has no I/O and no dependencies.</desc>
+  <desc id="d">Six crates. The straum binary depends on straum-pg, straum-http, straum-app and straum-notation. straum-pg and straum-http depend on straum-app, which holds the use cases and the one port, Source. straum-notation reads Straum SQL and depends only on straum-domain. Every crate depends on straum-domain, which has no I/O and no dependencies. straum-http serves asks, subscriptions and the status over HTTP, and is the only crate that runs tokio.</desc>
   <style>
   text{font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;Noto Sans&quot;, Helvetica, Arial, sans-serif;font-size:15px}
   .mono{font-family:ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace;font-size:14px}
@@ -99,8 +99,8 @@
   <text x="38" y="269" class="s ink2">COPY, both WAL streams</text>
   <rect class="box" x="270" y="204" width="198" height="80" rx="8"/>
   <text x="284" y="229" class="h mono">straum-http</text>
-  <text x="284" y="250" class="s ink2">asks and status over</text>
-  <text x="284" y="269" class="s ink2">HTTP; the only tokio</text>
+  <text x="284" y="250" class="s ink2">asks, subscriptions and</text>
+  <text x="284" y="269" class="s ink2">status; the only tokio</text>
   <rect class="accbox" x="24" y="324" width="444" height="80" rx="8"/>
   <text x="38" y="349" class="h mono acc">straum-app</text>
   <text x="38" y="370" class="s ink2">the use cases: App answers asks, Writer follows</text>

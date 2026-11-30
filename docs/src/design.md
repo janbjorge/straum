@@ -11,11 +11,11 @@ passive: it serves the snapshot loads and publishes the stream, and
 nothing of Straum runs inside it. Straum, `straum run`, acts toward
 PostgreSQL and reacts toward its clients: one writer thread loads the
 tables and applies every commit while tokio threads answer asks. The
-clients are apps that `POST /ask`, and they see only the names a view
-gives its keys and measures, never a table, a join or a row. Behind
-them are people. A table owner runs, once, the setup SQL that `straum
-plan` prints; an operator, or in Kubernetes the chart, runs the binary
-and reads `/readyz`, `/status`, `/views` and the log.
+clients are apps that `POST /ask` or `POST /subscribe`, and they see
+only the names a view gives its keys and measures, never a table, a
+join or a row. Behind them are people. A table owner runs, once, the
+setup SQL that `straum plan` prints; an operator, or in Kubernetes the
+chart, runs the binary and reads `/readyz`, `/status`, `/views` and the log.
 
 ## Architecture
 
@@ -330,7 +330,8 @@ An ask comes in through the HTTP handler in `straum-http`
 (`routes.rs`). It takes a turn, of which there is one per core, or is
 503 busy when none is free, and holds it until its answer is written,
 so asks can't queue on the read lock without end and keep the writer
-from it. On a
+from it. Subscriptions (`routes/subscribe.rs`) may hold at most half
+of the turns, at least one ([A subscription](#a-subscription)). On a
 blocking thread, it reads at most 1 MiB of body, parses the query with
 the parameters bound to `$n` and refuses a range jiff can't print.
 `App::ask_window` then takes the read lock and checks the
@@ -406,6 +407,62 @@ as JSON to complete names (`complete.rs`, plain functions over a line
 and the views) and prints an answer's `Server-Timing` beside the time
 it measured itself. `shell.rs` is the prompt around both, and the only
 code that touches the terminal.
+
+## A subscription
+
+`POST /subscribe` (`routes/subscribe.rs`) reads its body as `POST /ask`
+does, with the same limits, and answers the ask before it sends the 200
+(ADR-0022). An error of that first ask gets the status and body of
+`POST /ask`. The body of the 200 is `Events` (`events.rs`), which a
+task fills through a tokio channel that holds one chunk. So `Reply` is
+`Response<Either<Full<Bytes>, Events>>`.
+
+The route refuses a range that jiff cannot write before it takes a turn
+of the subscriptions, as `POST /ask` does. `App::ask_window` checks the
+ask against the spec only as it runs the ask, with that turn. So while
+no such turn is free, an ask that the spec refuses gets 503, not 400.
+
+The task keeps the subscription state: the row key and a 64-bit
+SipHash of the JSON of each row that it sent. It repeats these steps:
+
+1. Wait for the gap of 250 ms, the stop, the deadline of the
+   connection or the hang-up of the client.
+2. Read `App::applied`, which takes no lock of the store. Go to step 1
+   if the applied LSN did not move.
+3. Take one of the turns that subscriptions may hold, and an ask turn,
+   with `try_acquire`. Go to step 1 if either is not free.
+4. Answer the ask on a blocking thread, as `POST /ask` does. Compare
+   its rows with the subscription state.
+5. Send a `patch` event, with no rows if none changed. Then change the
+   subscription state.
+
+The rows of an answer are unique and sorted by row key, so one pass
+over the two lists finds each change. If the client did not read the
+last event, the channel is full and the task skips the run. Every 15 s
+with no new commit, the task sends an `as_of` event. An error of a
+later run ends the body with an `error` event.
+
+Subscriptions may hold at most half of the turns, rounded down and at
+least one, and half of the bytes that answers may hold (`Shares`). The
+subscription state holds its bytes in that half and in all the bytes,
+for the life of the subscription (`Budget`). One event may hold at most
+that half, so a first answer past it gets 400. A run holds the state of
+the old rows and of the new rows at the same time. A run that has too
+few bytes for these and its event ends the body with an `error` event
+with the busy text. If the task skipped that run, each later run could
+find the bytes full again, and the client would receive no event.
+
+The service function gives the task the stop signal and the deadline
+of the connection. At either one, the task sends `end` and finishes
+the body. If the channel closes with no `end` or `error` event, the
+body fails, and hyper closes the connection. So a panic in the task
+never looks like a normal end (ADR-0002).
+
+The task waits for room in the channel to send `end`. hyper takes a
+chunk only when it can buffer it (`proto/h1/dispatch.rs`), so a body
+that fails does not free a connection sooner. Thus a client that does
+not read can hold its connection at a stop, as an unread answer can,
+for at most the 10 s of the drain.
 
 ## Model
 
@@ -521,6 +578,7 @@ a property test.
 | Bound cells are the keyed cells, bound as the dims are now. | They exist only for a fact whose joins all read fact columns, one of them no key; any other fact's would be as many as its keyed cells (`Bound::new`). A dim change moves the ones that name its key (`Store::retarget`): one walk for an update that keeps the key, none for a key the join columns never coded. A dim truncate or load makes them again (`Store::rebuild_dim`). An ask reads them whenever the fact keeps them (`Store::reading`). |
 | Lag never understates. | Readings merge only toward older (`Lag::read`); `matches_every_reading_kept` checks it against a reference that keeps every reading. |
 | A process loads once. | The writer loads one new store and swaps it in for the empty one, and a step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. A start after a failure is a new process. |
+| The events of a subscription give its answer. | The `rows` event and each `patch` after it, up to an LSN, give the rows of a new ask at that LSN. A property test holds this rule (`events_give_the_rows_of_a_new_ask_at_each_id`, ADR-0022). |
 | One name, one thing, per view. | The time, keys, dim columns and measures share a namespace, and an answer's columns are its names (`Spec::new`, `Spec::check_ask`). |
 
 ## State machines

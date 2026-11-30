@@ -1,6 +1,6 @@
 # ADR-0011: Operators read plain text through the binary
 
-Status: Accepted 2026-11-10; revised 2026-11-26
+Status: Accepted 2026-11-10; revised 2026-11-30
 
 ## Context
 
@@ -61,9 +61,10 @@ The HTTP has no authentication and no TLS. `straum run` listens on
 `127.0.0.1:8080` unless told, the address those commands try first, so
 Straum alone is reached only from its own host. Who reaches it beyond
 that is decided in front of it: a network policy, a proxy or a mesh.
-`POST /ask` takes only `Content-Type: application/json`, which a
-browser won't send to another site without a preflight Straum never
-answers, so a page elsewhere can't run asks through a visitor.
+`POST /ask` and `POST /subscribe` take only `Content-Type:
+application/json`, which a browser won't send to another site without
+a preflight Straum never answers, so a page elsewhere can't run asks
+through a visitor.
 
 `straum ask` reads a parameter's type from its text: an integer,
 `true` or `false`, a number, else a string; single quotes make a

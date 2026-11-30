@@ -235,6 +235,13 @@ impl App {
         }
     }
 
+    /// Every commit up to here is applied, as [`Status::applied`]. It
+    /// takes the lock of the progress and not the store's lock, which a
+    /// long ask holds.
+    pub fn applied(&self) -> Option<Lsn> {
+        Some(self.progress().following.as_ref()?.applied)
+    }
+
     /// `loading` with what the source has counted of it so far.
     fn loading(&self, loading: Option<&Loading>) -> Option<Loading> {
         let loading = loading?;
@@ -380,6 +387,24 @@ pub(crate) mod tests {
         assert!(finished.recv_timeout(WAITING).is_err());
         drop(held);
         assert_eq!(finished.recv_timeout(WAITING * 4), Ok(true));
+        reader.join().unwrap();
+    }
+
+    /// The applied LSN does not wait for the store's lock, and is none
+    /// until every table is loaded.
+    #[test]
+    fn the_applied_lsn_does_not_wait_while_the_writer_holds_the_store() {
+        let app = app();
+        assert_eq!(app.applied(), None);
+        follow(&app);
+        let held = app.write();
+        let (done, finished) = mpsc::channel();
+        let reading = app.clone();
+        let reader = thread::spawn(move || {
+            done.send(reading.applied()).unwrap();
+        });
+        assert_eq!(finished.recv_timeout(WAITING), Ok(Some(Lsn(1))));
+        drop(held);
         reader.join().unwrap();
     }
 

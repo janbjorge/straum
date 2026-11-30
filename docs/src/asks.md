@@ -285,15 +285,15 @@ write is in, so give up after a timeout or fall back to `as_of`.
 | Status | When |
 | --- | --- |
 | 200 | The answer. |
-| 400 | The ask is wrong; `errors` lists the problems, the first 50 and then how many more. An error quotes at most the first 60 characters of a name, a value or a key of the ask, then `...`. An answer of more rows than [`--max-answer-rows`](cli.md#straum-run) allows, 100,000 by default, is refused too, since it is written whole in memory: narrow the ask. So is an answer larger than all the bytes that unread answers may hold, or of 4 GiB or more: `the answer has at least N bytes, past the M that one answer may hold` ([Connections](deploy.md#connections)). |
+| 400 | The ask is wrong; `errors` lists the problems, the first 50 and then how many more. An error quotes at most the first 60 characters of a name, a value or a key of the ask, then `...`. An answer of more rows than [`--max-answer-rows`](cli.md#straum-run) allows, 100,000 by default, is refused too, since it is written whole in memory: narrow the ask. So is an answer larger than all the bytes that unread answers may hold, or of 4 GiB or more: `the answer has at least N bytes, past the M that one answer may hold` ([Connections](deploy.md#connections)). The first answer of a [subscription](#subscriptions) may hold only half of these bytes. |
 | 405 | Not a `POST`. |
 | 408 | The ask's body did not come whole within 10 s of its head. |
 | 413 | The ask is over 1 MiB. |
 | 415 | `{"errors": ["an ask is JSON, sent with Content-Type: application/json"]}`: the request has no `Content-Type`, or another media type than `application/json`. Its parameters, such as `; charset=utf-8`, and its case don't matter. |
 | 421 | The `Host` is none `--allow-hosts` lists, or Straum listens on loopback and the `Host` names another machine or port, on every endpoint ([Who can ask](deploy.md#who-can-ask)). |
 | 503 | `{"errors": ["not ready"]}`: Straum is [loading](deploy.md#states). Retry after `/readyz` returns 200. |
-| 503 | `{"errors": ["busy: every core is answering an ask; ask again shortly"]}`: Straum answers as many asks at once as it has cores. `GET /views`, `GET /views/NAME`, `GET /llms.txt` and the markdown of `GET /` count as asks. Retry. |
-| 503 | `{"errors": ["busy: unread answers hold the memory that this answer of at least N bytes needs; ask again shortly, or narrow the ask"]}`: the answers that Straum builds or has not sent yet hold all the bytes that they may hold ([Connections](deploy.md#connections)). `GET /views/NAME` counts too. Retry. |
+| 503 | `{"errors": ["busy: every core is answering an ask; ask again shortly"]}`: Straum answers as many asks at once as it has cores. `GET /views`, `GET /views/NAME`, `GET /llms.txt`, the markdown of `GET /` and each run of a [subscription](#subscriptions) count as asks. Subscriptions may run at most half as many asks at once, at least one. Retry. |
+| 503 | `{"errors": ["busy: unread answers hold the memory that this answer of at least N bytes needs; ask again shortly, or narrow the ask"]}`: the answers that Straum builds or has not sent yet hold all the bytes that they may hold ([Connections](deploy.md#connections)). `GET /views/NAME` and each open [subscription](#subscriptions) count too. Retry. |
 | 503 | `{"errors": ["busy: asks and unread answers hold the memory that this ask of at least N bytes needs; ask again shortly"]}`: an ask's body holds the bytes that have come of the same budget while Straum reads it ([Connections](deploy.md#connections)). Retry. |
 
 No ask is answered 500. A panic while Straum reads or answers an ask
@@ -317,11 +317,106 @@ the process rather than answering from a store that may be half written.
 {"errors": ["the answer has 105120 rows, past the 100000 an ask may get; narrow the ask: a shorter range, fewer keys or a filter"]}
 ```
 
+## Subscriptions
+
+A subscription is an ask that stays open. Send the body of an ask to
+`POST /subscribe`, with the same headers. Straum answers the ask, then
+sends each change of the answer as Server-Sent Events (SSE). The reply
+ends only after an `error` or an `end` event.
+
+```sh
+curl -N --json '{
+  "query": "SELECT buckets(bucket, '\''1 day'\''), events, amount FROM usage WHERE account_id = $1 AND bucket >= $2 AND bucket < $3 GROUP BY buckets(bucket, '\''1 day'\'')",
+  "parameters": ["49d849c7-58f4-ae2d-7ce7-b13ad4e65694", "2026-11-09T00:00:00Z", "2026-11-12T00:00:00Z"]
+}' http://localhost:8080/subscribe
+```
+
+```text
+id: <LSN>
+event: rows
+data: {"as_of":"2026-11-25T13:22:29.228656169Z","rows":[{"bucket":"2026-11-09T00:00:00Z","events":127853,"amount":188104630.14},{"bucket":"2026-11-10T00:00:00Z","events":118914,"amount":196868079.65},{"bucket":"2026-11-11T00:00:00Z","events":125241,"amount":198666787.54}],"key":["bucket"]}
+
+id: <LSN>
+event: patch
+data: {"upsert":[{"bucket":"2026-11-11T00:00:00Z","events":<events>,"amount":<amount>}],"delete":[]}
+```
+
+The `rows` event holds the answer to the same ask on [Usage
+metering](use-cases/usage-metering.md#the-bill-for-a-month). The `id`
+values and the `patch` event show the shape only. This `patch` comes
+after a commit that adds usage events of the account on 2026-11-11.
+
+Each event is an `id` line, an `event` line, a `data` line and a
+blank line. `id` is the applied LSN of the rows that the client has
+after the event, written as [`Straum-LSN`](#seeing-your-own-write) is.
+So an event never shows half of a transaction. An `as_of`, `error` or
+`end` event has the `id` of the last `rows` or `patch` event. `data`
+is one line of JSON.
+
+| Event | `data` |
+| --- | --- |
+| `rows` | The answer that `POST /ask` gives for the ask, then `key`: the names of the row key, the keys that `GROUP BY` names. It replaces all rows. |
+| `patch` | `upsert` holds each row that is new or changed, in the form of a row of `rows`. `delete` holds the row key of each row that is gone, as an object such as `{"bucket": "2026-11-11T00:00:00Z"}`. The order of the rows in a patch is not fixed. A patch with no rows, `{"upsert":[],"delete":[]}`, gives only the new `id`. |
+| `as_of` | The `as_of` of [the answer](#the-answer), as a JSON string. Straum sends it every 15 s while the applied LSN stays at the `id` of the last event. The rows are then still the answer at that time. |
+| `error` | A JSON string: the lines of `errors` that `POST /ask` gives for the error, joined with a newline. The reply ends after it. |
+| `end` | `{}`. Straum stops, or the connection reaches its deadline, 5 minutes after it opened ([Connections](deploy.md#connections)). The reply ends after it. |
+
+The rows of an answer are unique by row key. Put each row of `upsert`
+in place of the row with the same row key, or add it. Then remove each
+row that `delete` names. A `rows` event can come at any time, and it
+replaces all rows. Skip each event and each field that you do not know,
+because Straum can add more.
+
+Straum looks for a new commit every 250 ms. When the applied LSN moved,
+it answers the ask again and sends a `patch` with the rows that changed.
+It sends the `patch` also when no row changed. So the reply is not
+silent while Straum applies commits that change other rows. While no
+commit comes, the `as_of` event comes every 15 s. The reply is silent
+for longer only while Straum skips the runs of the subscription.
+
+A client that does not read receives fewer events: Straum skips a run
+while the client has not read the last event. The next `patch` then
+holds each change after the last `rows` or `patch` event that Straum
+sent. Straum keeps the row key and a 64-bit hash of each row that it
+sent, not the row. A change that gives a row the same hash comes only
+with the next change of that row.
+
+Read the reply with `fetch`: `EventSource` cannot send a `POST`.
+Straum does not read `Last-Event-ID`, because it keeps no log of
+changes. After an `end` event or a lost connection, open a new
+subscription. Its first event is `rows`. A proxy in front must not
+buffer the reply ([A proxy in front](deploy.md#a-proxy-in-front)).
+
+An error of the first ask gets the status and body that `POST /ask`
+gives ([Errors](#errors)). While all turns of the subscriptions are in
+use, an ask that the spec refuses gets 503 busy, and not 400. A later
+error is an `error` event.
+
+Each run of a subscription counts as an ask. Subscriptions may run at
+most half as many asks at once as Straum has cores, at least one. They
+may hold at most half of the bytes that answers may hold
+([Connections](deploy.md#connections)). The gap of 250 ms and these
+halves are first values, until a bench sets the final values.
+
+Past either limit, a new subscription gets 503 with the text of a
+`busy` error above. An open subscription skips its run while no turn is
+free. A run holds the row key and hash of the rows that the client has
+and of the new rows at the same time. A run that has too few bytes for
+these and its `patch` ends the subscription. Its `error` event has the
+text of the `busy` error for memory above. Then open a new subscription.
+
+One event may hold at most half of these bytes, and less than 4 GiB. A
+first answer past that limit gets 400 with the error
+`the answer has at least N bytes, past the M that one answer may hold`.
+Here M is that limit. A later event past the limit ends the
+subscription with an `error` event with the same text.
+
 ## Endpoints
 
 | Endpoint | Answers |
 | --- | --- |
 | `POST /ask` | An ask sent with `Content-Type: application/json`, as JSON; as a table with `Accept: text/plain`. |
+| `POST /subscribe` | An ask sent as to `POST /ask`, answered as SSE that push each change of the answer ([Subscriptions](#subscriptions)). |
 | `GET /readyz` | 200 `ready`, or 503 `not ready: ` and why ([States](deploy.md#states)). |
 | `GET /` | The text of `GET /llms.txt` with `Content-Type: text/markdown; charset=utf-8`, to a request whose `Accept` gives `text/markdown` a higher weight (`q`) than `text/html`. At the same weight, the media range listed first wins. A request that names only `*/*` or `text/*` gets no markdown. Each other request gets 404. Each reply carries `Vary: Accept`. Each reply that is not 404 carries `Link: </llms.txt>; rel="alternate"; type="text/markdown"` (ADR-0023). |
 | `GET /livez` | 200 `live` while the process serves. Lag never fails it. |

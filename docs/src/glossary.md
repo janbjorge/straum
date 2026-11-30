@@ -149,8 +149,9 @@ and this glossary. The clashes at the end are open.
 
 ## Asks and answers
 
-- **Ask** (`Ask`): a query and its parameters sent to `POST /ask`
-  ([Asks](asks.md)). `straum-http` calls the parsed form `asked`.
+- **Ask** (`Ask`): a query and its parameters sent to `POST /ask` or
+  `POST /subscribe` ([Asks](asks.md)). `straum-http` calls the parsed
+  form `asked`.
 - **Query**: an ask's one `SELECT` over a view
   ([The query](asks.md#the-query)).
 - **Ask error** (`AskError`): one thing wrong with an ask that read but
@@ -178,6 +179,29 @@ and this glossary. The clashes at the end are open.
   message.
 - **Row** (`AnswerRow`): one group of an answer; fact rows and dim rows
   are rows too.
+- **Row key**: the keys that the `GROUP BY` of an ask names. The rows of
+  an answer are unique and sorted by it
+  ([Subscriptions](asks.md#subscriptions)).
+- **Ask turn** (`turns`): a permit to read the store, one for each core.
+  An ask, `GET /views`, a view's rows and each run of a subscription
+  take one. When none is free, an ask gets 503 busy and a subscription
+  skips a run ([Answering an ask](design.md#answering-an-ask)).
+  Subscriptions may hold at most half of them, at least one. Also
+  "turn".
+- **Subscription**: an ask that stays open at `POST /subscribe`. It
+  pushes each change of its answer as events
+  ([Subscriptions](asks.md#subscriptions)).
+- **Event**: one message of a subscription: `rows`, `patch`, `as_of`,
+  `error` or `end`. Its `id` is the applied LSN of the rows that the
+  client has after it. Not a usage event.
+- **Patch**: the event with the rows that changed after the last `rows`
+  or `patch` event, in `upsert` and `delete`. A patch with no rows
+  gives only a new `id`.
+- **Subscription state**: the row key and a 64-bit hash of each row that
+  a subscription sent. It holds no rows
+  ([A subscription](design.md#a-subscription)).
+- **Gap**: the wait of 250 ms before a subscription looks for a new
+  commit again ([A subscription](design.md#a-subscription)).
 - **as_of** (`Lag::caught_up`): every commit before it is in the answer
   ([The answer](asks.md#the-answer)).
 - **Straum-LSN** and **Server-Timing**: response headers
@@ -344,7 +368,8 @@ and this glossary. The clashes at the end are open.
 
 | Word | Meanings | Verdict |
 | --- | --- | --- |
-| key | view key; dim key; cell key; rollup key; `Condition::key` | bare key is a view key; qualify the rest |
+| key | view key; dim key; cell key; rollup key; row key; `Condition::key` | bare key is a view key; qualify the rest |
+| event | a message of a subscription; a usage event, one row of `public.events` that `events` counts | qualify in prose: "usage event" |
 | attribute / dim column | code, ADRs / guide | dim column in prose; attribute stays in code |
 | level / width | design.md, ADR-0004 / spec.md | level is the cells, width the duration |
 | retained | a width kept for a time (`Retention`); WAL retained (`Wal::retained`) | retention is a width's; the slot's bytes are always "WAL retained" |

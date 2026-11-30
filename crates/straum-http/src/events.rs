@@ -11,10 +11,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use hyper::body::{Body, Bytes, Frame};
-use tokio::sync::mpsc::{self, error::SendError};
+use tokio::sync::mpsc::{
+    self,
+    error::{SendError, TrySendError},
+};
 
-/// The chunks that the channel holds before the sender waits: one, so a
-/// slow client receives fewer events (ADR-0022).
+/// The chunks that the channel holds: one, so a slow client receives
+/// fewer events (ADR-0022).
 const CHUNKS_IN_FLIGHT: usize = 1;
 
 /// A body that hyper reads from the channel, one chunk at a time.
@@ -59,12 +62,26 @@ pub(crate) fn channel() -> (Sender, Events) {
 }
 
 impl Sender {
-    /// Sends a chunk, and more chunks follow. It waits while the channel is
-    /// full. It fails when the body is gone, because the client closed the
+    /// Sends a chunk, and more chunks follow. It does not wait: it fails
+    /// when the channel is full, and when the body is gone because the
+    /// client closed the connection.
+    pub(crate) fn try_send(&self, chunk: Bytes) -> Result<(), TrySendError<()>> {
+        match self.sender.try_send(Sent::Chunk(chunk)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(TrySendError::Full(())),
+            Err(TrySendError::Closed(_)) => Err(TrySendError::Closed(())),
+        }
+    }
+
+    /// Whether the channel has room for a chunk: hyper took the last one.
+    pub(crate) fn has_room(&self) -> bool {
+        self.sender.capacity() > 0
+    }
+
+    /// Completes when the body is gone, because the client closed the
     /// connection.
-    pub(crate) async fn send(&self, chunk: Bytes) -> Result<(), SendError<()>> {
-        let sent = self.sender.send(Sent::Chunk(chunk)).await;
-        sent.map_err(|_| SendError(()))
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
     }
 
     /// Sends the last chunk. The body then ends normally.
@@ -110,13 +127,30 @@ mod tests {
     fn a_finished_body_arrives_whole() {
         let (sender, events) = channel();
         let runtime = crate::runtime().unwrap();
+        sender.try_send(Bytes::from_static(b"one ")).unwrap();
         runtime.spawn(async move {
-            sender.send(Bytes::from_static(b"one ")).await.unwrap();
-            sender.send(Bytes::from_static(b"two ")).await.unwrap();
             sender.finish(Bytes::from_static(b"end")).await.unwrap();
         });
         let body = runtime.block_on(events.collect()).unwrap();
-        assert_eq!(body.to_bytes(), "one two end");
+        assert_eq!(body.to_bytes(), "one end");
+    }
+
+    /// The channel holds one chunk. A chunk sent while it is full fails,
+    /// and the chunk in the channel arrives.
+    #[test]
+    fn a_full_channel_refuses_a_chunk_until_the_body_takes_one() {
+        let (sender, mut events) = channel();
+        assert!(sender.has_room());
+        sender.try_send(Bytes::from_static(b"one")).unwrap();
+        assert!(!sender.has_room());
+        let refused = sender.try_send(Bytes::from_static(b"two"));
+        assert!(matches!(refused, Err(TrySendError::Full(()))));
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        let Poll::Ready(Some(Ok(first))) = Pin::new(&mut events).poll_frame(&mut context) else {
+            panic!("no chunk in the channel");
+        };
+        assert_eq!(first.into_data().unwrap(), "one");
+        assert!(sender.has_room());
     }
 
     #[test]
@@ -127,7 +161,7 @@ mod tests {
         assert!(Pin::new(&mut events).poll_frame(&mut context).is_pending());
         let runtime = crate::runtime().unwrap();
         runtime.block_on(async {
-            sender.send(Bytes::from_static(b"one")).await.unwrap();
+            sender.try_send(Bytes::from_static(b"one")).unwrap();
             drop(sender);
             let first = events.frame().await.unwrap().unwrap();
             assert_eq!(first.into_data().unwrap(), "one");
@@ -144,7 +178,7 @@ mod tests {
         let (sender, events) = channel();
         let runtime = crate::runtime().unwrap();
         let task = runtime.spawn(async move {
-            sender.send(Bytes::from_static(b"one")).await.unwrap();
+            sender.try_send(Bytes::from_static(b"one")).unwrap();
             panic!("a planted panic in the sender");
         });
         let body = runtime.block_on(events.collect());
@@ -156,11 +190,11 @@ mod tests {
     fn a_send_fails_when_the_body_is_gone() {
         let (sender, events) = channel();
         drop(events);
+        let refused = sender.try_send(Bytes::from_static(b"one"));
+        assert!(matches!(refused, Err(TrySendError::Closed(()))));
         let runtime = crate::runtime().unwrap();
-        assert!(
-            runtime
-                .block_on(sender.send(Bytes::from_static(b"one")))
-                .is_err()
-        );
+        runtime.block_on(sender.closed());
+        let last = runtime.block_on(sender.finish(Bytes::from_static(b"end")));
+        assert!(last.is_err());
     }
 }

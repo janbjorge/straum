@@ -1,6 +1,6 @@
 # ADR-0005: Asks are Straum SQL with parameters
 
-Status: Accepted 2026-11-10; revised 2026-11-26
+Status: Accepted 2026-11-10; revised 2026-11-30
 
 ## Context
 
@@ -52,6 +52,12 @@ goes in a `Straum-LSN` header. avg rounds half to even four places past
 its column's scale, trailing zeros dropped, in `straum-http`. A
 variance or standard deviation rounds half to even in `straum-domain`,
 four places past its answer's scale (ADR-0003), and prints every place.
+
+`POST /subscribe` takes the same body and keeps the ask open
+(ADR-0022). Its `rows` event holds the answer and `key`, the names of
+the row key. The row key is the keys that `GROUP BY` names, and the
+rows of an answer are unique by it. A `patch` event holds only the
+rows that changed.
 
 Every ask in `bench/taxi.py` answers in under 1 ms, HTTP round trip
 included, on the machine `docs/src/performance.md` names. An aggregate

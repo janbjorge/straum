@@ -59,9 +59,9 @@ Kubernetes NetworkPolicy that admits only the apps that ask, a proxy
 that authenticates and ends TLS ([example](#a-proxy-in-front)), or a
 service mesh.
 
-`POST /ask` refuses a request without `Content-Type: application/json`
-([errors](asks.md#errors)), so a page on another site can't make a
-visitor's browser run asks.
+`POST /ask` and `POST /subscribe` refuse a request without
+`Content-Type: application/json` ([errors](asks.md#errors)), so a page
+on another site can't make a visitor's browser run asks.
 
 A page can still reach a Straum on a laptop by DNS rebinding: its own
 name, rebound to 127.0.0.1, makes the visitor's browser read and ask
@@ -93,9 +93,24 @@ each request body sends Straum only whole asks. A proxy that buffers
 each answer reads it at once, so a client that does not read keeps its
 answer in the proxy and not in Straum.
 
+A proxy must not buffer the reply of a subscription, because that reply
+does not end ([Subscriptions](asks.md#subscriptions)). Straum sends the
+header `X-Accel-Buffering: no` with it, so nginx sends each event when
+it comes. Turn off the response buffer of another proxy for
+`/subscribe`.
+
+A proxy can cut a reply that sends no bytes for its read timeout, as
+nginx does with `proxy_read_timeout`. While Straum applies commits, a
+subscription receives a `patch` after each run, also a `patch` with no
+rows. While no commit comes, it receives an `as_of` event every 15 s.
+So keep the read timeout of the proxy above 15 s. A subscription is
+silent for longer only while Straum skips its runs
+([Connections](#connections)).
+
 This nginx server block signs in each client, ends TLS, cuts slow
 clients and refuses a body of more than 1 MiB. nginx buffers requests
-and answers by default.
+and answers by default, but not a subscription, because of its
+`X-Accel-Buffering: no` header.
 
 ```nginx
 server {
@@ -150,6 +165,25 @@ length that its `Content-Length` declares and that has not come. An ask
 gets 503 busy at the byte for which too few bytes are free, so slow
 bodies cannot fill the memory and cannot lock out other asks.
 
+Subscriptions may run at most half as many asks at once as Straum has
+cores, at least one. They may also hold at most half of the bytes
+above. The gap of 250 ms and these halves are first values, until a
+bench sets the final values. Each open subscription holds some of these
+bytes for the row key and a 64-bit hash of each row of its answer. One
+event may hold at most half of the bytes, so a first answer larger than
+that gets 400 ([Subscriptions](asks.md#subscriptions)).
+
+A new subscription past either limit gets 503 busy. An open
+subscription skips its run while no turn is free. A run holds the row
+key and hash of the old rows and of the new rows at the same time. A
+run that has too few bytes for these and its event ends its
+subscription with an `error` event with the busy text.
+
+On a host with one core, the one turn of the subscriptions is also the
+only ask turn. While a run holds it, `POST /ask` gets 503 busy. With
+many subscriptions, this can occur often. Give Straum at least two
+cores when it serves many subscriptions.
+
 A client that opens more than about 197 idle connections each second
 still holds the limit. Then a health check on that port gets no
 answer, and Kubernetes restarts the pod. `--health-listen ADDRESS`
@@ -171,6 +205,18 @@ connection. A client that keeps a connection open for many asks must
 then open a new connection. If the connection is still open 1 minute
 later, Straum cuts it. Thus a client that does not read its answer can
 hold that answer in memory for 6 minutes at most.
+
+A subscription receives its `end` event at that deadline, and when
+Straum stops. Then open a new subscription. A client that does not read
+its events can hold its connection at a stop, as a client that does not
+read its answer can. Straum waits for it for at most 10 s, as for the
+other requests in flight ([States](#states)).
+
+Each open subscription holds
+a connection. A browser opens at most six HTTP/1 connections to one
+origin, and Straum serves only HTTP/1. So a page with six open
+subscriptions makes its next request to Straum wait. A proxy that
+speaks HTTP/2 to the browser removes this limit.
 
 ## States
 
@@ -297,9 +343,9 @@ process, cells and page memory alike. Set it a little under the memory
 limit, so Straum stops with a line naming it before the kernel kills
 the pod, or, on a shared host, something else. With `--wal physical`
 keep it above `maxPageMemory` plus the cells, or it stops Straum
-before the page memory limit can. The ask bodies that Straum reads and
-the answers that it has not sent yet may hold a quarter of `maxMemory`
-([Connections](#connections)).
+before the page memory limit can. The ask bodies that Straum reads, the
+answers that it has not sent yet and the subscriptions may hold a
+quarter of `maxMemory` ([Connections](#connections)).
 Without `maxMemory`, they may hold `maxStreamMemory`, on top of the
 cells.
 

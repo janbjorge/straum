@@ -120,6 +120,10 @@ cost-bench: (test "straum-domain" "--release" "--test" "cost" "--" "--ignored" "
 [group('bench')]
 agent-eval *args:
     bench/agent_eval.py "$@"
+# Time the patches of POST /subscribe on the taxi trips; --help lists the flags
+[group('bench')]
+subscribe *args:
+    bench/subscribe.py "$@"
 
 # Run Straum on a copy from straum plan --copy: just try SPEC --data DIR
 [group('try')]

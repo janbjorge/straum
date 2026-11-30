@@ -34,9 +34,11 @@ it.
    changes), `xact.rs` and `transactions.rs` (commits), `messages.rs`
    and `tuple.rs` (messages and values), `pipeline.rs` (all of it in a
    row).
-5. `straum-http`: serves asks and status over HTTP. `lib.rs` is the
-   server loop; `routes.rs` picks the handler for each request, once
-   `host.rs` has checked its `Host` header.
+5. `straum-http`: serves asks, subscriptions and status over HTTP.
+   `lib.rs` is the server loop; `routes.rs` picks the handler for each
+   request, once `host.rs` has checked its `Host` header.
+   `routes/subscribe.rs` keeps a subscription open and sends its events
+   through `events.rs`.
 6. `straum`: the binary. `main.rs` starts it all.
 
 Every file opens with a few lines saying what it holds; they tell you

@@ -45,6 +45,7 @@ fn routes() {
     for (method, path, allow) in [
         ("GET", "/ask", "POST"),
         ("HEAD", "/ask", "POST"),
+        ("GET", "/subscribe", "POST"),
         ("POST", "/livez", "GET, HEAD"),
         ("DELETE", "/readyz", "GET, HEAD"),
         ("POST", "/status", "GET, HEAD"),
@@ -87,6 +88,7 @@ fn the_health_listener_serves_health_checks_and_status_alone() {
     assert_eq!(call(health, "POST", "/livez", "").status, 405);
     for (method, path) in [
         ("POST", "/ask"),
+        ("POST", "/subscribe"),
         ("GET", "/views"),
         ("GET", "/views/trips/spec"),
         ("GET", "/openapi.json"),
