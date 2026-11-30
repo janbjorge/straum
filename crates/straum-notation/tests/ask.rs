@@ -1090,3 +1090,27 @@ fn an_error_quotes_only_the_start_of_a_long_token() {
     }
     assert!(lengths.iter().all(|length| *length < 1024), "{lengths:?}");
 }
+
+/// A bound is a `$n` parameter: the client works out "the last 15
+/// minutes" and sends both edges, so `now()` and a sum with an interval
+/// are refused, and so is `>` on the time.
+#[test]
+fn a_bound_relative_to_now_is_refused() {
+    assert_each_names_what_is_wrong(&[
+        (
+            "SELECT trips FROM t WHERE bucket > now() - interval '15 minutes'",
+            &[],
+            "WHERE takes = or IN on a key, >= and < on the time",
+        ),
+        (
+            "SELECT trips FROM t WHERE bucket >= now() - interval '15 minutes' AND bucket < now()",
+            &[],
+            "`now()` is not in Straum SQL",
+        ),
+        (
+            "SELECT trips FROM t WHERE bucket >= $1 AND bucket < $2 + interval '1 hour'",
+            &range(),
+            "`$2 + INTERVAL '1 hour'` is not in Straum SQL",
+        ),
+    ]);
+}
