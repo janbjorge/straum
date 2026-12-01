@@ -29,6 +29,8 @@ status.
 
 ## Endpoints
 
+- `POST /subscribe`: the body of `POST /ask`. Server-Sent Events then
+  push each change of the answer.
 - `GET /openapi.json`: the OpenAPI document of each endpoint.
 - `GET /views`: the views, and the buckets that this Straum holds.
 - `GET /views/{name}`: the rows of a view, as a table.
