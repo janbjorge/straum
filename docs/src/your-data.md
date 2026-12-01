@@ -50,8 +50,9 @@ docker compose -f try.yaml run --rm shell
 variables don't reach the containers. For a database on your own
 machine, write `host.docker.internal`, not `localhost`.
 
-The command copies the columns the spec reads, starts Straum on the
-copy and opens the shell once it has loaded:
+The command copies the rows of the columns the spec reads, without
+indexes, keys or defaults. Then it starts Straum on the copy and opens
+the shell once Straum has loaded:
 
 ```text
 Straum at http://straum:8080. Tab completes; \? lists the commands, \q leaves.
@@ -105,10 +106,6 @@ every column it can't copy and why
 ```sh
 docker compose -p straum-try logs export
 ```
-
-The copy has the rows of the columns the spec reads, without indexes,
-keys or defaults. The file in the repository is
-`docs/compose/try.yaml`, with a comment on each step.
 
 ## Copy once, from a clone
 
