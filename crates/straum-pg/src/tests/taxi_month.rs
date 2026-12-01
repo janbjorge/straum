@@ -99,8 +99,7 @@ fn taxi_month_postgres(root: &Path) -> PostgresContainer {
 /// The whole `taxi.sql` view, and a coarse ask, the use case: it reads
 /// every cell, as the first does, but answers few groups.
 fn taxi_month_references(spec_text: &str) -> [Reference; 2] {
-    let start = spec_text.find("SELECT").unwrap();
-    let body = &spec_text[start..spec_text.rfind(';').unwrap()];
+    let body = body(spec_text, "trips");
     let all = Reference {
         sql: format!(
             "SELECT extract(epoch FROM bucket)::int8, payment_type, vendor_id, pu_location_id,
