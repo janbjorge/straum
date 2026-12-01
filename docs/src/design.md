@@ -368,14 +368,15 @@ merges only the cells of the groups of the rows it builds.
 
 The answer takes one permit for each of its bytes from a second
 semaphore. That semaphore holds a quarter of `--max-memory`, or
-`--max-stream-memory` without it. The writer takes the permits as the
-body grows, so asks that run at once never build more than the
-semaphore holds. The answer is 503 busy at the first row for which too
-few permits are free. The writer stops at the first row past all the
-permits, or past a `u32`, which one take of permits counts: that answer
-is 400. A body that grows may take twice its bytes for a moment, while
-the system copies it. When the body is complete, the writer gives back
-the permits that the body does not need. The turn ends when the answer
+`--max-stream-memory` without it. The functions of `answer.rs` write
+the body and take the permits as it grows, so asks that run at once
+never build more than the semaphore holds. The answer is 503 busy at
+the first row for which too few permits are free. The functions stop at
+the first row past all the permits, or past a `u32`, which one take of
+permits counts: that answer is 400. A body that grows may take twice
+its bytes for a moment, while the system copies it. When the body is
+complete, the handler gives back the permits that the body does not
+need. The turn ends when the answer
 is written, before hyper sends it. The permits go in the body's
 `Bytes`, because hyper drops the body once it queues the last frame.
 They come back when hyper sends the last byte or drops the connection,
