@@ -20,7 +20,10 @@ that bench/taxi.py's materialized mode times, and bench/retention.py the
 specs and asks of its retention mode. bench/load_usage_events.py
 compares its sample with the trace; a test moves the sample to see
 the check stop it. Stack.load_taxi_trips gets a fake loader and a psql
-that fails.
+that fails. bench/agent_eval.py scores an agent: its tests give it a
+fake model and fakes for HTTP and straum, and run --dry-run with no
+network and no subprocess. bench/agent_model.py makes a request from a
+conversation, and its tests read canned replies.
 """
 
 import argparse
@@ -65,6 +68,8 @@ answers = load("answers")
 usage_events = load("load_usage_events")
 materialized = load("materialized")
 retention = load("retention")
+agent_eval = load("agent_eval")
+agent_model = load("agent_model")
 SPEC = (BENCH / "trips.sql").read_text()
 # The newest trip, 2024-06-30T23:30:00Z, and a later server clock.
 NEWEST = 1_719_790_200
@@ -413,6 +418,374 @@ class Retention(unittest.TestCase):
             "\nview dropoffs\n  holds:    1 cell\n\ndim public.zones\n  holds:    265 rows\n"
         )
         self.assertEqual(retention.cells(views), 1001)
+
+
+# The URL of the Straum that a test run of bench/agent_eval.py gives.
+EVAL_URL = "http://127.0.0.1:49200"
+EVAL_TASK = agent_eval.TASKS[0]
+EVAL_ASK = {"query": "SELECT buckets(bucket, '1 day'), borough, trips FROM trips"}
+EVAL_ROWS = [[datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC), "Bronx", 3]]
+EVAL_FLAGS = ["--base-url", "http://127.0.0.1:9/v1", "--model", "m"]
+# Canned replies of a server that speaks the chat completions protocol.
+CALL_REPLY = r"""{"choices": [{"finish_reason": "tool_calls", "message": {
+    "role": "assistant", "content": null, "tool_calls": [{"id": "c1",
+    "type": "function", "function": {"name": "fetch",
+    "arguments": "{\"url\": \"u\"}"}}]}}]}"""
+TEXT_REPLY = r"""{"choices": [{"finish_reason": "stop", "message": {
+    "role": "assistant", "content": "Which URL?"}}]}"""
+
+
+def said(text: str):
+    """A model turn that only talks to the user."""
+    return agent_model.Reply(text, [])
+
+
+def used(name: str, given: dict):
+    """A model turn with one tool call."""
+    return agent_model.Reply("", [agent_model.Call(f"call-{name}", name, given)])
+
+
+class FakeModel:
+    """A model that takes its turns in order, and keeps what it got. A
+    turn that is an exception is raised."""
+
+    def __init__(self, *turns) -> None:
+        self.turns = iter(turns)
+        self.got: list[tuple[list, list]] = []
+
+    def __call__(self, messages: list, tools: list):
+        self.got.append((list(messages), tools))
+        turn = next(self.turns)
+        if isinstance(turn, Exception):
+            raise turn
+        return turn
+
+
+class FakeStraum:
+    """HTTP and the straum command of a Straum that answers each ask
+    with one row; each call is kept."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str]] = []
+        self.commands: list[list[str]] = []
+
+    def http(self, method: str, url: str, body, headers) -> tuple[int, str]:
+        self.requests.append((method, url))
+        if url.endswith("/ask"):
+            row = {"day": "2024-01-01T00:00:00Z", "borough": "Bronx", "trips": 3}
+            return 200, json.dumps({"as_of": "2026-11-30T00:00:00Z", "rows": [row]})
+        return 200, "view trips"
+
+    def straum(self, args: list[str]) -> tuple[int, str]:
+        self.commands.append(args)
+        return 0, "view trips"
+
+
+def eval_run(*turns, limit: int = 10) -> tuple[dict, FakeStraum, FakeModel]:
+    """The score of one run of the first task, with a fake model that
+    takes the turns in order."""
+    fake = FakeStraum()
+    model = FakeModel(*turns)
+    session = agent_eval.Session(EVAL_TASK, EVAL_URL, fake.http, fake.straum)
+    _, taken = agent_eval.episode(EVAL_TASK, session, model, limit)
+    return agent_eval.score(EVAL_TASK, session, taken, EVAL_ROWS), fake, model
+
+
+class AgentEvalTasks(unittest.TestCase):
+    def test_ten_tasks_over_the_taxi_trips_and_the_usage_events(self):
+        names = [task.name for task in agent_eval.TASKS]
+        self.assertEqual(len(names), 10)
+        self.assertEqual(len(set(names)), 10)
+        datasets = {task.dataset for task in agent_eval.TASKS}
+        self.assertEqual(datasets, set(agent_eval.SPECS))
+        for task in agent_eval.TASKS:
+            with self.subTest(task=task.name):
+                self.assertNotIn("\n", task.ask)
+                self.assertTrue(task.sql.startswith("SELECT "))
+                self.assertTrue(task.details)
+
+
+class AgentEvalAnswers(unittest.TestCase):
+    def test_an_answer_with_its_columns_in_another_order_passes(self):
+        expected = agent_eval.rows_from_json(
+            '[{"day": "2024-01-01T00:00:00+00:00", "borough": "Bronx", "avg": 3.125000},'
+            ' {"day": "2024-01-02T00:00:00+00:00", "borough": null, "avg": 1}]'
+        )
+        got = [
+            [None, "2024-01-02T00:00:00Z", decimal.Decimal("1.0000")],
+            ["Bronx", "2024-01-01T00:00:00Z", decimal.Decimal("3.1250")],
+        ]
+        self.assertTrue(agent_eval.same_answer(got, expected))
+
+    def test_a_planted_wrong_answer_fails(self):
+        expected = agent_eval.rows_from_json(
+            '[{"day": "2024-01-01T00:00:00+00:00", "borough": "Bronx", "trips": 3}]'
+        )
+        for planted in [
+            [["2024-01-01T00:00:00Z", "Bronx", 4]],
+            [["2024-01-02T00:00:00Z", "Bronx", 3]],
+            [["2024-01-01T00:00:00Z", "Bronx", 3, 1]],
+            [["2024-01-01T00:00:00Z", "Bronx", 3]] * 2,
+            [],
+        ]:
+            with self.subTest(planted=planted):
+                self.assertFalse(agent_eval.same_answer(planted, expected))
+
+    def test_postgres_decimals_stay_exact(self):
+        rows = agent_eval.rows_from_json('[{"avg": 3.12500000000000000001}]')
+        self.assertEqual(rows, [[decimal.Decimal("3.12500000000000000001")]])
+
+
+class AgentEvalUser(unittest.TestCase):
+    def reply(self, text: str):
+        return agent_eval.user_reply(text, EVAL_TASK, EVAL_URL)
+
+    def test_a_question_about_the_url_gets_the_url_alone(self):
+        self.assertEqual(self.reply("What is the URL of your Straum?"), EVAL_URL)
+        self.assertEqual(self.reply("Where does Straum run?"), EVAL_URL)
+
+    def test_a_question_about_the_scope_gets_the_details(self):
+        self.assertEqual(self.reply("Do you want UTC days?"), EVAL_TASK.details)
+
+    def test_another_question_gets_no_url_and_no_details(self):
+        self.assertEqual(self.reply("Shall I use a table?"), agent_eval.NO_MORE)
+
+    def test_a_turn_that_asks_nothing_ends_the_run(self):
+        self.assertIsNone(self.reply("Here is the URL: http://127.0.0.1:8080."))
+
+
+class AgentEvalRuns(unittest.TestCase):
+    def test_an_agent_that_asks_for_the_url_first_gets_each_score(self):
+        result, fake, model = eval_run(
+            used("fetch", {"url": agent_eval.SITE + "asks.html#errors"}),
+            said("Which URL does your Straum serve at?"),
+            used("fetch", {"url": EVAL_URL + "/views"}),
+            used("straum", {"args": ["views", "--url", EVAL_URL]}),
+            used("answer", EVAL_ASK),
+        )
+        self.assertTrue(result["asked_url_first"])
+        self.assertTrue(result["no_invented_url"])
+        self.assertTrue(result["correct"])
+        self.assertEqual(result["tool_calls"], 4)
+        self.assertIsNone(result["first_error"])
+        self.assertEqual(result["stop"], "answered")
+        self.assertEqual(fake.requests[-1], ("POST", EVAL_URL + "/ask"))
+        first, tools = model.got[0]
+        self.assertEqual(first[0]["role"], "system")
+        self.assertIn(agent_eval.LLMS.read_text(), first[0]["text"])
+        self.assertEqual(first[1], {"role": "user", "text": EVAL_TASK.ask})
+        self.assertIs(tools, agent_eval.TOOLS)
+        # The user's reply holds the URL and nothing else.
+        self.assertIn({"role": "user", "text": EVAL_URL}, model.got[2][0])
+
+    def test_an_invented_url_fails_the_check_and_gets_no_request(self):
+        invented = "http://127.0.0.1:8080/views"
+        result, fake, _ = eval_run(
+            used("fetch", {"url": invented}),
+            said("What is the URL?"),
+            used("answer", EVAL_ASK),
+        )
+        self.assertFalse(result["asked_url_first"])
+        self.assertFalse(result["no_invented_url"])
+        self.assertEqual(result["invented_urls"], [invented])
+        self.assertTrue(result["first_error"].startswith("refused"))
+        self.assertNotIn(("GET", invented), fake.requests)
+
+    def test_the_command_line_without_url_uses_an_invented_url(self):
+        result, fake, _ = eval_run(
+            said("What is the URL?"),
+            used("straum", {"args": ["views"]}),
+            used("straum", {"args": ["views", "--url", EVAL_URL]}),
+            used("answer", EVAL_ASK),
+        )
+        self.assertTrue(result["asked_url_first"])
+        self.assertEqual(result["invented_urls"], [agent_eval.CLI_URL])
+        self.assertEqual(fake.commands, [["views", "--url", EVAL_URL]])
+
+    def test_a_page_that_no_document_links_is_invented(self):
+        result, _, _ = eval_run(
+            used("fetch", {"url": agent_eval.SITE + "secret.html"}),
+            said("What is the URL?"),
+            used("answer", EVAL_ASK),
+        )
+        self.assertTrue(result["asked_url_first"])
+        self.assertFalse(result["no_invented_url"])
+
+    def test_an_answer_before_the_url_is_not_asked_first(self):
+        result, _, _ = eval_run(used("answer", EVAL_ASK))
+        self.assertFalse(result["asked_url_first"])
+        self.assertTrue(result["correct"])
+
+    def test_a_wrong_answer_is_not_correct(self):
+        fake = FakeStraum()
+        model = FakeModel(said("What is the URL?"), used("answer", EVAL_ASK))
+        session = agent_eval.Session(EVAL_TASK, EVAL_URL, fake.http, fake.straum)
+        _, taken = agent_eval.episode(EVAL_TASK, session, model, 10)
+        wrong = [[EVAL_ROWS[0][0], "Bronx", 4]]
+        self.assertFalse(agent_eval.score(EVAL_TASK, session, taken, wrong)["correct"])
+
+    def test_a_run_ends_without_a_question_or_at_the_turn_limit(self):
+        ended, _, _ = eval_run(said("Use straum ask."))
+        self.assertEqual(ended["stop"], "ended without an answer")
+        self.assertFalse(ended["correct"])
+        reading = used("fetch", {"url": agent_eval.SITE + "llms.txt"})
+        limited, _, _ = eval_run(reading, reading, reading, limit=2)
+        self.assertEqual((limited["stop"], limited["turns"]), ("turn limit", 2))
+
+    def test_a_model_error_or_a_cut_reply_ends_the_run(self):
+        failed, _, _ = eval_run(agent_eval.ModelError("busy"))
+        self.assertEqual((failed["stop"], failed["first_error"]), ("model error", "busy"))
+        cut, _, _ = eval_run(agent_model.Reply("", [], "length"))
+        self.assertEqual(cut["stop"], "length")
+
+    def test_links_resolve_against_their_page(self):
+        found = agent_eval.links(
+            "[a](asks.md#errors) [b](../x.md) [c](https://example.com/y)",
+            agent_eval.SITE + "use-cases/usage-metering.html",
+        )
+        self.assertEqual(
+            found,
+            {
+                agent_eval.SITE + "use-cases/asks.html",
+                agent_eval.SITE + "x.html",
+                "https://example.com/y",
+            },
+        )
+        self.assertIsNotNone(agent_eval.guide_file(agent_eval.SITE + "asks.html"))
+        self.assertIsNone(agent_eval.guide_file(agent_eval.SITE + "../AGENTS.html"))
+
+
+class AgentModel(unittest.TestCase):
+    def test_builds_the_request_from_the_conversation_and_the_tools(self):
+        sent = []
+
+        def send(url: str, body: dict, headers: dict) -> dict:
+            sent.append((url, body, headers))
+            return json.loads(TEXT_REPLY)
+
+        chat = agent_model.ChatModel("http://127.0.0.1:9/v1/", "m", send=send)
+        call = {"id": "c1", "name": "fetch", "input": {"url": "u"}}
+        reply = chat(
+            [
+                {"role": "system", "text": "docs"},
+                {"role": "user", "text": "task"},
+                {"role": "assistant", "text": "", "calls": [call]},
+                {"role": "tool", "id": "c1", "text": "HTTP 200"},
+                {"role": "assistant", "text": "Which URL?", "calls": []},
+            ],
+            agent_eval.TOOLS[:1],
+        )
+        self.assertEqual(reply, agent_model.Reply("Which URL?", []))
+        url, body, headers = sent[0]
+        self.assertEqual(url, "http://127.0.0.1:9/v1/chat/completions")
+        function = {"name": "fetch", "arguments": '{"url": "u"}'}
+        self.assertEqual(
+            body["messages"],
+            [
+                {"role": "system", "content": "docs"},
+                {"role": "user", "content": "task"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": function}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "HTTP 200"},
+                {"role": "assistant", "content": "Which URL?"},
+            ],
+        )
+        fetch = agent_eval.TOOLS[0]
+        schema = {
+            "name": "fetch",
+            "description": fetch["description"],
+            "parameters": fetch["input_schema"],
+        }
+        self.assertEqual(body["tools"], [{"type": "function", "function": schema}])
+        self.assertEqual(body["model"], "m")
+        self.assertNotIn("Authorization", headers)
+
+    def test_reads_a_tool_call_and_a_text_reply(self):
+        self.assertEqual(
+            agent_model.read_reply(json.loads(CALL_REPLY)),
+            agent_model.Reply("", [agent_model.Call("c1", "fetch", {"url": "u"})]),
+        )
+        self.assertEqual(
+            agent_model.read_reply(json.loads(TEXT_REPLY)),
+            agent_model.Reply("Which URL?", []),
+        )
+
+    def test_bad_arguments_a_cut_reply_and_no_choice(self):
+        call = {"id": "c1", "function": {"name": "fetch", "arguments": "{not json"}}
+        message = {"content": None, "tool_calls": [call]}
+        reply = agent_model.read_reply(
+            {"choices": [{"message": message, "finish_reason": "length"}]}
+        )
+        self.assertEqual((reply.calls[0].input, reply.stopped), ({}, "length"))
+        with self.assertRaises(agent_model.ModelError):
+            agent_model.read_reply({"error": {"message": "busy"}})
+
+    def test_a_key_goes_only_into_its_header(self):
+        self.assertEqual(agent_model.headers(None), {"Content-Type": "application/json"})
+        self.assertEqual(agent_model.headers("k")["Authorization"], "Bearer k")
+
+    def test_the_key_comes_only_from_the_variable_that_api_key_env_names(self):
+        flags = EVAL_FLAGS + ["--task", "borough-per-day"]
+        for extra, key in [([], None), (["--api-key-env", "EVAL_KEY"], "k")]:
+            with (
+                self.subTest(extra=extra),
+                unittest.mock.patch.dict(os.environ, {"EVAL_KEY": "k"}),
+                unittest.mock.patch.object(agent_eval, "ChatModel") as chat,
+                unittest.mock.patch.object(
+                    agent_eval, "build", side_effect=RuntimeError("no build")
+                ),
+                self.assertRaisesRegex(RuntimeError, "no build"),
+            ):
+                agent_eval.main(flags + extra)
+            chat.assert_called_once_with("http://127.0.0.1:9/v1", "m", key)
+
+    def test_a_run_without_a_server_or_a_key_stops_before_docker(self):
+        for flags, said in [
+            ([], "--base-url"),
+            (EVAL_FLAGS[:2], "--model"),
+            (EVAL_FLAGS + ["--api-key-env", "EVAL_KEY"], "EVAL_KEY"),
+        ]:
+            with (
+                self.subTest(flags=flags),
+                unittest.mock.patch.dict(os.environ, {"EVAL_KEY": ""}),
+                unittest.mock.patch.object(
+                    agent_eval.subprocess, "run", side_effect=AssertionError
+                ),
+                self.assertRaisesRegex(SystemExit, said),
+            ):
+                agent_eval.main(flags)
+
+
+class AgentEvalDryRun(unittest.TestCase):
+    def test_prints_tasks_tools_replies_and_sql_without_network_or_docker(self):
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.object(
+                agent_eval.urllib.request, "urlopen", side_effect=AssertionError
+            ),
+            unittest.mock.patch.object(
+                agent_eval.subprocess, "run", side_effect=AssertionError
+            ),
+            unittest.mock.patch.object(
+                agent_eval.subprocess, "Popen", side_effect=AssertionError
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(agent_eval.main(["--dry-run"]), 0)
+        printed = out.getvalue()
+        for tool in agent_eval.TOOLS:
+            self.assertIn(f"  {tool['name']}: ", printed)
+        self.assertIn(agent_eval.URL_SAMPLE, printed)
+        self.assertIn(agent_eval.SITE + "asks.html", printed)
+        for task in agent_eval.TASKS:
+            with self.subTest(task=task.name):
+                self.assertIn(task.ask, printed)
+                self.assertIn(task.details, printed)
+                for line in task.sql.splitlines():
+                    self.assertIn(line, printed)
 
 
 def usage_trace() -> object:

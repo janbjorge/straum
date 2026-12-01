@@ -116,6 +116,11 @@ wal-bench: (test "straum-pg" "--release" "physical_wal_bench" "--" "--ignored" "
 [group('bench')]
 cost-bench: (test "straum-domain" "--release" "--test" "cost" "--" "--ignored" "--nocapture")
 
+# Score an agent that has only llms.txt; the script reads its key from the variable that --api-key-env names
+[group('bench')]
+agent-eval *args:
+    bench/agent_eval.py "$@"
+
 # Run Straum on a copy from straum plan --copy: just try SPEC --data DIR
 [group('try')]
 [no-cd]
