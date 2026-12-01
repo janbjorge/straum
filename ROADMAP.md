@@ -48,6 +48,36 @@ Back when: the cost benchmark (`just cost-bench`) shows that such an
 ask spends its time on the cells of a bucket. Measure it first, then
 find the cell in the index.
 
+### A DSN that names its own `application_name`
+
+Straum sets `application_name` to `straum` after the DSN, so a DSN
+cannot name its connections. libpq has `fallback_application_name`,
+which it sends only when nothing sets `application_name`. With it, a
+DSN could give its own name. The check of `synchronous_standby_names`
+(`crates/straum-pg/src/catalog/mod.rs`) would then read the name of
+the connection, not the constant `straum`.
+
+Back when: a user asks for a name of their own in `pg_stat_activity`.
+Then read the name of the connection from the server in the check.
+
+### A cancel request at a stop
+
+At a stop, Straum shuts the socket of each connection, and `PQfinish`
+sends Terminate. A cancel request (`PQcancel`) before that would end a
+query that runs on the server at once.
+
+Back when: `pg_stat_activity` shows a query of Straum's that runs on
+after a stop.
+
+### A password file from a Secret in the chart
+
+The chart gives Straum the DSN only, as `STRAUM_DSN` from a Secret
+(`deploy/helm/straum/values.yaml`). A Secret that the chart mounts as
+the password file would keep the password out of the DSN. libpq reads
+that file only when its group and others have no access to it.
+
+Back when: a user asks to keep the password out of the DSN.
+
 ## Open in the records
 
 - A reload of one table, and applying a large commit in pieces

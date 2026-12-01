@@ -73,7 +73,9 @@ render without a tag.
 - The build compiles libpq (`pq-src`) and OpenSSL (`openssl-src`) from
   C, which needs a C compiler, perl and make. `cargo audit` and
   Dependabot see both crates. A fix in libpq comes only with a release
-  of `pq-src`.
+  of `pq-src`. `cargo audit` reads the RustSec advisories, which are
+  about crates, not about the CVEs of libpq. Watch the security
+  releases of PostgreSQL, and update `pq-src` when one fixes libpq.
 - Outside the image, `sslrootcert=system` has no roots until
   `SSL_CERT_FILE` or `SSL_CERT_DIR` names them, so `verify-full`
   fails there. A DSN can name a file of roots instead.

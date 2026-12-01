@@ -140,7 +140,9 @@ as the host, `hostaddr`, `service`, a client certificate and the rest
 ([libpq's keys](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS)).
 In a URL, percent-encode `@`, `?` and `/` in the password as `%40`,
 `%3F` and `%2F`. Straum refuses a raw `@` or `/` there: libpq would
-read a part of the password as the host or the database.
+read a part of the password as the host or the database. Straum does
+not find each raw `?`: a `?` before a `/` hides a later `@` from its
+check. Percent-encode all three in each password.
 
 An empty `STRAUM_DSN` counts as unset, but an empty DSN file fails: a
 secret that is mounted empty does not fall back to libpq's variables.
@@ -152,7 +154,9 @@ then from its variables, such as `PGHOST`, `PGUSER` and `PGPASSWORD`,
 then from its defaults. The password can also come from the password
 file, `~/.pgpass` or the file `PGPASSFILE` names. libpq reads that file
 only when its owner alone can read it, and writes a warning to stderr
-about one that others can read. A DSN that does not parse fails with
+about one that others can read. Straum reads these keys through libpq
+before each connection, so that warning comes twice for each
+connection. A DSN that does not parse fails with
 libpq's words, cut before the first part of the DSN: that part could
 be a password.
 

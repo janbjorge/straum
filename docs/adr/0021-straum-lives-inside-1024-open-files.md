@@ -52,6 +52,13 @@ millisecond. With no client the peaks were 22 and 19 again. With the
 clients they were 1020 and 1017, and `/livez` answered 200 to each
 probe. The thread caught no file of libpq's open at a peak.
 
+libpq waits for its socket with `PQsocketPoll`, and so does
+`straum-libpq`. `pq-src` builds libpq without `HAVE_POLL`, so
+`PQsocketPoll` calls select(), not poll() (`fe-misc.c`). select() takes
+no file descriptor of 1024 or more (`FD_SETSIZE`). Straum holds at most
+1024 files, and the kernel gives a new file the lowest free number. So
+each file descriptor of libpq's stays below 1024.
+
 An accept that fails for a reason of Straum ends Straum: `serve`
 returns the error, and `straum run` logs it and exits with 1
 (ADR-0009). An example is EMFILE, no free file descriptor, which a
@@ -71,6 +78,7 @@ More connections come back only with a higher limit that Straum can
 count on: a field of the pod for the limit in Kubernetes (KEP-5758, at
 alpha on 2026-11-28), or a call in `std` that sets it. Then
 `OPEN_FILES` follows that limit, and `OWN_FILES` is measured again.
+A higher limit first needs a libpq that waits with poll().
 
 Straum does not take these alternatives:
 

@@ -100,6 +100,27 @@ parser for the physical stream (ADR-0008).
   connection string of libpq's. libpq takes each key that it leaves
   out from its variables, a service file, the password file or its
   defaults, as for psql.
+- `Conninfo::resolve` in `straum-libpq` reads what libpq would sign in
+  with, and opens no connection. It adds
+  `max_protocol_version=straum-resolve`, which libpq refuses after it
+  reads the password file and before it opens a socket. The libpq
+  documentation does not describe that order: it comes from libpq's
+  code. `resolve_opens_no_connection` and
+  `resolve_reads_the_string_then_the_password_file` fail when a release
+  of libpq changes the order. Run them after each update of `pq-src`.
+- libpq keeps no SQLSTATE for a start that failed. So the retry for
+  PostgreSQL 16, without `transaction_timeout`, looks for the name of
+  that setting in libpq's error text (`crates/straum-pg/src/wire.rs`).
+  If the error text does not name the setting, Straum does not retry.
+  The error then does not say that the server is too old.
+- Each connection sends one `SET` of `DateStyle` and `TimeZone` after
+  the start. That is one round trip more than Straum's own client,
+  which sent them as startup settings. libpq sends `PGDATESTYLE` and
+  `PGTZ` as startup settings after `options`, so they win over the
+  settings in `options`.
+- libpq did not make the load slower. In the load step of
+  `just taxi-month` on one Mac, the taxi month loaded in 3.000 s through
+  libpq and in 3.167 s through Straum's own client, the mean of 3 runs.
 - A load holds about 1.2 MB per column beside the store. The taxi month
   loads in 1.9 to 2.0 s; PostgreSQL alone copies it out in 1.4 s.
   Nothing from the spec runs in PostgreSQL.
