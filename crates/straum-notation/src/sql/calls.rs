@@ -16,8 +16,9 @@ use super::{Reported, Walker, all_digits, line};
 /// The function a view's time is written with, and an ask's wider width.
 pub(super) const BUCKETS: &str = "buckets";
 
-/// PostgreSQL's function for a bucket, refused for `buckets`.
-pub(super) const DATE_BIN: &str = "date_bin";
+/// The calls that other databases bucket a time with, each refused with
+/// the `buckets` to write.
+const OTHER_BUCKET_CALLS: [&str; 3] = ["date_bin", "date_trunc", "time_bucket"];
 
 /// The call that keeps a width of a view's `buckets` only for a time.
 pub(super) const KEEP: &str = "keep";
@@ -219,6 +220,16 @@ pub(super) fn is_call(function: &sql::Function, name: &str) -> bool {
         Some(written) => written.eq_ignore_ascii_case(name),
         None => false,
     }
+}
+
+/// The name in `OTHER_BUCKET_CALLS` that `function` calls, if any.
+pub(super) fn other_bucket_call(function: &sql::Function) -> Option<&'static str> {
+    for name in OTHER_BUCKET_CALLS {
+        if is_call(function, name) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// A call's name, when it is one unquoted word.

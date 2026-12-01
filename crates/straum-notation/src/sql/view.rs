@@ -16,7 +16,7 @@ use straum_domain::{
     Attribute, ByKey, Condition, Dim, Fact, Identifier, Measure, Ref, Table, Time, Via,
 };
 
-use super::calls::{BUCKETS, DATE_BIN, is_call};
+use super::calls::{BUCKETS, is_call, other_bucket_call};
 use super::{
     Clause, Names, NullTest, Offsets, Reported, SqlError, Walker, and_parts, comma_list, line,
     statements, without_leading_zeros, written_between, written_digits,
@@ -308,18 +308,20 @@ impl Walker {
                     let time = self.bucket(scope, function, item.alias);
                     selected.buckets.push(time);
                 }
-                // PostgreSQL's spelling of the time, taken as the view's
-                // time so the error names it alone.
-                sql::Expr::Function(function) if is_call(function, DATE_BIN) => {
-                    selected.positions.push(position);
-                    self.error(
-                        line(function),
-                        "date_bin in a view: write buckets(<alias.column>, '<width>', ...) AS <name>"
-                            .into(),
-                    );
-                    selected.buckets.push(Err(Reported));
+                // PostgreSQL's or TimescaleDB's spelling of the time, taken
+                // as the view's time so the error names it alone.
+                sql::Expr::Function(function) => {
+                    if let Some(name) = other_bucket_call(function) {
+                        selected.positions.push(position);
+                        self.error(
+                            line(function),
+                            format!(
+                                "{name} in a view: write buckets(<alias.column>, '<width>', ...) AS <name>"
+                            ),
+                        );
+                        selected.buckets.push(Err(Reported));
+                    }
                 }
-                sql::Expr::Function(_) => {}
                 expression => {
                     selected.positions.push(position);
                     self.key(scope, expression, item.alias, &mut selected);
@@ -371,7 +373,7 @@ impl Walker {
             let sql::Expr::Function(function) = item.expression else {
                 continue;
             };
-            if is_call(function, BUCKETS) || is_call(function, DATE_BIN) {
+            if is_call(function, BUCKETS) || other_bucket_call(function).is_some() {
                 continue;
             }
             if self.refused_keep(item.expression) {

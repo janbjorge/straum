@@ -740,7 +740,18 @@ fn the_time_is_one_buckets_item() {
             2,
             "DISTINCT on buckets",
         ),
-        ("buckets(", "date_trunc(", 2, "aggregate `date_trunc"),
+        (
+            "buckets(f.at, '1 hour')",
+            "date_trunc('hour', f.at)",
+            2,
+            "date_trunc in a view: write buckets(<alias.column>, '<width>', ...) AS <name>",
+        ),
+        (
+            "buckets(f.at, '1 hour')",
+            "time_bucket('1 hour', f.at)",
+            2,
+            "time_bucket in a view: write buckets(<alias.column>, '<width>', ...) AS <name>",
+        ),
         (
             "buckets(f.at, '1 hour')",
             "date_bin('1 hour', f.at, timestamptz 'epoch')",

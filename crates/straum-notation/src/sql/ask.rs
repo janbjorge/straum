@@ -30,7 +30,7 @@ use straum_domain::{
     Ask, AskKey, BoundZone, Comparison, Condition, Identifier, Literal, MeasureCondition, decimal,
 };
 
-use super::calls::{BUCKETS, DATE_BIN, is_call};
+use super::calls::{BUCKETS, is_call, other_bucket_call};
 use super::{
     NOT_IN_STRAUM_SQL, Names, Offsets, PARENTHESES, Reported, SqlError, Walker, and_parts, line,
     statements, without_leading_zeros, written_between,
@@ -324,10 +324,10 @@ impl Walker {
                 return self.wider_bucket(function);
             }
             // PostgreSQL's spelling, which a reader of SQL reaches for.
-            if is_call(function, DATE_BIN) {
+            if let Some(name) = other_bucket_call(function) {
                 self.error(
                     line(function),
-                    "date_bin in an ask: write buckets(<time>, '<width>')".into(),
+                    format!("{name} in an ask: write buckets(<time>, '<width>')"),
                 );
                 return Err(Reported);
             }

@@ -186,6 +186,7 @@ date_bin('1 hour', e.at, timestamptz 'epoch') AS bucket
 ```
 
 `date_bin` in a spec is refused, naming the `buckets` item to write.
+So are PostgreSQL's `date_trunc` and TimescaleDB's `time_bucket`.
 
 An ask over a long range reads its middle from the widest buckets that
 fit and its ends from narrower ones, so it reads far fewer cells and

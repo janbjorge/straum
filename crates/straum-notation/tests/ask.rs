@@ -656,16 +656,16 @@ fn buckets_in_an_ask_is_written_one_way() {
             &[],
             "buckets in an ask reads the view's time by name, not '1 day'",
         ),
-        // PostgreSQL's spelling, in either form, names the one to write.
+        // PostgreSQL's spellings name the one to write.
         (
             &grouped("date_bin('1 day', bucket)", "date_bin('1 day', bucket)"),
             &[],
             "date_bin in an ask: write buckets(<time>, '<width>')",
         ),
         (
-            &grouped("date_bin('1 day', bucket, timestamptz 'epoch')", "kind"),
+            &grouped("date_trunc('day', bucket)", "kind"),
             &[],
-            "date_bin in an ask: write buckets(<time>, '<width>')",
+            "date_trunc in an ask: write buckets(<time>, '<width>')",
         ),
         (
             &grouped("buckets(DISTINCT bucket, '1 day')", "kind"),

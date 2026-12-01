@@ -102,7 +102,8 @@ day or week. Each bound written falls on an edge of that width, so no
 row covers part of a day. An open end reaches the buckets held, so the
 first or last row may cover part of its day: nothing lies beyond it.
 
-PostgreSQL's `date_bin` is refused, naming the `buckets` to write. Days
+PostgreSQL's `date_bin` and `date_trunc`, and TimescaleDB's
+`time_bucket`, are refused, naming the `buckets` to write. Days
 are UTC days and `7 days` runs Thursday to Thursday, since every width
 is a grid from the epoch ([Time](spec.md#time)).
 
