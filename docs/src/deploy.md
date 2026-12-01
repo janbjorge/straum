@@ -27,6 +27,17 @@ janbjorge/straum` checks it was built by this repository's CI;
 `gh attestation verify oci://ghcr.io/janbjorge/straum:X.Y.Z --repo
 janbjorge/straum` does the same for an image.
 
+A release has no binary for another system, such as macOS. There, build
+one from the release's tag with Rust 1.100 or newer.
+`STRAUM_VERSION` sets the version that it prints:
+
+```sh
+STRAUM_VERSION=X.Y.Z cargo install --locked straum \
+  --git https://github.com/janbjorge/straum --tag vX.Y.Z
+```
+
+CI did not build that binary, so no attestation checks it.
+
 The image is the binary at `/straum`, its entrypoint, on a distroless
 base with no shell and no package manager. It runs as user 65532.
 
