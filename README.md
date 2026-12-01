@@ -178,6 +178,11 @@ by pickup borough, then inserts a trip, deletes it, and moves two zones
 into a borough of their own. It needs Docker and
 [uv](https://docs.astral.sh/uv/).
 
+Run `just doctor` before you start. It prints a line for each tool
+that the recipes need: `ok`, `missing`, or `differs` from the version
+that `.github/workflows/ci.yml` pins, with the recipe that needs it. It
+installs nothing, and exits with 1 when a tool is missing or differs.
+
 ## License
 
 [Apache-2.0](LICENSE-APACHE)
