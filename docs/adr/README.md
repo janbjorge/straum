@@ -17,11 +17,11 @@ are never reused, so a dropped record leaves a gap.
 | [0010](0010-every-bucket-stays-in-memory.md) | Every bucket in memory unless kept for a time, no spill |
 | [0011](0011-operators-read-plain-text-through-the-binary.md) | DSN, help, status, views, shell |
 | [0012](0012-straum-ships-as-one-image-from-a-release.md) | TLS, image, chart, name, releases |
-| [0013](0013-code-reads-plainly-and-clippy-holds-it-there.md) | Code style, lints, the one `unsafe` |
+| [0013](0013-code-reads-plainly-and-clippy-holds-it-there.md) | Code style, lints, the only `unsafe` |
 | [0014](0014-the-guide-is-one-path-of-fixed-pages.md) | The guide's pages, order and what each owns |
 | [0015](0015-straum-writes-the-copy-and-psql-runs-it.md) | Copying a spec's tables for a try |
 | [0016](0016-a-mysql-source-is-the-test-of-every-source-boundary.md) | The MySQL test for the source port |
-| [0018](0018-triggers-write-changes-to-an-outbox.md) | Trigger capture, its outbox, one Straum per outbox |
+| [0018](0018-triggers-write-changes-to-an-outbox.md) | Trigger capture, its outbox, one Straum per outbox; not built |
 | [0019](0019-orchestrators-control-straum-through-flags-environment-probes-and-signals.md) | Flags and variables, stop, probes, what orchestrators get |
 | [0020](0020-prose-follows-asd-ste100-simplified-technical-english.md) | Prose in ASD-STE100, its scope and exceptions |
 | [0021](0021-straum-lives-inside-1024-open-files.md) | Open files, the connections they hold |

@@ -1,6 +1,6 @@
 # ADR-0005: Asks are Straum SQL with parameters
 
-Status: Accepted 2026-11-10; revised 2026-11-30
+Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
@@ -59,9 +59,10 @@ the row key. The row key is the keys that `GROUP BY` names, and the
 rows of an answer are unique by it. A `patch` event holds only the
 rows that changed.
 
-Every ask in `bench/taxi.py` answers in under 1 ms, HTTP round trip
-included, on the machine `docs/src/performance.md` names. An aggregate
-whose asks miss it is not done, and a new one gets an ask there before
+The target is under 1 ms for every ask in `bench/taxi.py`, HTTP round
+trip included, on the machine `docs/src/performance.md` names; that
+page lists the asks that miss it. An aggregate whose asks miss it is
+not done, and a new one gets an ask there before
 it lands.
 
 ## Consequences
@@ -92,7 +93,7 @@ it lands.
 - A `buckets` row reads one stored bucket: 24 times fewer cells than
   hours for a day, 168 for a week, where every hour holds the same
   keys (`rows_at_a_wider_width_read_its_buckets` in
-  `tests/cost/main.rs`).
+  `crates/straum-domain/tests/cost/main.rs`).
   The width is query text, not a `$n`, since it sets the answer's
   shape. Rejected: any multiple of the narrowest width, built from
   narrower buckets, which costs what asking by those does.
@@ -108,4 +109,5 @@ it lands.
   count the work; pick the rank without a sort; a running count per run
   (revises ADR-0003); counts per wider bucket across keys.
 - Views with a cell per row, as the warehouse runs, are outside the
-  target. `tests/cost/main.rs` guards counts and bytes on any machine.
+  target. `crates/straum-domain/tests/cost/main.rs` guards counts and
+  bytes on any machine.

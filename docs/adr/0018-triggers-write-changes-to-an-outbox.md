@@ -1,6 +1,9 @@
 # ADR-0018: Triggers write changes to an outbox
 
-Status: Accepted 2026-11-20; revised 2026-11-20
+Status: Accepted 2026-11-20; revised 2026-12-01
+
+Not built. The roadmap dropped the outbox stream on 2026-11-29, since
+no user asked for it. This record keeps the design.
 
 ## Context
 

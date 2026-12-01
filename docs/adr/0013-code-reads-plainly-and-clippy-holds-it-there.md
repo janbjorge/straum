@@ -1,6 +1,6 @@
 # ADR-0013: Code reads plainly, and clippy holds it there
 
-Status: Accepted 2026-11-10; revised 2026-11-20
+Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
@@ -16,14 +16,15 @@ unsafe trait.
 ## Decision
 
 Code is written for a reader who knows programming but not Rust. The
-rules live in AGENTS.md: whole words, `let ... else` early returns, a
-`for` loop over a closure chain, named functions over closures bound
-to `let`, enums over `bool` parameters, named structs over tuples,
-named constants, named index types (`FactIndex`) over `usize`. A
-lifetime, generic or `impl Trait` stays only where a plain type won't
-do, saying why. Dense code stays only where a benchmark
-(`tests/cost/main.rs`, `bench/`, the WAL benchmark) shows a gain, naming
-it. Functions stay under 70 lines, files under 1000.
+rules live in `docs/src/reading-the-code.md`: whole words,
+`let ... else` early returns, a `for` loop over a closure chain, named
+functions over closures bound to `let`, enums over `bool` parameters,
+named structs over tuples, named constants, named index types
+(`FactIndex`) over `usize`. A lifetime, generic or `impl Trait` stays
+only where a plain type won't do, saying why. Dense code stays only
+where a benchmark (`tests/cost/main.rs`, `bench/`, the WAL benchmark)
+shows a gain, naming it. Functions stay under 70 lines, files under
+1000.
 
 Every file opens with a plain-English header saying what it holds and
 how data moves through it; every public type gets one line. Other

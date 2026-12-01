@@ -1,6 +1,6 @@
 # ADR-0002: Crates depend inward around a synchronous core
 
-Status: Accepted 2026-11-10; revised 2026-11-30
+Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
@@ -58,8 +58,9 @@ matters.
   PostgreSQL, the app against an in-memory fake source.
 - A new adapter touches only its crate and the composition root.
 - Test helpers can't cross crates, so small ones (`Rng`, `id()`) are
-  copied per crate. `straum-http` knows no Straum SQL; the binary
-  hands it a reader and the words for an ask's errors.
+  copied per crate. `straum-http` parses no Straum SQL; the binary
+  hands it a reader and the words for an ask's errors. It writes only
+  the example asks of `/llms.txt` (ADR-0023).
 - `AskError` has no `Display`: the crate that knows the syntax says it.
 - Readers never wait on PostgreSQL, and asks on other tables go on
   during a load.
