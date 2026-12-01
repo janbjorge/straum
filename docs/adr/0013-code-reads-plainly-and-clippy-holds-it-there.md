@@ -48,8 +48,9 @@ so that one allocator can carry an `#[expect]`. Don't revisit.
 
 ## Consequences
 
-- Agents get a build error, not a rule to skip. Long chains still pass
-  clippy, so that rule rests on review.
+- An agent that breaks a rule that clippy checks gets a build error, so
+  it cannot skip the rule. Long chains still pass clippy, so that rule
+  rests on review.
 - A reader can start at any file. The code grows: a loop takes more
   lines than a chain.
 - Headers say what, so they change in the same commit as the code.

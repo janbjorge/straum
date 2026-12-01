@@ -115,13 +115,14 @@ take the read lock.*
 
 A long ask delays the writer, which shows as lag. The stream reads up to
 64 commits, 200,000 changes or `--max-stream-memory` bytes of commits
-ahead of the writer and confirms what it has read, so PostgreSQL can recycle write-ahead log (WAL): the commits
-read wait in Straum's memory, and the slot is never streamed again, so
-the server needs none of it back. Lag counts from what the writer has
-applied. While the tables load the stream reads on and holds every
-commit until the writer takes them, up to `--max-stream-memory` (1 GiB by
-default) of them, so the WAL the server keeps no longer grows with the
-load ([What Straum costs the server](postgresql.md)).
+ahead of the writer and confirms what it has read, so PostgreSQL can
+recycle write-ahead log (WAL): the commits read wait in Straum's memory,
+and the slot is never streamed again, so the server needs none of it
+back. Lag counts from what the writer has applied. While the tables load
+the stream reads on and holds every commit until the writer takes them,
+up to `--max-stream-memory` (1 GiB by default) of them, so the WAL the
+server keeps does not grow with the load ([What Straum costs the
+server](postgresql.md)).
 
 Straum stops with exit 1 when a change does not fit what it holds, and
 the next start loads from a new slot: an update or delete whose old row is

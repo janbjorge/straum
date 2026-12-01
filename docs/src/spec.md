@@ -231,8 +231,8 @@ strings are spelled as widths are: `14 days`, never `2 weeks` or
 `336 hours`. `keep` goes nowhere else, and an ask never writes it.
 
 The narrowest width holds most of the cells, and memory follows
-cells, so keeping it for a recent window bounds memory by time rather
-than by the tables' size, with nothing kept on disk. PostgreSQL still
+cells. Kept for a recent window, it bounds memory by time rather than
+by the tables' size. Straum keeps nothing on disk. PostgreSQL still
 holds every row: a restart loads them all again, and a row before a
 horizon makes no bucket of the width kept for a time.
 

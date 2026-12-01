@@ -1,10 +1,11 @@
 # Glossary
 
-One name per thing across the guide, the architecture decision records
-(ADRs), the code and its errors. The code's name follows in
-parentheses where it differs; "also" lists spellings still found
-elsewhere, as in the notes under `research/`. ADRs win over the guide
-and this glossary. The clashes at the end are open.
+This glossary gives each thing one name across the guide, the
+architecture decision records (ADRs), the code and its errors. The
+code's name follows in parentheses where it differs; "also" lists
+spellings still found elsewhere, as in the notes under `research/`.
+ADRs win over the guide and this glossary. The clashes at the end are
+open.
 
 ## Straum
 

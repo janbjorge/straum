@@ -50,9 +50,9 @@ Delete the event with an amount of 10 from the first hour. `sum` and
 2. The `min` was 10 and is now 20, which a cell that kept only "10"
 cannot know. PostgreSQL would scan the rows again; Straum has no rows.
 
-So aggregates split a second way, independent of the first: one whose
+Aggregates split a second way, independent of the first: one whose
 state can subtract takes a delete, and one that keeps only the winner
-does not. `min` and `max` merge well and delete badly.
+does not.
 
 So for `min` and `max` a cell keeps more than the answer: a count per
 value, `10: 1, 20: 1, 30: 1`. Deleting 10 drops its

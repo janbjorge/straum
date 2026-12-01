@@ -95,7 +95,8 @@ runs, a rebound page in a browser on that machine can read it.
 ### A proxy in front
 
 Straum does not end TLS on its HTTP port, and it will not. A proxy gives
-what Straum does not: sign-in, TLS and a limit on slow clients. Straum cuts a connection that sends no request head. It also
+sign-in, TLS and a limit on slow clients, which Straum does not give.
+Straum cuts a connection that sends no request head. It also
 cuts an ask body that does not come whole in 10 s. A proxy that buffers
 each request body sends Straum only whole asks. A proxy that buffers
 each answer reads it at once, so a client that does not read keeps its

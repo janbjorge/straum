@@ -147,7 +147,8 @@ width that fits. This bench builds one materialized view per view. One
 per ask, grouped by that ask's keys alone, would hold fewer rows and
 answer sooner, and need a refresh of its own.
 
-What keeps it current is the refresh. Each one reads every trip again:
+A refresh keeps the materialized views current. Each refresh reads every
+trip again:
 
 | Materialized view | Rows | Size | Build | Refresh | Refresh concurrently |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -375,7 +376,7 @@ held 121 MiB after the load, and an idle ask took 204 µs.
 Most of the time goes to PostgreSQL decoding the transaction and Straum
 reading it, outside the lock. The lock itself is held for about 1.2 ms
 per 1,000 rows, half of it moving each changed fare between the
-percentiles' value counts. Memory is what grows: the rows of a
+percentiles' value counts. Memory grows too: the rows of a
 transaction wait in Straum until its commit, about 480 bytes each, so a
 million-row transaction holds nearly four times what both views do.
 

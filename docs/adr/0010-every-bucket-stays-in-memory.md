@@ -32,7 +32,7 @@ level no longer holds every row's time.
 Retention is opt-in and drops data rather than moving it: PostgreSQL
 stays the source of truth, so an old bucket is one restart away and
 nothing need be kept on disk to answer for it. Spill stays out for the
-reasons below, and retention answers the same memory with none of them.
+reasons below. Retention bounds the same memory without those costs.
 
 Sealing cold `date_bin` buckets out to a spill, behind a `Spill` port
 with an Arrow IPC adapter, was built in the domain and the app and

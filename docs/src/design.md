@@ -13,9 +13,10 @@ PostgreSQL and reacts toward its clients: one writer thread loads the
 tables and applies every commit while tokio threads answer asks. The
 clients are apps that `POST /ask` or `POST /subscribe`, and they see
 only the names a view gives its keys and measures, never a table, a
-join or a row. Behind them are people. A table owner runs, once, the
-setup SQL that `straum plan` prints; an operator, or in Kubernetes the
-chart, runs the binary and reads `/readyz`, `/status`, `/views` and the log.
+join or a row. People are the fourth party. A table owner runs, once,
+the setup SQL that `straum plan` prints; an operator, or in Kubernetes
+the chart, runs the binary and reads `/readyz`, `/status`, `/views` and
+the log.
 
 ## Architecture
 
@@ -60,20 +61,24 @@ through the app.
 binds the listener and sets a panic hook that aborts the process, since
 after a panic the store may be half written. The hook spares a panic on
 an HTTP thread, which only reads the store and loses one connection
-(ADR-0002). It builds an `App` around
-an empty `Store` and the `Limits`. It then starts the memory watch
-(`memory.rs`): a thread that reads the process's resident memory every
-second, from `/proc/self/status` on Linux and from `ps` where that file
-is missing, as on macOS, records each reading in the app's
-`MemoryReadings` for `/status`, and exits 1 past `--max-memory` when it
-is set, or when a figure can no longer be read. It keeps the status file open, so it reads on when the
-connections hold every file descriptor. It reads once before the
-thread starts: a limit it can't read fails the start, and without a
-limit a system with neither runs without the watch. Then `run` builds
-a `Writer` over a `Postgres` source, spawns the writer thread and
-serves HTTP until SIGTERM or SIGINT. An accept that fails for a reason
-of Straum ends `serve` with the error, and `run` exits 1; an accept
-that fails for one client's connection is passed by.
+(ADR-0002). `run` then builds an `App` around an empty `Store` and the
+`Limits`.
+
+Next, `run` starts the memory watch (`memory.rs`), a thread that reads
+the resident memory of the process every second. On Linux it reads
+`/proc/self/status`, and where that file is missing, as on macOS, it
+reads `ps`. The watch records each reading in the app's
+`MemoryReadings` for `/status`. It exits 1 past `--max-memory` when
+that flag is set, or when a figure can no longer be read. The watch
+keeps the status file open, so it reads on when the connections hold
+every file descriptor. It reads once before the thread starts: a limit
+it can't read fails the start, and without a limit a system with
+neither runs without the watch.
+
+Then `run` builds a `Writer` over a `Postgres` source, spawns the writer
+thread and serves HTTP until SIGTERM or SIGINT. An accept that fails for
+a reason of Straum ends `serve` with the error, and `run` exits 1; an
+accept that fails for one client's connection is passed by.
 
 `run_writer` logs a failed step's error and exits 1, and PostgreSQL
 drops the temporary slot as the connection closes. Straum never retries

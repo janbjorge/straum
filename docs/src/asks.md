@@ -300,7 +300,8 @@ write is in, so give up after a timeout or fall back to `as_of`.
 No ask is answered 500. A panic while Straum reads or answers an ask
 closes that connection, and the client sees it close. Straum goes on,
 because an ask only reads the store. A panic on any other thread ends
-the process rather than answering from a store that may be half written.
+the process, so that Straum never answers from a store that may be half
+written.
 
 ```json
 {"errors": ["unknown measure amout; did you mean amount?"]}
