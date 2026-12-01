@@ -8,8 +8,11 @@ that is missing or not at the version that CI pins.
 
 The pins come from ci.yml, so this script moves with CI. A tool that CI
 installs at its newest version has no pin, so only its absence counts.
-Exits with 1 when a tool is missing, at another version, or has no pin
-in ci.yml that this script can read."""
+A version that ci.yml writes outside a comment or a `uses:` line must be
+the pin of a tool here, so a tool that CI starts to pin needs a line
+here too. Exits with 1 when a tool is missing, at another version, or
+has no pin in ci.yml that this script can read, or when ci.yml pins a
+tool that this script misses."""
 
 import collections.abc
 import dataclasses
@@ -22,6 +25,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 VERSION = r"v?(\d+\.\d+\.\d+)"
+# A version anywhere on a line, not part of a longer number.
+VERSION_ON_LINE = r"(?<![\d.])v?(\d+\.\d+\.\d+)(?![\d.])"
 LLVM_VARIABLES = ("LLVM_COV", "LLVM_PROFDATA")
 
 
@@ -131,6 +136,16 @@ def lines(
             result.append((False, line))
         else:
             result.append((True, f"ok       {tool.name} {version}"))
+    read = {pin(tool, workflow) for tool in TOOLS}
+    for number, text in enumerate(workflow.splitlines(), 1):
+        if re.match(r"\s*(#|(-\s*)?uses:)", text):
+            continue
+        for version in re.findall(VERSION_ON_LINE, text):
+            if version not in read:
+                line = (
+                    f"unread   ci.yml:{number} pins {version}, which no tool here reads"
+                )
+                result.append((False, line))
     return result
 
 

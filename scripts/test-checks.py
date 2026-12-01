@@ -32,6 +32,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -863,7 +864,6 @@ class ChangedCrates(unittest.TestCase):
         self.assertEqual(changed.crate_names(paths), [])
 
 
-
 class Doctor(unittest.TestCase):
     def workflow(self) -> str:
         return doctor.WORKFLOW.read_text()
@@ -897,8 +897,20 @@ class Doctor(unittest.TestCase):
             ],
         )
 
+    def test_a_tool_that_ci_starts_to_pin_fails(self):
+        workflow = self.workflow().replace(
+            "tool: cargo-llvm-cov@", "tool: cargo-nextest@0.9.100,cargo-llvm-cov@"
+        )
+        number = workflow[: workflow.index("cargo-nextest")].count("\n") + 1
+        self.assertEqual(
+            self.failed(workflow, self.pinned()),
+            [f"unread   ci.yml:{number} pins 0.9.100, which no tool here reads"],
+        )
+
     def test_a_pin_gone_from_ci_yml_fails(self):
-        workflow = self.workflow().replace("kubeconform@", "kubeconform@latest-")
+        workflow = re.sub(
+            r"kubeconform@v?[\d.]+", "kubeconform@latest", self.workflow()
+        )
         self.assertEqual(
             self.failed(workflow, self.pinned()),
             ["no pin   kubeconform: ci.yml names no version"],

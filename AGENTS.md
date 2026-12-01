@@ -26,6 +26,8 @@ Run these recipes for these changes:
   version.
 - An HTTP route or a JSON reply: change
   `crates/straum-http/openapi.json` in the same commit.
+- A tool version that `ci.yml` pins: add the tool to `TOOLS` in
+  `scripts/doctor.py` in the same commit, or `just scripts` fails.
 - A check script: change `scripts/test-checks.py` in the same commit.
   Add a planted break for each new rule, and a correct form that
   passes.
