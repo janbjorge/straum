@@ -388,6 +388,50 @@ changes. After an `end` event or a lost connection, open a new
 subscription. Its first event is `rows`. A proxy in front must not
 buffer the reply ([A proxy in front](deploy.md#a-proxy-in-front)).
 
+This JavaScript keeps the rows of a subscription by the rules above:
+
+```js
+// ask: the body of the curl example above.
+const reply = await fetch("http://localhost:8080/subscribe", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(ask),
+});
+if (!reply.ok) throw new Error((await reply.json()).errors.join("\n"));
+const rows = new Map();
+let key = [];
+const keyOf = (row) => JSON.stringify(key.map((name) => row[name]));
+const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
+let text = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  text += value;
+  const events = text.split("\n\n");
+  text = events.pop(); // the start of an event still to come
+  for (const event of events) {
+    const lines = event.split("\n");
+    const field = (name) =>
+      lines.find((line) => line.startsWith(`${name}: `)).slice(name.length + 2);
+    const data = JSON.parse(field("data"));
+    if (field("event") === "rows") {
+      key = data.key;
+      rows.clear();
+      for (const row of data.rows) rows.set(keyOf(row), row);
+    } else if (field("event") === "patch") {
+      for (const row of data.upsert) rows.set(keyOf(row), row);
+      for (const gone of data.delete) rows.delete(keyOf(gone));
+    } else if (field("event") === "error") {
+      throw new Error(data);
+    }
+  }
+}
+```
+
+A browser on a page of another origin sends a preflight first, and
+Straum refuses it with 405. So serve the page and Straum from one
+origin, for example through the proxy in front.
+
 An error of the first ask gets the status and body that `POST /ask`
 gives ([Errors](#errors)). While all turns of the subscriptions are in
 use, an ask that the spec refuses gets 503 busy, and not 400. A later
