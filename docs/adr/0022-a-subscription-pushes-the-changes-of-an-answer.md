@@ -1,6 +1,6 @@
 # ADR-0022: A subscription pushes the changes of an answer
 
-Status: Accepted 2026-11-30
+Status: Accepted 2026-11-30; revised 2026-12-01
 
 ## Context
 
@@ -13,6 +13,10 @@ the writer applies a commit.
 
 A view can have 100,000 rows. A client must not receive all of them at each
 change.
+
+The clients of Straum are a few services. Each service signs in its own
+clients and sends the events to them. So Straum serves a few subscriptions,
+not one for each user.
 
 Straum holds cells and has no log of changes (ADR-0003). Other systems push
 changes in three ways, as their documentation of 2026-11-30 describes.
@@ -56,9 +60,10 @@ row changes again.
 The state holds a reservation of the answer byte budget for the life of the
 subscription. Subscriptions share at most half of the ask turns and half of
 that budget. A request past a limit receives 503 `busy`. One event holds at
-most that half of the budget, so a first answer past it receives 400. The gap
-of 250 ms and these halves are first values, until a bench sets the final
-values.
+most that half of the budget, so a first answer past it receives 400. A
+bench on 2026-12-01 kept the gap of 250 ms: with 100 subscriptions and 10
+commits a second, the median time from a commit to its event was 173.3 ms.
+The halves stay, because a few subscriptions do not reach them.
 
 A run holds the state of the rows that the client has and the state of the
 new rows at the same time. A run that cannot hold these bytes and its event
@@ -113,14 +118,17 @@ events:
   run that cannot change its answer. This changes the domain and requires its
   own record.
 - A resume from an LSN, as a new field of the body.
+- Admission by the measured time of each run, so that a heavy ask counts
+  more than a light one.
 
 ## Consequences
 
 - A client does not poll. It sees a change within the gap after the writer
   applies the commit.
-- Each run costs the cells that the ask reads. The patch sends fewer bytes,
-  but it does not use less CPU time. A bench sets the final values of the gap
-  and the limits.
+- One subscription runs a full ask at each gap while commits come. The patch
+  sends fewer bytes, but it does not use less CPU time. In the bench, 100
+  subscriptions used 105.5% of a core at 10 commits a second, and the writer
+  alone used 0.4% (`just subscribe`, `docs/src/performance.md`).
 - On a host with one core, the one turn of the subscriptions is also the only
   ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
   subscriptions, this can occur often.

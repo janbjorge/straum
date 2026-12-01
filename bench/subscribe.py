@@ -19,9 +19,9 @@ The table gives these measures:
 - The time from a commit, when PostgreSQL returns it to the writer, to
   the first event past its LSN on each subscription.
 - The bytes of each patch event, and the bytes of a new POST /ask.
-- The CPU time of Straum with no commits, without and with the
-  subscriptions, and while the writer commits.
-- The subscriptions that Straum holds before it replies 503.
+- The CPU time of Straum with no commits and while the writer commits,
+  without and with the subscriptions. The difference is the cost of the
+  subscriptions.
 
 After the last commit, the script sends the ask to POST /ask. The rows
 event and the patches of each subscription must give the rows of that
@@ -84,7 +84,7 @@ SETTLE_SECONDS = 30
 LONGEST_SECONDS = 200
 # Straum serves 984 connections at once (MAX_CONNECTIONS in
 # crates/straum-http/src/lib.rs). A connection past them gets no reply, so
-# the count of subscriptions stops before them.
+# --subscriptions stays below them.
 MOST_HELD = 900
 # The open files of this process. Straum gets the same limit, and it needs
 # 1024 (OPEN_FILES in crates/straum-http/src/lib.rs).
@@ -224,7 +224,8 @@ def main() -> int:
         "--seconds",
         type=float,
         default=30,
-        help=f"how long the writer commits, less than {LONGEST_SECONDS} (default 30)",
+        help="how long the writer commits, once without and once with the"
+        f" subscriptions, less than {LONGEST_SECONDS} (default 30)",
     )
     parser.add_argument(
         "--ask",
@@ -308,31 +309,25 @@ async def run(
         ):
             log("measuring the CPU time with no subscriptions")
             idle_none = await idle_cpu(process)
+            log(
+                f"committing {args.commits_per_second} times a second"
+                ", no subscriptions"
+            )
+            busy_none, _, _ = await busy_cpu(process, pg, insert, trips, args)
             log(f"opening {args.subscriptions} subscriptions")
             subscriptions: list[Subscription] = []
             try:
-                for number in range(1, args.subscriptions + 1):
-                    opened = await subscribe(streams, body)
-                    if isinstance(opened, str):
-                        raise SystemExit(
-                            f"subscribe: subscription {number}: 503 {opened}"
-                        )
-                    subscriptions.append(opened)
+                for _ in range(args.subscriptions):
+                    subscriptions.append(await subscribe(streams, body))
                 log(f"measuring the CPU time with {args.subscriptions} subscriptions")
                 idle_some = await idle_cpu(process)
                 stop_on_failure(subscriptions)
                 log(f"committing {args.commits_per_second} times a second")
-                before = cpu_seconds(process)
-                start = time.perf_counter()
-                commits = await write(
-                    pg, insert, trips, args.commits_per_second, args.seconds
+                busy, commits, elapsed = await busy_cpu(
+                    process, pg, insert, trips, args
                 )
-                elapsed = time.perf_counter() - start
-                busy = (cpu_seconds(process) - before) / elapsed
                 await settle(subscriptions, commits[-1][0])
                 ask_bytes, answer_rows = await verify(http, body, subscriptions)
-                log("opening subscriptions until a 503")
-                held, refused = await count_held(streams, body, subscriptions)
             finally:
                 for each in subscriptions:
                     each.close()
@@ -364,21 +359,17 @@ async def run(
             f"Straum CPU, no commits, {len(subscriptions):,} subscriptions",
             core(idle_some),
         ),
-        ("Straum CPU while the writer commits", core(busy)),
-        ("Subscriptions held before a 503", held),
-        ("Text of the 503", refused),
+        ("Straum CPU, commits, no subscriptions", core(busy_none)),
+        (f"Straum CPU, commits, {len(subscriptions):,} subscriptions", core(busy)),
+        ("Straum CPU of the subscriptions, commits", core(busy - busy_none)),
     ]
     taxi.print_table(table, ["Measure", "Value"], "lr")
     return 0
 
 
-async def subscribe(http: aiohttp.ClientSession, body: bytes) -> Subscription | str:
-    """A subscription once its rows event came, or the text of a 503."""
+async def subscribe(http: aiohttp.ClientSession, body: bytes) -> Subscription:
+    """A subscription once its rows event came."""
     response = await http.post("/subscribe", data=body)
-    if response.status == 503:
-        said = await response.text()
-        response.release()
-        return said.strip()
     if response.status != 200 or response.content_type != "text/event-stream":
         said = await response.text()
         response.release()
@@ -417,6 +408,18 @@ async def idle_cpu(process: psutil.Process) -> float:
 
 def core(seconds: float) -> str:
     return f"{seconds:.1%} of a core"
+
+
+async def busy_cpu(
+    process: psutil.Process, pg, insert: str, trips: list[int], args: argparse.Namespace
+) -> tuple[float, list[tuple[int, float]], float]:
+    """The CPU seconds of Straum in each second while the writer commits,
+    the commits, and how long the writer took."""
+    before = cpu_seconds(process)
+    start = time.perf_counter()
+    commits = await write(pg, insert, trips, args.commits_per_second, args.seconds)
+    elapsed = time.perf_counter() - start
+    return (cpu_seconds(process) - before) / elapsed, commits, elapsed
 
 
 async def write(
@@ -484,35 +487,6 @@ async def verify(
                 f" the rows of POST /ask at {at}, for example the row key {differ[0]}"
             )
     return len(reply), len(expected)
-
-
-async def count_held(
-    http: aiohttp.ClientSession, body: bytes, subscriptions: list[Subscription]
-) -> tuple[str, str]:
-    """Opens subscriptions until a 503, with `subscriptions` still open.
-    Gives the count of all open subscriptions before the 503, and its text."""
-    added: list[Subscription] = []
-    refused = "none"
-    try:
-        while len(subscriptions) + len(added) < MOST_HELD:
-            opened = await subscribe(http, body)
-            if isinstance(opened, str):
-                refused = opened
-                break
-            # The count needs no rows, and many copies fill the memory of
-            # this client.
-            opened.rows = {}
-            added.append(opened)
-        # A subscription that stopped meanwhile gave back its part of the
-        # limits, so the count is not correct.
-        stop_on_failure(subscriptions)
-    finally:
-        for each in added:
-            each.close()
-    held = f"{len(subscriptions) + len(added):,}"
-    if refused == "none":
-        held += ", the most that this script opens"
-    return held, refused
 
 
 def first_events(

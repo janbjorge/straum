@@ -165,13 +165,18 @@ length that its `Content-Length` declares and that has not come. An ask
 gets 503 busy at the byte for which too few bytes are free, so slow
 bodies cannot fill the memory and cannot lock out other asks.
 
+Straum serves a few subscriptions. Open them from a service that signs
+in its own clients and sends the events to them. Do not open a
+subscription for each user. One subscription runs its full ask at each
+gap while commits come. [Subscriptions](performance.md#subscriptions)
+gives the CPU time that a bench measured.
+
 Subscriptions may run at most half as many asks at once as Straum has
 cores, at least one. They may also hold at most half of the bytes
-above. The gap of 250 ms and these halves are first values, until a
-bench sets the final values. Each open subscription holds some of these
-bytes for the row key and a 64-bit hash of each row of its answer. One
-event may hold at most half of the bytes, so a first answer larger than
-that gets 400 ([Subscriptions](asks.md#subscriptions)).
+above. Each open subscription holds some of these bytes for the row key
+and a 64-bit hash of each row of its answer. One event may hold at most
+half of the bytes, so a first answer larger than that gets 400
+([Subscriptions](asks.md#subscriptions)).
 
 A new subscription past either limit gets 503 busy. An open
 subscription skips its run while no turn is free. A run holds the row

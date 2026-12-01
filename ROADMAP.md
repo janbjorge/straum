@@ -94,6 +94,5 @@ find the cell in the index.
 - Keeping the widest width for a time, and a sliding window
   (ADR-0010).
 - One run for all subscriptions with the same ask, a list of the cells
-  that each commit changed, and a resume from an LSN (ADR-0022).
-- The subscription gap of 250 ms and the halves of turns and bytes are
-  first values, until a bench sets the final values (ADR-0022).
+  that each commit changed, a resume from an LSN, and admission by the
+  measured time of each run (ADR-0022).

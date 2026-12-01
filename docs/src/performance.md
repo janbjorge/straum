@@ -384,6 +384,46 @@ is cheaper to [stop and load again](how-it-works.md#following), which
 takes the rows through the bulk `COPY` instead. The bench raises the
 limit out of the way, since it measures what the limit prevents.
 
+## Subscriptions
+
+```sh
+just subscribe
+```
+
+It measures [subscriptions](asks.md#subscriptions) on the taxi month.
+`bench/subscribe.py` opens 100 subscriptions to one ask of
+`bench/taxi.py`. A writer inserts copies of card trips of one day, 10
+times a second. The script measures the time from each commit to the
+first event past it, the bytes of each `patch` and the CPU time of
+Straum. The writer also runs once with no subscriptions. The difference
+in CPU time is the cost of the subscriptions. After the last commit,
+the rows of each subscription must be the rows of a new `POST /ask`,
+or the run stops. `just subscribe --help` lists the flags.
+
+One run on 2026-12-01, on the machine of the [Results](#results),
+PostgreSQL 18, `--seconds 20`, the ask "Trips per hour by borough,
+one month" with 4,454 rows:
+
+| Measure | Value |
+| --- | ---: |
+| Commits | 200, 10.0 a second |
+| Patch events | 6,055 |
+| Commit to event, median | 173.3 ms |
+| Commit to event, p99 | 1,407.2 ms |
+| Commit to event, max | 3,002.8 ms |
+| Bytes of a patch, median | 266 |
+| Bytes of a `POST /ask` | 287,372 |
+| Straum CPU, no commits, no subscriptions | 0.3% of a core |
+| Straum CPU, no commits, 100 subscriptions | 0.6% of a core |
+| Straum CPU, commits, no subscriptions | 0.4% of a core |
+| Straum CPU, commits, 100 subscriptions | 106.0% of a core |
+
+The median is less than the gap of 250 ms. A patch has 0.09% of the
+bytes of a `POST /ask`, but each run answers the full ask. So the 100
+subscriptions used 105.5% of a core while commits came, about 1% each.
+With no commits, they used almost no CPU time. One Python process reads
+all subscriptions, and this client can make the time to an event longer.
+
 ## Physical WAL
 
 ```sh

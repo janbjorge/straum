@@ -396,8 +396,9 @@ error is an `error` event.
 Each run of a subscription counts as an ask. Subscriptions may run at
 most half as many asks at once as Straum has cores, at least one. They
 may hold at most half of the bytes that answers may hold
-([Connections](deploy.md#connections)). The gap of 250 ms and these
-halves are first values, until a bench sets the final values.
+([Connections](deploy.md#connections)). A bench measured the time to
+an event and the CPU time at the gap of 250 ms
+([Subscriptions](performance.md#subscriptions)).
 
 Past either limit, a new subscription gets 503 with the text of a
 `busy` error above. An open subscription skips its run while no turn is
