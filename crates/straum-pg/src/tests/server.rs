@@ -191,7 +191,7 @@ fn the_session_settings_win_over_the_role_and_the_options() {
         );
         connection.execute("SELECT pg_sleep(0.05)").unwrap();
     }
-    let mut bare = straum_libpq::connect(&[], &pg.dsn_as("settled", "s"), &[]).unwrap();
+    let mut bare = straum_libpq::connect(&pg.dsn_as("settled", "s")).unwrap();
     let shown = bare.rows("SHOW TimeZone").unwrap();
     assert_eq!(shown, [[Some("Asia/Tokyo".to_owned())]]);
     thread::sleep(Duration::from_millis(300));
@@ -208,8 +208,7 @@ fn the_session_settings_win_over_the_role_and_the_options() {
 #[test]
 #[ignore = "straums_settings_win_over_a_service runs it with its own environment"]
 fn a_service_gives_the_server() {
-    let dsn = Dsn::parse("").unwrap();
-    let mut connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = Connection::connect(&Dsn::default(), ConnectionKind::Sql).unwrap();
     let shown = connection
         .rows("SELECT current_setting('statement_timeout'), current_setting('work_mem')")
         .unwrap();
@@ -228,19 +227,8 @@ fn straums_settings_win_over_a_service() {
     );
     let file = TempFile::new(&format!("service-{port}.conf"), service.as_bytes());
     let file = file.0.to_str().unwrap();
-    let test = "tests::server::a_service_gives_the_server";
-    let variables = [
-        (CHILD, "1"),
-        ("PGSERVICEFILE", file),
-        ("PGSERVICE", "straum_real"),
-    ];
-    let output = run_alone(test, &variables)
-        .arg("--ignored")
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{printed}");
-    assert!(printed.contains("1 passed"), "{printed}");
+    let variables = [("PGSERVICEFILE", file), ("PGSERVICE", "straum_real")];
+    passes_alone("tests::server::a_service_gives_the_server", &variables);
 }
 
 /// The catalog read gives the server's version and passes; changed by

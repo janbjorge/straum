@@ -239,17 +239,7 @@ const SLACK: Duration = Duration::from_millis(100);
 #[test]
 fn a_server_silent_after_the_sign_in_fails_the_start() {
     let silence = CONNECT_TIMEOUT * 3;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dsn = fake_dsn(&listener);
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        serve(
-            &listener,
-            &signed_in(),
-            later(silence, set_done()),
-            Vec::new(),
-        )
-    });
+    let FakeServer { dsn, port, .. } = served(&signed_in(), later(silence, set_done()), Vec::new());
     let clock = Instant::now();
     let error = Connection::connect(&dsn, ConnectionKind::Sql)
         .err()
@@ -268,23 +258,10 @@ fn a_server_silent_after_the_sign_in_fails_the_start() {
              while the connection started"
         )
     );
-    assert!(crate::wire::timed_out(&match error {
-        crate::error::Error::Io(error) => error,
-        other => panic!("{other}"),
-    }));
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dsn = fake_dsn(&listener);
-    let quick = Duration::from_secs(1);
-    thread::spawn(move || {
-        serve(
-            &listener,
-            &signed_in(),
-            later(quick, set_done()),
-            Vec::new(),
-        )
-    });
-    assert!(Connection::connect(&dsn, ConnectionKind::Sql).is_ok());
+    let quick = later(Duration::from_secs(1), set_done());
+    let server = served(&signed_in(), quick, Vec::new());
+    assert!(Connection::connect(&server.dsn, ConnectionKind::Sql).is_ok());
 }
 
 /// The start takes `PGOPTIONS` before Straum's options, so Straum's win,
@@ -329,12 +306,9 @@ fn the_environment_reaches_the_start() {
         ("PGOPTIONS", "-c search_path=pg_catalog"),
         ("PGCONNECT_TIMEOUT", "2"),
     ];
+    let test = "tests::protocol::the_start_takes_the_environment";
     for variables in [&set[..], &[]] {
-        let test = "tests::protocol::the_start_takes_the_environment";
-        let output = run_alone(test, variables).env(CHILD, "1").output().unwrap();
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{variables:?}: {printed}");
-        assert!(printed.contains("1 passed"), "{variables:?}: {printed}");
+        passes_alone(test, variables);
     }
 }
 
@@ -382,14 +356,7 @@ fn a_service_file_reaches_the_start() {
     let file = TempFile::new("services.conf", services.concat().as_bytes());
     let file = file.0.to_str().unwrap();
     let test = "tests::protocol::a_service_gives_its_keys";
-    let variables = [(CHILD, "1"), ("PGSERVICEFILE", file)];
-    let output = run_alone(test, &variables)
-        .arg("--ignored")
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{printed}");
-    assert!(printed.contains("1 passed"), "{printed}");
+    passes_alone(test, &[("PGSERVICEFILE", file)]);
     let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
     let options = "options\0-c work_mem=7MB -c row_security=off";
     assert!(received.contains(options), "{received:?}");
@@ -457,10 +424,8 @@ fn only_libpqs_variables_stop_the_tests() {
 /// timeout, as a replication connection on a quiet database must.
 #[test]
 fn a_started_connection_waits_past_the_connect_timeout() {
-    let mut done = message(b'C', b"SELECT 1\0");
-    done.extend(message(b'Z', b"I"));
     let quiet = CONNECT_TIMEOUT + Duration::from_secs(1);
-    let mut connection = connect(vec![later(quiet, done)], ConnectionKind::Sql).unwrap();
+    let mut connection = connect(vec![later(quiet, set_done())], ConnectionKind::Sql).unwrap();
     connection.execute("SELECT 1").unwrap();
 }
 
@@ -474,14 +439,7 @@ fn query_errors() {
     let error = connection.execute("SELECT 1").unwrap_err().to_string();
     assert_eq!(error, "connection to PostgreSQL: the query started a copy");
 
-    let mut row = 1_i16.to_be_bytes().to_vec();
-    row.extend(1_i32.to_be_bytes());
-    row.push(0xff);
-    let mut reply = text_columns(1);
-    reply.extend(message(b'D', &row));
-    reply.extend(message(b'C', b"SELECT 1\0"));
-    reply.extend(message(b'Z', b"I"));
-    let mut connection = connect(vec![now(reply)], ConnectionKind::Sql).unwrap();
+    let mut connection = connect(vec![now(one_row(&[&[0xff]]))], ConnectionKind::Sql).unwrap();
     let error = connection.execute("SELECT 1").unwrap_err().to_string();
     assert_eq!(
         error,
@@ -544,15 +502,8 @@ fn a_message_split_across_a_read_timeout_reads_whole() {
     // reads before that see half a message on any machine, however slow.
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut received = Vec::new();
-        for (frame, answer) in [
-            (Frame::Startup, signed_in()),
-            (Frame::Message, set_done()),
-            (Frame::Message, started),
-        ] {
-            assert!(read_frame(&mut socket, &mut received, frame));
-            socket.write_all(&answer).unwrap();
-        }
+        let (dates, script) = (now(set_done()), vec![now(started)]);
+        play(&mut socket, &mut Vec::new(), &signed_in(), dates, script);
         rest_asked.recv().unwrap();
         socket.write_all(&rest).unwrap();
         socket
@@ -769,27 +720,20 @@ fn a_publication_named_with_a_backslash_streams() {
 /// The reply to the reading of the WAL: the insert position, the slot's
 /// restart position, and the segment size.
 fn wal_reply() -> Vec<u8> {
-    wal_reply_of(["0/3000000", "0/1000000", "16777216"])
+    one_row(&[b"0/3000000", b"0/1000000", b"16777216"])
 }
 
-/// The reply to the reading of the WAL, with `columns` as its row.
-fn wal_reply_of(columns: [&str; 3]) -> Vec<u8> {
-    let mut row = i16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
+/// The reply to a query: `RowDescription` of text columns, then one row
+/// with `columns` as its values.
+fn one_row(columns: &[&[u8]]) -> Vec<u8> {
+    let width = i16::try_from(columns.len()).unwrap().to_be_bytes();
+    let mut row = width.to_vec();
     for value in columns {
         row.extend(i32::try_from(value.len()).unwrap().to_be_bytes());
-        row.extend(value.as_bytes());
+        row.extend(*value);
     }
-    let mut reply = text_columns(columns.len());
-    reply.extend(message(b'D', &row));
-    reply.extend(message(b'C', b"SELECT 1\0"));
-    reply.extend(message(b'Z', b"I"));
-    reply
-}
-
-/// `RowDescription` of `width` text columns.
-fn text_columns(width: usize) -> Vec<u8> {
-    let mut description = i16::try_from(width).unwrap().to_be_bytes().to_vec();
-    for column in 0..width {
+    let mut description = width.to_vec();
+    for column in 0..columns.len() {
         description.extend(format!("c{column}\0").as_bytes());
         // Table, column number, type, length, modifier, text format.
         description.extend([0; 4]);
@@ -799,7 +743,11 @@ fn text_columns(width: usize) -> Vec<u8> {
         description.extend((-1_i32).to_be_bytes());
         description.extend([0; 2]);
     }
-    message(b'T', &description)
+    let mut reply = message(b'T', &description);
+    reply.extend(message(b'D', &row));
+    reply.extend(message(b'C', b"SELECT 1\0"));
+    reply.extend(message(b'Z', b"I"));
+    reply
 }
 
 /// The reading of the WAL fails once its server stays silent for the
@@ -852,7 +800,7 @@ fn retained_wal_counts_from_where_the_slot_was_made() {
 /// slot that is gone.
 #[test]
 fn a_slot_row_that_does_not_read_is_no_wal_position() {
-    let reply = wal_reply_of(["x", "0/1000000", "16777216"]);
+    let reply = one_row(&[b"x", b"0/1000000", b"16777216"]);
     let server = scripted(vec![now(reply)]);
     let mut connection = None;
     let reading = plain(&mut connection, &server.dsn).unwrap();

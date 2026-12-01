@@ -33,7 +33,7 @@ use crate::wal::pipeline::{Pipeline, Sight};
 use crate::wal::record_end;
 use crate::wal::transactions::{Consistency, TransactionSnapshot};
 use crate::watchdog::{SlotGuard, UNWATCHED, Watching};
-use crate::wire::{Connection, ConnectionKind, first_row_value, plain_connection, timed_out};
+use crate::wire::{Connection, ConnectionKind, first_row_value, plain_connection};
 
 /// Which WAL Straum streams: logical decoding's, through a publication,
 /// or the physical WAL, which `wal_level = replica` writes (ADR-0008).
@@ -192,7 +192,6 @@ impl Postgres {
             replication,
             max_stream_memory,
         );
-        let server = settings.dsn.clone();
         Postgres {
             settings,
             guard: SlotGuard::new(Watching {
@@ -203,7 +202,7 @@ impl Postgres {
             slot: String::new(),
             from: LOGICAL_FROM,
             followed: Followed::default(),
-            server,
+            server: Dsn::default(),
             plain: None,
         }
     }
@@ -224,9 +223,7 @@ fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<S
     let created = replication.rows(&format!(
         "CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')"
     ));
-    if let Err(Error::Io(error)) = &created
-        && timed_out(error)
-    {
+    if let Err(Error::TimedOut) = &created {
         return Err(waited_for(wait.as_secs(), slot_wait(dsn, &slot)?));
     }
     replication.clear_read_timeout();

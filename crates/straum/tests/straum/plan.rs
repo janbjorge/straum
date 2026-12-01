@@ -9,6 +9,13 @@ use std::os::unix::fs::PermissionsExt;
 
 use crate::{SPEC, Scratch, output, straum};
 
+/// `straum plan --wal logical` with `arguments` after it, and with
+/// `variables` set.
+fn plan_with(arguments: &[&str], variables: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut command = straum(&["plan", "--wal", "logical"]);
+    output(command.args(arguments).envs(variables.iter().copied()))
+}
+
 /// `plan --copy` writes both scripts for every spec into the directory,
 /// made if missing, and needs no database.
 #[test]
@@ -61,7 +68,7 @@ fn plan_tables_names_each_table_once() {
     let (code, stdout, stderr) = output(&mut straum(&["plan", &spec, &other, "--tables"]));
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert_eq!(stdout, expected);
-    let (code, _, stderr) = output(&mut straum(&["plan", "--wal", "logical", &spec, &other]));
+    let (code, _, stderr) = plan_with(&[&spec, &other], &[]);
     assert_eq!(code, Some(2), "{stderr}");
 }
 
@@ -70,7 +77,7 @@ fn plan_prints_the_setup_sql() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     let parsed = straum_notation::parse(SPEC).unwrap();
-    let (code, stdout, stderr) = output(&mut straum(&["plan", "--wal", "logical", &spec]));
+    let (code, stdout, stderr) = plan_with(&[&spec], &[]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert_eq!(
         stdout,
@@ -82,17 +89,7 @@ fn plan_prints_the_setup_sql() {
             straum_pg::Replication::Logical
         )
     );
-    let mut custom = straum(&[
-        "plan",
-        "--wal",
-        "logical",
-        "--publication",
-        "p",
-        &spec,
-        "--role",
-        "r",
-    ]);
-    let (_, stdout, _) = output(&mut custom);
+    let (_, stdout, _) = plan_with(&["--publication", "p", &spec, "--role", "r"], &[]);
     assert_eq!(
         stdout,
         straum_pg::plan(&parsed, "p", "r", None, straum_pg::Replication::Logical)
@@ -102,8 +99,7 @@ fn plan_prints_the_setup_sql() {
     // --role still names the role. The password has a hyphen, which no
     // base64 verifier can contain, so the check can't trip on chance.
     let dsn = scratch.file("dsn", "postgres://reader:plain-pw@db/app\n");
-    let mut with_dsn = straum(&["plan", "--wal", "logical", &spec, "--dsn-file", &dsn]);
-    let (code, stdout, stderr) = output(&mut with_dsn);
+    let (code, stdout, stderr) = plan_with(&[&spec, "--dsn-file", &dsn], &[]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     let role = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
     assert!(stdout.contains(role), "{stdout}");
@@ -111,9 +107,8 @@ fn plan_prints_the_setup_sql() {
         !stdout.contains("plain-pw") && !stdout.contains("\\password"),
         "{stdout}"
     );
-    let mut named = straum(&["plan", "--wal", "logical", &spec, "--role", "r"]);
-    named.env("STRAUM_DSN", "postgres://reader@db/app");
-    let (_, stdout, _) = output(&mut named);
+    let named = [("STRAUM_DSN", "postgres://reader@db/app")];
+    let (_, stdout, _) = plan_with(&[&spec, "--role", "r"], &named);
     assert!(
         stdout.contains("CREATE ROLE \"r\" LOGIN REPLICATION;\n"),
         "{stdout}"
@@ -121,20 +116,15 @@ fn plan_prints_the_setup_sql() {
     // A line break in the role would end a comment line and start a
     // statement: refused, from the flag or the DSN's user.
     let broken = "r\nDROP TABLE t; --";
-    let (code, stdout, stderr) = output(&mut straum(&[
-        "plan", "--wal", "logical", &spec, "--role", broken,
-    ]));
+    let (code, stdout, stderr) = plan_with(&[&spec, "--role", broken], &[]);
     assert_eq!((code, stdout.as_str()), (Some(1), ""));
     assert_eq!(
         stderr,
         "straum: the role \"r\\nDROP TABLE t; --\" holds a control character\n"
     );
-    let mut from_dsn = straum(&["plan", "--wal", "logical", &spec]);
-    from_dsn.env("STRAUM_DSN", "postgres://r%0ADROP@db/app");
-    assert_eq!(output(&mut from_dsn).0, Some(1));
-    let mut bad = straum(&["plan", "--wal", "logical", &spec]);
-    bad.env("STRAUM_DSN", "mysql://reader@db/app");
-    let (code, _, stderr) = output(&mut bad);
+    let from_dsn = [("STRAUM_DSN", "postgres://r%0ADROP@db/app")];
+    assert_eq!(plan_with(&[&spec], &from_dsn).0, Some(1));
+    let (code, _, stderr) = plan_with(&[&spec], &[("STRAUM_DSN", "mysql://reader@db/app")]);
     assert_eq!(code, Some(1));
     assert_eq!(stderr, "straum: DSN: missing \"=\" after \"...\"\n");
 }
@@ -148,29 +138,26 @@ fn plan_takes_the_password_as_libpq_reads_it() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     let verifier = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
-    let mut pairs = straum(&["plan", "--wal", "logical", &spec]);
-    pairs.env(
+    let pairs = [(
         "STRAUM_DSN",
         "host=db user=reader password='plain-pw' dbname=app",
-    );
-    let (code, stdout, stderr) = output(&mut pairs);
+    )];
+    let (code, stdout, stderr) = plan_with(&[&spec], &pairs);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains(verifier), "{stdout}");
     assert!(!stdout.contains("plain-pw"), "{stdout}");
     let passfile = scratch.file(".pgpass", "db:5432:app:reader:file-pw\n");
-    let with_home = |mode: u32| {
-        fs::set_permissions(&passfile, fs::Permissions::from_mode(mode)).unwrap();
-        let mut command = straum(&["plan", "--wal", "logical", &spec]);
-        command
-            .env("STRAUM_DSN", "host=db user=reader dbname=app")
-            .env("HOME", &scratch.path);
-        output(&mut command)
-    };
-    let (code, stdout, stderr) = with_home(0o600);
+    let home = [
+        ("STRAUM_DSN", "host=db user=reader dbname=app"),
+        ("HOME", scratch.path.to_str().unwrap()),
+    ];
+    fs::set_permissions(&passfile, fs::Permissions::from_mode(0o600)).unwrap();
+    let (code, stdout, stderr) = plan_with(&[&spec], &home);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains(verifier), "{stdout}");
     assert!(!stdout.contains("file-pw"), "{stdout}");
-    let (code, stdout, stderr) = with_home(0o644);
+    fs::set_permissions(&passfile, fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, stdout, stderr) = plan_with(&[&spec], &home);
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.contains("has group or world access"), "{stderr}");
     assert!(
@@ -192,19 +179,17 @@ fn plan_refuses_a_raw_at_in_a_url_password() {
         "postgres://reader:p@ss@db.example.com/app",
         "postgres://reader:pa/ss@db.example.com/app",
     ] {
-        let mut plan = straum(&["plan", "--wal", "logical", &spec]);
-        let (code, stdout, stderr) = output(plan.env("STRAUM_DSN", dsn));
+        let (code, stdout, stderr) = plan_with(&[&spec], &[("STRAUM_DSN", dsn)]);
         assert_eq!(
             (code, stdout.as_str(), stderr.as_str()),
             (Some(1), "", refused)
         );
     }
-    let mut encoded = straum(&["plan", "--wal", "logical", &spec]);
-    encoded.env(
+    let encoded = [(
         "STRAUM_DSN",
         "postgres://reader:p%40ss%2F@db.example.com/app",
-    );
-    let (code, stdout, stderr) = output(&mut encoded);
+    )];
+    let (code, stdout, stderr) = plan_with(&[&spec], &encoded);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     let verifier = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
     assert!(stdout.contains(verifier), "{stdout}");
@@ -217,50 +202,41 @@ fn plan_refuses_a_raw_at_in_a_url_password() {
 fn plan_takes_the_role_from_the_connection_variables() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let with = |variables: &[(&str, &str)]| {
-        let mut plan = straum(&["plan", "--wal", "logical", &spec]);
-        output(plan.envs(variables.iter().copied()))
-    };
-    let (code, stdout, stderr) = with(&[("PGTZ", "UTC")]);
+    let (code, stdout, stderr) = plan_with(&[&spec], &[("PGTZ", "UTC")]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
         stdout.contains("CREATE ROLE \"straum\" LOGIN REPLICATION;\n"),
         "{stdout}"
     );
-    let (code, stdout, stderr) = with(&[("PGUSER", "reader")]);
+    let (code, stdout, stderr) = plan_with(&[&spec], &[("PGUSER", "reader")]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
         stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION;\n"),
         "{stdout}"
     );
-    let (code, stdout, stderr) = with(&[("PGUSER", "reader"), ("PGSSLMODE", "x")]);
+    let wrong = [("PGUSER", "reader"), ("PGSSLMODE", "x")];
+    let (code, stdout, stderr) = plan_with(&[&spec], &wrong);
     assert_eq!((code, stdout.as_str()), (Some(1), ""));
     assert_eq!(stderr, "straum: libpq: invalid sslmode value: \"x\"\n");
 }
 
 /// A DSN file that is empty, or holds only blanks, fails: a secret mounted
-/// empty by mistake must not fall back to libpq's variables. An empty
-/// `STRAUM_DSN` stays unset.
+/// empty by mistake must not fall back to libpq's variables.
 #[test]
 fn plan_refuses_an_empty_dsn_file() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
+    let reader = [("PGUSER", "reader")];
     for (name, text) in [("empty", ""), ("blank", " \n\t\n")] {
         let file = scratch.file(name, text);
-        let mut plan = straum(&["plan", "--wal", "logical", &spec, "--dsn-file", &file]);
-        let (code, stdout, stderr) = output(plan.env("PGUSER", "reader"));
+        let (code, stdout, stderr) = plan_with(&[&spec, "--dsn-file", &file], &reader);
         assert_eq!((code, stdout.as_str()), (Some(1), ""));
         assert_eq!(stderr, format!("straum: the DSN file {file} is empty\n"));
     }
     let file = scratch.file("dsn", "host=db user=owner dbname=app\n");
-    let mut plan = straum(&["plan", "--wal", "logical", &spec, "--dsn-file", &file]);
-    let (code, stdout, stderr) = output(plan.env("PGUSER", "reader"));
+    let (code, stdout, stderr) = plan_with(&[&spec, "--dsn-file", &file], &reader);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains("CREATE ROLE \"owner\""), "{stdout}");
-    let mut unset = straum(&["plan", "--wal", "logical", &spec]);
-    let (code, stdout, stderr) = output(unset.env("STRAUM_DSN", "").env("PGUSER", "reader"));
-    assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    assert!(stdout.contains("CREATE ROLE \"reader\""), "{stdout}");
 }
 
 /// `straum plan` reads the DSN and opens no connection: the server that
@@ -273,8 +249,7 @@ fn plan_opens_no_connection() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let dsn = format!("host=127.0.0.1 port={port} user=reader password=p connect_timeout=2");
-    let mut plan = straum(&["plan", "--wal", "logical", &spec]);
-    let (code, stdout, stderr) = output(plan.env("STRAUM_DSN", &dsn));
+    let (code, stdout, stderr) = plan_with(&[&spec], &[("STRAUM_DSN", &dsn)]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains("CREATE ROLE \"reader\""), "{stdout}");
     let error = listener.accept().unwrap_err();
@@ -289,38 +264,37 @@ fn plan_opens_no_connection() {
 fn plan_reads_the_libpq_variables() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let mut command = straum(&["plan", "--wal", "logical", &spec]);
-    command
-        .env("PGHOST", "db.example")
-        .env("PGUSER", "reader")
-        .env("PGPASSWORD", "secret")
-        .env("PGDATABASE", "app")
-        .env("PGSSLMODE", "disable");
-    let (code, stdout, stderr) = output(&mut command);
+    let variables = [
+        ("PGHOST", "db.example"),
+        ("PGUSER", "reader"),
+        ("PGPASSWORD", "secret"),
+        ("PGDATABASE", "app"),
+        ("PGSSLMODE", "disable"),
+    ];
+    let (code, stdout, stderr) = plan_with(&[&spec], &variables);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
         stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD "),
         "{stdout}"
     );
     assert!(!stdout.contains("secret"), "{stdout}");
-    let mut both = straum(&["plan", "--wal", "logical", &spec]);
-    both.env(
-        "STRAUM_DSN",
-        "postgres://owner@db.example/app?sslmode=disable",
-    )
-    .env("PGUSER", "reader")
-    .env("PGHOST", "other.example");
-    let (code, stdout, stderr) = output(&mut both);
+    let owner = "postgres://owner@db.example/app?sslmode=disable";
+    let both = [
+        ("STRAUM_DSN", owner),
+        ("PGUSER", "reader"),
+        ("PGHOST", "other.example"),
+    ];
+    let (code, stdout, stderr) = plan_with(&[&spec], &both);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains("CREATE ROLE \"owner\""), "{stdout}");
     assert!(!stdout.contains("\"reader\""), "{stdout}");
     // An empty STRAUM_DSN is unset, as an empty STRAUM_ variable is.
-    let mut empty = straum(&["plan", "--wal", "logical", &spec]);
-    empty
-        .env("STRAUM_DSN", "")
-        .env("PGHOST", "db.example")
-        .env("PGUSER", "reader");
-    let (code, stdout, stderr) = output(&mut empty);
+    let empty = [
+        ("STRAUM_DSN", ""),
+        ("PGHOST", "db.example"),
+        ("PGUSER", "reader"),
+    ];
+    let (code, stdout, stderr) = plan_with(&[&spec], &empty);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains("CREATE ROLE \"reader\""), "{stdout}");
 }
@@ -329,20 +303,17 @@ fn plan_reads_the_libpq_variables() {
 fn plan_gives_the_dsn_password_only_to_its_user() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let with_role = |role: &str| {
-        let mut command = straum(&["plan", "--wal", "logical", &spec, "--role", role]);
-        command
-            .env("PGHOST", "db.example")
-            .env("PGUSER", "postgres")
-            .env("PGPASSWORD", "adminpw");
-        output(&mut command)
-    };
-    let (code, stdout, stderr) = with_role("postgres");
+    let admin = [
+        ("PGHOST", "db.example"),
+        ("PGUSER", "postgres"),
+        ("PGPASSWORD", "adminpw"),
+    ];
+    let (code, stdout, stderr) = plan_with(&[&spec, "--role", "postgres"], &admin);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     let verifier = "CREATE ROLE \"postgres\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$";
     assert!(stdout.contains(verifier), "{stdout}");
     // The password is the DSN user's, so another role gets none.
-    let (code, stdout, stderr) = with_role("straum");
+    let (code, stdout, stderr) = plan_with(&[&spec, "--role", "straum"], &admin);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
         stdout.contains("CREATE ROLE \"straum\" LOGIN REPLICATION;\n"),
@@ -358,9 +329,7 @@ fn plan_can_write_the_setup_sql() {
     let out = scratch.path.join("setup.sql");
     let out = out.to_str().unwrap();
     let parsed = straum_notation::parse(SPEC).unwrap();
-    let (code, stdout, stderr) = output(&mut straum(&[
-        "plan", "--wal", "logical", &spec, "--out", out,
-    ]));
+    let (code, stdout, stderr) = plan_with(&[&spec, "--out", out], &[]);
     assert_eq!((code, stdout.as_str(), stderr.as_str()), (Some(0), "", ""));
     let wrote = fs::read_to_string(out).unwrap();
     assert_eq!(
@@ -375,9 +344,7 @@ fn plan_can_write_the_setup_sql() {
     );
     let missing = scratch.path.join("missing").join("setup.sql");
     let missing = missing.to_str().unwrap();
-    let (code, stdout, stderr) = output(&mut straum(&[
-        "plan", "--wal", "logical", &spec, "--out", missing,
-    ]));
+    let (code, stdout, stderr) = plan_with(&[&spec, "--out", missing], &[]);
     assert_eq!((code, stdout.as_str()), (Some(1), ""));
     let start = format!("straum: writing {missing}: ");
     assert!(stderr.starts_with(&start), "{stderr}");

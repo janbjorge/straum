@@ -5,7 +5,7 @@
 //! same address. The next start picks again. A proxy in front of each
 //! server counts the connections that it takes.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use straum_domain::Spec;
 
 use super::references::*;
 use super::support::*;
-use super::tls::{SocketDirectory, tls_dsn};
+use super::tls::SocketDirectory;
 use crate::Dsn;
 use crate::source::{self, Replication};
 use crate::wire::{Connection, ConnectionKind};
@@ -258,16 +258,7 @@ fn a_unix_socket_stays_in_the_directory_it_reached() {
     let reached = UnixListener::bind(directories[1].0.join(&socket)).unwrap();
     let served = thread::spawn(move || {
         for _ in 0..2 {
-            let (mut client, _) = reached.accept().unwrap();
-            let mut received = Vec::new();
-            play(
-                &mut client,
-                &mut received,
-                &signed_in(),
-                now(set_done()),
-                Vec::new(),
-            );
-            let _ = client.read_to_end(&mut received);
+            answered(&mut reached.accept().unwrap().0, Vec::new());
         }
     });
     let hosts = format!(
@@ -319,10 +310,9 @@ fn a_kept_server_is_checked_against_its_name() {
         error.contains("does not match host name \"localhost\""),
         "{error}"
     );
-    let full = verified(&pg, "127.0.0.1", "verify-full");
-    let by_address = Connection::connect(&full, ConnectionKind::Sql).unwrap();
+    let by_address = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
     let mut again =
-        Connection::connect(&by_address.same_server(&full), ConnectionKind::Sql).unwrap();
+        Connection::connect(&by_address.same_server(&pg.dsn), ConnectionKind::Sql).unwrap();
     let rows = again
         .rows("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
         .unwrap();
@@ -332,13 +322,7 @@ fn a_kept_server_is_checked_against_its_name() {
 /// The DSN of the TLS server `pg` at `host`, with `sslmode` and the
 /// test's CA.
 fn verified(pg: &PostgresContainer, host: &str, sslmode: &str) -> Dsn {
-    let ca = pg.ca.as_ref().unwrap().0.display();
-    Dsn::parse(&tls_dsn(
-        pg,
-        host,
-        &format!("sslmode={sslmode} sslrootcert={ca}"),
-    ))
-    .unwrap()
+    pg.dsn.with(&[("host", host), ("sslmode", sslmode)])
 }
 
 /// Whether an accept that does not wait found no client.
@@ -415,7 +399,11 @@ impl Proxy {
                     continue;
                 };
                 taken.fetch_add(1, Ordering::SeqCst);
-                let refuse = take_refusal(&refusals);
+                let refuse = refusals
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
                 thread::spawn(move || {
                     if refuse {
                         refused(client);
@@ -437,18 +425,6 @@ impl Proxy {
     fn refuse_all(&self) {
         self.refusals.store(usize::MAX, Ordering::SeqCst);
     }
-}
-
-/// Whether to refuse the next client; counts `refusals` down if so.
-fn take_refusal(refusals: &AtomicUsize) -> bool {
-    let mut left = refusals.load(Ordering::SeqCst);
-    while left > 0 {
-        match refusals.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(now) => left = now,
-        }
-    }
-    false
 }
 
 /// Reads the startup of `client` and answers that the server takes no

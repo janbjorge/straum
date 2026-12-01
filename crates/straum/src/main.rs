@@ -330,13 +330,16 @@ fn plan_setup(specs: &[Spec], plan: &Plan, replication: Replication) -> Result<(
     };
     let dsn = match read_dsn(plan.dsn_file.as_deref())? {
         Some(dsn) => Some(dsn),
-        None if connection_variable_is_set() => Some(empty_dsn()),
+        None if connection_variable_is_set() => Some(Dsn::default()),
         None => None,
     };
     // libpq reads the password file and the service file, and opens no
     // connection.
     let resolved = match dsn {
-        Some(dsn) => Some(dsn.resolve().map_err(libpq_failure)?),
+        Some(dsn) => Some(
+            dsn.resolve()
+                .map_err(|error| Failure::Libpq(error.to_string()))?,
+        ),
         None => None,
     };
     let role = match (&plan.role, &resolved) {
@@ -360,7 +363,7 @@ fn plan_setup(specs: &[Spec], plan: &Plan, replication: Replication) -> Result<(
 /// they passed.
 fn check(check: &Check) -> Result<(), Failure> {
     let SpecFile { spec, .. } = read_spec(&check.spec)?;
-    let dsn = read_dsn(check.dsn_file.as_deref())?.unwrap_or_else(empty_dsn);
+    let dsn = read_dsn(check.dsn_file.as_deref())?.unwrap_or_default();
     let checked = straum_pg::check(dsn, &spec, &check.publication, check.replication);
     checked.map_err(Failure::Check)?;
     print(&format!(
@@ -467,7 +470,9 @@ fn read_dsn(file: Option<&str>) -> Result<Option<Dsn>, Failure> {
     if stray_at(text) {
         return Err(Failure::StrayAt);
     }
-    Ok(Some(Dsn::parse(text).map_err(dsn_failure)?))
+    Ok(Some(
+        Dsn::parse(text).map_err(|error| Failure::Dsn(error.to_string()))?,
+    ))
 }
 
 /// Whether a raw `@` or `/` in the password of a `postgres://` URL
@@ -475,28 +480,18 @@ fn read_dsn(file: Option<&str>) -> Result<Option<Dsn>, Failure> {
 /// libpq ends the user and the password at the first `@`, unless a `/`
 /// comes first. An `@` after that and before the `?` was the password's.
 fn stray_at(dsn: &str) -> bool {
-    let rest = match dsn.strip_prefix("postgresql://") {
-        Some(rest) => rest,
-        None => match dsn.strip_prefix("postgres://") {
-            Some(rest) => rest,
-            None => return false,
-        },
+    let Some(rest) = dsn
+        .strip_prefix("postgresql://")
+        .or_else(|| dsn.strip_prefix("postgres://"))
+    else {
+        return false;
     };
     let after_sign_in = match rest.find(['@', '/']) {
         Some(at) if rest[at..].starts_with('@') => &rest[at + 1..],
         _ => rest,
     };
-    let before_query = match after_sign_in.find('?') {
-        Some(query) => &after_sign_in[..query],
-        None => after_sign_in,
-    };
+    let (before_query, _) = after_sign_in.split_once('?').unwrap_or((after_sign_in, ""));
     before_query.contains('@')
-}
-
-/// The empty DSN: libpq takes each key from its variables, the service
-/// file or its defaults, as for psql.
-fn empty_dsn() -> Dsn {
-    Dsn::parse("").expect("libpq takes the empty connection string")
 }
 
 /// The variables of libpq's that name the server or the sign-in.
@@ -521,18 +516,6 @@ fn connection_variable_is_set() -> bool {
     false
 }
 
-/// A DSN that libpq refused, in libpq's words.
-// `impl Display`: libpq's error, a type that straum-pg does not name.
-fn dsn_failure(error: impl Display) -> Failure {
-    Failure::Dsn(error.to_string())
-}
-
-/// Settings that libpq refused, in libpq's words.
-// `impl Display`: libpq's error, a type that straum-pg does not name.
-fn libpq_failure(error: impl Display) -> Failure {
-    Failure::Libpq(error.to_string())
-}
-
 fn run(
     Run {
         spec,
@@ -549,7 +532,7 @@ fn run(
     }: Run,
 ) -> Result<(), Failure> {
     let SpecFile { spec, definitions } = read_spec(&spec)?;
-    let dsn = read_dsn(dsn_file.as_deref())?.unwrap_or_else(empty_dsn);
+    let dsn = read_dsn(dsn_file.as_deref())?.unwrap_or_default();
     let Bound { listener, address } = bind(listen)?;
     let health = match health_listen {
         Some(listen) => Some(bind(listen)?),

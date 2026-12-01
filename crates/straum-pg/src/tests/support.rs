@@ -840,9 +840,16 @@ pub(crate) struct FakeServer {
 /// A fake for PostgreSQL: signs the client in, then plays `parts` as the
 /// answer to its first query, as [`serve`] does.
 pub(crate) fn scripted(parts: Vec<Part>) -> FakeServer {
+    served(&signed_in(), now(set_done()), parts)
+}
+
+/// A fake for PostgreSQL that answers with `start`, `dates` and `parts`,
+/// as [`serve`] does.
+pub(super) fn served(start: &[u8], dates: Part, parts: Vec<Part>) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (dsn, port) = (fake_dsn(&listener), listener.local_addr().unwrap().port());
-    let received = thread::spawn(move || serve(&listener, &signed_in(), now(set_done()), parts));
+    let start = start.to_vec();
+    let received = thread::spawn(move || serve(&listener, &start, dates, parts));
     FakeServer {
         dsn,
         port,
@@ -906,7 +913,7 @@ const OVERRIDDEN: [&str; 11] = [
 
 /// Set in a run of the test binary that a test of its own starts, with the
 /// environment that the test chose.
-pub(super) const CHILD: &str = "STRAUM_PG_TEST_CHILD";
+const CHILD: &str = "STRAUM_PG_TEST_CHILD";
 
 /// Fails at once, naming the variable, when the environment sets a
 /// variable that libpq reads and the tests do not override. libpq would
@@ -937,6 +944,17 @@ pub(super) fn run_alone(test: &str, variables: &[(&str, &str)]) -> std::process:
     }
     command.envs(variables.iter().copied());
     command
+}
+
+/// Runs `test` alone as [`run_alone`] does, as a child that may be
+/// ignored, and fails unless it passed.
+pub(super) fn passes_alone(test: &str, variables: &[(&str, &str)]) {
+    let mut command = run_alone(test, variables);
+    let output = command.env(CHILD, "1").arg("--include-ignored").output();
+    let output = output.unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{variables:?}: {printed}");
+    assert!(printed.contains("1 passed"), "{variables:?}: {printed}");
 }
 
 /// Plays to the first client of `listener`, and returns what it sent. It
@@ -981,6 +999,15 @@ pub(super) fn play(
             }
         }
     }
+}
+
+/// What the client on `socket` sent: it is signed in and then answered
+/// with `parts`, as [`play`] does, until it hangs up.
+pub(super) fn answered(socket: &mut (impl Read + Write), parts: Vec<Part>) -> Vec<u8> {
+    let mut received = Vec::new();
+    play(socket, &mut received, &signed_in(), now(set_done()), parts);
+    let _ = socket.read_to_end(&mut received);
+    received
 }
 
 /// Writes `part` after its pause; false once the client has hung up.

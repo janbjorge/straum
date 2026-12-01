@@ -4,12 +4,12 @@
 //! Unix socket.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::references::*;
 use super::support::*;
@@ -72,7 +72,7 @@ fn ssl(dsn: &str) -> Result<String, Error> {
 }
 
 /// A DSN of the TLS server at `host`, with `keys` after the sign-in.
-pub(super) fn tls_dsn(pg: &PostgresContainer, host: &str, keys: &str) -> String {
+fn tls_dsn(pg: &PostgresContainer, host: &str, keys: &str) -> String {
     let port = pg.container.port;
     format!("host={host} port={port} user=postgres password={PASSWORD} dbname=postgres {keys}")
 }
@@ -146,21 +146,13 @@ fn verify_full_looks_in_the_home_directory() {
     let pg = postgres_tls();
     let port = pg.container.port.to_string();
     let variables = [
-        (CHILD, "1"),
         ("PGHOST", "127.0.0.1"),
         ("PGPORT", port.as_str()),
         ("PGUSER", "postgres"),
         ("PGPASSWORD", PASSWORD),
         ("PGDATABASE", "postgres"),
     ];
-    let test = "tests::tls::verify_full_needs_roots";
-    let output = run_alone(test, &variables)
-        .arg("--ignored")
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{printed}");
-    assert!(printed.contains("1 passed"), "{printed}");
+    passes_alone("tests::tls::verify_full_needs_roots", &variables);
 }
 
 /// With no sslmode, libpq asks for TLS, and goes on without it when the
@@ -195,18 +187,15 @@ fn without_sslmode_a_server_without_tls_is_taken() {
 /// TLS: no startup goes out without TLS, so no password does.
 #[test]
 fn a_server_without_tls_is_refused() {
-    environment_is_overridden();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = thread::spawn(move || serve(&listener, b"N", now(set_done()), Vec::new()));
-    let dsn = fake_dsn_text("127.0.0.1", &port.to_string()).replace("disable", "require");
+    let server = served(b"N", now(set_done()), Vec::new());
+    let dsn = fake_dsn_text("127.0.0.1", &server.port.to_string()).replace("disable", "require");
     let error = ssl(&dsn).unwrap_err().to_string();
     assert!(
         error.ends_with("server does not support SSL, but SSL was required"),
         "{error}"
     );
     // The request for TLS, 8 bytes, and nothing after it.
-    assert_eq!(server.join().unwrap().len(), 8);
+    assert_eq!(server.received.join().unwrap().len(), 8);
 }
 
 /// A closer on another thread wakes a read that waits on the server, over
@@ -255,10 +244,9 @@ fn woken(closer: &Closer, reading: impl FnOnce() -> Result<(), Error> + Send + '
     thread::sleep(Duration::from_millis(500));
     assert!(!reader.is_finished(), "the read ended before the closer");
     closer.close();
-    let clock = Instant::now();
+    let wait = Wait::new("the closer to wake the read");
     while !reader.is_finished() {
-        assert!(clock.elapsed() < LONG, "the read stayed blocked");
-        thread::sleep(Duration::from_millis(20));
+        wait.poll();
     }
     assert!(reader.join().unwrap().is_err());
 }
@@ -272,20 +260,9 @@ fn a_unix_socket_connects_and_a_closer_wakes_its_read() {
     let port = "5999";
     let socket_file = directory.0.join(format!(".s.PGSQL.{port}"));
     let listener = UnixListener::bind(socket_file).unwrap();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut received = Vec::new();
-        play(
-            &mut socket,
-            &mut received,
-            &signed_in(),
-            now(set_done()),
-            vec![now(set_done())],
-        );
-        // The second query has no answer: the client hangs up first.
-        let _ = socket.read_to_end(&mut received);
-        received
-    });
+    // The second query has no answer: the client hangs up first.
+    let server =
+        thread::spawn(move || answered(&mut listener.accept().unwrap().0, vec![now(set_done())]));
     let text = fake_dsn_text(directory.0.to_str().unwrap(), port);
     let mut connection =
         Connection::connect(&Dsn::parse(&text).unwrap(), ConnectionKind::Sql).unwrap();

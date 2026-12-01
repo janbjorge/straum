@@ -1,8 +1,8 @@
 //! A connection to PostgreSQL through libpq, PostgreSQL's own C client,
 //! built from source and linked static with OpenSSL. A [`Conninfo`] is a
-//! connection string as psql takes it. [`connect`] signs in with it and
-//! with the keys that it gets, and libpq takes each other key from the
-//! service file, the environment or its defaults, as for psql.
+//! connection string as psql takes it. [`connect`] signs in with it, and
+//! libpq takes each other key from the service file, the environment or
+//! its defaults, as for psql.
 //! [`Conninfo::resolve`] reads those keys the same way, without a
 //! connection. A [`Connection`] then runs simple queries,
 //! `COPY ... TO STDOUT` and a copy-both stream. Each wait for the server
@@ -128,10 +128,10 @@ enum Taken {
 
 /// A connection string, as psql takes it: a `postgres://` URL, or
 /// `key=value` pairs. libpq has checked its form and its keys, not its
-/// values. Empty, it leaves each key to libpq. [`Conninfo::with`] adds
-/// keys that win over it. It may hold a password, so it has no
-/// `Display`, and its `Debug` shows none of it.
-#[derive(Clone)]
+/// values. Empty, as `Default` gives it, it leaves each key to libpq.
+/// [`Conninfo::with`] adds keys that win over it. It may hold a password,
+/// so it has no `Display`, and its `Debug` shows none of it.
+#[derive(Clone, Default)]
 pub struct Conninfo {
     text: String,
     /// Keys of libpq's and their values, which go after `text`.
@@ -275,19 +275,11 @@ fn set(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.is_empty())
 }
 
-/// Connects with `before`, then the keys of `info`, then `after`, each
-/// a key of libpq's and its value. A later key wins over an earlier one.
-/// libpq takes each key that they leave out from the service file, the
-/// environment or its defaults, as for psql.
-pub fn connect(
-    before: &[(&str, &str)],
-    info: &Conninfo,
-    after: &[(&str, &str)],
-) -> Result<Connection, Error> {
-    let mut parameters = before.to_vec();
-    parameters.extend(info.parameters());
-    parameters.extend_from_slice(after);
-    let arrays = Arrays::new(&parameters)?;
+/// Connects with the keys of `info`. libpq takes each key that they leave
+/// out from the service file, the environment or its defaults, as for
+/// psql.
+pub fn connect(info: &Conninfo) -> Result<Connection, Error> {
+    let arrays = Arrays::new(&info.parameters())?;
     // SAFETY: both arrays end in null, and their texts outlive the call;
     // 1 reads the first dbname as a connection string.
     let raw = unsafe { pq::PQconnectdbParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 1) };
@@ -390,8 +382,15 @@ impl Connection {
         mut each: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         self.start_copy(sql, ExecStatusType::PGRES_COPY_OUT)?;
-        while let Some(data) = self.next_copy_data()? {
-            each(data.data())?;
+        loop {
+            match self.take_copy_data()? {
+                Taken::Data(data) => each(data.data())?,
+                Taken::Ended => break,
+                Taken::Waiting => {
+                    self.wait()?;
+                    self.consume()?;
+                }
+            }
         }
         self.results(&mut Vec::new())?;
         Ok(())
@@ -631,21 +630,6 @@ impl Connection {
                 Ok(Taken::Data(CopyData { buffer, length }))
             }
             _ => Err(self.libpq_error()),
-        }
-    }
-
-    /// The next `CopyData` of a copy, waiting for it; `None` once the copy
-    /// ended.
-    fn next_copy_data(&mut self) -> Result<Option<CopyData>, Error> {
-        loop {
-            match self.take_copy_data()? {
-                Taken::Data(data) => return Ok(Some(data)),
-                Taken::Ended => return Ok(None),
-                Taken::Waiting => {
-                    self.wait()?;
-                    self.consume()?;
-                }
-            }
         }
     }
 

@@ -46,6 +46,12 @@ fn environment_is_overridden() {
     }
 }
 
+/// [`EXPLICIT`] with `keys` after it, once the environment is checked.
+fn explicit(keys: &str) -> Conninfo {
+    environment_is_overridden();
+    Conninfo::parse(&format!("{EXPLICIT} {keys}")).unwrap()
+}
+
 /// A directory of a test's own in the temp directory, removed when
 /// dropped.
 struct Scratch(PathBuf);
@@ -248,36 +254,32 @@ fn a_refused_string_never_shows_its_parts() {
 /// may read is passed over, as libpq warns.
 #[test]
 fn resolve_reads_the_string_then_the_password_file() {
-    environment_is_overridden();
     let scratch = Scratch::new("resolve");
     let line = "127.0.0.1:1:straum:reader:from-the-file\n";
     let passfile = scratch.file("pgpass", line, 0o600);
-    let text = format!(
-        "{EXPLICIT} user=reader passfile={passfile} options='-c work_mem=7MB' \
-         connect_timeout=3"
-    );
-    let resolved = Conninfo::parse(&text).unwrap().resolve().unwrap();
+    let keys =
+        format!("user=reader passfile={passfile} options='-c work_mem=7MB' connect_timeout=3");
+    let resolved = explicit(&keys).resolve().unwrap();
     assert_eq!(resolved.user, "reader");
     assert_eq!(resolved.password.as_deref(), Some("from-the-file"));
     assert_eq!(resolved.options.as_deref(), Some("-c work_mem=7MB"));
     assert_eq!(resolved.connect_timeout.as_deref(), Some("3"));
-    let given = format!("{text} password=given");
-    let resolved = Conninfo::parse(&given).unwrap().resolve().unwrap();
-    assert_eq!(resolved.password.as_deref(), Some("given"));
+    let given = explicit(&format!("{keys} password=given"));
+    assert_eq!(given.resolve().unwrap().password.as_deref(), Some("given"));
     let open = scratch.file("pgpass", line, 0o644);
-    let text = format!("{EXPLICIT} user=reader passfile={open}");
-    let resolved = Conninfo::parse(&text).unwrap().resolve().unwrap();
+    let passed_over = explicit(&format!("user=reader passfile={open}"));
+    let resolved = passed_over.resolve().unwrap();
     assert_eq!(resolved.password, None);
     assert_eq!(resolved.options, None);
     assert_eq!(resolved.connect_timeout, None);
 }
 
 /// Keys that `with` adds win over the keys of the string, at a resolve
-/// and at a connection. The string without them stays as it was.
+/// and at a connection. The string without them stays as it was. A key
+/// with a NUL byte fails the connection before it reaches any server.
 #[test]
 fn keys_added_win_over_the_string() {
-    environment_is_overridden();
-    let info = Conninfo::parse(&format!("{EXPLICIT} password=old connect_timeout=3")).unwrap();
+    let info = explicit("password=old connect_timeout=3");
     let with = info.with(&[("password", "new"), ("connect_timeout", "4")]);
     let resolved = with.resolve().unwrap();
     assert_eq!(resolved.password.as_deref(), Some("new"));
@@ -288,18 +290,19 @@ fn keys_added_win_over_the_string() {
     assert_eq!(resolved.connect_timeout.as_deref(), Some("3"));
     let refused = info.with(&[("sslmode", "sometimes")]);
     let error = Error::Libpq("invalid sslmode value: \"sometimes\"".into());
-    assert_eq!(connect(&[], &refused, &[]).err(), Some(error));
+    assert_eq!(connect(&refused).err(), Some(error));
+    let error = Error::Libpq("a connection key or value holds a NUL byte".into());
+    assert_eq!(connect(&info.with(&[("a\0b", "")])).err(), Some(error));
 }
 
 /// A value that libpq refuses fails the resolve as it fails a
 /// connection, in libpq's words.
 #[test]
 fn resolve_refuses_what_a_connection_refuses() {
-    environment_is_overridden();
-    let refused = Conninfo::parse(&format!("{EXPLICIT} sslmode=sometimes")).unwrap();
+    let refused = explicit("sslmode=sometimes");
     let error = Error::Libpq("invalid sslmode value: \"sometimes\"".into());
     assert_eq!(refused.resolve().err(), Some(error));
-    let hosts = Conninfo::parse(&format!("{EXPLICIT} host=a,b port=1,2,3")).unwrap();
+    let hosts = explicit("host=a,b port=1,2,3");
     let error = Error::Libpq("could not match 3 port numbers to 2 hosts".into());
     assert_eq!(hosts.resolve().err(), Some(error));
 }
@@ -308,18 +311,17 @@ fn resolve_refuses_what_a_connection_refuses() {
 /// connection with the same string does reach that server.
 #[test]
 fn resolve_opens_no_connection() {
-    environment_is_overridden();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let info = Conninfo::parse(&format!("{EXPLICIT} port={port} password=p")).unwrap();
+    let info = explicit(&format!("port={port} password=p"));
     let resolved = info.resolve().unwrap();
     assert_eq!(resolved.password.as_deref(), Some("p"));
     let error = listener.accept().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     listener.set_nonblocking(false).unwrap();
     let server = thread::spawn(move || drop(listener.accept().unwrap()));
-    assert!(connect(&[], &info, &[]).is_err());
+    assert!(connect(&info).is_err());
     server.join().unwrap();
 }
 
@@ -358,24 +360,4 @@ fn the_environment_reaches_the_resolve() {
     let test = "tests::resolve_follows_the_environment";
     passes_alone(test, &home, &set);
     passes_alone(test, &home, &set[..1]);
-}
-
-/// A value libpq refuses fails the connection before it reaches any
-/// server.
-#[test]
-fn a_value_libpq_refuses_fails_at_once() {
-    environment_is_overridden();
-    let info = Conninfo::parse(EXPLICIT).unwrap();
-    let error = connect(&[], &info, &[("sslmode", "sometimes")])
-        .err()
-        .unwrap();
-    assert_eq!(
-        error,
-        Error::Libpq("invalid sslmode value: \"sometimes\"".into())
-    );
-    let error = connect(&[("a\0b", "")], &info, &[]).err().unwrap();
-    assert_eq!(
-        error,
-        Error::Libpq("a connection key or value holds a NUL byte".into())
-    );
 }

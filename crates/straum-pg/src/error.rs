@@ -20,6 +20,8 @@ use crate::watchdog::Verdict;
 #[derive(Debug)]
 pub(crate) enum Error {
     Io(io::Error),
+    /// The server sent nothing within the read timeout.
+    TimedOut,
     /// An error PostgreSQL sent.
     Server {
         code: String,
@@ -84,15 +86,12 @@ impl From<io::Error> for Error {
 }
 
 impl From<straum_libpq::Error> for Error {
-    /// A read that timed out stays an I/O timeout, which `wire::timed_out`
-    /// knows. The end of a copy-both stream is a message that ended it.
+    /// The end of a copy-both stream is a message that ended it.
     fn from(error: straum_libpq::Error) -> Error {
         match error {
             straum_libpq::Error::Server { code, message } => Error::Server { code, message },
             straum_libpq::Error::Libpq(text) => Error::Libpq(text),
-            straum_libpq::Error::TimedOut => {
-                Error::Io(io::Error::new(io::ErrorKind::TimedOut, error.to_string()))
-            }
+            straum_libpq::Error::TimedOut => Error::TimedOut,
             straum_libpq::Error::CopyEnded => Error::Protocol(Unexpected::StreamEnded),
         }
     }
@@ -120,6 +119,11 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(error) => write!(formatter, "connection to PostgreSQL: {error}"),
+            Error::TimedOut => write!(
+                formatter,
+                "connection to PostgreSQL: {}",
+                straum_libpq::Error::TimedOut
+            ),
             Error::Server { code, message } => write!(formatter, "PostgreSQL: {message} ({code})"),
             // libpq's text of a failed start names the connection itself.
             Error::Libpq(text) if text.starts_with("connection to server") => {
@@ -219,8 +223,8 @@ mod tests {
         );
     }
 
-    /// libpq's own errors read as a connection's; a read that timed out
-    /// stays an I/O timeout, and a copy that ended says so.
+    /// libpq's own errors, and a read that timed out, read as a
+    /// connection's; a copy that ended says so.
     #[test]
     fn display_libpq() {
         let refused = "connection to server at \"h\" (10.0.0.1), port 5432 failed: \
@@ -250,10 +254,6 @@ mod tests {
         for (error, message) in cases {
             assert_eq!(error.to_string(), message);
         }
-        let Error::Io(timed_out) = Error::from(straum_libpq::Error::TimedOut) else {
-            panic!("a read that timed out is no I/O error");
-        };
-        assert!(crate::wire::timed_out(&timed_out));
     }
 
     #[test]

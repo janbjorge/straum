@@ -14,7 +14,7 @@ use straum_libpq::Resolved;
 use crate::Dsn;
 use crate::error::Error;
 
-pub(crate) use straum_libpq::{Closer, CopyData};
+pub(crate) use straum_libpq::{Closer, CopyData, Row};
 
 /// How long a connection may take to start, from the socket to the
 /// sign-in, for each address of the host. It is libpq's `connect_timeout`
@@ -44,9 +44,6 @@ const TRANSACTION_TIMEOUT_OFF: &str = "-c transaction_timeout=0";
 /// Dates as ISO in UTC, which `value` expects. A `SET`: `PGDATESTYLE` and
 /// `PGTZ` come after the startup options and win over them.
 const DATES: &str = "SET DateStyle = 'ISO'; SET TimeZone = 'UTC'";
-
-/// One row of a query's result, each value as text; `None` for a null.
-pub(crate) type Row = Vec<Option<String>>;
 
 /// What a connection takes: SQL, or replication commands as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +80,9 @@ impl Connection {
         }
     }
 
-    /// Connects once, then sets the dates. The keys go in order, and a
-    /// later key wins: Straum's `connect_timeout` when no other is set,
-    /// the DSN, then the keys that Straum fixes.
+    /// Connects once, then sets the dates. The keys that Straum fixes go
+    /// after the DSN, so they win. Straum's `connect_timeout` goes with
+    /// them when nothing else sets one.
     fn open(
         dsn: &Dsn,
         resolved: &Resolved,
@@ -93,27 +90,26 @@ impl Connection {
         transaction_timeout: TransactionTimeout,
     ) -> Result<Connection, Error> {
         let seconds = CONNECT_TIMEOUT.as_secs().to_string();
-        let mut before = Vec::new();
-        if resolved.connect_timeout.is_none() {
-            before.push(("connect_timeout", seconds.as_str()));
-        }
         let replication = match kind {
             ConnectionKind::Sql => "false",
             ConnectionKind::Replication => "database",
         };
         let options = startup_options(resolved.options.as_deref(), transaction_timeout);
-        let fixed = [
+        let mut keys = vec![
             ("application_name", APPLICATION_NAME),
             ("client_encoding", "UTF8"),
             ("replication", replication),
             ("options", options.as_str()),
         ];
-        let mut connection = Connection(straum_libpq::connect(&before, dsn, &fixed)?);
+        if resolved.connect_timeout.is_none() {
+            keys.push(("connect_timeout", seconds.as_str()));
+        }
+        let mut connection = Connection(straum_libpq::connect(&dsn.with(&keys))?);
         // A server that falls silent after the sign-in fails the start, as
         // one silent before it does, and the error names it.
         connection.set_read_timeout(CONNECT_TIMEOUT);
         match connection.execute(DATES) {
-            Err(Error::Io(error)) if timed_out(&error) => {
+            Err(Error::TimedOut) => {
                 return Err(Error::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -286,15 +282,6 @@ pub(crate) fn plain_connection<'c>(
     let connection = Connection::connect(dsn, ConnectionKind::Sql)?;
     connection.set_read_timeout(read_timeout);
     Ok(kept.insert(connection))
-}
-
-/// Whether a read gave up at its timeout; platforms say so in either of
-/// two ways.
-pub(crate) fn timed_out(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
 }
 
 /// The value in `column` of the first of `rows`, if there is one.
