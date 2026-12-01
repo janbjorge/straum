@@ -162,6 +162,37 @@ Straum sets four keys after the DSN, so that they win. The
 options of the DSN, the service file or `PGOPTIONS`, then the session
 settings of Straum, which win over them.
 
+A list of hosts, a host name with several addresses and
+`load_balance_hosts=random` let libpq pick a server for each
+connection. Straum keeps all connections of a start on the server that
+the first connection reaches. After the DSN, each later connection gets
+the `host` and `port` of that server, its IP address as `hostaddr`,
+and `load_balance_hosts=disable`. `host` keeps the name that the DSN
+gives, so `verify-full` and the password file check that name. The
+other keys of the DSN stay, `target_session_attrs` among them, and
+Straum's four keys come last.
+
+A Unix socket has no `hostaddr`, and its `host` is the directory. An
+IPv6 link-local address, in `fe80::/10`, gets no `hostaddr` either:
+libpq gives it without its zone, and a connection to it without the
+zone fails. Such a connection stays on its host, and takes the first of
+its addresses that answers. Straum can't clear a list of `hostaddr`
+values in the DSN. Thus the DSN `host=/run/pg,db hostaddr=,10.0.0.2`
+fails at each later connection when the first goes over the Unix
+socket:
+
+```text
+connection to PostgreSQL: could not match 1 host names to 2 hostaddr values
+```
+
+Leave `hostaddr` out of a DSN that lists a Unix socket or an IPv6
+link-local address.
+
+When that server takes no more connections, a connection of the start
+fails, and Straum [stops](deploy.md#states). libpq's error names the
+server. The next start picks a server again from the DSN. Thus after a
+failover, the restart can reach another host of the list.
+
 A connection that does not start within 10 s fails, unless the DSN,
 the service file or `PGCONNECT_TIMEOUT` sets `connect_timeout`. Straum
 signs in with each method that psql takes, except GSSAPI and OAuth: the

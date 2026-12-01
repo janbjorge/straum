@@ -6,6 +6,7 @@
 //! load. Every other module talks to PostgreSQL through `Connection`.
 
 use std::io;
+use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use straum_libpq::Resolved;
@@ -133,6 +134,18 @@ impl Connection {
         place_of(&self.0.host(), &self.0.port())
     }
 
+    /// `dsn` with the keys of [`Reached::keys`], which reach the server
+    /// that this connection reached. They go after the keys of `dsn`, and
+    /// before the keys that Straum fixes. The other keys of `dsn` stay.
+    pub(crate) fn same_server(&self, dsn: &Dsn) -> Dsn {
+        let reached = Reached {
+            host: self.0.host(),
+            port: self.0.port(),
+            address: self.0.hostaddr(),
+        };
+        dsn.with(&reached.keys())
+    }
+
     /// Runs one simple query and returns every row of its result, owned,
     /// so it suits a small result. The rest of the result is read even
     /// after an error, so the connection stays usable.
@@ -188,6 +201,44 @@ impl Connection {
     pub(crate) fn closer(&self) -> io::Result<Closer> {
         self.0.closer()
     }
+}
+
+/// Where a connection reached its server, as libpq gives it.
+struct Reached {
+    /// The host as the DSN names it, or the directory of a Unix socket.
+    host: String,
+    port: String,
+    /// The IP address, without the zone of an IPv6 address; empty for a
+    /// Unix socket.
+    address: String,
+}
+
+impl Reached {
+    /// The keys that keep a later connection on this server. `host` keeps
+    /// the name, so that TLS and the password file check that name.
+    /// `hostaddr` keeps the address, but not an IPv6 link-local address:
+    /// libpq gives it without its zone, and a connection to it without the
+    /// zone fails. Without `hostaddr`, the host may have several
+    /// addresses, and `load_balance_hosts=disable` keeps their order.
+    fn keys(&self) -> Vec<(&str, &str)> {
+        let mut keys = vec![
+            ("host", self.host.as_str()),
+            ("port", self.port.as_str()),
+            ("load_balance_hosts", "disable"),
+        ];
+        if !self.address.is_empty() && !link_local(&self.address) {
+            keys.push(("hostaddr", self.address.as_str()));
+        }
+        keys
+    }
+}
+
+/// Whether `address` is an IPv6 link-local address, in `fe80::/10`.
+fn link_local(address: &str) -> bool {
+    let Ok(address) = address.parse::<Ipv6Addr>() else {
+        return false;
+    };
+    address.is_unicast_link_local()
 }
 
 /// The startup options: the user's own, then Straum's, which win as the
@@ -278,6 +329,39 @@ mod tests {
             "/var/run/postgresql/.s.PGSQL.5432"
         );
         assert_eq!(place_of("@straum", "5432"), "@straum/.s.PGSQL.5432");
+    }
+
+    /// A later connection gets the host and the port that the first
+    /// reached, and no shuffle of addresses. An IPv4 or IPv6 address goes
+    /// in `hostaddr`, up to the edge of `fe80::/10`. An IPv6 link-local
+    /// address does not, since libpq gives it without its zone, and a Unix
+    /// socket has no address.
+    #[test]
+    fn the_keys_keep_the_address_unless_it_is_link_local() {
+        let cases = [
+            ("db.example", "10.0.0.2", Some("10.0.0.2")),
+            ("db.example", "2001:db8::2", Some("2001:db8::2")),
+            ("db.example", "fec0::2", Some("fec0::2")),
+            ("db.local", "fe80::2", None),
+            ("db.local", "febf::2", None),
+            ("/var/run/postgresql", "", None),
+        ];
+        for (host, address, kept) in cases {
+            let reached = Reached {
+                host: host.to_owned(),
+                port: "5432".to_owned(),
+                address: address.to_owned(),
+            };
+            let mut expected = vec![
+                ("host", host),
+                ("port", "5432"),
+                ("load_balance_hosts", "disable"),
+            ];
+            if let Some(kept) = kept {
+                expected.push(("hostaddr", kept));
+            }
+            assert_eq!(reached.keys(), expected, "{host} {address}");
+        }
     }
 
     /// With no options of the user's, Straum's stand alone; a start

@@ -33,6 +33,26 @@ the WAL position. Until 2026-11-23 the load ran on the slot's own
 connection, in a transaction that used its snapshot, and nothing read
 the slot until the last load.
 
+A start runs from one `Source::open` to the next, or to the end of the
+process. Each open makes a new slot and a new snapshot. `straum check`
+is a start of its own. The first connection of a start picks the
+server. libpq picks it from a list of hosts, the addresses of a host
+name or `load_balance_hosts=random`. Each later connection of the start
+gets keys after the DSN that keep it on that server.
+
+The keys are `host`, `port`, `hostaddr` and
+`load_balance_hosts=disable`. `host` is the name or the socket
+directory that the DSN gives, so TLS and the password file check that
+name. `hostaddr` is the IP address that the first connection reached.
+An IPv6 link-local address gets no `hostaddr`: libpq gives it without
+its zone, and a connection to it needs the zone. `host` and
+`load_balance_hosts=disable` then keep the connection on its host.
+
+The snapshot, the slot, the watchdog and each reading of the WAL thus
+see one server. The keys hold for one start, so a second open, as in
+the tests, picks again. In production a process opens once: any
+failure ends it (ADR-0009).
+
 A load is `COPY (SELECT <columns> FROM <table>) TO STDOUT (FORMAT
 binary)` per dim and per fact table. One copy of a fact table carries
 each column any of its views reads, once; Straum hands each view its
@@ -65,6 +85,13 @@ parser for the physical stream (ADR-0008).
 
 ## Consequences
 
+- A list of hosts gives a failover at a restart, never within a start.
+  A start whose server takes no more connections fails (ADR-0009).
+  `hostaddr` makes libpq name the address in the errors of a later
+  connection, not the host name.
+- Straum can't clear a list of `hostaddr` values in the DSN. A start
+  whose first connection goes over a Unix socket or to a link-local
+  address then fails at its next connection.
 - The build compiles libpq and OpenSSL from C, and stays static
   (ADR-0012). Straum owns only the protocol work on bytes: binary
   `COPY`, pgoutput, keepalives and the WAL (ADR-0002). Each sign-in

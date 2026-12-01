@@ -128,10 +128,15 @@ enum Taken {
 
 /// A connection string, as psql takes it: a `postgres://` URL, or
 /// `key=value` pairs. libpq has checked its form and its keys, not its
-/// values. Empty, it leaves each key to libpq. It may hold a password, so
-/// it has no `Display`, and its `Debug` shows none of it.
+/// values. Empty, it leaves each key to libpq. [`Conninfo::with`] adds
+/// keys that win over it. It may hold a password, so it has no
+/// `Display`, and its `Debug` shows none of it.
 #[derive(Clone)]
-pub struct Conninfo(String);
+pub struct Conninfo {
+    text: String,
+    /// Keys of libpq's and their values, which go after `text`.
+    keys: Vec<(String, String)>,
+}
 
 impl fmt::Debug for Conninfo {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -174,7 +179,32 @@ impl Conninfo {
         }
         // SAFETY: the array that PQconninfoParse allocated, freed once.
         unsafe { pq::PQconninfoFree(options) };
-        Ok(Conninfo(text.to_owned()))
+        Ok(Conninfo {
+            text: text.to_owned(),
+            keys: Vec::new(),
+        })
+    }
+
+    /// This connection string with `keys` after it, each a key of libpq's
+    /// and its value. A key here wins over the same key of the string, of
+    /// a service file and of the environment.
+    #[must_use]
+    pub fn with(&self, keys: &[(&str, &str)]) -> Conninfo {
+        let mut with = self.clone();
+        for (key, value) in keys {
+            with.keys.push(((*key).to_owned(), (*value).to_owned()));
+        }
+        with
+    }
+
+    /// The keys that libpq reads: the string as the first `dbname`, which
+    /// libpq reads as a connection string, then the keys after it.
+    fn parameters(&self) -> Vec<(&str, &str)> {
+        let mut parameters = vec![("dbname", self.text.as_str())];
+        for (key, value) in &self.keys {
+            parameters.push((key.as_str(), value.as_str()));
+        }
+        parameters
     }
 
     /// What libpq would sign in with, read as a connection reads it, with
@@ -184,7 +214,9 @@ impl Conninfo {
     /// it refuses ends the start there, and only `pqConnectDBStart`, after
     /// it, opens a socket. [`STOP`] is such a value.
     pub fn resolve(&self) -> Result<Resolved, Error> {
-        let arrays = Arrays::new(&[("dbname", self.0.as_str()), STOP])?;
+        let mut parameters = self.parameters();
+        parameters.push(STOP);
+        let arrays = Arrays::new(&parameters)?;
         // SAFETY: both arrays end in null, and their texts outlive the call.
         let raw =
             unsafe { pq::PQconnectStartParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 1) };
@@ -253,7 +285,7 @@ pub fn connect(
     after: &[(&str, &str)],
 ) -> Result<Connection, Error> {
     let mut parameters = before.to_vec();
-    parameters.push(("dbname", info.0.as_str()));
+    parameters.extend(info.parameters());
     parameters.extend_from_slice(after);
     let arrays = Arrays::new(&parameters)?;
     // SAFETY: both arrays end in null, and their texts outlive the call;
@@ -432,6 +464,13 @@ impl Connection {
     pub fn port(&self) -> String {
         // SAFETY: a live PGconn; the text lives until the next call on it.
         owned(unsafe { pq::PQport(self.raw.as_ptr()) }).unwrap_or_default()
+    }
+
+    /// The IP address that the connection reached, of the addresses of
+    /// its host; empty for a Unix socket.
+    pub fn hostaddr(&self) -> String {
+        // SAFETY: a live PGconn; the text lives until the next call on it.
+        owned(unsafe { pq::PQhostaddr(self.raw.as_ptr()) }).unwrap_or_default()
     }
 
     fn status(&self) -> ConnStatusType {

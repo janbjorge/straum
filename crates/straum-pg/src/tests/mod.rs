@@ -9,6 +9,7 @@ pub(crate) mod compose;
 mod decoding;
 mod followed;
 mod heap_fixtures;
+mod hosts;
 mod joins;
 mod load;
 mod logical;

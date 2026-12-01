@@ -272,6 +272,25 @@ fn resolve_reads_the_string_then_the_password_file() {
     assert_eq!(resolved.connect_timeout, None);
 }
 
+/// Keys that `with` adds win over the keys of the string, at a resolve
+/// and at a connection. The string without them stays as it was.
+#[test]
+fn keys_added_win_over_the_string() {
+    environment_is_overridden();
+    let info = Conninfo::parse(&format!("{EXPLICIT} password=old connect_timeout=3")).unwrap();
+    let with = info.with(&[("password", "new"), ("connect_timeout", "4")]);
+    let resolved = with.resolve().unwrap();
+    assert_eq!(resolved.password.as_deref(), Some("new"));
+    assert_eq!(resolved.connect_timeout.as_deref(), Some("4"));
+    assert_eq!(format!("{with:?}"), "Conninfo(..)");
+    let resolved = info.resolve().unwrap();
+    assert_eq!(resolved.password.as_deref(), Some("old"));
+    assert_eq!(resolved.connect_timeout.as_deref(), Some("3"));
+    let refused = info.with(&[("sslmode", "sometimes")]);
+    let error = Error::Libpq("invalid sslmode value: \"sometimes\"".into());
+    assert_eq!(connect(&[], &refused, &[]).err(), Some(error));
+}
+
 /// A value that libpq refuses fails the resolve as it fails a
 /// connection, in libpq's words.
 #[test]

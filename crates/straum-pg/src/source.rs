@@ -7,6 +7,8 @@
 //! taken once every later commit is whole in what it read. Either way the
 //! stream's thread reads beside the loads, and each load checks it has not
 //! failed. A plain connection on the side reads the server's WAL position.
+//! The first connection of a start picks the server from the DSN, and each
+//! later connection of that start reaches that server.
 
 use std::mem;
 use std::process;
@@ -94,6 +96,9 @@ pub struct Postgres {
     /// The spec's tables as the last [`Source::open`] checked them, which
     /// each reading of the WAL checks are still those tables.
     followed: Followed,
+    /// The DSN of the last [`Source::open`], kept on the server that its
+    /// first connection reached.
+    server: Dsn,
     /// Reads the server's WAL, since the stream's connection is busy
     /// streaming. Connects again after an error.
     plain: Option<Connection>,
@@ -150,6 +155,8 @@ enum State {
 /// already reading.
 struct Snapshot {
     connection: Connection,
+    /// The DSN, kept on the server of the slot.
+    server: Dsn,
     slot: String,
     /// Where the slot's retained WAL counts from, as the watchdog counts.
     from: Lsn,
@@ -185,6 +192,7 @@ impl Postgres {
             replication,
             max_stream_memory,
         );
+        let server = settings.dsn.clone();
         Postgres {
             settings,
             guard: SlotGuard::new(Watching {
@@ -195,6 +203,7 @@ impl Postgres {
             slot: String::new(),
             from: LOGICAL_FROM,
             followed: Followed::default(),
+            server,
             plain: None,
         }
     }
@@ -203,9 +212,10 @@ impl Postgres {
 /// A new temporary logical slot streaming from its consistent point, and a
 /// transaction on a plain connection in the snapshot the slot exported.
 fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<Snapshot, Error> {
-    let dsn = &settings.dsn;
     let wait = settings.consistent_wait;
-    let mut replication = Connection::connect(dsn, ConnectionKind::Replication)?;
+    let mut replication = Connection::connect(&settings.dsn, ConnectionKind::Replication)?;
+    let server = replication.same_server(&settings.dsn);
+    let dsn = &server;
     let slot = slot_name();
     // PostgreSQL makes the slot once every transaction that writes and
     // was open when it began has ended: at most `wait`, then the start
@@ -258,6 +268,7 @@ fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<S
     let unloaded = unloaded(&tables);
     Ok(Snapshot {
         connection,
+        server,
         slot,
         from: LOGICAL_FROM,
         at,
@@ -306,11 +317,12 @@ fn physical_snapshot(
     pages: PageLimits,
     guard: &mut SlotGuard,
 ) -> Result<Snapshot, Error> {
-    let dsn = &settings.dsn;
     let wait = settings.consistent_wait;
-    let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
+    let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
+    let server = connection.same_server(&settings.dsn);
     let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
-    let started = start_physical_stream(settings, &mut connection, checked(&tables), pages, guard)?;
+    let checked = checked(&tables);
+    let started = start_physical_stream(&server, settings, &mut connection, checked, pages, guard)?;
     let PhysicalStream {
         mut stream,
         slot,
@@ -327,6 +339,7 @@ fn physical_snapshot(
     // The physical stream reads a rewrite in the WAL and stops.
     Ok(Snapshot {
         connection,
+        server,
         slot,
         from,
         at,
@@ -357,8 +370,10 @@ struct PhysicalStream {
 
 /// Starts the physical stream from the last redo point for `checked`,
 /// whose layouts it reads on `connection`, and has the watchdog close it
-/// and `connection` once the slot holds too much WAL.
+/// and `connection` once the slot holds too much WAL. Each connection
+/// connects with `dsn`.
 fn start_physical_stream(
+    dsn: &Dsn,
     settings: &Settings,
     connection: &mut Connection,
     checked: Vec<Checked>,
@@ -367,7 +382,6 @@ fn start_physical_stream(
 ) -> Result<PhysicalStream, Error> {
     // After the slot: a rewrite between the two would be in neither the
     // layouts nor the WAL read.
-    let dsn = &settings.dsn;
     let (stream, start) = Physical::start(dsn)?;
     let from = stream.made();
     // The stream thread reads layouts on this one after DDL: a server
@@ -447,10 +461,8 @@ pub fn check(
     let settings = Settings::new(dsn, publication, 0, replication, 0);
     let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
     read_in_time(&mut connection, spec, &settings, AfterRead::Nothing)?;
-    drop(Connection::connect(
-        &settings.dsn,
-        ConnectionKind::Replication,
-    )?);
+    let server = connection.same_server(&settings.dsn);
+    drop(Connection::connect(&server, ConnectionKind::Replication)?);
     Ok(())
 }
 
@@ -659,6 +671,7 @@ impl Source for Postgres {
         };
         let start = snapshot.at;
         let at = snapshot.taken;
+        self.server.clone_from(&snapshot.server);
         self.slot.clone_from(&snapshot.slot);
         self.from = snapshot.from;
         self.followed = Followed {
@@ -759,7 +772,7 @@ impl Postgres {
             State::Streaming(stream) => stream.caught_up(),
             State::Closed => return Err(Error::Stopped),
         };
-        let wal = match plain(&mut self.plain, &self.settings.dsn) {
+        let wal = match plain(&mut self.plain, &self.server) {
             Ok(connection) => read_wal_and_check(
                 connection,
                 &self.slot,

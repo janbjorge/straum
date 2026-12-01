@@ -72,7 +72,7 @@ fn ssl(dsn: &str) -> Result<String, Error> {
 }
 
 /// A DSN of the TLS server at `host`, with `keys` after the sign-in.
-fn tls_dsn(pg: &PostgresContainer, host: &str, keys: &str) -> String {
+pub(super) fn tls_dsn(pg: &PostgresContainer, host: &str, keys: &str) -> String {
     let port = pg.container.port;
     format!("host={host} port={port} user=postgres password={PASSWORD} dbname=postgres {keys}")
 }
@@ -268,7 +268,7 @@ fn woken(closer: &Closer, reading: impl FnOnce() -> Result<(), Error> + Send + '
 /// after it, which the server never answers.
 #[test]
 fn a_unix_socket_connects_and_a_closer_wakes_its_read() {
-    let directory = SocketDirectory::new();
+    let directory = SocketDirectory::new("closer");
     let port = "5999";
     let socket_file = directory.0.join(format!(".s.PGSQL.{port}"));
     let listener = UnixListener::bind(socket_file).unwrap();
@@ -300,11 +300,12 @@ fn a_unix_socket_connects_and_a_closer_wakes_its_read() {
 
 /// A directory of a test's own for a Unix socket, removed when dropped.
 /// Its path is short: a socket's path has a limit near 100 bytes.
-struct SocketDirectory(PathBuf);
+pub(super) struct SocketDirectory(pub(super) PathBuf);
 
 impl SocketDirectory {
-    fn new() -> SocketDirectory {
-        let path = PathBuf::from(format!("/tmp/straum-{}", std::process::id()));
+    /// A directory named after `name` and this process.
+    pub(super) fn new(name: &str) -> SocketDirectory {
+        let path = PathBuf::from(format!("/tmp/straum-{}-{name}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         SocketDirectory(path)
     }
