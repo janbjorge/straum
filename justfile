@@ -35,6 +35,11 @@ default:
 _named crates:
     {{ if trim(crates) == "" { error("no crate changed since HEAD; name one, as in just test straum-pg") } else { "" } }}
 
+# Show each tool the recipes need, and each one missing or not at the CI pin
+[group('check')]
+doctor:
+    scripts/doctor.py
+
 # Run fmt, lint, the tests under cov, and scripts
 [group('check')]
 check crates=changed: (_named crates) fmt (lint crates) (cov crates) scripts
