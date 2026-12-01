@@ -4,7 +4,8 @@
 //! each request to `routes.rs`, and on shutdown finishes the requests in
 //! flight. The other
 //! files each write one kind of reply: `answer.rs` an answer, `views.rs`
-//! the views, `status.rs` the status. `events.rs` holds the body of a
+//! the views, `status.rs` the status, `llms.rs` how to ask for an agent.
+//! `events.rs` holds the body of a
 //! reply that does not end at once. `ask.rs` reads an ask; `json.rs`
 //! parses JSON for it and writes the strings and nulls of every reply;
 //! `time.rs` writes times as RFC 3339.
@@ -29,7 +30,12 @@
 //!   past them.
 //!   With `Accept: text/plain` the answer is a table and the errors are
 //!   lines, for people (ADR-0011).
+//! - `GET /`: the text of `GET /llms.txt` as markdown, to a client whose
+//!   `Accept` prefers markdown to HTML; 404 to any other.
 //! - `GET /livez`: 200 while the process serves.
+//! - `GET /llms.txt`: how to ask this Straum, for an agent: the rules in
+//!   short, the endpoints, and each view with an example ask. 503 until
+//!   every table is loaded.
 //! - `GET /openapi.json`: the OpenAPI document of these routes, the
 //!   crate's `openapi.json`; its JSON bodies are the contract.
 //! - `GET /readyz`: 200 when every table is loaded and Straum is within its
@@ -63,6 +69,7 @@ mod ask;
 mod events;
 mod host;
 mod json;
+mod llms;
 mod routes;
 mod status;
 mod time;

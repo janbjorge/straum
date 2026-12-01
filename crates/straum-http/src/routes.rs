@@ -4,11 +4,12 @@
 //! picks the handler by method and path, and returns the reply.
 //! An ask sent as JSON goes body, then `ask.rs`, then the `AskSyntax`, then
 //! the app on a blocking thread, then `answer.rs`; the other routes read the app and
-//! hand what they read to `status.rs` or `views.rs`, or reply with a
+//! hand what they read to `status.rs`, `views.rs` or `llms.rs`, or reply with a
 //! view's definition as the spec wrote it, or with `openapi.json`.
 
 use std::convert::Infallible;
 use std::fmt::{self, Display};
+use std::num::ParseFloatError;
 use std::panic;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,13 +18,13 @@ use http_body_util::{BodyExt, Either, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use straum_app::{AnswerError, Answered, App, Lsn};
+use straum_app::{AnswerError, Answered, App, Held, Lsn};
 use straum_domain::{Ask, Cut, Definition, Start, Window};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::events::Events;
 use crate::json::quoted;
-use crate::{AskSyntax, DescribeAskError, Served, answer, ask, status, views};
+use crate::{AskSyntax, DescribeAskError, Served, answer, ask, llms, status, views};
 
 const LSN: HeaderName = HeaderName::from_static("straum-lsn");
 
@@ -55,15 +56,15 @@ const SPEC_SUFFIX: &str = "/spec";
 const OPENAPI: &str = include_str!("../openapi.json");
 
 const JSON: &str = "application/json";
-const TEXT: &str = "text/plain; charset=utf-8";
+pub(crate) const TEXT: &str = "text/plain; charset=utf-8";
 
 /// A reply as hyper sends it: a status, headers and the body. The body is
 /// whole, or it is events that a task sends until it finishes (ADR-0022).
-type Reply = Response<Either<Full<Bytes>, Events>>;
+pub(crate) type Reply = Response<Either<Full<Bytes>, Events>>;
 
 /// How a reply is written: JSON for programs, or plain text for people.
 #[derive(Clone, Copy)]
-enum Format {
+pub(crate) enum Format {
     Json,
     Text,
 }
@@ -109,7 +110,7 @@ impl Format {
     /// `{"errors": [...]}`, or a line per error.
     // Generic: the body, the query, the range and the app each have their
     // own error type, and a reply prints them all the same way.
-    fn errors<E: Display>(self, status: StatusCode, errors: &[E]) -> Reply {
+    pub(crate) fn errors<E: Display>(self, status: StatusCode, errors: &[E]) -> Reply {
         let lines = lines(errors);
         if let Format::Text = self {
             return text(status, lines.join("\n") + "\n");
@@ -146,7 +147,7 @@ pub(crate) async fn handle(
     }
     let path = parts.uri.path();
     if *health_only && !matches!(path, "/livez" | "/readyz" | "/status") {
-        return Ok(text(StatusCode::NOT_FOUND, format!("no {path} here\n")));
+        return Ok(not_found(path));
     }
     let accept = parts.headers.get(ACCEPT);
     // hyper sends no body in reply to HEAD, so each GET route answers it
@@ -170,16 +171,18 @@ pub(crate) async fn handle(
                 format.errors(StatusCode::UNSUPPORTED_MEDIA_TYPE, &[error])
             }
         }
+        (_, "/") => llms::root(method, accept, app, turns).await,
         (&Method::GET, "/livez") => text(StatusCode::OK, "live\n".into()),
+        (&Method::GET, "/llms.txt") => llms::get(app, turns).await,
         (&Method::GET, "/openapi.json") => respond(StatusCode::OK, JSON, OPENAPI.into()),
         (&Method::GET, "/readyz") => get_readyz(app),
         (&Method::GET, "/status") => get_status(app, Format::of(accept, Format::Text)),
         (&Method::GET, "/views") => {
             let format = Format::of(accept, Format::Text);
-            views_off_async(app, turns, format).await
+            read_off_async(app, turns, format, get_views).await
         }
         (_, "/ask") => not_allowed("POST"),
-        (_, "/livez" | "/openapi.json" | "/readyz" | "/status" | "/views") => {
+        (_, "/livez" | "/llms.txt" | "/openapi.json" | "/readyz" | "/status" | "/views") => {
             not_allowed("GET, HEAD")
         }
         (&Method::GET, path) if path.starts_with(ROWS_PREFIX) => {
@@ -190,7 +193,7 @@ pub(crate) async fn handle(
             }
         }
         (_, path) if path.starts_with(ROWS_PREFIX) => not_allowed("GET, HEAD"),
-        (_, path) => text(StatusCode::NOT_FOUND, format!("no {path} here\n")),
+        (_, path) => not_found(path),
     };
     Ok(reply)
 }
@@ -286,8 +289,14 @@ fn no_ask_bytes(format: Format, count: usize) -> Reply {
     format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
 }
 
-/// `GET /views` on a blocking thread, holding a turn till it is done.
-async fn views_off_async(app: &App, turns: &Arc<Semaphore>, format: Format) -> Reply {
+/// A route that reads the views, `GET /views` or the text of `llms.rs`, on a
+/// blocking thread, holding a turn till it is done.
+pub(crate) async fn read_off_async(
+    app: &App,
+    turns: &Arc<Semaphore>,
+    format: Format,
+    read: fn(&App, Format) -> Reply,
+) -> Reply {
     let Some(turn) = take_turn(turns) else {
         return busy(format);
     };
@@ -296,7 +305,7 @@ async fn views_off_async(app: &App, turns: &Arc<Semaphore>, format: Format) -> R
     // writer can hold: the health routes don't queue behind.
     let read = tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        get_views(&app, format)
+        read(&app, format)
     });
     match read.await {
         Ok(reply) => reply,
@@ -317,20 +326,25 @@ fn is_json(content_type: Option<&HeaderValue>) -> bool {
 }
 
 /// A media type or range without its parameters or the spaces around it.
-fn media_type(value: &str) -> &str {
+pub(crate) fn media_type(value: &str) -> &str {
     value.split(';').next().unwrap_or_default().trim()
 }
 
 /// Whether a media range has a weight of zero, `q=0` or `q=0.000` say.
 fn refused(range: &str) -> bool {
+    weight(range) == Ok(0.0)
+}
+
+/// The weight of a media range: its `q` as written, 1 when it has none.
+pub(crate) fn weight(range: &str) -> Result<f64, ParseFloatError> {
     for parameter in range.split(';').skip(1) {
         if let Some((name, weight)) = parameter.split_once('=')
             && name.trim().eq_ignore_ascii_case("q")
         {
-            return weight.trim().parse::<f64>() == Ok(0.0);
+            return weight.trim().parse::<f64>();
         }
     }
-    false
+    Ok(1.0)
 }
 
 async fn post_ask(body: Incoming, served: &Served, writing: Writing) -> Reply {
@@ -806,20 +820,16 @@ fn get_readyz(app: &App) -> Reply {
     }
 }
 
-/// Why `GET /readyz` and `GET /views` refuse, as they say it.
+/// Why `GET /readyz` and the routes that read the views refuse, as they say
+/// it.
 fn not_ready(why: &str) -> String {
     format!("not ready: {why}")
 }
 
 fn get_views(app: &App, format: Format) -> Reply {
-    let Some(held) = app.held() else {
-        // A load can finish between the two reads, so there may be no
-        // reason left by the time the status is read.
-        let why = match status::why_not(&app.status()) {
-            Some(why) => why,
-            None => "loading".to_owned(),
-        };
-        return format.errors(StatusCode::SERVICE_UNAVAILABLE, &[not_ready(&why)]);
+    let held = match held(app) {
+        Ok(held) => held,
+        Err(why) => return format.errors(StatusCode::SERVICE_UNAVAILABLE, &[why]),
     };
     match format {
         Format::Text => text(StatusCode::OK, views::write(&held)),
@@ -827,7 +837,25 @@ fn get_views(app: &App, format: Format) -> Reply {
     }
 }
 
-fn not_allowed(allow: &'static str) -> Reply {
+/// What the app holds, or why not until every table is loaded.
+pub(crate) fn held(app: &App) -> Result<Held, String> {
+    let Some(held) = app.held() else {
+        // A load can finish between the two reads, so there may be no
+        // reason left by the time the status is read.
+        let why = match status::why_not(&app.status()) {
+            Some(why) => why,
+            None => "loading".to_owned(),
+        };
+        return Err(not_ready(&why));
+    };
+    Ok(held)
+}
+
+pub(crate) fn not_found(path: &str) -> Reply {
+    text(StatusCode::NOT_FOUND, format!("no {path} here\n"))
+}
+
+pub(crate) fn not_allowed(allow: &'static str) -> Reply {
     let mut reply = text(StatusCode::METHOD_NOT_ALLOWED, format!("use {allow}\n"));
     reply
         .headers_mut()
@@ -839,7 +867,7 @@ fn text(status: StatusCode, body: String) -> Reply {
     respond(status, TEXT, body.into_bytes())
 }
 
-fn respond(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Reply {
+pub(crate) fn respond(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Reply {
     let mut reply = Response::new(Either::Left(Full::new(Bytes::from(body))));
     *reply.status_mut() = status;
     let headers = reply.headers_mut();

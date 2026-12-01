@@ -1,0 +1,58 @@
+# Straum
+
+> This Straum keeps aggregates of PostgreSQL tables in memory, and it
+> answers asks from them.
+
+This text tells an agent how to ask this Straum. It lists the views that
+this Straum holds now. [The guide](https://janbjorge.github.io/straum/)
+gives each rule in full.
+
+## Ask
+
+Send `POST /ask` with `Content-Type: application/json` and a JSON body:
+`{"query": "...", "parameters": [...]}`. The query is one `SELECT` over
+one view, in Straum SQL. Put each value in `parameters`, and write it in
+the query as `$1`, `$2` and on. Bound the time of the view with `>=`
+and `<`. Put each bound on a bucket edge. Straum has no `now()`, so
+calculate each bound before you ask. Write a bound as an RFC 3339 time
+with `Z`, or as Unix seconds.
+[The query](https://janbjorge.github.io/straum/asks.html#the-query) gives
+each rule of an ask.
+
+## Answers and errors
+
+An answer is `{"as_of": "...", "rows": [...]}`, with one object in
+`rows` for each group. An error is `{"errors": ["..."]}`, with one line
+for each problem. A 503 tells you to ask again later.
+[Errors](https://janbjorge.github.io/straum/asks.html#errors) gives each
+status.
+
+## Endpoints
+
+- `GET /openapi.json`: the OpenAPI document of each endpoint.
+- `GET /views`: the views, and the buckets that this Straum holds.
+- `GET /views/{name}`: the rows of a view, as a table.
+- `GET /views/{name}/spec`: the `CREATE VIEW` statement of a view.
+- `GET /status`: whether this Straum is ready, and its lag.
+
+[Endpoints](https://janbjorge.github.io/straum/asks.html#endpoints) gives
+each endpoint.
+
+## Views
+
+### trips
+
+```text
+view trips
+  buckets:  1 hour (4 cells), 1 day (3 cells)
+  holds:    4 cells, 2024-01-01T00:00:00Z to 2024-01-02T00:00:00Z
+  keys:     bucket timestamptz, kind integer, zone_id integer, borough text
+  measures: trips, fare, fare_avg, fare_max
+```
+
+The first key, `bucket`, is the time of the view. This ask reads each
+bucket that the view holds:
+
+```json
+{"query": "SELECT trips, fare, fare_avg, fare_max FROM trips WHERE bucket >= $1 AND bucket < $2", "parameters": ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]}
+```

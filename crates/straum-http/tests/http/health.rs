@@ -51,6 +51,7 @@ fn routes() {
         ("PUT", "/views", "GET, HEAD"),
         ("POST", "/views/trips", "GET, HEAD"),
         ("POST", "/openapi.json", "GET, HEAD"),
+        ("POST", "/llms.txt", "GET, HEAD"),
     ] {
         let reply = call(server.address, method, path, "");
         assert_eq!(reply.status, 405, "{method} {path}");
@@ -89,11 +90,15 @@ fn the_health_listener_serves_health_checks_and_status_alone() {
         ("GET", "/views"),
         ("GET", "/views/trips/spec"),
         ("GET", "/openapi.json"),
+        ("GET", "/llms.txt"),
+        ("GET", "/"),
     ] {
         let reply = call(health, method, path, "");
         let expected = (404, format!("no {path} here\n"));
         assert_eq!((reply.status, reply.body), expected, "{method} {path}");
     }
+    let reply = request(health, "GET", "/", Some("text/markdown"), "");
+    assert_eq!((reply.status, reply.body.as_str()), (404, "no / here\n"));
     assert_eq!(call(server.address, "GET", "/status", "").status, 200);
     assert_eq!(call(server.address, "GET", "/livez", "").status, 200);
     server.stop();
@@ -124,6 +129,7 @@ fn head_gets_the_head_of_get() {
         "/readyz",
         "/status",
         "/openapi.json",
+        "/llms.txt",
         "/views",
         "/views/trips/spec",
     ] {

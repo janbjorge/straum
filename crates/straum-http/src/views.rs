@@ -111,7 +111,7 @@ fn key_json(name: &str, column: ColumnType) -> String {
     )
 }
 
-fn view_text(view: &HeldView) -> String {
+pub(crate) fn view_text(view: &HeldView) -> String {
     let mut widths = Vec::with_capacity(view.widths.len());
     for (width, cells) in view.widths.iter().zip(&view.cells) {
         widths.push(width_text(*width, *cells, &view.kept));

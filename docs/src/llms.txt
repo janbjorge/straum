@@ -2,6 +2,9 @@
 
 > In-memory PostgreSQL aggregates, kept current as PostgreSQL commits.
 
+To use a running Straum, request its URL from the user, then fetch
+`URL/llms.txt`.
+
 Straum is not stable yet. The spec, the asks and the flags may change.
 
 Pages other than the quick start, the command line and performance

@@ -217,6 +217,55 @@
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       }
+    },
+    "/llms.txt": {
+      "get": {
+        "summary": "How to ask this Straum, for an agent",
+        "description": "Markdown in a text/plain body, built from the views that Straum holds: the rules of an ask in short, the endpoints, and each view with an example ask. 503 until every table is loaded, or while every core answers another ask.",
+        "responses": {
+          "200": { "$ref": "#/components/responses/Text" },
+          "421": { "$ref": "#/components/responses/Misdirected" },
+          "503": { "$ref": "#/components/responses/Text" }
+        }
+      },
+      "head": {
+        "summary": "The head that GET gets, with no body",
+        "responses": {
+          "200": { "$ref": "#/components/responses/Head" },
+          "421": { "$ref": "#/components/responses/Misdirected" },
+          "503": { "$ref": "#/components/responses/Head" }
+        }
+      }
+    },
+    "/": {
+      "get": {
+        "summary": "The text of GET /llms.txt, for a client that prefers markdown",
+        "description": "A request whose Accept gives text/markdown a higher weight than text/html, or the same weight in a media range listed first, gets the text of GET /llms.txt as text/markdown. Each other request gets 404. Each reply carries Vary: Accept. Each reply that is not 404 carries the Link header to /llms.txt.",
+        "responses": {
+          "200": {
+            "description": "The text of GET /llms.txt.",
+            "headers": {
+              "Vary": { "$ref": "#/components/headers/VaryAccept" },
+              "Link": { "$ref": "#/components/headers/LinkToText" }
+            },
+            "content": {
+              "text/markdown": { "schema": { "type": "string" } }
+            }
+          },
+          "404": { "$ref": "#/components/responses/Text" },
+          "421": { "$ref": "#/components/responses/Misdirected" },
+          "503": { "$ref": "#/components/responses/Text" }
+        }
+      },
+      "head": {
+        "summary": "The head that GET gets, with no body",
+        "responses": {
+          "200": { "$ref": "#/components/responses/Head" },
+          "404": { "$ref": "#/components/responses/Head" },
+          "421": { "$ref": "#/components/responses/Misdirected" },
+          "503": { "$ref": "#/components/responses/Head" }
+        }
+      }
     }
   },
   "components": {
@@ -240,6 +289,17 @@
       "ServerTiming": {
         "description": "Where the time went in Straum, in milliseconds.",
         "schema": { "type": "string" }
+      },
+      "VaryAccept": {
+        "description": "Accept: the reply on / depends on the Accept header.",
+        "schema": { "type": "string", "enum": ["Accept"] }
+      },
+      "LinkToText": {
+        "description": "Where the text is as markdown.",
+        "schema": {
+          "type": "string",
+          "enum": ["</llms.txt>; rel=\"alternate\"; type=\"text/markdown\""]
+        }
       }
     },
     "responses": {

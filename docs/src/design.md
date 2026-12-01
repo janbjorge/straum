@@ -383,7 +383,9 @@ The other endpoints reuse these paths. `GET /views` takes the read lock
 once and reports what the store holds (`App::held`): per view its
 widths, cells, range of buckets at any width, each width kept for a
 time with its horizon (`Store::horizons`), keys with the types the load
-set, and measures; per dim its rows. `GET /views/NAME` answers an ask
+set, and measures; per dim its rows. `GET /llms.txt` reads the same
+`App::held` and writes it as markdown for an agent (`llms.rs`).
+`GET /views/NAME` answers an ask
 of its own (`App::rows_ask`), every measure by the bucket and every key
 over all the buckets the view holds, from the horizon of its width when
 the spec keeps that width for a time. It takes a turn first. Then, on a
