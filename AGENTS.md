@@ -16,7 +16,8 @@ rustup, set `LLVM_COV` and `LLVM_PROFDATA` to the tools in
 
 Run these recipes for these changes:
 
-- Rust code: `just check <crate>` and `just cov <crate>`.
+- Rust code: `just check <crate>`. It runs the tests once, under
+  `just cov`.
 - A file in `deploy/helm/`: `just chart`.
 - A file in `docs/`: `just docs`.
 - The Dockerfile or `compose.yaml`: `just image`.

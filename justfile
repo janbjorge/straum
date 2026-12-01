@@ -35,9 +35,9 @@ default:
 _named crates:
     {{ if trim(crates) == "" { error("no crate changed since HEAD; name one, as in just test straum-pg") } else { "" } }}
 
-# Run fmt, lint, test and scripts
+# Run fmt, lint, the tests under cov, and scripts
 [group('check')]
-check crates=changed: (_named crates) fmt (lint crates) (test crates) scripts
+check crates=changed: (_named crates) fmt (lint crates) (cov crates) scripts
 
 # Format the Rust code and this file; just fmt --check only checks
 [group('check')]
