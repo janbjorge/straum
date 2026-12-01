@@ -294,7 +294,7 @@ write is in, so give up after a timeout or fall back to `as_of`.
 | 421 | The `Host` is none `--allow-hosts` lists, or Straum listens on loopback and the `Host` names another machine or port, on every endpoint ([Who can ask](deploy.md#who-can-ask)). |
 | 503 | `{"errors": ["not ready"]}`: Straum is [loading](deploy.md#states). Retry after `/readyz` returns 200. |
 | 503 | `{"errors": ["busy: every core is answering an ask; ask again shortly"]}`: Straum answers as many asks at once as it has cores. `GET /views`, `GET /views/NAME`, `GET /llms.txt`, the markdown of `GET /` and each run of a [subscription](#subscriptions) count as asks. Subscriptions may run at most half as many asks at once, at least one. Retry. |
-| 503 | `{"errors": ["busy: unread answers hold the memory that this answer of at least N bytes needs; ask again shortly, or narrow the ask"]}`: the answers that Straum builds or has not sent yet hold all the bytes that they may hold ([Connections](deploy.md#connections)). `GET /views/NAME` and each open [subscription](#subscriptions) count too. Retry. |
+| 503 | `{"errors": ["busy: unread answers hold the memory that this answer of at least N bytes needs; ask again shortly, or narrow the ask"]}`: the answers that Straum builds or has not sent yet hold all the bytes that they may hold ([Connections](deploy.md#connections)). `GET /views/NAME` and the open [subscriptions](#subscriptions) count too. Retry. |
 | 503 | `{"errors": ["busy: asks and unread answers hold the memory that this ask of at least N bytes needs; ask again shortly"]}`: an ask's body holds the bytes that have come of the same budget while Straum reads it ([Connections](deploy.md#connections)). Retry. |
 
 No ask is answered 500. A panic while Straum reads or answers an ask
@@ -376,8 +376,13 @@ silent while Straum applies commits that change other rows. While no
 commit comes, the `as_of` event comes every 15 s. The reply is silent
 for longer only while Straum skips the runs of the subscription.
 
-A client that does not read receives fewer events: Straum skips a run
-while the client has not read the last event. The next `patch` then
+Subscriptions with an equal ask share one run. Straum answers the ask
+once and sends the same `patch` to each of them. Two asks are equal
+when Straum reads the same ask from their query and parameters.
+`Accept` does not change the events, so it does not count.
+
+A client that does not read receives fewer events: Straum sends it no
+event while it has not read the last event. The next `patch` then
 holds each change after the last `rows` or `patch` event that Straum
 sent. Straum keeps the row key and a 64-bit hash of each row that it
 sent, not the row. A change that gives a row the same hash comes only
@@ -394,19 +399,23 @@ gives ([Errors](#errors)). While all turns of the subscriptions are in
 use, an ask that the spec refuses gets 503 busy, and not 400. A later
 error is an `error` event.
 
-Each run of a subscription counts as an ask. Subscriptions may run at
-most half as many asks at once as Straum has cores, at least one. They
-may hold at most half of the bytes that answers may hold
-([Connections](deploy.md#connections)). A bench measured the time to
-an event and the CPU time at the gap of 250 ms
+Each run counts as an ask, once for all subscriptions with an equal
+ask. Subscriptions may run at most half as many asks at once as Straum
+has cores, at least one. They may hold at most half of the bytes that
+answers may hold ([Connections](deploy.md#connections)). A bench
+measured the time to an event and the CPU time at the gap of 250 ms
 ([Subscriptions](performance.md#subscriptions)).
 
 Past either limit, a new subscription gets 503 with the text of a
-`busy` error above. An open subscription skips its run while no turn is
-free. A run holds the row key and hash of the rows that the client has
-and of the new rows at the same time. A run that has too few bytes for
-these and its `patch` ends the subscription. Its `error` event has the
-text of the `busy` error for memory above. Then open a new subscription.
+`busy` error above. A new subscription to an ask that is open already
+takes no turn of the subscriptions. Straum skips a run while no turn is
+free.
+
+A run holds the row key and hash of the rows that each client has and
+of the new rows at the same time. A run that has too few bytes for
+these and its `patch` ends each subscription to that ask. Its `error`
+event has the text of the `busy` error for memory above. Then open a
+new subscription.
 
 One event may hold at most half of these bytes, and less than 4 GiB. A
 first answer past that limit gets 400 with the error

@@ -185,24 +185,28 @@ open.
   ([Subscriptions](asks.md#subscriptions)).
 - **Ask turn** (`turns`): a permit to read the store, one for each core.
   An ask, `GET /views`, a view's rows, `GET /llms.txt`, the markdown of
-  `GET /` and each run of a subscription take one. When none is free, an
-  ask gets 503 busy and a subscription skips a run ([Answering an
+  `GET /` and each run of a feed take one. When none is free, an ask gets
+  503 busy and a feed skips a run ([Answering an
   ask](design.md#answering-an-ask)). Subscriptions may hold at most half
   of them, at least one. Also "turn".
 - **Subscription**: an ask that stays open at `POST /subscribe`. It
   pushes each change of its answer as events
   ([Subscriptions](asks.md#subscriptions)).
+- **Feed** (`Feed`): one task for all subscriptions with an equal ask,
+  the same parsed `Ask`. It runs the ask once after each commit, and
+  sends each client the patch from the rows that it has
+  ([A subscription](design.md#a-subscription)).
 - **Event**: one message of a subscription: `rows`, `patch`, `as_of`,
   `error` or `end`. Its `id` is the applied LSN of the rows that the
   client has after it. Not a usage event.
 - **Patch**: the event with the rows that changed after the last `rows`
   or `patch` event, in `upsert` and `delete`. A patch with no rows
   gives only a new `id`.
-- **Subscription state**: the row key and a 64-bit hash of each row that
-  a subscription sent. It holds no rows
+- **Subscription state** (`State`): the row key and a 64-bit hash of
+  each row that a client of a feed has. Clients at one LSN share one
+  state. It holds no rows ([A subscription](design.md#a-subscription)).
+- **Gap**: the wait of 250 ms before a feed looks for a new commit again
   ([A subscription](design.md#a-subscription)).
-- **Gap**: the wait of 250 ms before a subscription looks for a new
-  commit again ([A subscription](design.md#a-subscription)).
 - **as_of** (`Lag::caught_up`): every commit before it is in the answer
   ([The answer](asks.md#the-answer)).
 - **Straum-LSN** and **Server-Timing**: response headers

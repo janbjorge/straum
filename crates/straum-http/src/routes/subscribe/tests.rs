@@ -1,10 +1,11 @@
-//! The tests of `subscribe.rs`: the events of a subscription, and the
-//! diff of its rows against a new ask at each id.
+//! The tests of `subscribe.rs`: the events of a subscription, the feed
+//! that clients of equal asks share, and the diff of the rows of each
+//! client against a new ask at each id.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::task::{Context, Waker};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hyper::body::Body;
 use serde_json::Value as Json;
@@ -86,29 +87,42 @@ fn answered(lsn: u64, rows: Vec<AnswerRow>) -> Answered {
 }
 
 /// The next chunk of the body, if one is in the channel.
-fn next_chunk(events: &mut Events) -> Option<String> {
+fn next_bytes(events: &mut Events) -> Option<Bytes> {
     let mut context = Context::from_waker(Waker::noop());
     let Poll::Ready(Some(Ok(frame))) = Pin::new(events).poll_frame(&mut context) else {
         return None;
     };
-    let data = frame.into_data().unwrap();
+    Some(frame.into_data().unwrap())
+}
+
+fn next_chunk(events: &mut Events) -> Option<String> {
+    let data = next_bytes(events)?;
     Some(String::from_utf8(data.to_vec()).unwrap())
 }
 
-fn started(first: &Answered) -> (Subscription, Sender, Events) {
-    let Started {
-        mut subscription,
-        run,
-    } = Subscription::start(ask(), first, budget(), usize::MAX).unwrap();
+/// A client whose first ask gave `first`, as the route makes it, and its
+/// body.
+fn subscriber(first: &Answered) -> (Subscriber, Events) {
+    let First { state, event, .. } = super::first(ask(), first, budget(), usize::MAX).unwrap();
     let (sender, events) = events::channel();
-    subscription.deliver(run, &sender).unwrap();
-    (subscription, sender, events)
+    sender.try_send(event).unwrap();
+    let subscriber = Subscriber {
+        sender,
+        has: Arc::new(state),
+        deadline: Instant::now(),
+    };
+    (subscriber, events)
+}
+
+/// Sends the patches to `answered` with a budget that has room for all.
+fn send(answered: &Answered, subscribers: &mut [Subscriber]) -> Arc<State> {
+    send_patches(answered, subscribers, &budget(), usize::MAX).unwrap()
 }
 
 #[test]
 fn the_rows_event_is_the_answer_with_its_row_key() {
     let first = answered(1, vec![row(0, Datum::Int(1), 2, 150, 2)]);
-    let (_subscription, _sender, mut events) = started(&first);
+    let (_subscriber, mut events) = subscriber(&first);
     assert_eq!(
         next_chunk(&mut events).unwrap(),
         concat!(
@@ -119,8 +133,9 @@ fn the_rows_event_is_the_answer_with_its_row_key() {
     );
 }
 
-/// A client that does not read receives fewer events. The next patch
-/// that it receives holds each change since the last event it read.
+/// A client that does not read receives fewer events, and keeps its
+/// rows. The next patch that it receives holds each change since the
+/// last event it read. A client that reads receives each patch.
 #[test]
 fn a_slow_client_receives_one_patch_for_many_commits() {
     let one = Datum::Int(1);
@@ -132,27 +147,35 @@ fn a_slow_client_receives_one_patch_for_many_commits() {
             row(0, two.clone(), 1, 100, 1),
         ],
     );
-    let (mut subscription, sender, mut events) = started(&first);
+    let (slow, mut slow_events) = subscriber(&first);
+    let (mut fast, mut fast_events) = subscriber(&first);
+    fast.has = Arc::clone(&slow.has);
+    next_chunk(&mut fast_events).unwrap();
+    let mut subscribers = [slow, fast];
     let changed = answered(
         2,
         vec![row(0, one.clone(), 2, 100, 1), row(0, two, 1, 100, 1)],
     );
-    let run = subscription.patch(&changed).unwrap();
-    subscription.deliver(run, &sender).unwrap();
-    assert_eq!(subscription.id, Lsn(1), "the client did not read the rows");
+    send(&changed, &mut subscribers);
+    assert_eq!(
+        subscribers[0].has.id,
+        Lsn(1),
+        "the client did not read the rows"
+    );
+    assert_eq!(subscribers[1].has.id, Lsn(2));
     assert!(
-        next_chunk(&mut events)
+        next_chunk(&mut slow_events)
             .unwrap()
             .starts_with("id: 0/1\nevent: rows\n")
     );
+    next_chunk(&mut fast_events).unwrap();
     let last = answered(
         3,
         vec![row(0, one, 2, 100, 1), row(1, Datum::Null, 1, 0, 1)],
     );
-    let run = subscription.patch(&last).unwrap();
-    subscription.deliver(run, &sender).unwrap();
+    send(&last, &mut subscribers);
     assert_eq!(
-        next_chunk(&mut events).unwrap(),
+        next_chunk(&mut slow_events).unwrap(),
         concat!(
             "id: 0/3\nevent: patch\ndata: ",
             r#"{"upsert":[{"bucket":"1970-01-01T00:00:00Z","kind":1,"trips":2,"fare_avg":1},"#,
@@ -161,7 +184,56 @@ fn a_slow_client_receives_one_patch_for_many_commits() {
             "\n\n"
         )
     );
-    assert_eq!(next_chunk(&mut events), None);
+    assert_eq!(
+        next_chunk(&mut fast_events).unwrap(),
+        concat!(
+            "id: 0/3\nevent: patch\ndata: ",
+            r#"{"upsert":[{"bucket":"1970-01-01T01:00:00Z","kind":null,"trips":1,"fare_avg":0}],"#,
+            r#""delete":[{"bucket":"1970-01-01T00:00:00Z","kind":2}]}"#,
+            "\n\n"
+        )
+    );
+    assert_eq!(next_chunk(&mut slow_events), None);
+    assert!(Arc::ptr_eq(&subscribers[0].has, &subscribers[1].has));
+}
+
+/// Clients with one state receive one patch: clones of the same bytes.
+/// A client that lacks no rows receives none.
+#[test]
+fn clients_with_one_state_receive_the_same_bytes() {
+    let first = answered(1, vec![row(0, Datum::Int(1), 1, 100, 1)]);
+    let mut subscribers = Vec::new();
+    let mut bodies = Vec::new();
+    for _ in 0..3 {
+        let (subscriber, mut events) = subscriber(&first);
+        next_chunk(&mut events).unwrap();
+        subscribers.push(subscriber);
+        bodies.push(events);
+    }
+    let shared = Arc::clone(&subscribers[0].has);
+    subscribers[1].has = Arc::clone(&shared);
+    let next = answered(2, vec![row(0, Datum::Int(1), 2, 100, 1)]);
+    let (mut current, mut current_events) = subscriber(&next);
+    next_chunk(&mut current_events).unwrap();
+    let new = send(&next, &mut subscribers);
+    let mut chunks = Vec::new();
+    for events in &mut bodies {
+        chunks.push(next_bytes(events).unwrap());
+    }
+    assert_eq!(
+        chunks[0].as_ptr(),
+        chunks[1].as_ptr(),
+        "one state, one event"
+    );
+    assert_ne!(chunks[0].as_ptr(), chunks[2].as_ptr(), "a state of its own");
+    assert_eq!(chunks[0], chunks[2]);
+    assert_eq!(new.id, Lsn(2));
+    let again = send(&next, std::slice::from_mut(&mut current));
+    assert_eq!(next_chunk(&mut current_events), None);
+    assert!(
+        Arc::ptr_eq(&current.has, &again),
+        "it shares the equal rows"
+    );
 }
 
 /// A row whose JSON does not change is not sent, though its raw value
@@ -169,27 +241,14 @@ fn a_slow_client_receives_one_patch_for_many_commits() {
 #[test]
 fn a_row_whose_json_is_the_same_is_not_sent() {
     let first = answered(1, vec![row(0, Datum::Int(1), 1, 150, 1)]);
-    let (mut subscription, sender, mut events) = started(&first);
+    let (subscriber, mut events) = subscriber(&first);
     next_chunk(&mut events).unwrap();
     let same = answered(2, vec![row(0, Datum::Int(1), 1, 150, 2)]);
-    let run = subscription.patch(&same).unwrap();
-    subscription.deliver(run, &sender).unwrap();
+    send(&same, &mut [subscriber]);
     assert_eq!(
         next_chunk(&mut events).unwrap(),
         "id: 0/2\nevent: patch\ndata: {\"upsert\":[],\"delete\":[]}\n\n"
     );
-}
-
-#[test]
-fn an_as_of_event_comes_only_when_no_commit_came_after_the_last_event() {
-    let first = answered(1, Vec::new());
-    let (subscription, _sender, _events) = started(&first);
-    let as_of = subscription.as_of(Lsn(1), as_of_at(1)).unwrap();
-    assert_eq!(
-        as_of,
-        "id: 0/1\nevent: as_of\ndata: \"1970-01-01T00:00:01Z\"\n\n"
-    );
-    assert_eq!(subscription.as_of(Lsn(2), as_of_at(2)), None);
 }
 
 /// Straum as it stands at `applied`, which it applied at `as_of_at`.
@@ -212,57 +271,78 @@ fn status(applied: Option<u64>) -> Status {
     }
 }
 
-/// The task sends an `as_of` event only while Straum is at the id of
-/// the last event, and stops when the client hung up.
+/// The task sends an `as_of` event only to a client at the applied LSN,
+/// and only while its channel has room.
 #[test]
-fn the_task_sends_an_as_of_event_while_no_commit_came() {
+fn an_as_of_event_comes_only_when_no_commit_came_after_the_last_event() {
     let first = answered(1, Vec::new());
-    let (subscription, sender, mut events) = started(&first);
+    let (subscriber, mut events) = subscriber(&first);
     next_chunk(&mut events).unwrap();
+    let subscribers = [subscriber];
     for not_now in [None, Some(2)] {
-        assert!(send_as_of(&status(not_now), &subscription, &sender).is_ok());
+        send_as_of(&status(not_now), &subscribers);
         assert_eq!(next_chunk(&mut events), None, "{not_now:?}");
     }
-    assert!(send_as_of(&status(Some(1)), &subscription, &sender).is_ok());
-    assert!(send_as_of(&status(Some(1)), &subscription, &sender).is_ok());
-    let as_of = next_chunk(&mut events).unwrap();
-    assert!(as_of.starts_with("id: 0/1\nevent: as_of\n"), "{as_of}");
+    send_as_of(&status(Some(1)), &subscribers);
+    send_as_of(&status(Some(1)), &subscribers);
+    assert_eq!(
+        next_chunk(&mut events).unwrap(),
+        "id: 0/1\nevent: as_of\ndata: \"1970-01-01T00:00:01Z\"\n\n"
+    );
     assert_eq!(next_chunk(&mut events), None, "a full channel took one");
-    drop(events);
-    assert!(send_as_of(&status(Some(1)), &subscription, &sender).is_err());
 }
 
-/// The rows that the client has hold their bytes of the share and of
-/// the whole budget, and an event holds its bytes until hyper drops
-/// it. A run past the free bytes keeps the rows that the client has.
+/// A run is needed while a client with room lacks the rows at the
+/// applied LSN.
 #[test]
-fn a_subscription_holds_its_bytes_of_the_share_and_of_the_budget() {
+fn a_run_is_needed_only_for_a_client_with_room_that_lacks_the_rows() {
+    let first = answered(1, Vec::new());
+    let (subscriber, mut events) = subscriber(&first);
+    let subscribers = [subscriber];
+    assert!(
+        !needs_run(&subscribers, Some(Lsn(2))),
+        "the rows are not read"
+    );
+    next_chunk(&mut events).unwrap();
+    assert!(!needs_run(&subscribers, Some(Lsn(1))));
+    assert!(needs_run(&subscribers, Some(Lsn(2))));
+    assert!(!needs_run(&[], Some(Lsn(2))));
+}
+
+/// The rows that a client has hold their bytes of the share and of the
+/// whole budget, and an event holds its bytes until hyper drops it. A
+/// run past the free bytes keeps the rows that the client has.
+#[test]
+fn a_state_holds_its_bytes_of_the_share_and_of_the_budget() {
     let share = Arc::new(Semaphore::new(10_000));
     let all = Arc::new(Semaphore::new(20_000));
     let first = answered(1, vec![row(0, Datum::Text("Bronx".into()), 1, 1, 1)]);
-    let Started {
-        mut subscription,
-        run,
-    } = Subscription::start(ask(), &first, Budget::new(&share, &all), 10_000).unwrap();
-    let state = held_bytes(&first.answer.rows[0].keys);
-    assert_eq!(state, size_of::<Held>() + 2 * size_of::<Datum>() + 5);
-    let event = run.event.len();
-    assert_eq!(share.available_permits(), 10_000 - state - event);
-    assert_eq!(all.available_permits(), 20_000 - state - event);
+    let budget = Budget::new(&share, &all);
+    let First { state, event, .. } = super::first(ask(), &first, budget.empty(), 10_000).unwrap();
+    let held = held_bytes(&first.answer.rows[0].keys);
+    assert_eq!(held, size_of::<Held>() + 2 * size_of::<Datum>() + 5);
+    let length = event.len();
+    assert_eq!(share.available_permits(), 10_000 - held - length);
+    assert_eq!(all.available_permits(), 20_000 - held - length);
     let (sender, mut events) = events::channel();
-    subscription.deliver(run, &sender).unwrap();
+    sender.try_send(event).unwrap();
     drop(next_chunk(&mut events));
-    assert_eq!(share.available_permits(), 10_000 - state);
+    assert_eq!(share.available_permits(), 10_000 - held);
 
+    let mut subscribers = [Subscriber {
+        sender,
+        has: Arc::new(state),
+        deadline: Instant::now(),
+    }];
     let mut many = Vec::new();
     for kind in 0..100 {
         many.push(row(0, Datum::Int(kind), 1, 1, 1));
     }
-    let refused = subscription.patch(&answered(2, many));
+    let refused = send_patches(&answered(2, many), &mut subscribers, &budget, 10_000);
     assert!(matches!(refused, Err(Unwritten::NoBytes { .. })));
-    assert_eq!(share.available_permits(), 10_000 - state);
-    assert_eq!(subscription.rows.len(), 1);
-    drop(subscription);
+    assert_eq!(share.available_permits(), 10_000 - held);
+    assert_eq!(subscribers[0].has.rows.len(), 1);
+    drop(subscribers);
     assert_eq!(share.available_permits(), 10_000);
     assert_eq!(all.available_permits(), 20_000);
 }
@@ -272,7 +352,7 @@ fn a_subscription_holds_its_bytes_of_the_share_and_of_the_budget() {
 #[test]
 fn an_event_past_the_most_bytes_of_one_event_is_too_big() {
     let first = answered(1, vec![row(0, Datum::Int(1), 1, 1, 1)]);
-    let refused = Subscription::start(ask(), &first, budget(), 100);
+    let refused = super::first(ask(), &first, budget(), 100);
     assert!(matches!(refused, Err(Unwritten::TooBig(_))));
 }
 
@@ -297,6 +377,92 @@ fn a_run_takes_a_turn_of_the_share_and_an_ask_turn() {
     assert!(take_turns(&shares, &Arc::new(Semaphore::new(0))).is_none());
     assert_eq!(shares.turns.available_permits(), 1);
     assert!(take_turns(&shares, &ask_turns).is_some());
+}
+
+/// An ask of the trips by bucket alone: not equal to [`ask`].
+fn other_ask() -> Ask {
+    Ask {
+        keys: vec![straum_domain::AskKey::Key(
+            Identifier::new("bucket").unwrap(),
+        )],
+        ..ask()
+    }
+}
+
+/// Joins a client whose first ask gave `answered` to the feed of `asked`,
+/// as the route does.
+fn join(shares: &Shares, asked: Ask, answered: &Answered) -> (Joined, Events) {
+    let First { state, event, .. } =
+        super::first(asked.clone(), answered, budget(), usize::MAX).unwrap();
+    let (sender, events) = events::channel();
+    sender.try_send(event).unwrap();
+    (shares.join(asked, state, sender, Instant::now()), events)
+}
+
+/// The first client of an ask starts its feed. A client of an equal ask
+/// joins that feed, and shares its state at the same id. A client of
+/// another ask starts a feed of its own.
+#[test]
+fn a_client_joins_the_feed_of_an_equal_ask() {
+    let shares = Shares::new(2, 1 << 30);
+    let first = answered(1, vec![row(0, Datum::Int(1), 1, 100, 1)]);
+    assert!(!shares.runs(&ask()));
+    let (Joined::New(listed, founder), _founder_events) = join(&shares, ask(), &first) else {
+        panic!("no feed started");
+    };
+    assert!(shares.runs(&ask()));
+    assert!(!shares.runs(&other_ask()));
+    let (Joined::Feed, _events) = join(&shares, ask(), &first) else {
+        panic!("an equal ask started a feed");
+    };
+    let later = answered(2, Vec::new());
+    let (Joined::Feed, _later_events) = join(&shares, ask(), &later) else {
+        panic!("an equal ask started a feed");
+    };
+    let joined = listed.take_joined();
+    assert_eq!(joined.len(), 2);
+    assert!(
+        Arc::ptr_eq(&joined[0].has, &founder.has),
+        "one state at one id"
+    );
+    assert!(
+        !Arc::ptr_eq(&joined[1].has, &founder.has),
+        "a state of its own"
+    );
+    let (Joined::New(other, _), _other_events) = join(&shares, other_ask(), &first) else {
+        panic!("another ask joined a feed");
+    };
+    assert_eq!(lock(&shares.feeds).len(), 2);
+    drop(other);
+    assert!(
+        !shares.runs(&other_ask()),
+        "a feed leaves the list when its task ends"
+    );
+    assert!(shares.runs(&ask()));
+}
+
+/// A feed with no client leaves the list, unless a client joined. A
+/// feed that closes gives each client that joined, so each receives its
+/// last event.
+#[test]
+fn a_feed_leaves_the_list_only_when_no_client_joined() {
+    let shares = Shares::new(2, 1 << 30);
+    let first = answered(1, Vec::new());
+    let (Joined::New(listed, _), _events) = join(&shares, ask(), &first) else {
+        panic!("no feed started");
+    };
+    let (Joined::Feed, _joined_events) = join(&shares, ask(), &first) else {
+        panic!("an equal ask started a feed");
+    };
+    assert!(!listed.leave_unless_joined());
+    assert!(shares.runs(&ask()));
+    assert_eq!(listed.close().len(), 1);
+    assert!(!shares.runs(&ask()));
+    let (Joined::New(again, _), _again_events) = join(&shares, ask(), &first) else {
+        panic!("a client joined a closed feed");
+    };
+    assert!(again.leave_unless_joined());
+    assert!(!shares.runs(&ask()));
 }
 
 /// `SplitMix64`: random enough for a test, with no crate.
@@ -348,7 +514,7 @@ fn reference(answered: &Answered) -> BTreeMap<String, Json> {
     by_key(json["rows"].as_array().unwrap())
 }
 
-/// What the client has read: each row by its row key, and the id of the
+/// What a client has read: each row by its row key, and the id of the
 /// last `rows` or `patch` event.
 struct Client {
     events: Events,
@@ -357,6 +523,14 @@ struct Client {
 }
 
 impl Client {
+    fn new(events: Events) -> Client {
+        Client {
+            events,
+            rows: BTreeMap::new(),
+            id: String::new(),
+        }
+    }
+
     /// Reads the next event, if one is in the channel, and checks it
     /// against a new ask at its id.
     fn read(&mut self, answers: &BTreeMap<String, Answered>) {
@@ -399,52 +573,89 @@ impl Client {
 
 /// Seeds of the random runs.
 const SEEDS: u64 = 300;
-/// Commits, runs, reads and ticks of each random run.
-const STEPS: usize = 60;
+/// Commits, runs, joins, reads and ticks of each random run.
+const STEPS: usize = 80;
+/// The slow client reads one in this many of its turns to read.
+const SLOW: u64 = 6;
+
+/// A feed and its clients in a test: the task of the feed is the test.
+struct Fed {
+    shares: Shares,
+    listed: Option<Listed>,
+    subscribers: Vec<Subscriber>,
+    clients: Vec<Client>,
+}
+
+impl Fed {
+    /// A client asks at `answered` and joins the feed, as the route does.
+    fn join(&mut self, answered: &Answered) {
+        let (joined, events) = join(&self.shares, ask(), answered);
+        if let Joined::New(listed, first) = joined {
+            self.listed = Some(listed);
+            self.subscribers.push(first);
+        }
+        self.clients.push(Client::new(events));
+    }
+
+    /// One run of the feed at `answered`, as the task does it.
+    fn run(&mut self, answered: &Answered) {
+        let listed = self.listed.as_ref().unwrap();
+        self.subscribers.append(&mut listed.take_joined());
+        let latest = send(answered, &mut self.subscribers);
+        lock(&listed.feed.joins).latest = latest;
+    }
+}
 
 /// The `rows` event and each patch up to an id give the rows of a new
-/// ask at that id, whatever the client reads and when. Each patch
-/// holds only the rows that changed, and an `as_of` names the rows
-/// that the client has.
+/// ask at that id, whatever each client reads and when. Clients join the
+/// feed at random steps, and one client is slow. Each patch holds only
+/// the rows that changed, and an `as_of` names the rows that the client
+/// has.
 #[test]
 fn events_give_the_rows_of_a_new_ask_at_each_id() {
     for seed in 0..SEEDS {
         let mut random = Random(seed);
         let mut lsn = 1;
         let mut answers = BTreeMap::new();
-        let first = random_answer(&mut random, lsn);
-        let (mut subscription, sender, events) = started(&first);
-        answers.insert(Lsn(lsn).to_string(), first);
-        let mut client = Client {
-            events,
-            rows: BTreeMap::new(),
-            id: String::new(),
+        answers.insert(Lsn(lsn).to_string(), random_answer(&mut random, lsn));
+        let mut fed = Fed {
+            shares: Shares::new(2, 1 << 30),
+            listed: None,
+            subscribers: Vec::new(),
+            clients: Vec::new(),
         };
+        fed.join(&answers[&Lsn(lsn).to_string()]);
         for _ in 0..STEPS {
             let applied = Lsn(lsn).to_string();
-            match random.below(4) {
+            match random.below(6) {
                 0 => {
                     lsn += 1;
                     let next = random_answer(&mut random, lsn);
                     answers.insert(Lsn(lsn).to_string(), next);
                 }
-                // A run even when the channel is full: then it skips.
-                1 if subscription.id != Lsn(lsn) => {
-                    let run = subscription.patch(&answers[&applied]).unwrap();
-                    subscription.deliver(run, &sender).unwrap();
+                // A run even when a channel is full: then that client keeps
+                // its rows.
+                1 => fed.run(&answers[&applied]),
+                2 => fed.join(&answers[&applied]),
+                3 | 4 => {
+                    let clients = u64::try_from(fed.clients.len()).unwrap();
+                    let reader = usize::try_from(random.below(clients)).unwrap();
+                    // Client 0 is slow: it seldom reads.
+                    if reader > 0 || random.below(SLOW) == 0 {
+                        fed.clients[reader].read(&answers);
+                    }
                 }
-                2 => client.read(&answers),
-                3 if let Some(as_of) = subscription.as_of(Lsn(lsn), as_of_at(lsn)) => {
-                    sender.try_send(as_of).ok();
-                }
-                _ => {}
+                _ => send_as_of(&status(Some(lsn)), &fed.subscribers),
             }
         }
-        client.read(&answers);
+        for client in &mut fed.clients {
+            client.read(&answers);
+        }
         let applied = Lsn(lsn).to_string();
-        let run = subscription.patch(&answers[&applied]).unwrap();
-        subscription.deliver(run, &sender).unwrap();
-        client.read(&answers);
-        assert_eq!(client.id, applied, "seed {seed}");
+        fed.run(&answers[&applied]);
+        for client in &mut fed.clients {
+            client.read(&answers);
+            assert_eq!(client.id, applied, "seed {seed}");
+        }
     }
 }

@@ -1,8 +1,9 @@
 //! `POST /subscribe` (ADR-0022): an ask that stays open. The route reads
-//! the ask and runs it as `POST /ask` does, before the reply. A task then
-//! runs the ask again after each commit, and sends the rows that changed.
-//! The task keeps the row key and a hash of each row that the client has,
-//! not the rows.
+//! the ask and runs it as `POST /ask` does, before the reply. Then the
+//! subscription joins the feed of its ask: one task for all subscriptions
+//! with an equal ask. The task runs the ask again after each commit, and
+//! sends the rows that changed to each client. It keeps the row key and a
+//! hash of each row that a client has, not the rows.
 //!
 //! Each event is one Server-Sent Events (SSE) message. Its `id` is the
 //! applied LSN of the rows that the client has, and its data is one line
@@ -27,21 +28,20 @@
 
 use std::future::{Future, poll_fn};
 use std::hash::{DefaultHasher, Hasher};
-use std::mem::{size_of, size_of_val};
+use std::mem::{self, size_of, size_of_val};
 use std::panic;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use http_body_util::Either;
 use hyper::Response;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
-use straum_app::{Answered, App, Lsn, Status};
+use straum_app::{Answered, Lsn, Status};
 use straum_domain::{AnswerRow, Ask, Datum};
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::{
@@ -71,7 +71,7 @@ const BYTES_PART: usize = 2;
 /// Tells a proxy such as nginx to send each event when it comes.
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
-/// What all subscriptions together may hold.
+/// What all subscriptions together may hold, and their feeds.
 #[derive(Clone)]
 pub(crate) struct Shares {
     /// A part of the ask turns: a run holds one of these and an ask turn.
@@ -81,7 +81,12 @@ pub(crate) struct Shares {
     bytes: Arc<Semaphore>,
     /// The most bytes one event may hold: all of `bytes`, at most a `u32`.
     max_bytes: usize,
+    /// The feed of each ask that a subscription is open on.
+    feeds: Feeds,
 }
+
+/// The feeds of the subscriptions, one for each ask.
+type Feeds = Arc<Mutex<Vec<Arc<Feed>>>>;
 
 impl Shares {
     /// The shares of `cores` ask turns and of `answer_bytes`.
@@ -91,13 +96,78 @@ impl Shares {
             turns: Arc::new(Semaphore::new((cores / TURNS_PART).max(1))),
             bytes: Arc::new(Semaphore::new(bytes)),
             max_bytes: one_answer_bytes(bytes),
+            feeds: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Whether a feed runs `ask`. A subscriber that joins it adds no run.
+    fn runs(&self, ask: &Ask) -> bool {
+        for feed in lock(&self.feeds).iter() {
+            if feed.ask == *ask {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds the client of `sender`, whose first ask gave `state`, to the
+    /// feed of `ask`. With no such feed, it starts one, which the caller
+    /// runs.
+    fn join(&self, ask: Ask, state: State, sender: Sender, deadline: Instant) -> Joined {
+        let mut feeds = lock(&self.feeds);
+        for feed in feeds.iter() {
+            if feed.ask != ask {
+                continue;
+            }
+            let mut joins = lock(&feed.joins);
+            // Equal asks at one applied LSN give equal rows, so the
+            // client shares the state of the feed and holds no bytes.
+            let has = if joins.latest.id == state.id {
+                Arc::clone(&joins.latest)
+            } else {
+                Arc::new(state)
+            };
+            joins.joined.push(Subscriber {
+                sender,
+                has,
+                deadline,
+            });
+            return Joined::Feed;
+        }
+        let has = Arc::new(state);
+        let joins = Joins {
+            latest: Arc::clone(&has),
+            joined: Vec::new(),
+        };
+        let feed = Arc::new(Feed {
+            ask,
+            joins: Mutex::new(joins),
+        });
+        feeds.push(Arc::clone(&feed));
+        let listed = Listed {
+            feeds: Arc::clone(&self.feeds),
+            feed,
+        };
+        let first = Subscriber {
+            sender,
+            has,
+            deadline,
+        };
+        Joined::New(listed, first)
     }
 }
 
-/// A turn of the subscriptions' share, and a turn to read the store.
+/// The lock of `mutex`. No code panics while it holds one of these
+/// locks, so a poisoned lock still holds a whole value.
+// Generic: the list of feeds and the joins of each feed have a lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A turn of the subscriptions' share, if the run needs one, and a turn
+/// to read the store.
 struct Turns {
-    _share: OwnedSemaphorePermit,
+    _share: Option<OwnedSemaphorePermit>,
     _ask: OwnedSemaphorePermit,
 }
 
@@ -107,13 +177,13 @@ fn take_turns(shares: &Shares, ask_turns: &Arc<Semaphore>) -> Option<Turns> {
     let share = take_turn(&shares.turns)?;
     let ask = take_turn(ask_turns)?;
     Some(Turns {
-        _share: share,
+        _share: Some(share),
         _ask: ask,
     })
 }
 
-/// Bytes that a subscription holds, of the subscriptions' share and of the
-/// whole answer byte budget at once.
+/// Bytes that a subscription state or an event holds, of the
+/// subscriptions' share and of the whole answer byte budget at once.
 struct Budget {
     share: Reservation,
     all: Reservation,
@@ -136,11 +206,6 @@ impl Budget {
     fn hold(&mut self, total: usize) -> bool {
         self.share.hold(total) && self.all.hold(total)
     }
-
-    fn trim_to(&mut self, total: usize) {
-        self.share.trim_to(total);
-        self.all.trim_to(total);
-    }
 }
 
 /// The text of an event and its bytes of the budget, which go back when
@@ -156,7 +221,7 @@ impl AsRef<[u8]> for Written {
     }
 }
 
-/// What a subscription keeps of one row that the client has.
+/// What a subscription keeps of one row that a client has.
 struct Held {
     key: Vec<Datum>,
     /// The hash of the row's JSON, as an event writes it.
@@ -208,217 +273,389 @@ fn fits(written: usize, max_bytes: usize, event: &mut Budget) -> Result<(), Unwr
     Ok(())
 }
 
-/// The event of one run of the ask, and the rows that the client has once
-/// the event is sent.
-struct Run {
-    event: Bytes,
-    id: Lsn,
-    rows: Vec<Held>,
-    bytes: usize,
+/// The event whose text is `out`. Each client receives a clone of the
+/// same bytes, which hold their bytes of the budget until the last clone
+/// is sent.
+fn written(out: String, bytes: Budget) -> Bytes {
+    let written = Written {
+        text: out.into_bytes(),
+        _bytes: bytes,
+    };
+    Bytes::from_owner(written)
 }
 
-/// The client hung up, so the body is gone.
-#[derive(Debug)]
-struct Gone;
-
-/// A subscription between two runs: its ask, and the rows that the client
-/// has.
-struct Subscription {
-    ask: Ask,
-    /// The applied LSN of the rows that the client has: the id of the last
-    /// `rows` or `patch` event.
+/// The rows that a client has after a `rows` or `patch` event. The
+/// clients of a feed at one id share one state.
+struct State {
+    /// The applied LSN of the rows: the id of the event.
     id: Lsn,
     /// Sorted by row key, as the rows of an answer are.
     rows: Vec<Held>,
     /// The bytes that `rows` holds in memory.
     bytes: usize,
-    /// The bytes of the budget that `rows` holds, and while a run is in
-    /// flight, the rows of the run too.
+    /// These bytes of the budget, once `hold` takes them.
     held: Budget,
-    /// The most bytes one event may hold.
-    max_bytes: usize,
 }
 
-/// A subscription and the run of its first answer, whose event is `rows`.
-/// The client has no rows until that event is sent.
-struct Started {
-    subscription: Subscription,
-    run: Run,
-}
-
-impl Subscription {
-    fn start(
-        ask: Ask,
-        answered: &Answered,
-        held: Budget,
-        max_bytes: usize,
-    ) -> Result<Started, Unwritten> {
-        let mut subscription = Subscription {
-            ask,
-            id: answered.applied,
-            rows: Vec::new(),
-            bytes: 0,
-            held,
-            max_bytes,
-        };
-        let run = subscription.rows_event(answered)?;
-        Ok(Started { subscription, run })
-    }
-
-    /// Runs the ask, and writes what changed as a `patch` event.
-    fn run(&mut self, app: &App, max_rows: usize) -> Result<Run, Unwritten> {
-        let answered = every_row(app, &self.ask, max_rows)?;
-        self.patch(&answered)
-    }
-
-    /// The `rows` event: the answer as `POST /ask` writes it, and the
-    /// names of the row key columns.
-    fn rows_event(&mut self, answered: &Answered) -> Result<Run, Unwritten> {
-        let mut event = self.held.empty();
-        let mut out = head("rows", answered.applied);
-        let mut rows = Vec::with_capacity(answered.answer.rows.len());
-        let mut bytes = 0;
-        let mut keep = |row: &AnswerRow, json: &str| {
-            bytes += held_bytes(&row.keys);
-            rows.push(Held {
-                key: row.keys.clone(),
-                hash: hash_of(json),
-            });
-        };
-        let mut hold = |total: usize| event.hold(total);
-        answer::write_open(&mut out, answered, self.max_bytes, &mut hold, &mut keep)?;
-        out.push_str(",\"key\":[");
-        let key_columns = &answered.answer.columns[..self.ask.keys.len()];
-        for (index, column) in key_columns.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str(&quoted(&column.name));
+impl State {
+    /// Takes the bytes of the rows from the budget.
+    fn hold(&mut self) -> Result<(), Unwritten> {
+        if !self.held.hold(self.bytes) {
+            return Err(Unwritten::NoBytes { needs: self.bytes });
         }
-        out.push_str("]}\n\n");
-        fits(out.len(), self.max_bytes, &mut event)?;
-        self.ran(answered.applied, out, event, rows, bytes)
-    }
-
-    /// The `patch` event from the rows that the client has to the rows of
-    /// `answered`: one pass over both, as both are sorted by row key.
-    fn patch(&mut self, answered: &Answered) -> Result<Run, Unwritten> {
-        let mut event = self.held.empty();
-        let mut writer = RowWriter::new(&answered.answer.columns);
-        let mut out = head("patch", answered.applied);
-        out.push_str("{\"upsert\":[");
-        let mut rows = Vec::with_capacity(answered.answer.rows.len());
-        let mut bytes = 0;
-        let mut gone = Vec::new();
-        let mut json = String::new();
-        let mut upserts = 0;
-        // The first row that the client has and that this pass has not met.
-        let mut next = 0;
-        for row in &answered.answer.rows {
-            while next < self.rows.len() && self.rows[next].key < row.keys {
-                gone.push(&self.rows[next].key);
-                next += 1;
-            }
-            json.clear();
-            writer.push_row(&mut json, row);
-            let hash = hash_of(&json);
-            let same_key = next < self.rows.len() && self.rows[next].key == row.keys;
-            let changed = !same_key || self.rows[next].hash != hash;
-            if same_key {
-                next += 1;
-            }
-            if changed {
-                if upserts > 0 {
-                    out.push(',');
-                }
-                out.push_str(&json);
-                upserts += 1;
-                fits(out.len(), self.max_bytes, &mut event)?;
-            }
-            bytes += held_bytes(&row.keys);
-            rows.push(Held {
-                key: row.keys.clone(),
-                hash,
-            });
-        }
-        for after in &self.rows[next..] {
-            gone.push(&after.key);
-        }
-        out.push_str("],\"delete\":[");
-        for (index, key) in gone.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            writer.push_key(&mut out, key);
-        }
-        out.push_str("]}\n\n");
-        fits(out.len(), self.max_bytes, &mut event)?;
-        self.ran(answered.applied, out, event, rows, bytes)
-    }
-
-    /// The run whose event is `out`. Its rows hold their bytes beside the
-    /// rows that the client has, until the event is sent or skipped.
-    fn ran(
-        &mut self,
-        id: Lsn,
-        out: String,
-        event: Budget,
-        rows: Vec<Held>,
-        bytes: usize,
-    ) -> Result<Run, Unwritten> {
-        let needs = self.bytes + bytes;
-        if !self.held.hold(needs) {
-            self.held.trim_to(self.bytes);
-            return Err(Unwritten::NoBytes { needs });
-        }
-        let written = Written {
-            text: out.into_bytes(),
-            _bytes: event,
-        };
-        Ok(Run {
-            event: Bytes::from_owner(written),
-            id,
-            rows,
-            bytes,
-        })
-    }
-
-    /// Sends the event of `run` if the channel has room. The rows that the
-    /// client has change only when the event is sent, so the changes of
-    /// an event that is not sent come in the next patch.
-    fn deliver(&mut self, run: Run, sender: &Sender) -> Result<(), Gone> {
-        let Run {
-            event,
-            id,
-            rows,
-            bytes,
-        } = run;
-        match sender.try_send(event) {
-            Ok(()) => {
-                self.id = id;
-                self.rows = rows;
-                self.bytes = bytes;
-            }
-            Err(TrySendError::Full(())) => {}
-            Err(TrySendError::Closed(())) => return Err(Gone),
-        }
-        self.held.trim_to(self.bytes);
         Ok(())
     }
 
-    /// The `as_of` event, if the rows that the client has show the store at
-    /// `applied`: no commit came after the last event.
-    fn as_of(&self, applied: Lsn, as_of: SystemTime) -> Option<Bytes> {
-        if applied != self.id {
-            return None;
+    /// The state of the rows of `answered`, which holds no bytes of
+    /// `budget` yet.
+    fn of(answered: &Answered, budget: Budget) -> State {
+        let mut writer = RowWriter::new(&answered.answer.columns);
+        let mut json = String::new();
+        let mut rows = Vec::with_capacity(answered.answer.rows.len());
+        let mut bytes = 0;
+        for row in &answered.answer.rows {
+            json.clear();
+            writer.push_row(&mut json, row);
+            bytes += held_bytes(&row.keys);
+            rows.push(Held {
+                key: row.keys.clone(),
+                hash: hash_of(&json),
+            });
         }
-        let data = quoted(&answer::as_of_text(as_of));
-        Some(event("as_of", self.id, &data))
+        State {
+            id: answered.applied,
+            rows,
+            bytes,
+            held: budget,
+        }
     }
 }
 
+/// A first answer: its ask, its `rows` event, and the state of the
+/// client once the event is sent.
+struct First {
+    ask: Ask,
+    state: State,
+    event: Bytes,
+}
+
+/// The `rows` event of `ask`: the answer as `POST /ask` writes it, and
+/// the names of the row key columns. The state holds its bytes of
+/// `budget`.
+fn first(
+    ask: Ask,
+    answered: &Answered,
+    budget: Budget,
+    max_bytes: usize,
+) -> Result<First, Unwritten> {
+    let mut event = budget.empty();
+    let mut out = head("rows", answered.applied);
+    let mut rows = Vec::with_capacity(answered.answer.rows.len());
+    let mut bytes = 0;
+    let mut keep = |row: &AnswerRow, json: &str| {
+        bytes += held_bytes(&row.keys);
+        rows.push(Held {
+            key: row.keys.clone(),
+            hash: hash_of(json),
+        });
+    };
+    let mut hold = |total: usize| event.hold(total);
+    answer::write_open(&mut out, answered, max_bytes, &mut hold, &mut keep)?;
+    out.push_str(",\"key\":[");
+    let key_columns = &answered.answer.columns[..ask.keys.len()];
+    for (index, column) in key_columns.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&quoted(&column.name));
+    }
+    out.push_str("]}\n\n");
+    fits(out.len(), max_bytes, &mut event)?;
+    let mut state = State {
+        id: answered.applied,
+        rows,
+        bytes,
+        held: budget,
+    };
+    state.hold()?;
+    Ok(First {
+        ask,
+        state,
+        event: written(out, event),
+    })
+}
+
+/// The `patch` event from `has`, the rows that a client has, to `new`,
+/// the state of `answered`: one pass over both, as both are sorted by
+/// row key.
+fn patch(
+    has: &[Held],
+    new: &State,
+    answered: &Answered,
+    max_bytes: usize,
+    mut event: Budget,
+) -> Result<Bytes, Unwritten> {
+    let mut writer = RowWriter::new(&answered.answer.columns);
+    let mut out = head("patch", new.id);
+    out.push_str("{\"upsert\":[");
+    let mut gone = Vec::new();
+    let mut upserts = 0;
+    // The first row that the client has and that this pass has not met.
+    let mut next = 0;
+    for (row, held) in answered.answer.rows.iter().zip(&new.rows) {
+        while next < has.len() && has[next].key < held.key {
+            gone.push(&has[next].key);
+            next += 1;
+        }
+        let same_key = next < has.len() && has[next].key == held.key;
+        let changed = !same_key || has[next].hash != held.hash;
+        if same_key {
+            next += 1;
+        }
+        if changed {
+            if upserts > 0 {
+                out.push(',');
+            }
+            writer.push_row(&mut out, row);
+            upserts += 1;
+            fits(out.len(), max_bytes, &mut event)?;
+        }
+    }
+    for after in &has[next..] {
+        gone.push(&after.key);
+    }
+    out.push_str("],\"delete\":[");
+    for (index, key) in gone.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        writer.push_key(&mut out, key);
+    }
+    out.push_str("]}\n\n");
+    fits(out.len(), max_bytes, &mut event)?;
+    Ok(written(out, event))
+}
+
+/// One task for all subscriptions with an equal ask: the parsed `Ask`,
+/// which the query and its parameters give. The events do not depend on
+/// `Accept`, which only picks the form of a refusal before the 200.
+pub(crate) struct Feed {
+    ask: Ask,
+    joins: Mutex<Joins>,
+}
+
+/// What the route and the task of a feed both change.
+struct Joins {
+    /// The state of the last run, or of the first ask. A client whose
+    /// first ask has its id shares it.
+    latest: Arc<State>,
+    /// The clients that joined since the task last took them.
+    joined: Vec<Subscriber>,
+}
+
+/// Where a new client went.
+enum Joined {
+    /// Into the feed of an equal ask. Its task takes the client at the
+    /// next gap.
+    Feed,
+    /// Into a new feed, which the caller runs with this first client.
+    New(Listed, Subscriber),
+}
+
+/// A feed in the list of feeds. It leaves the list when its task ends,
+/// also by a panic. Then each client that joined after the last take
+/// loses its body, which fails.
+struct Listed {
+    feeds: Feeds,
+    feed: Arc<Feed>,
+}
+
+impl Listed {
+    /// The clients that joined since the last take.
+    fn take_joined(&self) -> Vec<Subscriber> {
+        mem::take(&mut lock(&self.feed.joins).joined)
+    }
+
+    /// Takes the feed out of the list if no client joined. Both occur
+    /// under the lock of the list, so no client joins a feed that ended.
+    fn leave_unless_joined(&self) -> bool {
+        let mut feeds = lock(&self.feeds);
+        if !lock(&self.feed.joins).joined.is_empty() {
+            return false;
+        }
+        remove(&mut feeds, &self.feed);
+        true
+    }
+
+    /// Takes the feed out of the list, and gives the clients that joined
+    /// since the last take.
+    fn close(&self) -> Vec<Subscriber> {
+        let mut feeds = lock(&self.feeds);
+        remove(&mut feeds, &self.feed);
+        self.take_joined()
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        remove(&mut lock(&self.feeds), &self.feed);
+    }
+}
+
+fn remove(feeds: &mut Vec<Arc<Feed>>, feed: &Arc<Feed>) {
+    feeds.retain(|listed| !Arc::ptr_eq(listed, feed));
+}
+
+/// A client of a feed.
+struct Subscriber {
+    sender: Sender,
+    /// The rows that the client has: the state of its last `rows` or
+    /// `patch` event.
+    has: Arc<State>,
+    /// The deadline of the connection.
+    deadline: Instant,
+}
+
+impl Subscriber {
+    /// Sends the last event, `end` or `error`, from a task of its own,
+    /// which waits for room in the channel. So a client that does not
+    /// read holds up no other client.
+    fn finish(self, name: &str, data: &str) {
+        let last = event(name, self.has.id, data);
+        let sender = self.sender;
+        tokio::spawn(async move {
+            sender.finish(last).await.ok();
+        });
+    }
+}
+
+/// The patch from one state that clients have, written once for all of
+/// them.
+struct Sent {
+    from: Arc<State>,
+    event: Bytes,
+}
+
+/// Sends the `patch` to `answered` to each client that has room and lacks
+/// these rows. Clients with one state receive clones of the same bytes. A
+/// client that has not read the last event keeps its rows, and its next
+/// patch starts from them. Gives the new state.
+fn send_patches(
+    answered: &Answered,
+    subscribers: &mut [Subscriber],
+    budget: &Budget,
+    max_bytes: usize,
+) -> Result<Arc<State>, Unwritten> {
+    let mut new = State::of(answered, budget.empty());
+    let mut sent = Vec::new();
+    for subscriber in subscribers.iter() {
+        let lacks = subscriber.has.id != new.id && subscriber.sender.has_room();
+        if lacks && sent_from(&sent, &subscriber.has).is_none() {
+            let event = patch(
+                &subscriber.has.rows,
+                &new,
+                answered,
+                max_bytes,
+                budget.empty(),
+            )?;
+            sent.push(Sent {
+                from: Arc::clone(&subscriber.has),
+                event,
+            });
+        }
+    }
+    // The new rows take their bytes after the events, as the rows of an
+    // answer do. So an event past the most bytes is refused as too big.
+    new.hold()?;
+    let new = Arc::new(new);
+    for subscriber in subscribers {
+        if subscriber.has.id == new.id {
+            // Equal asks at one applied LSN give equal rows.
+            subscriber.has = Arc::clone(&new);
+            continue;
+        }
+        // A client with no room at the first pass has no patch.
+        let Some(event) = sent_from(&sent, &subscriber.has) else {
+            continue;
+        };
+        // The rows that the client has change only when the event is sent.
+        if subscriber.sender.try_send(event).is_ok() {
+            subscriber.has = Arc::clone(&new);
+        }
+    }
+    Ok(new)
+}
+
+/// The patch that `sent` holds from `has`, if any.
+fn sent_from(sent: &[Sent], has: &Arc<State>) -> Option<Bytes> {
+    for each in sent {
+        if Arc::ptr_eq(&each.from, has) {
+            return Some(each.event.clone());
+        }
+    }
+    None
+}
+
+/// Whether a client with room lacks the rows at `applied`. A client that
+/// has not read the last event receives no new one yet: it receives fewer
+/// events, each with all the changes.
+fn needs_run(subscribers: &[Subscriber], applied: Option<Lsn>) -> bool {
+    for subscriber in subscribers {
+        if subscriber.sender.has_room() && Some(subscriber.has.id) != applied {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs the ask once, and sends the patches.
+fn run(
+    served: &Served,
+    ask: &Ask,
+    max_rows: usize,
+    subscribers: &mut [Subscriber],
+) -> Result<Arc<State>, Unwritten> {
+    let answered = every_row(&served.app, ask, max_rows)?;
+    let shares = &served.subscriptions;
+    let budget = Budget::new(&shares.bytes, &served.answer_bytes);
+    send_patches(&answered, subscribers, &budget, shares.max_bytes)
+}
+
+/// Sends the `as_of` event to each client whose rows show the store at
+/// the applied LSN: no commit came after its last event. A full channel
+/// skips it.
+fn send_as_of(status: &Status, subscribers: &[Subscriber]) {
+    let (Some(applied), Some(as_of)) = (status.applied, status.as_of) else {
+        return;
+    };
+    let data = quoted(&answer::as_of_text(as_of));
+    let as_of = event("as_of", applied, &data);
+    for subscriber in subscribers {
+        if subscriber.has.id == applied {
+            subscriber.sender.try_send(as_of.clone()).ok();
+        }
+    }
+}
+
+/// The clients that stay. A client that hung up leaves, and a client at
+/// the deadline of its connection receives `end`.
+fn prune(subscribers: Vec<Subscriber>, now: Instant) -> Vec<Subscriber> {
+    let mut open = Vec::with_capacity(subscribers.len());
+    for subscriber in subscribers {
+        if subscriber.sender.is_closed() {
+            continue;
+        }
+        if now >= subscriber.deadline {
+            subscriber.finish("end", "{}");
+            continue;
+        }
+        open.push(subscriber);
+    }
+    open
+}
+
 /// `POST /subscribe`: the first ask before the reply, which refuses as
-/// `POST /ask` refuses; then the events, which a task sends.
+/// `POST /ask` refuses; then the events, which the task of a feed sends.
 pub(super) async fn post(
     body: Incoming,
     sent_as: Option<&HeaderValue>,
@@ -437,44 +674,47 @@ pub(super) async fn post(
     if let Some(refused) = range_refusal(&asked, format) {
         return refused;
     }
-    let Some(share) = take_turn(&served.subscriptions.turns) else {
-        return busy(format);
-    };
+    let shares = &served.subscriptions;
+    // A client of the ask of a feed adds no run, so it takes no turn of
+    // the share.
+    let mut share = None;
+    if !shares.runs(&asked) {
+        let Some(taken) = take_turn(&shares.turns) else {
+            return busy(format);
+        };
+        share = Some(taken);
+    }
     let turns = Turns {
         _share: share,
         _ask: turn,
     };
-    let shares = &served.subscriptions;
-    let held = Budget::new(&shares.bytes, &served.answer_bytes);
+    let budget = Budget::new(&shares.bytes, &served.answer_bytes);
     let max_bytes = shares.max_bytes;
     let app = served.app.clone();
-    let started = tokio::task::spawn_blocking(move || {
+    let started = tokio::task::spawn_blocking(move || -> Result<First, Unwritten> {
         let _turns = turns;
         let answered = every_row(&app, &asked, max_rows)?;
-        Subscription::start(asked, &answered, held, max_bytes)
+        first(asked, &answered, budget, max_bytes)
     })
     .await;
-    let Started {
-        mut subscription,
-        run,
-    } = match started {
-        Ok(Ok(started)) => started,
+    let First { ask, state, event } = match started {
+        Ok(Ok(first)) => first,
         Ok(Err(error)) => return answer_error(&error, served.syntax.describe, format),
         // A panic is not the ask's error: pass it on, and send no reply.
         Err(error) => panic::resume_unwind(error.into_panic()),
     };
     let (sender, events) = events::channel();
     // A new channel has room for the first event, and its body is here.
-    subscription
-        .deliver(run, &sender)
-        .expect("the body is here");
-    tokio::spawn(follow(
-        Arc::clone(served),
-        subscription,
-        sender,
-        ends,
-        max_rows,
-    ));
+    sender.try_send(event).expect("the body is here");
+    if let Joined::New(listed, first) = shares.join(ask, state, sender, ends.deadline) {
+        tokio::spawn(follow(
+            Arc::clone(served),
+            listed,
+            first,
+            ends.stopping,
+            max_rows,
+        ));
+    }
     streaming(events)
 }
 
@@ -490,91 +730,71 @@ fn streaming(events: Events) -> Reply {
     reply
 }
 
-/// Runs the ask after each commit and sends what changed (steps 1 to 5 of
-/// ADR-0022), until the client hangs up, an error, the stop or the
-/// deadline.
+/// Runs the ask of a feed after each commit, and sends what changed to
+/// each client (steps 1 to 5 of ADR-0022). It ends when no client is
+/// left, at an error, and at the stop.
 async fn follow(
     served: Arc<Served>,
-    mut subscription: Subscription,
-    sender: Sender,
-    mut ends: Ends,
+    listed: Listed,
+    first: Subscriber,
+    mut stopping: watch::Receiver<bool>,
     max_rows: usize,
 ) {
+    let mut subscribers = vec![first];
     let mut as_of_at = Instant::now() + AS_OF_EVERY;
     loop {
-        match wait(&mut ends, &sender).await {
-            Woke::Gap => {}
-            Woke::Gone => return,
-            Woke::End => {
-                sender
-                    .finish(event("end", subscription.id, "{}"))
-                    .await
-                    .ok();
-                return;
+        if let Woke::Stop = wait(&mut stopping).await {
+            subscribers.append(&mut listed.close());
+            for subscriber in subscribers {
+                subscriber.finish("end", "{}");
             }
+            return;
         }
-        // A client that has not read the last event receives no new one
-        // yet: it receives fewer events, each with all the changes.
-        if !sender.has_room() {
-            continue;
+        subscribers = prune(subscribers, Instant::now());
+        if subscribers.is_empty() && listed.leave_unless_joined() {
+            return;
         }
+        subscribers.append(&mut listed.take_joined());
         if Instant::now() >= as_of_at {
             as_of_at = Instant::now() + AS_OF_EVERY;
-            if send_as_of(&served.app.status(), &subscription, &sender).is_err() {
-                return;
-            }
+            send_as_of(&served.app.status(), &subscribers);
         }
-        if served.app.applied() == Some(subscription.id) {
+        if !needs_run(&subscribers, served.app.applied()) {
             continue;
         }
         let Some(turns) = take_turns(&served.subscriptions, &served.turns) else {
             continue;
         };
-        let app = served.app.clone();
-        let ran = tokio::task::spawn_blocking(move || {
+        let task_served = Arc::clone(&served);
+        let feed = Arc::clone(&listed.feed);
+        let done = tokio::task::spawn_blocking(move || {
             let _turns = turns;
-            let run = subscription.run(&app, max_rows);
-            (subscription, run)
+            let ran = run(&task_served, &feed.ask, max_rows, &mut subscribers);
+            (subscribers, ran)
         })
         .await;
-        let run;
-        (subscription, run) = match ran {
+        let ran;
+        (subscribers, ran) = match done {
             Ok(ran) => ran,
             Err(error) => panic::resume_unwind(error.into_panic()),
         };
-        // A run that has too few bytes ends the subscription too. A run
-        // holds the state of the old rows and of the new rows, so each
-        // later run could find the bytes full again, with no event sent.
-        let error = match run {
-            Ok(run) => {
-                if subscription.deliver(run, &sender).is_err() {
-                    return;
-                }
+        // An error ends each client of the feed. A run that has too few
+        // bytes ends them too: it holds the old states and the new state,
+        // so each later run could find the bytes full again.
+        let error = match ran {
+            Ok(latest) => {
+                lock(&listed.feed.joins).latest = latest;
                 continue;
             }
             Err(error) => error,
         };
         let Refusal { lines, .. } = refusal(&error, served.syntax.describe);
         let data = quoted(&lines.join("\n"));
-        sender
-            .finish(event("error", subscription.id, &data))
-            .await
-            .ok();
+        subscribers.append(&mut listed.close());
+        for subscriber in subscribers {
+            subscriber.finish("error", &data);
+        }
         return;
-    }
-}
-
-/// Sends the `as_of` event, if no commit came after the last event.
-fn send_as_of(status: &Status, subscription: &Subscription, sender: &Sender) -> Result<(), Gone> {
-    let (Some(applied), Some(as_of)) = (status.applied, status.as_of) else {
-        return Ok(());
-    };
-    let Some(event) = subscription.as_of(applied, as_of) else {
-        return Ok(());
-    };
-    match sender.try_send(event) {
-        Err(TrySendError::Closed(())) => Err(Gone),
-        Ok(()) | Err(TrySendError::Full(())) => Ok(()),
     }
 }
 
@@ -582,25 +802,17 @@ fn send_as_of(status: &Status, subscription: &Subscription, sender: &Sender) -> 
 enum Woke {
     /// The gap is over.
     Gap,
-    /// Straum stops, or the connection is at its deadline.
-    End,
-    /// The client hung up, so hyper dropped the body.
-    Gone,
+    /// Straum stops.
+    Stop,
 }
 
-/// Waits for the gap, the stop, the deadline, or the hang-up of the client.
-async fn wait(ends: &mut Ends, sender: &Sender) -> Woke {
+/// Waits for the gap or the stop.
+async fn wait(stopping: &mut watch::Receiver<bool>) -> Woke {
     let mut gap = pin!(tokio::time::sleep(GAP));
-    let mut deadline = pin!(tokio::time::sleep_until(ends.deadline));
-    let mut stop = pin!(ends.stopping.wait_for(is_true));
-    let mut gone = pin!(sender.closed());
+    let mut stop = pin!(stopping.wait_for(is_true));
     poll_fn(|context| {
-        if gone.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Woke::Gone);
-        }
-        let late = deadline.as_mut().poll(context).is_ready();
-        if late || stop.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Woke::End);
+        if stop.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Woke::Stop);
         }
         if gap.as_mut().poll(context).is_ready() {
             return Poll::Ready(Woke::Gap);

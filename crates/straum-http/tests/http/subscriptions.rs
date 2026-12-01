@@ -1,9 +1,9 @@
 //! `POST /subscribe` end to end: the head of the reply, the `rows` event and
 //! a `patch` after a commit, the refusals of the first ask, the 503 past
 //! the turns of the subscriptions, `error` events, the `end` event at the
-//! deadline and at a stop, and the bytes that a subscription holds until
-//! its client hangs up. Each test reads the events as the chunks of the
-//! body.
+//! deadline and at a stop, the bytes that a subscription holds until its
+//! client hangs up, and the one feed of equal asks. Each test reads the
+//! events as the chunks of the body.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -15,7 +15,7 @@ use straum_app::Step;
 use straum_http::ServeLimits;
 
 use crate::connections::{HANG_GUARD, answer_budget, ask_every_row, head_only, many_rows};
-use crate::fake::{COMMIT, Fake, LIMITS, fake, loaded, writer, writer_with};
+use crate::fake::{COMMIT, Fake, HOUR, JAN_1, LIMITS, fake, loaded, writer, writer_with};
 use crate::{
     Headers, SERVE_LIMITS, STATUS_CODE, ask, call, header, request_with, send, serve,
     serve_at_most, serve_limited, started,
@@ -26,6 +26,23 @@ fn by_hour_and_kind() -> String {
     ask(
         "SELECT bucket, kind, trips, fare FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY bucket, kind",
         r#"["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]"#,
+    )
+}
+
+/// The time `hours` after 2024-01-01 00:00 UTC, as an ask writes it.
+fn after_jan_1(hours: i64) -> String {
+    jiff::Timestamp::from_second(JAN_1 + hours * HOUR)
+        .unwrap()
+        .to_string()
+}
+
+/// [`by_hour_and_kind`] up to `hours` hours after the end of 2024-01-01.
+/// Each `hours` gives another ask, and all give the same rows.
+fn by_hour_and_kind_until(hours: usize) -> String {
+    let end = after_jan_1(24 + i64::try_from(hours).unwrap());
+    ask(
+        "SELECT bucket, kind, trips, fare FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY bucket, kind",
+        &format!(r#"["2024-01-01T00:00:00Z", "{end}"]"#),
     )
 }
 
@@ -239,6 +256,52 @@ fn a_subscription_past_the_turns_of_the_subscriptions_is_busy() {
     server.stop();
 }
 
+/// How long the feed in the test below takes to start its run: two
+/// gaps, and a margin.
+const RUN_STARTS: Duration = Duration::from_millis(700);
+
+/// A subscription to the ask of a feed adds no run, so it takes no turn
+/// of the subscriptions. While the run of the feed and first asks hold
+/// all of these turns, it gets 200, and a subscription to another ask
+/// gets 503 busy.
+#[test]
+fn a_subscription_to_the_ask_of_a_feed_needs_no_turn_of_the_subscriptions() {
+    let cores = thread::available_parallelism().map_or(1, NonZero::get);
+    // With one core, the run of the feed also holds the one ask turn.
+    if cores < 2 {
+        return;
+    }
+    let fake = Fake {
+        hold: HELD,
+        ..fake()
+    };
+    let (mut writer, server) = started(writer_with(LIMITS, fake));
+    let address = server.address;
+    let mut feed = subscribe(address, &by_hour_and_kind());
+    data(&feed.next_event().unwrap(), "16/B374D848", "rows");
+    let applying = thread::spawn(move || writer.step().unwrap());
+    // The feed sees the commit at its next gap. Its run then waits for
+    // the lock that the writer holds, with a turn of the subscriptions.
+    thread::sleep(RUN_STARTS);
+    let mut waiting = Vec::new();
+    for hours in 1..cores / 2 {
+        waiting.push(thread::spawn(move || {
+            subscribe(address, &by_hour_and_kind_until(hours)).status
+        }));
+    }
+    thread::sleep(SETTLE);
+    let refused = call(address, "POST", "/subscribe", &by_hour());
+    let busy = r#"{"errors":["busy: every core is answering an ask; ask again shortly"]}"#;
+    assert_eq!((refused.status, refused.body.as_str()), (503, busy));
+    let joined = subscribe(address, &by_hour_and_kind());
+    assert_eq!(joined.status, 200, "{}", joined.head);
+    for subscription in waiting {
+        assert_eq!(subscription.join().unwrap(), 200);
+    }
+    applying.join().unwrap();
+    server.stop();
+}
+
 /// An ask that fails after the first, here past the most rows an ask may
 /// get, ends the body with an `error` event.
 #[test]
@@ -315,6 +378,12 @@ fn a_subscription_ends_at_the_deadline_of_its_connection() {
     let opened = Instant::now();
     let mut subscribed = subscribe(server.address, &by_hour_and_kind());
     data(&subscribed.next_event().unwrap(), "16/B374D848", "rows");
+    // A subscription to an equal ask joins the feed, and ends at the
+    // deadline of its own connection.
+    thread::sleep(SHORT_DEADLINE / 2);
+    let later_opened = Instant::now();
+    let mut later = subscribe(server.address, &by_hour_and_kind());
+    data(&later.next_event().unwrap(), "16/B374D848", "rows");
     let end = subscribed.next_event().unwrap();
     println!("{end}");
     assert_eq!(data(&end, "16/B374D848", "end"), "{}");
@@ -324,6 +393,11 @@ fn a_subscription_ends_at_the_deadline_of_its_connection() {
     let mut rest = Vec::new();
     subscribed.reader.read_to_end(&mut rest).unwrap();
     assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+    let end = later.next_event().unwrap();
+    assert_eq!(data(&end, "16/B374D848", "end"), "{}");
+    let elapsed = later_opened.elapsed();
+    assert!(elapsed >= SHORT_DEADLINE, "{elapsed:?}");
+    assert_eq!(later.next_event(), None);
     server.stop();
 }
 
@@ -334,14 +408,21 @@ const STOP_WITHIN: Duration = Duration::from_secs(2);
 #[test]
 fn a_subscription_ends_soon_after_a_stop() {
     let server = serve(loaded().app().clone());
-    let mut subscribed = subscribe(server.address, &by_hour_and_kind());
-    data(&subscribed.next_event().unwrap(), "16/B374D848", "rows");
+    let mut open = Vec::new();
+    // Two clients of one feed, and one of another feed.
+    for body in [by_hour_and_kind(), by_hour_and_kind(), by_hour()] {
+        let mut subscribed = subscribe(server.address, &body);
+        data(&subscribed.next_event().unwrap(), "16/B374D848", "rows");
+        open.push(subscribed);
+    }
     let stopped = Instant::now();
     let stopping = thread::spawn(move || server.stop());
-    let end = subscribed.next_event().unwrap();
-    assert_eq!(data(&end, "16/B374D848", "end"), "{}");
-    assert!(stopped.elapsed() < STOP_WITHIN, "{:?}", stopped.elapsed());
-    assert_eq!(subscribed.next_event(), None);
+    for subscribed in &mut open {
+        let end = subscribed.next_event().unwrap();
+        assert_eq!(data(&end, "16/B374D848", "end"), "{}");
+        assert!(stopped.elapsed() < STOP_WITHIN, "{:?}", stopped.elapsed());
+        assert_eq!(subscribed.next_event(), None);
+    }
     stopping.join().unwrap();
     assert!(stopped.elapsed() < STOP_WITHIN, "{:?}", stopped.elapsed());
 }
@@ -429,23 +510,29 @@ fn a_hang_up_frees_the_bytes_of_a_subscription() {
     server.stop();
 }
 
-/// The trips of the first hour of 2024-01-01: one row, which the commit
-/// does not change.
-fn first_hour_by_bucket() -> String {
+/// The trips up to the end of the first hour of 2024-01-01, from `hours`
+/// hours before that day: one row, which the commit does not change. Each
+/// `hours` gives another ask, and all give the same row.
+fn first_hour_by_bucket_from(hours: usize) -> String {
+    let start = after_jan_1(-i64::try_from(hours).unwrap());
     ask(
         "SELECT bucket, trips FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY bucket",
-        r#"["2024-01-01T00:00:00Z", "2024-01-01T01:00:00Z"]"#,
+        &format!(r#"["{start}", "2024-01-01T01:00:00Z"]"#),
     )
 }
 
 /// More subscriptions than a test opens before Straum refuses one.
 const MAX_OPEN: usize = 100;
 
-/// Opens subscriptions to `body` and reads each `rows` event, until
-/// Straum refuses one with 503.
-fn subscribe_until_busy(address: SocketAddr, body: &str, open: &mut Vec<Subscribed>) {
-    for _ in 0..MAX_OPEN {
-        let mut subscribed = subscribe(address, body);
+/// Opens subscriptions to the asks that `body` gives for 0, 1, 2 and so
+/// on, and reads each `rows` event, until Straum refuses one with 503.
+fn subscribe_until_busy(
+    address: SocketAddr,
+    body: fn(usize) -> String,
+    open: &mut Vec<Subscribed>,
+) {
+    for number in 0..MAX_OPEN {
+        let mut subscribed = subscribe(address, &body(number));
         if subscribed.status == 503 {
             return;
         }
@@ -461,19 +548,20 @@ fn subscribe_until_busy(address: SocketAddr, body: &str, open: &mut Vec<Subscrib
 const SHARE_FILLED: usize = 4_000;
 
 /// A run holds the subscription state twice for a moment: the rows that
-/// the client has and the new rows. Subscriptions fill their bytes until
-/// Straum refuses one. Then a run past the free bytes ends its
-/// subscription with an `error` event with the busy text, and each other
-/// subscription receives its `patch`. No subscription stays silent.
+/// the client has and the new rows. Subscriptions to different asks fill
+/// their bytes until Straum refuses one. Then a run past the free bytes
+/// ends its subscription with an `error` event with the busy text, and
+/// each other subscription receives its `patch`. No subscription stays
+/// silent.
 #[test]
 fn a_run_past_the_free_bytes_ends_its_subscription() {
     let mut writer = loaded();
     let server = serve_limited(writer.app().clone(), answer_budget(SHARE_FILLED));
     let mut open = Vec::new();
-    subscribe_until_busy(server.address, &by_hour_and_kind(), &mut open);
+    subscribe_until_busy(server.address, by_hour_and_kind_until, &mut open);
     assert!(!open.is_empty(), "no subscription fits");
     // Small subscriptions fill the bytes that the large ones leave free.
-    subscribe_until_busy(server.address, &first_hour_by_bucket(), &mut open);
+    subscribe_until_busy(server.address, first_hour_by_bucket_from, &mut open);
     assert_eq!(writer.step().unwrap(), Step::Applied(COMMIT));
     let mut ended = 0;
     for subscribed in &mut open {
@@ -493,5 +581,42 @@ fn a_run_past_the_free_bytes_ends_its_subscription() {
         ended += 1;
     }
     assert!(ended > 0, "each run of {} fit", open.len());
+    server.stop();
+}
+
+/// Subscriptions to different asks each hold their own subscription
+/// state: they fill the bytes of the subscriptions. Subscriptions to equal
+/// asks share one feed and its state, so more of them than that fit. After
+/// a commit, each receives the patch of the one run.
+#[test]
+fn subscriptions_to_equal_asks_share_one_feed() {
+    let mut writer = loaded();
+    let different = serve_limited(writer.app().clone(), answer_budget(SHARE_FILLED));
+    let mut open = Vec::new();
+    subscribe_until_busy(different.address, by_hour_and_kind_until, &mut open);
+    let fit = open.len();
+    // A client holds a state of its own beside the state of the feed
+    // while its first ask runs.
+    assert!(fit >= 2, "{fit} subscriptions fit");
+    drop(open);
+    different.stop();
+
+    let server = serve_limited(writer.app().clone(), answer_budget(SHARE_FILLED));
+    let mut equal = Vec::new();
+    for _ in 0..3 * fit {
+        let mut subscribed = subscribe(server.address, &by_hour_and_kind());
+        assert_eq!(subscribed.status, 200, "{}", subscribed.head);
+        data(&subscribed.next_event().unwrap(), "16/B374D848", "rows");
+        equal.push(subscribed);
+    }
+    assert_eq!(writer.step().unwrap(), Step::Applied(COMMIT));
+    let mut patches = Vec::new();
+    for subscribed in &mut equal {
+        let patch = subscribed.next_event().unwrap();
+        data(&patch, "17/0", "patch");
+        patches.push(patch);
+    }
+    patches.dedup();
+    assert_eq!(patches.len(), 1, "{patches:?}");
     server.stop();
 }

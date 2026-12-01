@@ -40,14 +40,15 @@ subscriptions, as `POST /ask` does. The spec check is part of the ask, so it
 cannot come before that turn. While all of these turns are in use, an ask
 that the spec refuses receives 503 `busy`, and not 400.
 
-A task in `straum-http` keeps the subscription state. It repeats these steps:
+A feed in `straum-http` serves all subscriptions with an equal ask. Its task
+keeps the subscription state of each client. It repeats these steps:
 
-1. Wait for the gap, the stop or the deadline.
-2. Read the applied LSN. Go to step 1 if it did not move.
+1. Wait for the gap or the stop.
+2. Read the applied LSN. Go to step 1 if each client has its rows.
 3. Take an ask turn with `try_acquire`. Go to step 1 if none is free.
-4. Run the ask as `POST /ask` does. Compare its rows with the subscription
-   state.
-5. Send a `patch` event. Then change the subscription state.
+4. Run the ask once, as `POST /ask` does. Compare its rows with the
+   subscription state of each client.
+5. Send a `patch` event to each client. Then change the state of that client.
 
 The row key is the `GROUP BY` columns of the ask. The rows of an answer are
 unique and sorted by row key. So one pass over two sorted lists finds each
@@ -57,20 +58,33 @@ The subscription state is the row key and a 64-bit SipHash of the JSON of each
 row. It does not hold the rows. A hash collision hides one change until the
 row changes again.
 
-The state holds a reservation of the answer byte budget for the life of the
-subscription. Subscriptions share at most half of the ask turns and half of
-that budget. A request past a limit receives 503 `busy`. One event holds at
-most that half of the budget, so a first answer past it receives 400. A
-bench on 2026-12-01 kept the gap of 250 ms: with 100 subscriptions and 10
+Two asks are equal when the syntax reads the same `Ask` from their query and
+parameters. The events do not depend on `Accept`. Only the writer changes the
+store, so equal asks at one applied LSN give equal rows. Thus clients at one
+LSN share one state. The feed writes one patch for each state, and sends
+clones of the same bytes. The feed ends when its last client leaves.
+
+A new subscription runs its own first ask, with the ask turn of its body. It
+takes no turn of the subscriptions when a feed runs its ask. Only an ask gives
+the status of `POST /ask` before the 200. The feed keeps no rows, so it cannot
+write a `rows` event without a run.
+
+Each state holds a reservation of the answer byte budget while a client has
+it. So the bytes of equal asks count once. Subscriptions share at most half
+of the ask turns and half of that budget. A request past a limit receives
+503 `busy`. One event holds at most that half of the budget, so a first
+answer past it receives 400.
+
+A bench on 2026-12-01 kept the gap of 250 ms: with 100 subscriptions and 10
 commits a second, the median time from a commit to its event was 173.3 ms.
 The halves stay, because a few subscriptions do not reach them.
 
 A run holds the state of the rows that the client has and the state of the
 new rows at the same time. A run that cannot hold these bytes and its event
-ends the subscription with an `error` event with the `busy` text. The client
-then opens a new subscription. If the task skipped that run, each later run
-could find the bytes full again. Then the client would receive no event, and
-each run would still use an ask turn.
+ends each subscription of the feed with an `error` event with the `busy`
+text. The client then opens a new subscription. If the task skipped that
+run, each later run could find the bytes full again. Then the client would
+receive no event, and each run would still use an ask turn.
 
 The events are `rows`, `patch`, `as_of`, `error` and `end`. The `id` of
 each is the applied LSN of the rows that the client has after it. An event
@@ -81,13 +95,15 @@ event name and field that it does not know. With these rules, Straum can add
 events later.
 
 A slow client receives fewer events. The task sends through a channel of one
-event. If the client did not read the last event, the task skips the run.
-After a reconnect, the client receives a `rows` event. Straum does not use
+event. If the client did not read the last event, it receives no event from
+the run, and it keeps its state. Its next patch starts from that state. After
+a reconnect, the client receives a `rows` event. Straum does not use
 `Last-Event-ID`, because it has no log.
 
 The deadline of the connection and a stop both end a subscription. The service
-function gives the task the stop signal and the deadline, and the task sends
-`end`. ADR-0019 gives the drain rule. The client opens a new subscription at
+function gives the feed the stop signal and the deadline of each connection.
+The task sends `end` at the stop, and at the first gap after a deadline.
+ADR-0019 gives the drain rule. The client opens a new subscription at
 each deadline.
 
 The body is a small `Body` over a tokio channel, in `straum-http`. If the
@@ -113,7 +129,6 @@ Straum does not take these alternatives:
 This record does not decide these later changes. Each works behind the same
 events:
 
-- One run for all subscriptions that have the same ask text and parameters.
 - A list of the cells that each commit changed. A subscription then skips a
   run that cannot change its answer. This changes the domain and requires its
   own record.
@@ -125,10 +140,11 @@ events:
 
 - A client does not poll. It sees a change within the gap after the writer
   applies the commit.
-- One subscription runs a full ask at each gap while commits come. The patch
-  sends fewer bytes, but it does not use less CPU time. In the bench, 100
-  subscriptions used 105.5% of a core at 10 commits a second, and the writer
-  alone used 0.4% (`just subscribe`, `docs/src/performance.md`).
+- One feed runs a full ask at each gap while commits come. The patch sends
+  fewer bytes, but it does not use less CPU time. Equal asks share that cost,
+  and different asks do not. In the bench at 10 commits a second, 100
+  subscriptions to one ask used 3.8% of a core, and 100 to different asks
+  used 123.7% (`just subscribe`, `docs/src/performance.md`).
 - On a host with one core, the one turn of the subscriptions is also the only
   ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
   subscriptions, this can occur often.
@@ -141,5 +157,6 @@ events:
 - A browser opens six HTTP/1 connections to one origin. A proxy must not
   buffer the reply. The guide says so.
 - A property test holds this rule. The `rows` event and all patches up to LSN
-  L give the rows of a new ask at L. A planted bug, such as a lost delete,
-  makes it fail.
+  L give the rows of a new ask at L. Its clients join one feed at random
+  steps, and one client is slow. A planted bug, such as a lost delete, makes
+  it fail.

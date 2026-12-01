@@ -430,47 +430,67 @@ of the subscriptions, as `POST /ask` does. `App::ask_window` checks the
 ask against the spec only as it runs the ask, with that turn. So while
 no such turn is free, an ask that the spec refuses gets 503, not 400.
 
-The task keeps the subscription state: the row key and a 64-bit
-SipHash of the JSON of each row that it sent. It repeats these steps:
+A feed (`Feed`) is one task for all subscriptions with an equal ask:
+the same `Ask`, which the syntax reads from the query and its
+parameters. `Shares` holds the list of feeds. A new subscription runs
+its first ask with the ask turn of its body. It takes a turn of the
+subscriptions only when no feed runs its ask (`Shares::runs`). Then
+`Shares::join` adds it to the feed of its ask, or starts a new feed.
 
-1. Wait for the gap of 250 ms, the stop, the deadline of the
-   connection or the hang-up of the client.
+The feed keeps a subscription state (`State`) for each client: the row
+key and a 64-bit SipHash of the JSON of each row that the client has.
+Only the writer changes the store, so equal asks at one applied LSN
+give equal rows. Thus clients at one LSN share one state through an
+`Arc`, and the bytes of equal asks count once. A new client whose
+first ask has the LSN of the last run shares the state of that run.
+
+The task repeats these steps:
+
+1. Wait for the gap of 250 ms or the stop. Drop each client that hung
+   up, and send `end` to each client past the deadline of its
+   connection. Take the clients that joined.
 2. Read `App::applied`, which takes no lock of the store. Go to step 1
-   if the applied LSN did not move.
+   if each client with room in its channel has the rows at that LSN.
 3. Take one of the turns that subscriptions may hold, and an ask turn,
    with `try_acquire`. Go to step 1 if either is not free.
-4. Answer the ask on a blocking thread, as `POST /ask` does. Compare
-   its rows with the subscription state.
-5. Send a `patch` event, with no rows if none changed. Then change the
-   subscription state.
+4. Answer the ask once on a blocking thread, as `POST /ask` does.
+   Compare its rows with each state that a client with room has.
+5. Send each client the `patch` from its state, with no rows if none
+   changed. Clients with one state receive clones of the same `Bytes`.
+   Then change the state of each client that received a patch.
 
 The rows of an answer are unique and sorted by row key, so one pass
-over the two lists finds each change. If the client did not read the
-last event, the channel is full and the task skips the run. Every 15 s
-with no new commit, the task sends an `as_of` event. An error of a
-later run ends the body with an `error` event.
+over the two lists finds each change. If a client did not read the
+last event, its channel is full. It receives no patch and keeps its
+state, so its next patch starts from that state. Every 15 s with no new
+commit, the task sends an `as_of` event. An error of a later run ends
+the body of each client with an `error` event, and ends the feed.
 
 Subscriptions may hold at most half of the turns, rounded down and at
-least one, and half of the bytes that answers may hold (`Shares`). The
-subscription state holds its bytes in that half and in all the bytes,
-for the life of the subscription (`Budget`). One event may hold at most
-that half, so a first answer past it gets 400. A run holds the state of
-the old rows and of the new rows at the same time. A run that has too
-few bytes for these and its event ends the body with an `error` event
-with the busy text. If the task skipped that run, each later run could
-find the bytes full again, and the client would receive no event.
+least one, and half of the bytes that answers may hold (`Shares`). Each
+state holds its bytes in that half and in all the bytes while a client
+has it (`Budget`). One event may hold at most that half, so a first
+answer past it gets 400. A run holds the old states and the new state
+at the same time. A run that has too few bytes for these and its
+events ends the feed with an `error` event with the busy text. If the
+task skipped that run, each later run could find the bytes full again,
+and no client would receive an event.
 
-The service function gives the task the stop signal and the deadline
-of the connection. At either one, the task sends `end` and finishes
-the body. If the channel closes with no `end` or `error` event, the
-body fails, and hyper closes the connection. So a panic in the task
-never looks like a normal end (ADR-0002).
+The feed ends when its last client leaves. It leaves the list of feeds
+under the lock of that list (`Listed`), so no client joins a feed that
+ended. The service function gives the feed the stop signal and the
+deadline of each connection. At the stop, and at the first gap after a
+deadline, the task sends `end` and finishes the body. If the channel
+closes with no `end` or `error` event, the body fails, and hyper closes
+the connection. So a panic in the task never looks like a normal end
+(ADR-0002).
 
-The task waits for room in the channel to send `end`. hyper takes a
-chunk only when it can buffer it (`proto/h1/dispatch.rs`), so a body
-that fails does not free a connection sooner. Thus a client that does
-not read can hold its connection at a stop, as an unread answer can,
-for at most the 10 s of the drain.
+A task of its own waits for room in the channel to send `end` or
+`error`, so a client that does not read holds up no other client.
+hyper takes a chunk only when it can buffer it (`proto/h1/dispatch.rs`),
+so a body that fails does not free a connection sooner. Thus a client
+that does not read can hold its connection at a stop, as an unread
+answer can, for at most the 10 s of the drain.
 
 ## Model
 
@@ -586,7 +606,7 @@ a property test.
 | Bound cells are the keyed cells, bound as the dims are now. | They exist only for a fact whose joins all read fact columns, one of them no key; any other fact's would be as many as its keyed cells (`Bound::new`). A dim change moves the ones that name its key (`Store::retarget`): one walk for an update that keeps the key, none for a key the join columns never coded. A dim truncate or load makes them again (`Store::rebuild_dim`). An ask reads them whenever the fact keeps them (`Store::reading`). |
 | Lag never understates. | Readings merge only toward older (`Lag::read`); `matches_every_reading_kept` checks it against a reference that keeps every reading. |
 | A process loads once. | The writer loads one new store and swaps it in for the empty one, and a step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. A start after a failure is a new process. |
-| The events of a subscription give its answer. | The `rows` event and each `patch` after it, up to an LSN, give the rows of a new ask at that LSN. A property test holds this rule (`events_give_the_rows_of_a_new_ask_at_each_id`, ADR-0022). |
+| The events of a subscription give its answer. | The `rows` event and each `patch` after it, up to an LSN, give the rows of a new ask at that LSN. A property test holds this rule for the clients of one feed, which join at random steps, one of them slow (`events_give_the_rows_of_a_new_ask_at_each_id`, ADR-0022). |
 | One name, one thing, per view. | The time, keys, dim columns and measures share a namespace, and an answer's columns are its names (`Spec::new`, `Spec::check_ask`). |
 
 ## State machines

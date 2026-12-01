@@ -78,10 +78,10 @@ impl Sender {
         self.sender.capacity() > 0
     }
 
-    /// Completes when the body is gone, because the client closed the
+    /// Whether the body is gone, because the client closed the
     /// connection.
-    pub(crate) async fn closed(&self) {
-        self.sender.closed().await;
+    pub(crate) fn is_closed(&self) -> bool {
+        self.sender.is_closed()
     }
 
     /// Sends the last chunk. The body then ends normally.
@@ -192,8 +192,8 @@ mod tests {
         drop(events);
         let refused = sender.try_send(Bytes::from_static(b"one"));
         assert!(matches!(refused, Err(TrySendError::Closed(()))));
+        assert!(sender.is_closed());
         let runtime = crate::runtime().unwrap();
-        runtime.block_on(sender.closed());
         let last = runtime.block_on(sender.finish(Bytes::from_static(b"end")));
         assert!(last.is_err());
     }

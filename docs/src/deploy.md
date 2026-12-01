@@ -179,22 +179,23 @@ bodies cannot fill the memory and cannot lock out other asks.
 
 Straum serves a few subscriptions. Open them from a service that signs
 in its own clients and sends the events to them. Do not open a
-subscription for each user. One subscription runs its full ask at each
-gap while commits come. [Subscriptions](performance.md#subscriptions)
-gives the CPU time that a bench measured.
+subscription for each user. Subscriptions with an equal ask share one
+run of the ask at each gap while commits come. Each other ask runs on
+its own. [Subscriptions](performance.md#subscriptions) gives the CPU
+time that a bench measured.
 
 Subscriptions may run at most half as many asks at once as Straum has
 cores, at least one. They may also hold at most half of the bytes
-above. Each open subscription holds some of these bytes for the row key
-and a 64-bit hash of each row of its answer. One event may hold at most
-half of the bytes, so a first answer larger than that gets 400
-([Subscriptions](asks.md#subscriptions)).
+above. The open subscriptions hold some of these bytes for the row key
+and a 64-bit hash of each row of their answers, once for each ask. One
+event may hold at most half of the bytes, so a first answer larger than
+that gets 400 ([Subscriptions](asks.md#subscriptions)).
 
-A new subscription past either limit gets 503 busy. An open
-subscription skips its run while no turn is free. A run holds the row
-key and hash of the old rows and of the new rows at the same time. A
-run that has too few bytes for these and its event ends its
-subscription with an `error` event with the busy text.
+A new subscription past either limit gets 503 busy. A run of an open
+subscription waits for the next gap while no turn is free. A run holds
+the row key and hash of the old rows and of the new rows at the same
+time. A run that has too few bytes for these and its event ends each
+subscription to its ask with an `error` event with the busy text.
 
 On a host with one core, the one turn of the subscriptions is also the
 only ask turn. While a run holds it, `POST /ask` gets 503 busy. With

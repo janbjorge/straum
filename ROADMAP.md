@@ -91,6 +91,5 @@ find the cell in the index.
 - Percentile asks miss the 1 ms target; ADR-0005 lists the steps.
 - Keeping the widest width for a time, and a sliding window
   (ADR-0010).
-- One run for all subscriptions with the same ask, a list of the cells
-  that each commit changed, a resume from an LSN, and admission by the
-  measured time of each run (ADR-0022).
+- A list of the cells that each commit changed, a resume from an LSN,
+  and admission by the measured time of each run (ADR-0022).
