@@ -298,6 +298,13 @@ straum: Straum holds 1843.2 MiB of resident memory, past the --max-memory limit 
 `straum status` says which state it is in and why
 ([Command line](cli.md#straum-status)).
 
+Straum serves no metrics. To watch a Straum, read `GET /status` with
+`Accept: application/json` ([endpoints](asks.md#endpoints)). Compare
+`lag_ms` with `max_lag_ms`, `wal_retained_bytes` with
+`max_retained_wal_bytes`, and `resident_bytes` with
+`max_memory_bytes`. Past each limit, `/readyz` turns off or Straum
+stops, so warn before a value gets near its limit.
+
 ### Large transactions
 
 A transaction that changes more rows of the spec's tables than
