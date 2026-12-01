@@ -48,7 +48,7 @@ ALTER TABLE \"plan\".\"zones\" REPLICA IDENTITY FULL;
     }
     db.run("ALTER ROLE straum_plan PASSWORD 'plan'");
     let pg = source_over(
-        dsn_as(&pg.dsn, "straum_plan", "plan"),
+        pg.dsn_as("straum_plan", "plan"),
         "plan",
         Replication::Logical,
     );
@@ -748,7 +748,7 @@ fn dim_role_problems(pg: &PostgresContainer) {
              GRANT SELECT ON $S.f TO $S; CREATE PUBLICATION",
     );
     let db = Db::new(pg, name, &tables);
-    let mut source = source_over(dsn_as(&pg.dsn, name, "r"), name, Replication::Logical);
+    let mut source = source_over(pg.dsn_as(name, "r"), name, Replication::Logical);
     assert_eq!(
         setup_problems(name, source.open(&db.spec(DIM_SPEC))),
         ["d: Straum's role can't read dimnoselect.d: GRANT SELECT ON dimnoselect.d"],
@@ -769,7 +769,7 @@ fn row_security_problems(pg: &PostgresContainer) {
          CREATE POLICY positive ON $S.f USING (x > 0);"
     );
     let mut db = Db::new(pg, name, &tables);
-    let dsn = dsn_as(&pg.dsn, name, "r");
+    let dsn = pg.dsn_as(name, "r");
     let spec = db.spec(&spec);
     assert_eq!(
         setup_problems(
@@ -941,11 +941,7 @@ fn the_role_must_read_every_table() {
     let mut db = Db::new(&pg, "access", TABLES);
     let spec = db.spec(SPEC);
     db.run("CREATE ROLE reader LOGIN REPLICATION PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO reader");
-    let mut reader = source_over(
-        dsn_as(&pg.dsn, "reader", "r"),
-        "access",
-        Replication::Logical,
-    );
+    let mut reader = source_over(pg.dsn_as("reader", "r"), "access", Replication::Logical);
     let error = reader.open(&spec).unwrap_err().to_string();
     for table in ["zones", "trips", "logins"] {
         let line =

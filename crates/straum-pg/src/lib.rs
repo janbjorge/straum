@@ -18,7 +18,6 @@
 mod catalog;
 mod copy_scripts;
 mod decode;
-mod dsn;
 mod error;
 mod load;
 mod pgoutput;
@@ -41,6 +40,8 @@ mod wal_bench;
 mod wire;
 
 pub use copy_scripts::{CopyScripts, copy_scripts};
-pub use dsn::{Dsn, DsnError, PgEnv};
 pub use plan::{plan, table_names};
 pub use source::{Postgres, Replication, check};
+/// The DSN: a connection string as psql takes it, which libpq checks and
+/// reads.
+pub use straum_libpq::Conninfo as Dsn;

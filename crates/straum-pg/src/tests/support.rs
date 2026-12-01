@@ -8,7 +8,7 @@
 use std::fmt::Debug;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::slice;
@@ -21,8 +21,8 @@ use straum_domain::{
     Value, decimal, format_date, format_uuid, push_wide_decimal,
 };
 
+use crate::Dsn;
 use crate::catalog::{self, Catalog};
-use crate::dsn::Dsn;
 use crate::error::Error;
 use crate::source::{Postgres, Replication, parse_lsn};
 pub(crate) use crate::tests::compose::{Service, Stack};
@@ -102,10 +102,22 @@ exec docker-entrypoint.sh postgres -c ssl=on \
 pub(crate) struct PostgresContainer {
     pub(crate) container: Stack,
     pub(crate) dsn: Dsn,
-    pub(super) _ca: Option<TempFile>,
+    pub(super) ca: Option<TempFile>,
 }
 
 impl PostgresContainer {
+    /// The text of a DSN of the server, signed in as `role` with
+    /// `password`: verify-full against the test's CA when the server has
+    /// TLS, else plain TCP.
+    pub(super) fn dsn_text(&self, role: &str, password: &str) -> String {
+        server_dsn(self.container.port, self.ca.as_ref(), role, password)
+    }
+
+    /// The DSN of the server, signed in as `role` with `password`.
+    pub(super) fn dsn_as(&self, role: &str, password: &str) -> Dsn {
+        Dsn::parse(&self.dsn_text(role, password)).unwrap()
+    }
+
     /// What `pg_waldump` prints of the server's WAL directory, read in
     /// `directory`, with `arguments` after it.
     pub(super) fn waldump(&self, directory: &str, arguments: &[String]) -> String {
@@ -179,13 +191,22 @@ pub(super) fn postgres_at_replica(tag: &str) -> PostgresContainer {
 /// PostgreSQL as `service` runs it, without TLS.
 pub(crate) fn plain(service: Service) -> PostgresContainer {
     let container = start(service);
-    let port = container.port;
-    let dsn = format!("postgres://postgres:{PASSWORD}@127.0.0.1:{port}/postgres?sslmode=disable");
+    let dsn = server_dsn(container.port, None, "postgres", PASSWORD);
     PostgresContainer {
         container,
         dsn: Dsn::parse(&dsn).unwrap(),
-        _ca: None,
+        ca: None,
     }
+}
+
+/// The text of a DSN of the server on `port`, as `key=value` pairs:
+/// verify-full against `ca` when there is one, else plain TCP.
+fn server_dsn(port: u16, ca: Option<&TempFile>, role: &str, password: &str) -> String {
+    let tls = match ca {
+        Some(ca) => format!("sslmode=verify-full sslrootcert={}", ca.0.display()),
+        None => "sslmode=disable".to_owned(),
+    };
+    format!("host=127.0.0.1 port={port} user={role} password={password} dbname=postgres {tls}")
 }
 
 /// As [`postgres`], with ssl on. The DSN trusts the test's CA alone.
@@ -204,14 +225,11 @@ pub(super) fn postgres_tls() -> PostgresContainer {
     let port = container.port;
     let printed = container.exec(&["cat", "/tmp/ca.pem"]);
     let ca = TempFile::new(&format!("ca-{port}.pem"), &printed.stdout);
-    let dsn = format!(
-        "postgres://postgres:{PASSWORD}@127.0.0.1:{port}/postgres?sslrootcert={}",
-        ca.0.display()
-    );
+    let dsn = server_dsn(port, Some(&ca), "postgres", PASSWORD);
     PostgresContainer {
         container,
         dsn: Dsn::parse(&dsn).unwrap(),
-        _ca: Some(ca),
+        ca: Some(ca),
     }
 }
 
@@ -340,18 +358,6 @@ impl Db {
         let source = source_over(self.dsn.clone(), &self.name, PHYSICAL);
         Writer::new(App::new(self.spec(spec), LIMITS), source)
     }
-}
-
-/// The text of `dsn` signed in as `role` with `password`. A `Dsn` prints
-/// itself without its password, so this puts one back.
-pub(super) fn dsn_text(dsn: &Dsn, role: &str, password: &str) -> String {
-    dsn.to_string()
-        .replace("postgres@", &format!("{role}:{password}@"))
-}
-
-/// `dsn` signed in as `role` with `password`.
-pub(super) fn dsn_as(dsn: &Dsn, role: &str, password: &str) -> Dsn {
-    Dsn::parse(&dsn_text(dsn, role, password)).unwrap()
 }
 
 /// A source over `dsn` that streams the publication `publication` by
@@ -827,6 +833,7 @@ pub(crate) fn later(pause: Duration, bytes: Vec<u8>) -> Part {
 /// sent it.
 pub(crate) struct FakeServer {
     pub(crate) dsn: Dsn,
+    pub(crate) port: u16,
     pub(crate) received: thread::JoinHandle<Vec<u8>>,
 }
 
@@ -834,48 +841,62 @@ pub(crate) struct FakeServer {
 /// answer to its first query, as [`serve`] does.
 pub(crate) fn scripted(parts: Vec<Part>) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dsn = fake_dsn(&listener);
+    let (dsn, port) = (fake_dsn(&listener), listener.local_addr().unwrap().port());
     let received = thread::spawn(move || serve(&listener, &signed_in(), now(set_done()), parts));
-    FakeServer { dsn, received }
+    FakeServer {
+        dsn,
+        port,
+        received,
+    }
 }
 
 /// A fake for PostgreSQL that takes the connection and says nothing for
 /// `silence`.
 pub(crate) fn silent(silence: Duration) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dsn = fake_dsn(&listener);
+    let (dsn, port) = (fake_dsn(&listener), listener.local_addr().unwrap().port());
     let received = thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
         thread::sleep(silence);
         drop(socket);
         Vec::new()
     });
-    FakeServer { dsn, received }
+    FakeServer {
+        dsn,
+        port,
+        received,
+    }
 }
 
 /// A DSN for the fake server on `listener`, without TLS. Its password
 /// keeps libpq from looking for one in the environment or a file.
 pub(super) fn fake_dsn(listener: &TcpListener) -> Dsn {
-    environment_is_overridden();
     let port = listener.local_addr().unwrap().port();
-    Dsn::parse(&format!(
-        "postgres://straum:{PASSWORD}@127.0.0.1:{port}/straum?sslmode=disable"
-    ))
-    .unwrap()
+    Dsn::parse(&fake_dsn_text("127.0.0.1", &port.to_string())).unwrap()
+}
+
+/// The text of a DSN for a fake server at `host` and `port`, as
+/// [`fake_dsn`] gives it. Each may be a list.
+pub(super) fn fake_dsn_text(host: &str, port: &str) -> String {
+    environment_is_overridden();
+    format!(
+        "host={host} port={port} user=straum password={PASSWORD} dbname=straum \
+         sslmode=disable"
+    )
 }
 
 /// The variables of libpq's that the tests give values of their own. Each
-/// DSN names the host, port, user, database, password and sslmode, and the
-/// roots with TLS. Straum fixes the application name and the encoding, and
-/// sets the dates after the start.
-const OVERRIDDEN: [&str; 12] = [
+/// DSN names the host, port, user, database and password, and the roots
+/// with TLS. Some tests leave `sslmode` out, so `PGSSLMODE` must be unset.
+/// Straum fixes the application name and the encoding, and sets the dates
+/// after the start.
+const OVERRIDDEN: [&str; 11] = [
     "PGHOST",
     "PGPORT",
     "PGUSER",
     "PGDATABASE",
     "PGPASSWORD",
     "PGPASSFILE",
-    "PGSSLMODE",
     "PGSSLROOTCERT",
     "PGAPPNAME",
     "PGCLIENTENCODING",
@@ -903,10 +924,12 @@ pub(super) fn environment_is_overridden() {
 }
 
 /// A run of `test` alone in this test binary, with no variable that
-/// starts with PG but `variables`.
+/// starts with PG but `variables`. Its home directory does not exist, so
+/// libpq finds no file of the tester's there.
 pub(super) fn run_alone(test: &str, variables: &[(&str, &str)]) -> std::process::Command {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", test]);
+    let home = std::env::temp_dir().join(format!("straum-{}-no-home", process::id()));
+    command.args(["--exact", test]).env("HOME", home);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("PG") {
             command.env_remove(name);
@@ -929,27 +952,39 @@ pub(super) fn serve(
 ) -> Vec<u8> {
     let (mut socket, _) = listener.accept().unwrap();
     let mut received = Vec::new();
-    if read_frame(&mut socket, &mut received, Frame::Startup)
-        && socket.write_all(start).is_ok()
-        && read_frame(&mut socket, &mut received, Frame::Message)
-        && written(&mut socket, dates)
-        && read_frame(&mut socket, &mut received, Frame::Message)
-    {
-        for part in parts {
-            // The client may hang up first.
-            if !written(&mut socket, part) {
-                break;
-            }
-        }
-    }
+    play(&mut socket, &mut received, start, dates, parts);
     // The client sees the end of the stream once it has read the parts.
     let _ = socket.shutdown(Shutdown::Write);
     let _ = socket.read_to_end(&mut received);
     received
 }
 
+/// What [`serve`] plays on `socket`, up to the last of the parts. The
+/// socket is TCP, or a Unix socket.
+pub(super) fn play(
+    socket: &mut (impl Read + Write),
+    received: &mut Vec<u8>,
+    start: &[u8],
+    dates: Part,
+    parts: Vec<Part>,
+) {
+    if read_frame(socket, received, Frame::Startup)
+        && socket.write_all(start).is_ok()
+        && read_frame(socket, received, Frame::Message)
+        && written(socket, dates)
+        && read_frame(socket, received, Frame::Message)
+    {
+        for part in parts {
+            // The client may hang up first.
+            if !written(socket, part) {
+                break;
+            }
+        }
+    }
+}
+
 /// Writes `part` after its pause; false once the client has hung up.
-fn written(socket: &mut TcpStream, part: Part) -> bool {
+fn written(socket: &mut impl Write, part: Part) -> bool {
     let Part { pause, bytes } = part;
     thread::sleep(pause);
     socket.write_all(&bytes).is_ok()
@@ -964,7 +999,7 @@ pub(super) enum Frame {
 
 /// Reads one frame of the client's into `received`; false once the client
 /// has hung up.
-pub(super) fn read_frame(socket: &mut TcpStream, received: &mut Vec<u8>, frame: Frame) -> bool {
+pub(super) fn read_frame(socket: &mut impl Read, received: &mut Vec<u8>, frame: Frame) -> bool {
     let header = match frame {
         Frame::Startup => 4,
         Frame::Message => 5,

@@ -45,7 +45,8 @@ on the line wins, and an empty variable is unset.
                                required
   --publication NAME           the publication straum plan made (straum)
   --dsn-file FILE              a file holding the DSN; else STRAUM_DSN,
-                               else PGHOST and the other libpq variables
+                               else libpq's variables and defaults, as
+                               for psql
   --max-lag SECONDS            lag before /readyz turns off (30)
   --max-retained-wal BYTES     WAL retained for the slot before Straum
                                stops (4Gi; takes Ki, Mi, Gi or Ti)
@@ -72,10 +73,12 @@ usage: straum plan FILE --wal logical|physical [flags]
 
 Prints the SQL that sets PostgreSQL up for FILE, the spec. With --wal
 logical: logical decoding, the role, its grants and the publication.
-With --wal physical: the role and its grants. With a DSN the role is
-its user, unless --role names another. Only the DSN's user gets the
-DSN's password, as a SCRAM-SHA-256 verifier. --out writes the SQL to a
-file instead of stdout.
+With --wal physical: the role and its grants. With a DSN, or a libpq
+variable that names the server or the sign-in, the role is the user
+that libpq signs in as, unless --role names another. Only that user
+gets libpq's password, from the DSN, PGPASSWORD or the password file,
+as a SCRAM-SHA-256 verifier. --out writes the SQL to a file instead of
+stdout.
 
 --copy writes two psql scripts into DIR that copy the tables of one or
 more specs: export.sql runs on the source and writes their schema and
@@ -87,10 +90,10 @@ psql connects, so Straum reads no database.
                       the WAL straum run reads; required for the
                       setup SQL
   --publication NAME  the publication to make (straum)
-  --role NAME         the role straum run connects as (the DSN's user,
-                      else straum)
+  --role NAME         the role straum run connects as (libpq's user
+                      with a DSN, PGHOST, PGUSER and the like, else straum)
   --dsn-file FILE     a file holding the DSN; else STRAUM_DSN, else
-                      PGHOST and the other libpq variables
+                      libpq's variables and defaults, as for psql
   --copy DIR          write export.sql and load.sql into DIR instead
   --tables            print the specs' tables instead, one per line, as
                       `pg_dump -t` takes them
@@ -111,7 +114,7 @@ it finds none. Run it before a deploy.
   --wal logical|physical  the WAL straum run reads; required
   --publication NAME      the publication straum run reads (straum)
   --dsn-file FILE         a file holding the DSN; else STRAUM_DSN, else
-                          PGHOST and the other libpq variables
+                          libpq's variables and defaults, as for psql
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-check
 ";

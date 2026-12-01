@@ -72,7 +72,8 @@ time. So a reader stuck in DNS, a connect or a silent server can't
 stretch it. Every connection also gives up when it has not started
 within 10 seconds. That is libpq's `connect_timeout`, a total for each
 address of the host, from the socket to the sign-in. Straum sets it
-only when neither a service file nor `PGCONNECT_TIMEOUT` sets one.
+only when neither the DSN, a service file nor `PGCONNECT_TIMEOUT` sets
+one.
 After the sign-in, the server has 10 seconds to answer the `SET` of the
 dates. Checking from the stream thread was rejected. It stops reading
 the socket while its queue is full, which a stuck writer causes, so it

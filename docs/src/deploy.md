@@ -25,9 +25,9 @@ sudo install -m 755 straum-x86_64-unknown-linux-musl /usr/local/bin/straum
 `gh attestation verify straum-x86_64-unknown-linux-musl --repo
 janbjorge/straum` checks it was built by this repository's CI;
 `gh attestation verify oci://ghcr.io/janbjorge/straum:X.Y.Z --repo
-janbjorge/straum` does the same for an image. Outside the image, the
-binary trusts the CA bundle of the host for TLS
-([Connect](postgresql.md#2-connect)).
+janbjorge/straum` does the same for an image. Outside the image, set
+`SSL_CERT_FILE` to the CA bundle of the host for
+`sslrootcert=system` ([TLS](postgresql.md#tls)).
 
 A release has no binary for macOS or another system. Build one with
 Rust 1.100 or newer, a C compiler, perl and make, which libpq and
@@ -41,7 +41,7 @@ base with no shell and no package manager. It runs as user 65532.
 ## Run it
 
 ```sh
-export STRAUM_DSN='postgres://straum:PASSWORD@db.example.com:5432/app'
+export STRAUM_DSN='postgres://straum:PASSWORD@db.example.com:5432/app?sslmode=verify-full&sslrootcert=system'
 straum run usage.sql --wal logical
 ```
 
@@ -375,13 +375,15 @@ Without `maxMemory`, they may hold `maxStreamMemory`, on top of the
 cells.
 
 A certificate authority (CA) that is not in the image's CA bundle, such
-as Amazon RDS's or Cloud SQL's ([Connect](postgresql.md#2-connect)), is
-a Secret named by `rootCert.existingSecret`, mounted at
+as Amazon RDS's or Cloud SQL's ([TLS](postgresql.md#tls)), is a
+Secret named by `rootCert.existingSecret`, mounted at
 `/etc/straum-tls/ca.pem`. The DSN names that path:
 
 ```text
-postgres://straum:PASSWORD@HOST:5432/DATABASE?sslrootcert=/etc/straum-tls/ca.pem
+postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem
 ```
+
+For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
 
 ## Docker Compose
 
@@ -409,9 +411,10 @@ are built into an image on top of the release's. The build needs
 `spec.sql` and the Amazon RDS
 [`global-bundle.pem`](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem)
 beside the Dockerfile. The DSN names the roots with
-`sslrootcert=/etc/straum-tls/ca.pem`. For a server that the image's CA
-bundle checks, remove the last `COPY` line of the Dockerfile. The DSN
-arrives as `STRAUM_DSN`. The task gives `--max-stream-memory 256Mi`,
+`sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem`. For a server
+that the image's CA bundle checks, remove the last `COPY` line of the
+Dockerfile, and give `sslrootcert=system`. The DSN arrives as
+`STRAUM_DSN`. The task gives `--max-stream-memory 256Mi`,
 so the memory on top of the cells stays well under its 2 GiB. Run one
 task, and let the new one become ready before the old one stops:
 PostgreSQL then holds two slots only while both are up.

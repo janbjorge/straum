@@ -126,64 +126,96 @@ stream](how-it-works.md#the-physical-stream) says why.
 Straum reads its data source name (DSN) from the file `--dsn-file`
 names, else from `STRAUM_DSN`, never from the command line.
 `straum run` also takes the file from `STRAUM_DSN_FILE` when the line
-has no `--dsn-file` ([Flags](cli.md#flags)):
+has no `--dsn-file` ([Flags](cli.md#flags)). The DSN is a connection
+string of libpq, PostgreSQL's own client, as psql takes it: a URL, or
+`key=value` pairs.
 
 ```text
-postgres://straum:PASSWORD@db.example.com:5432/app
+postgres://straum:PASSWORD@db.example.com:5432/app?sslmode=verify-full&sslrootcert=system
+host=db.example.com dbname=app user=straum sslmode=verify-full sslrootcert=system
 ```
 
-The scheme is `postgres://` or `postgresql://`. The port defaults to
-5432 and the database to the user's name. Percent-encode `@`, `?` and
-`/` in the password; a raw `?` or `/` is refused. The URL names one
-host. Only the parameters `sslmode` and `sslrootcert` are taken. An
-error about a parameter never repeats its text, which could be a
-password's.
+Each key means what it means to psql: a list of hosts, a Unix socket
+as the host, `hostaddr`, `service`, a client certificate and the rest
+([libpq's keys](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS)).
+In a URL, percent-encode `@`, `?` and `/` in the password as `%40`,
+`%3F` and `%2F`. Straum refuses a raw `@` or `/` there: libpq would
+read a part of the password as the host or the database.
 
-An empty `STRAUM_DSN` counts as unset. With neither the file nor
-`STRAUM_DSN`, Straum reads libpq's variables: `PGHOST` or `PGHOSTADDR`,
-`PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
-`PGSSLROOTCERT`. They default as the URL does, and `PGUSER` to the OS
-user. `PGHOST` names one host, and not a Unix socket.
+An empty `STRAUM_DSN` counts as unset, but an empty DSN file fails: a
+secret that is mounted empty does not fall back to libpq's variables.
+With neither the file nor `STRAUM_DSN`, Straum connects as psql does
+with no DSN.
 
-Straum connects through libpq, PostgreSQL's own client. It signs in
-with each method that psql takes, except GSSAPI and OAuth: the libpq
-that Straum builds in has neither. libpq takes what the DSN leaves out
-as for psql. That is a password from `PGPASSWORD` or the password file,
-`~/.pgpass` or the file `PGPASSFILE` names. It is also `PGOPTIONS`,
-`PGCONNECT_TIMEOUT`, a client certificate and the rest of its
-variables. A connection that does not start within 10 s fails, unless
-`PGCONNECT_TIMEOUT` gives another time. libpq writes two things to
-stderr. One is a notice that the server sends while the connection
-starts. The other is its warning about a password file that others can
-read.
+libpq takes each key that the DSN leaves out from the service file,
+then from its variables, such as `PGHOST`, `PGUSER` and `PGPASSWORD`,
+then from its defaults. The password can also come from the password
+file, `~/.pgpass` or the file `PGPASSFILE` names. libpq reads that file
+only when its owner alone can read it, and writes a warning to stderr
+about one that others can read. A DSN that does not parse fails with
+libpq's words, cut before the first part of the DSN: that part could
+be a password.
+
+Straum sets four keys after the DSN, so that they win. The
+`application_name` is `straum`, the `client_encoding` is `UTF8`, and
+`replication` is what each connection needs. `options` holds the
+options of the DSN, the service file or `PGOPTIONS`, then the session
+settings of Straum, which win over them.
+
+A connection that does not start within 10 s fails, unless the DSN,
+the service file or `PGCONNECT_TIMEOUT` sets `connect_timeout`. Straum
+signs in with each method that psql takes, except GSSAPI and OAuth: the
+libpq that Straum builds in has neither. libpq writes to stderr each
+notice that the server sends while the connection starts.
 
 Use the server's direct endpoint, not a pooler: the replication
 connection needs a session of its own.
 
-Unlike `libpq`, Straum checks that the certificate chains to a trusted
-root and names the host for every `sslmode` but `disable`:
+### TLS
 
-| `sslmode` | What Straum does |
+Straum adds no rule of its own to TLS: `sslmode` and each other `ssl`
+key go to libpq as they are.
+
+| `sslmode` | What libpq does |
 | --- | --- |
-| omitted, `require`, `verify-ca`, `verify-full` | TLS, checking the certificate and the host name |
 | `disable` | Plain TCP |
-| `allow`, `prefer` | Refused, since they fall back to plain TCP |
+| `allow` | Plain TCP, then TLS if the server refuses plain TCP; no check of the certificate, unless a root file exists |
+| `prefer`, or omitted | TLS, then plain TCP if the server has no TLS or the TLS start fails; no check of the certificate, unless a root file exists |
+| `require` | TLS; no check of the certificate, unless a root file exists |
+| `verify-ca` | TLS; the certificate must chain to a root of `sslrootcert` |
+| `verify-full` | TLS; as `verify-ca`, and the certificate must name the host |
 
-Without `sslrootcert`, or with `sslrootcert=system`, Straum trusts the
-first CA bundle of the host that it finds of these:
-`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
-`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,
-`/etc/ssl/ca-bundle.pem` and `/etc/ssl/cert.pem`. When `SSL_CERT_FILE`
-or `SSL_CERT_DIR` is set, OpenSSL reads the roots from it instead. The
-image sets `SSL_CERT_FILE` to its CA bundle. On a host with none of
-these, Straum trusts no root, and TLS fails. Your provider may sign with
-its own certificate authority (CA), as Amazon RDS and Cloud SQL do.
-Then download its bundle and name it with `sslrootcert`. The
-[chart](deploy.md#kubernetes) mounts its bundle at
+> [!WARNING]
+> A DSN without `sslmode` uses `prefer`, unless it gives
+> `sslrootcert=system`. `prefer` does not check the certificate, and it
+> falls back to plain TCP when the server, or a machine between, says
+> that it has no TLS, or when the TLS start fails. Until 2026-12-01
+> Straum checked the certificate and the host name for a DSN without
+> `sslmode`. Give each DSN in production `sslmode=verify-full` and
+> `sslrootcert`.
+
+`verify-ca` and `verify-full` need roots. Without `sslrootcert`, libpq
+reads `~/.postgresql/root.crt`, and fails as psql does when that file
+does not exist. When the root file exists, `allow`, `prefer` and
+`require` also check the chain, as `verify-ca` does. But a root file
+protects neither `allow` nor `prefer` from a machine between.
+`prefer` goes on over plain TCP when the check fails. `allow` tries
+plain TCP first, and uses TLS only when the server refuses plain TCP.
+
+`sslrootcert=system` trusts the roots of OpenSSL. libpq takes it only
+with `verify-full`, and makes `verify-full` the default for a DSN with
+no `sslmode`. The OpenSSL that Straum builds in finds those roots
+through `SSL_CERT_FILE` or `SSL_CERT_DIR`. The image sets
+`SSL_CERT_FILE` to its CA bundle. On another host, set `SSL_CERT_FILE`
+to the host's bundle, such as `/etc/ssl/certs/ca-certificates.crt`.
+
+Your provider may sign with its own certificate authority (CA), as
+Amazon RDS and Cloud SQL do. Then download its bundle and name it with
+`sslrootcert`. The [chart](deploy.md#kubernetes) mounts its bundle at
 `/etc/straum-tls/ca.pem`:
 
 ```text
-postgres://straum:PASSWORD@db.example.com/app?sslrootcert=/etc/straum-tls/ca.pem
+postgres://straum:PASSWORD@db.example.com/app?sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem
 ```
 
 ## What Straum checks at start

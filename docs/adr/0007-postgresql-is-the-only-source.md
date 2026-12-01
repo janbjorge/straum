@@ -69,9 +69,10 @@ parser for the physical stream (ADR-0008).
   (ADR-0012). Straum owns only the protocol work on bytes: binary
   `COPY`, pgoutput, keepalives and the WAL (ADR-0002). Each sign-in
   method of libpq works but two: GSSAPI and OAuth. `pq-src` defines no
-  `ENABLE_GSS` and builds no libcurl for OAuth. libpq takes each key
-  that the DSN leaves out from its variables or a service file, as for
-  psql.
+  `ENABLE_GSS` and builds no libcurl for OAuth. The DSN is any
+  connection string of libpq's. libpq takes each key that it leaves
+  out from its variables, a service file, the password file or its
+  defaults, as for psql.
 - A load holds about 1.2 MB per column beside the store. The taxi month
   loads in 1.9 to 2.0 s; PostgreSQL alone copies it out in 1.4 s.
   Nothing from the spec runs in PostgreSQL.

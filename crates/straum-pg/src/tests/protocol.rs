@@ -16,8 +16,8 @@ use straum_domain::{Spec, Store};
 
 use super::references::*;
 use super::support::*;
+use crate::Dsn;
 use crate::decode::Decoder;
-use crate::dsn::Dsn;
 use crate::source::{Replication, WAL_READ_TIMEOUT, plain, read_wal};
 use crate::stream::{Reader, Stream};
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
@@ -38,11 +38,7 @@ fn connection_errors() {
 /// password is new to this run, so no password in the environment or a
 /// password file knows it.
 fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
-    let mut source = source_over(
-        dsn_as(&pg.dsn, "postgres", "wrong"),
-        "p",
-        Replication::Logical,
-    );
+    let mut source = source_over(pg.dsn_as("postgres", "wrong"), "p", Replication::Logical);
     let error = source.open(spec).unwrap_err().to_string();
     assert!(
         error.contains("password authentication failed for user \"postgres\""),
@@ -57,7 +53,7 @@ fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
             since.as_nanos()
         ))
         .unwrap();
-    let bare = dsn_text(&pg.dsn, "unknown", "x").replace("unknown:x@", "unknown@");
+    let bare = pg.dsn_text("unknown", "x").replace(" password=x", "");
     let error = source_over(Dsn::parse(&bare).unwrap(), "p", Replication::Logical)
         .open(spec)
         .unwrap_err()
@@ -228,7 +224,7 @@ fn a_silent_server_fails_the_start() {
         format!(
             "connection to server at \"127.0.0.1\", port {} failed: \
              timeout expired",
-            server.dsn.port
+            server.port
         )
     );
 }
@@ -245,6 +241,7 @@ fn a_server_silent_after_the_sign_in_fails_the_start() {
     let silence = CONNECT_TIMEOUT * 3;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dsn = fake_dsn(&listener);
+    let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
         serve(
             &listener,
@@ -267,9 +264,8 @@ fn a_server_silent_after_the_sign_in_fails_the_start() {
     assert_eq!(
         error.to_string(),
         format!(
-            "connection to PostgreSQL: PostgreSQL at 127.0.0.1:{} sent nothing for 10 s \
-             while the connection started",
-            dsn.port
+            "connection to PostgreSQL: PostgreSQL at 127.0.0.1:{port} sent nothing for 10 s \
+             while the connection started"
         )
     );
     assert!(crate::wire::timed_out(&match error {
@@ -340,6 +336,95 @@ fn the_environment_reaches_the_start() {
         assert!(output.status.success(), "{variables:?}: {printed}");
         assert!(printed.contains("1 passed"), "{variables:?}: {printed}");
     }
+}
+
+/// The service file that the DSN names gives the keys that it leaves out,
+/// with its startup options and its `connect_timeout`. The options go
+/// before Straum's, so Straum's win. A test runs this one alone, with
+/// `PGSERVICEFILE` naming a service of a fake server and one of a silent
+/// server.
+#[test]
+#[ignore = "a_service_file_reaches_the_start runs it with its own environment"]
+fn a_service_gives_its_keys() {
+    let scripted = Dsn::parse("service=straum_scripted").unwrap();
+    drop(Connection::connect(&scripted, ConnectionKind::Sql).unwrap());
+    let silent = Dsn::parse("service=straum_silent").unwrap();
+    let clock = Instant::now();
+    let error = Connection::connect(&silent, ConnectionKind::Sql)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.ends_with("timeout expired"), "{error}");
+    // The service's 2 s, well before Straum's 10 s.
+    assert!(
+        clock.elapsed() < CONNECT_TIMEOUT / 2,
+        "{:?}",
+        clock.elapsed()
+    );
+}
+
+/// A run of [`a_service_gives_its_keys`], whose services set a
+/// `connect_timeout` of 2 s and startup options of their own.
+#[test]
+fn a_service_file_reaches_the_start() {
+    let server = scripted(Vec::new());
+    let silent = silent(CONNECT_TIMEOUT * 3);
+    let mut services = Vec::new();
+    for (name, port) in [
+        ("straum_scripted", server.port),
+        ("straum_silent", silent.port),
+    ] {
+        services.push(format!(
+            "[{name}]\nhost=127.0.0.1\nport={port}\nuser=straum\npassword={PASSWORD}\n\
+             dbname=straum\nsslmode=disable\nconnect_timeout=2\noptions=-c work_mem=7MB\n"
+        ));
+    }
+    let file = TempFile::new("services.conf", services.concat().as_bytes());
+    let file = file.0.to_str().unwrap();
+    let test = "tests::protocol::a_service_gives_its_keys";
+    let variables = [(CHILD, "1"), ("PGSERVICEFILE", file)];
+    let output = run_alone(test, &variables)
+        .arg("--ignored")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+    let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
+    let options = "options\0-c work_mem=7MB -c row_security=off";
+    assert!(received.contains(options), "{received:?}");
+}
+
+/// A DSN may list several hosts. libpq tries each in turn, and the
+/// connection reaches the first that takes it. When none does, the error
+/// names each.
+#[test]
+fn a_list_of_hosts_reaches_the_first_that_answers() {
+    let closed = [closed_port(), closed_port()];
+    let server = scripted(Vec::new());
+    let hosts = "127.0.0.1,127.0.0.1";
+    let ports = format!("{},{}", closed[0], server.port);
+    let dsn = Dsn::parse(&fake_dsn_text(hosts, &ports)).unwrap();
+    let connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    assert_eq!(connection.place(), format!("127.0.0.1:{}", server.port));
+    drop(connection);
+    server.received.join().unwrap();
+    let ports = format!("{},{}", closed[0], closed[1]);
+    let dsn = Dsn::parse(&fake_dsn_text(hosts, &ports)).unwrap();
+    let error = Connection::connect(&dsn, ConnectionKind::Sql)
+        .err()
+        .unwrap()
+        .to_string();
+    for port in closed {
+        let failed = format!("connection to server at \"127.0.0.1\", port {port} failed");
+        assert!(error.contains(&failed), "{error}");
+    }
+}
+
+/// A port on which nothing listens, as far as a test can tell.
+fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
 }
 
 /// Run alone, passes when the environment sets no variable of libpq's

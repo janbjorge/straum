@@ -22,8 +22,10 @@ imagePullSecrets: []
 # new spec rolls the pod, which loads every table again.
 spec: ""
 
-# dsn says where the DSN of the replication role comes from,
-# postgres://user:password@host:port/database. The chart never holds it.
+# dsn says where the DSN of the replication role comes from: a libpq
+# connection string, as psql takes it, such as
+# postgres://user:password@host:port/database?sslmode=verify-full&sslrootcert=system.
+# The chart never holds it.
 dsn:
   # dsn.existingSecret names the Secret that holds the DSN. Required.
   existingSecret: ""
@@ -34,7 +36,7 @@ dsn:
 # certificate. It is for a server whose CA isn't in the image's CA bundle,
 # such as Amazon RDS's or Cloud SQL's. The chart mounts them at
 # /etc/straum-tls/ca.pem; the DSN names them with
-# ?sslrootcert=/etc/straum-tls/ca.pem.
+# ?sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem.
 rootCert:
   # rootCert.existingSecret names the Secret that holds the roots; empty
   # mounts none.

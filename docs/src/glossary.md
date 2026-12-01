@@ -313,8 +313,10 @@ open.
 - **Problem**: one line of a failed setup check.
 - **Role**: the role Straum connects as (`--role`); unrelated to
   `catalog::Purpose`.
-- **DSN** (`Dsn`): data source name, the connection URL, or libpq's
-  variables when no URL is set ([Connect](postgresql.md#2-connect)).
+- **DSN** (`Dsn`): data source name, a connection string of libpq's as
+  psql takes it: a URL or `key=value` pairs, which libpq completes from
+  its variables, the service file and the password file
+  ([Connect](postgresql.md#2-connect)). libpq calls it a `conninfo`.
 - **Publication**: holds every spec table on the logical stream
   (`--publication`).
 - **Replication slot**: the temporary slot each start creates; "the

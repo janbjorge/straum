@@ -176,8 +176,12 @@ impl Drop for Scratch {
 fn straum(args: &[&str]) -> Command {
     let mut command = Command::new(STRAUM);
     command.args(args).env_remove("STRAUM_DSN");
-    // Straum and libpq read the variables that start with PG; the tester's
-    // own must not reach a test.
+    // libpq reads the password file and the service file in the home
+    // directory, and the variables that start with PG, each of its own
+    // (straum-libpq's tests check that). The tester's own must not reach a
+    // test, so the home directory does not exist.
+    let home = std::env::temp_dir().join(format!("straum-test-{}-no-home", std::process::id()));
+    command.env("HOME", home);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("PG") {
             command.env_remove(name);

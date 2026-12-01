@@ -19,7 +19,8 @@ The DSN is a Secret named by `dsn.existingSecret`. The chart never
 holds it. For a CA that is not in the image's CA bundle, such as
 Amazon RDS or Cloud SQL, name the Secret in `rootCert.existingSecret`.
 The chart mounts it at `/etc/straum-tls/ca.pem`, and the DSN names
-that path with `sslrootcert`.
+that path with `sslrootcert`, with `sslmode=verify-full`. For a CA in
+the image's bundle, the DSN gives `sslrootcert=system`.
 
 Needs Kubernetes 1.30 or newer. The pod's pause before SIGTERM is a
 sleep action, on by default from then. The pod is ready once every

@@ -1,6 +1,6 @@
 # ADR-0019: Orchestrators control Straum through flags, the environment, probes and signals
 
-Status: Accepted 2026-11-26; revised 2026-11-30
+Status: Accepted 2026-11-26; revised 2026-12-01
 
 ## Context
 
@@ -34,8 +34,9 @@ ignores each other `STRAUM_` name. A Kubernetes Service adds
 With `--wal logical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY` and does
 not check it, so that one set of variables serves both WALs. The flag
 stays a usage error there. Only `run` reads these variables. The DSN
-comes from `--dsn-file`, else `STRAUM_DSN_FILE`, else `STRAUM_DSN`,
-else libpq's variables. `RUN_VARIABLES` in `command_line.rs` lists each
+comes from `--dsn-file`, else `STRAUM_DSN_FILE`, else `STRAUM_DSN`.
+With none, libpq takes each key from its variables, the service file
+and its defaults, as for psql. `RUN_VARIABLES` in `command_line.rs` lists each
 variable, and the guide's `cli.md` owns the rules.
 
 The first SIGTERM or SIGINT stops new connections. Straum then finishes

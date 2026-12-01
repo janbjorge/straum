@@ -1,13 +1,16 @@
 //! A connection to PostgreSQL through libpq, PostgreSQL's own C client,
-//! built from source and linked static with OpenSSL. [`connect`] signs in
+//! built from source and linked static with OpenSSL. A [`Conninfo`] is a
+//! connection string as psql takes it. [`connect`] signs in with it and
 //! with the keys that it gets, and libpq takes each other key from the
-//! service file or the environment, as for psql. A [`Connection`] then
-//! runs simple queries, `COPY ... TO STDOUT` and a copy-both stream. Each
-//! wait for the server is a poll of the socket. Thus a read can time out,
-//! and a [`Closer`] on another thread can wake it. This crate holds no
-//! rule of Straum's: `straum-pg` says which keys to give. Every `unsafe`
-//! block of the PostgreSQL client is in this file (ADR-0013), and each
-//! one says why it is sound.
+//! service file, the environment or its defaults, as for psql.
+//! [`Conninfo::resolve`] reads those keys the same way, without a
+//! connection. A [`Connection`] then runs simple queries,
+//! `COPY ... TO STDOUT` and a copy-both stream. Each wait for the server
+//! is a poll of the socket. Thus a read can time out, and a [`Closer`] on
+//! another thread can wake it. This crate holds no rule of Straum's:
+//! `straum-pg` says which keys to give. Every `unsafe` block of the
+//! PostgreSQL client is in this file (ADR-0013), and each one says why it
+//! is sound.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -92,6 +95,8 @@ impl Drop for CopyData {
 
 /// The socket of a connection, which another thread can shut to wake a
 /// read that waits on it.
+// A `TcpStream` only holds the descriptor: its shutdown(2) shuts a Unix
+// socket too.
 pub struct Closer(TcpStream);
 
 impl Closer {
@@ -121,13 +126,139 @@ enum Taken {
     Ended,
 }
 
-/// Connects with `parameters`, libpq's keys and values. A later key wins
-/// over an earlier one. libpq takes each key that the parameters leave
-/// out from the service file or the environment, as for psql.
-pub fn connect(parameters: &[(&str, &str)]) -> Result<Connection, Error> {
-    let arrays = Arrays::new(parameters)?;
-    // SAFETY: both arrays end in null, and their texts outlive the call.
-    let raw = unsafe { pq::PQconnectdbParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 0) };
+/// A connection string, as psql takes it: a `postgres://` URL, or
+/// `key=value` pairs. libpq has checked its form and its keys, not its
+/// values. Empty, it leaves each key to libpq. It may hold a password, so
+/// it has no `Display`, and its `Debug` shows none of it.
+#[derive(Clone)]
+pub struct Conninfo(String);
+
+impl fmt::Debug for Conninfo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Conninfo(..)")
+    }
+}
+
+/// What libpq signs in with for a connection string, after the service
+/// file, the environment, its defaults and the password file. Each
+/// `Option` is `None` when nothing sets it, or sets it empty.
+pub struct Resolved {
+    pub user: String,
+    pub password: Option<String>,
+    /// The startup options, `options`.
+    pub options: Option<String>,
+    pub connect_timeout: Option<String>,
+}
+
+/// A key and a value that libpq refuses only after it has read every
+/// other key and the password file, and before it opens a socket.
+const STOP: (&str, &str) = ("max_protocol_version", "straum-resolve");
+
+/// The quoted texts of libpq's own that may come first in a message about
+/// a connection string, as in `missing "=" after "..."`.
+const LIBPQS_OWN_QUOTES: [&str; 2] = ["\"=\" ", "\"]\" "];
+
+impl Conninfo {
+    /// Checks `text` as libpq reads a connection string. The error never
+    /// holds a part of `text`, which may be a password.
+    pub fn parse(text: &str) -> Result<Conninfo, Error> {
+        let c_string = c_text(text)?;
+        let mut message = ptr::null_mut();
+        // SAFETY: a text that ends in NUL, and a place for libpq's message.
+        let options = unsafe { pq::PQconninfoParse(c_string.as_ptr(), &raw mut message) };
+        if options.is_null() {
+            let said = owned(message).unwrap_or_default();
+            // SAFETY: libpq allocated the message, or left it null.
+            unsafe { pq::PQfreemem(message.cast::<c_void>()) };
+            return Err(Error::Libpq(without_the_string(&one_line(&said))));
+        }
+        // SAFETY: the array that PQconninfoParse allocated, freed once.
+        unsafe { pq::PQconninfoFree(options) };
+        Ok(Conninfo(text.to_owned()))
+    }
+
+    /// What libpq would sign in with, read as a connection reads it, with
+    /// no connection. libpq has no call for this. `PQconnectStartParams`
+    /// reads every key, then `pqConnectOptions2` reads the password file
+    /// and checks the values, `max_protocol_version` late. A value that
+    /// it refuses ends the start there, and only `pqConnectDBStart`, after
+    /// it, opens a socket. [`STOP`] is such a value.
+    pub fn resolve(&self) -> Result<Resolved, Error> {
+        let arrays = Arrays::new(&[("dbname", self.0.as_str()), STOP])?;
+        // SAFETY: both arrays end in null, and their texts outlive the call.
+        let raw =
+            unsafe { pq::PQconnectStartParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 1) };
+        // A connection that never started: Drop only frees it.
+        let stopped = Connection {
+            raw: NonNull::new(raw).expect("libpq allocates a connection"),
+            read_timeout: Cell::new(None),
+        };
+        let (key, value) = STOP;
+        let refused = Error::Libpq(format!("invalid {key} value: \"{value}\""));
+        let error = stopped.libpq_error();
+        if error != refused {
+            return Err(error);
+        }
+        let mut resolved = Resolved {
+            // SAFETY: a PGconn that libpq filled; the texts live until it is freed.
+            user: owned(unsafe { pq::PQuser(raw) }).unwrap_or_default(),
+            // SAFETY: as above.
+            password: set(owned(unsafe { pq::PQpass(raw) })),
+            options: None,
+            connect_timeout: None,
+        };
+        // SAFETY: as above; libpq allocates the array.
+        for option in options(unsafe { pq::PQconninfo(raw) }) {
+            match option.key.as_str() {
+                "options" => resolved.options = set(option.value),
+                "connect_timeout" => resolved.connect_timeout = set(option.value),
+                _ => {}
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+/// libpq's message about a connection string, cut at the first part of
+/// the string that it quotes, with `"..."` in its place. The text before
+/// the first quote is libpq's own, and so is a first quoted `=` or `]`.
+fn without_the_string(message: &str) -> String {
+    let Some(first) = message.find('"') else {
+        return message.to_owned();
+    };
+    let mut kept = first;
+    for literal in LIBPQS_OWN_QUOTES {
+        if message[first..].starts_with(literal) {
+            kept = first + literal.len();
+        }
+    }
+    let Some(next) = message[kept..].find('"') else {
+        return message.to_owned();
+    };
+    format!("{}\"...\"", &message[..kept + next])
+}
+
+/// A value that libpq gave, `None` when it is empty.
+fn set(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
+/// Connects with `before`, then the keys of `info`, then `after`, each
+/// a key of libpq's and its value. A later key wins over an earlier one.
+/// libpq takes each key that they leave out from the service file, the
+/// environment or its defaults, as for psql.
+pub fn connect(
+    before: &[(&str, &str)],
+    info: &Conninfo,
+    after: &[(&str, &str)],
+) -> Result<Connection, Error> {
+    let mut parameters = before.to_vec();
+    parameters.push(("dbname", info.0.as_str()));
+    parameters.extend_from_slice(after);
+    let arrays = Arrays::new(&parameters)?;
+    // SAFETY: both arrays end in null, and their texts outlive the call;
+    // 1 reads the first dbname as a connection string.
+    let raw = unsafe { pq::PQconnectdbParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 1) };
     let raw = NonNull::new(raw).expect("libpq allocates a connection");
     let connection = Connection {
         raw,
@@ -143,31 +274,18 @@ pub fn connect(parameters: &[(&str, &str)]) -> Result<Connection, Error> {
     Ok(connection)
 }
 
-/// The value that libpq gives `key` when a connection leaves it out: from
-/// the service file that `PGSERVICE` names, else from the key's environment
-/// variable. `None` when neither sets it, or sets it empty.
-pub fn default_value(key: &str) -> Option<String> {
-    for option in defaults() {
-        if option.key == key {
-            return match option.value {
-                Some(text) if !text.is_empty() => Some(text),
-                _ => None,
-            };
-        }
-    }
-    None
-}
-
 /// The environment variables that libpq reads: one for each key that has
 /// one, and those it reads apart from the keys.
 pub fn environment_variables() -> Vec<String> {
     let mut variables = Vec::new();
-    for option in defaults() {
+    // SAFETY: no arguments; libpq allocates the array.
+    for option in options(unsafe { pq::PQconndefaults() }) {
         if let Some(variable) = option.variable {
             variables.push(variable);
         }
     }
     for variable in [
+        "PGREQUIRESSL",
         "PGSERVICEFILE",
         "PGSYSCONFDIR",
         "PGTZ",
@@ -179,22 +297,18 @@ pub fn environment_variables() -> Vec<String> {
     variables
 }
 
-/// One key of libpq's, as `PQconndefaults` gives it.
-struct DefaultOption {
+/// One key of libpq's, as `PQconndefaults` or `PQconninfo` gives it.
+struct KeyOption {
     key: String,
     /// The environment variable that sets the key, if one does.
     variable: Option<String>,
-    /// The value from the service file or the variable, else libpq's own.
     value: Option<String>,
 }
 
-/// Each key of libpq's, with its variable and its value when a connection
-/// leaves it out. libpq reads the service file and the environment again
-/// at each call.
-fn defaults() -> Vec<DefaultOption> {
-    // SAFETY: no arguments; libpq allocates the array.
-    let array = unsafe { pq::PQconndefaults() };
-    let array = NonNull::new(array).expect("libpq allocates its defaults");
+/// Each key of libpq's in `array`, which libpq allocated, and which this
+/// frees.
+fn options(array: *mut pq::PQconninfoOption) -> Vec<KeyOption> {
+    let array = NonNull::new(array).expect("libpq allocates the keys");
     let mut options = Vec::new();
     let mut option = array.as_ptr();
     loop {
@@ -204,7 +318,7 @@ fn defaults() -> Vec<DefaultOption> {
         let Some(key) = owned(entry.keyword) else {
             break;
         };
-        options.push(DefaultOption {
+        options.push(KeyOption {
             key,
             variable: owned(entry.envvar),
             value: owned(entry.val),
@@ -212,7 +326,7 @@ fn defaults() -> Vec<DefaultOption> {
         // SAFETY: the option with the null keyword is still ahead.
         option = unsafe { option.add(1) };
     }
-    // SAFETY: the array that PQconndefaults allocated, freed once.
+    // SAFETY: the array that libpq allocated, freed once.
     unsafe { pq::PQconninfoFree(array.as_ptr()) };
     options
 }
@@ -304,6 +418,20 @@ impl Connection {
         // the clone is a descriptor of its own.
         let socket = unsafe { BorrowedFd::borrow_raw(socket) }.try_clone_to_owned()?;
         Ok(Closer(TcpStream::from(socket)))
+    }
+
+    /// The host of the server that the connection reached, as the
+    /// connection string names it: a name, an address, or the directory
+    /// of a Unix socket.
+    pub fn host(&self) -> String {
+        // SAFETY: a live PGconn; the text lives until the next call on it.
+        owned(unsafe { pq::PQhost(self.raw.as_ptr()) }).unwrap_or_default()
+    }
+
+    /// The port of the server that the connection reached.
+    pub fn port(&self) -> String {
+        // SAFETY: a live PGconn; the text lives until the next call on it.
+        owned(unsafe { pq::PQport(self.raw.as_ptr()) }).unwrap_or_default()
     }
 
     fn status(&self) -> ConnStatusType {
@@ -655,202 +783,4 @@ fn one_line(text: &str) -> String {
 unsafe extern "C" fn silent(_: *mut c_void, _: *const c_char) {}
 
 #[cfg(test)]
-mod tests {
-    use std::process::Command;
-
-    use super::*;
-
-    /// The variables of libpq's that these tests give values of their own.
-    const OVERRIDDEN: [&str; 7] = [
-        "PGHOST",
-        "PGPORT",
-        "PGUSER",
-        "PGDATABASE",
-        "PGPASSWORD",
-        "PGPASSFILE",
-        "PGSSLMODE",
-    ];
-
-    /// Set in a run of this binary that a test of its own starts, with the
-    /// environment that the test chose.
-    const CHILD: &str = "STRAUM_LIBPQ_TEST_CHILD";
-
-    /// The keys that these tests give for each variable in [`OVERRIDDEN`]:
-    /// nothing reaches a server, and no file of the tester's is read.
-    const EXPLICIT: [(&str, &str); 7] = [
-        ("host", "127.0.0.1"),
-        ("port", "1"),
-        ("user", "straum"),
-        ("dbname", "straum"),
-        ("password", "straum"),
-        ("passfile", "/nonexistent"),
-        ("sslmode", "disable"),
-    ];
-
-    /// Fails at once, naming the variable, when the environment sets a
-    /// variable that libpq reads and that these tests do not override.
-    fn environment_is_overridden() {
-        if std::env::var_os(CHILD).is_some() {
-            return;
-        }
-        for name in environment_variables() {
-            assert!(
-                std::env::var_os(&name).is_none() || OVERRIDDEN.contains(&name.as_str()),
-                "{name} is set, and these tests do not override it; unset it"
-            );
-        }
-    }
-
-    /// A run of `test` alone in this binary, with no variable that starts
-    /// with PG but `variables`.
-    fn run_alone(test: &str, variables: &[(&str, &str)]) -> Command {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", test]);
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("PG") {
-                command.env_remove(name);
-            }
-        }
-        command.envs(variables.iter().copied());
-        command
-    }
-
-    /// libpq's variables are those of its keys and the few it reads apart
-    /// from them; a variable of the server's is none of them.
-    #[test]
-    fn libpq_names_its_variables() {
-        let variables = environment_variables();
-        for read in ["PGHOST", "PGSERVICE", "PGSSLCERT", "PGSERVICEFILE", "PGTZ"] {
-            assert!(variables.iter().any(|name| name == read), "{read}");
-        }
-        assert!(!variables.iter().any(|name| name == "PGDATA"));
-    }
-
-    /// Run alone, passes when the environment sets no variable of libpq's
-    /// that these tests do not override. A test starts it with others.
-    #[test]
-    fn the_environment_is_the_tests_own() {
-        environment_is_overridden();
-    }
-
-    /// A variable that libpq does not read, as PGDATA, leaves the tests
-    /// alone. One that it reads and these tests do not override, as
-    /// PGSERVICE, stops them, naming it.
-    #[test]
-    fn only_libpqs_variables_stop_the_tests() {
-        let test = "tests::the_environment_is_the_tests_own";
-        let output = run_alone(test, &[("PGDATA", "/nonexistent")])
-            .output()
-            .unwrap();
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{printed}");
-        let output = run_alone(test, &[("PGSERVICE", "nonexistent")])
-            .output()
-            .unwrap();
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(!output.status.success(), "{printed}");
-        assert!(printed.contains("PGSERVICE is set"), "{printed}");
-    }
-
-    #[test]
-    fn libpq_text_reads_as_one_line() {
-        let text = "connection to server at \"h\", port 1 failed: Connection refused\n\
-                    \tIs the server running on that host?\n";
-        assert_eq!(
-            one_line(text),
-            "connection to server at \"h\", port 1 failed: Connection refused \
-             Is the server running on that host?"
-        );
-        assert_eq!(one_line("\n\t\n"), "");
-        // One space after a label of libpq's; two elsewhere stay two.
-        let refused = "connection to server at \"h\", port 1 failed: FATAL:  no entry\n\
-                       DETAIL:  a:  b\n";
-        assert_eq!(
-            one_line(refused),
-            "connection to server at \"h\", port 1 failed: FATAL: no entry DETAIL: a:  b"
-        );
-    }
-
-    #[test]
-    fn each_error_says_what_stopped() {
-        let cases = [
-            (
-                Error::Server {
-                    code: "42P01".into(),
-                    message: "relation \"x\" does not exist".into(),
-                },
-                "relation \"x\" does not exist (42P01)",
-            ),
-            (Error::Libpq("timeout expired".into()), "timeout expired"),
-            (
-                Error::TimedOut,
-                "the server sent nothing within the read timeout",
-            ),
-            (Error::CopyEnded, "the server ended the copy"),
-        ];
-        for (error, said) in cases {
-            assert_eq!(error.to_string(), said);
-        }
-    }
-
-    /// A key that no variable sets has libpq's own default, or none.
-    #[test]
-    fn defaults_come_from_libpq() {
-        environment_is_overridden();
-        assert_eq!(default_value("replication"), None);
-        assert_eq!(default_value("no_such_key"), None);
-    }
-
-    /// The default of `connect_timeout` is `PGCONNECT_TIMEOUT` when it is
-    /// set, and none when it is not. A test starts this one with the
-    /// variable set and unset.
-    #[test]
-    fn a_default_follows_its_variable() {
-        environment_is_overridden();
-        let set = match std::env::var("PGCONNECT_TIMEOUT") {
-            Ok(value) if !value.is_empty() => Some(value),
-            _ => None,
-        };
-        assert_eq!(default_value("connect_timeout"), set);
-    }
-
-    /// A run of this binary with `PGCONNECT_TIMEOUT` set gets its value as
-    /// the default, and a run without it gets none.
-    #[test]
-    fn the_environment_reaches_the_defaults() {
-        for value in [Some("7"), None] {
-            let mut variables = vec![(CHILD, "1")];
-            if let Some(value) = value {
-                variables.push(("PGCONNECT_TIMEOUT", value));
-            }
-            let test = "tests::a_default_follows_its_variable";
-            let output = run_alone(test, &variables).output().unwrap();
-            let printed = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{value:?}: {printed}");
-            assert!(printed.contains("1 passed"), "{value:?}: {printed}");
-        }
-    }
-
-    /// A value libpq refuses fails the connection before it reaches any
-    /// server.
-    #[test]
-    fn a_value_libpq_refuses_fails_at_once() {
-        environment_is_overridden();
-        let mut parameters = EXPLICIT.to_vec();
-        parameters.push(("sslmode", "sometimes"));
-        let error = connect(&parameters).err().unwrap();
-        assert_eq!(
-            error,
-            Error::Libpq("invalid sslmode value: \"sometimes\"".into())
-        );
-    }
-
-    #[test]
-    fn a_nul_byte_is_refused() {
-        let error = connect(&[("host", "a\0b")]).err().unwrap();
-        assert_eq!(
-            error,
-            Error::Libpq("a connection key or value holds a NUL byte".into())
-        );
-    }
-}
+mod tests;

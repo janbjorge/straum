@@ -16,8 +16,8 @@ use postgres_protocol::escape::escape_literal;
 use straum_app::{Commit, Lsn};
 use straum_domain::Datum;
 
+use crate::Dsn;
 use crate::catalog::{self, Checked, VERSION_NUM_PER_MAJOR};
-use crate::dsn::Dsn;
 use crate::error::Error;
 use crate::pgoutput::{Relation, RelationColumn};
 use crate::problem::WaitProblem;

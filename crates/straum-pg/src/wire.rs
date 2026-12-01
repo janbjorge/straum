@@ -1,24 +1,24 @@
 //! One connection to PostgreSQL, through libpq (`straum-libpq`), with
-//! Straum's rules for it. The DSN gives the server, the role and TLS.
+//! Straum's rules for it. The DSN, the service file, libpq's variables
+//! and the password file give the server, the role and TLS, as for psql.
 //! Straum then fixes its `application_name`, UTF-8 and the replication
 //! mode, and turns off each timeout of the session that could cancel a
 //! load. Every other module talks to PostgreSQL through `Connection`.
 
-use std::env;
-use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
 use std::time::Duration;
 
-use crate::dsn::{Dsn, Tls};
+use straum_libpq::Resolved;
+
+use crate::Dsn;
 use crate::error::Error;
 
 pub(crate) use straum_libpq::{Closer, CopyData};
 
 /// How long a connection may take to start, from the socket to the
 /// sign-in, for each address of the host. It is libpq's `connect_timeout`
-/// when neither a service file nor `PGCONNECT_TIMEOUT` sets one. The
-/// server then has as long to answer the `SET` of the dates.
+/// when neither the DSN, a service file nor `PGCONNECT_TIMEOUT` sets one.
+/// The server then has as long to answer the `SET` of the dates.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The `application_name` Straum connects with, which
@@ -39,21 +39,6 @@ const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c loc
 
 /// `transaction_timeout` off, as one more startup option.
 const TRANSACTION_TIMEOUT_OFF: &str = "-c transaction_timeout=0";
-
-/// The CA bundles of common systems, in the order Straum looks for them
-/// when the DSN names no `sslrootcert`. The OpenSSL that is built in looks
-/// only in a folder of the build machine. The first is Debian's, Ubuntu's,
-/// Alpine's and the image's; the last is macOS's.
-const CA_BUNDLES: [&str; 5] = [
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-];
-
-/// The variables of OpenSSL's that name its roots.
-const OPENSSL_ROOTS: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
 
 /// Dates as ISO in UTC, which `value` expects. A `SET`: `PGDATESTYLE` and
 /// `PGTZ` come after the startup options and win over them.
@@ -83,43 +68,46 @@ pub(crate) struct Connection(straum_libpq::Connection);
 impl Connection {
     /// Connects and signs in. A replication connection takes replication
     /// commands as well as SQL. The user's own startup options come from
-    /// a service file or `PGOPTIONS`, as libpq finds them.
+    /// the DSN, a service file or `PGOPTIONS`, as libpq finds them.
     pub(crate) fn connect(dsn: &Dsn, kind: ConnectionKind) -> Result<Connection, Error> {
-        let options = straum_libpq::default_value("options");
-        Connection::start(dsn, kind, options.as_deref())
-    }
-
-    /// As [`Connection::connect`], with `options` as the user's own startup
-    /// options.
-    pub(crate) fn start(
-        dsn: &Dsn,
-        kind: ConnectionKind,
-        options: Option<&str>,
-    ) -> Result<Connection, Error> {
-        match Connection::open(dsn, kind, options, TransactionTimeout::TurnedOff) {
+        let resolved = dsn.resolve()?;
+        match Connection::open(dsn, &resolved, kind, TransactionTimeout::TurnedOff) {
             // PostgreSQL 16 lacks the setting. libpq keeps no SQLSTATE of a
             // failed start, so the setting's name tells. Without it, the
             // setup check can say that the server is too old.
             Err(Error::Libpq(text)) if text.contains("transaction_timeout") => {
-                Connection::open(dsn, kind, options, TransactionTimeout::LeftOut)
+                Connection::open(dsn, &resolved, kind, TransactionTimeout::LeftOut)
             }
             other => other,
         }
     }
 
-    /// Connects once, then sets the dates.
+    /// Connects once, then sets the dates. The keys go in order, and a
+    /// later key wins: Straum's `connect_timeout` when no other is set,
+    /// the DSN, then the keys that Straum fixes.
     fn open(
         dsn: &Dsn,
+        resolved: &Resolved,
         kind: ConnectionKind,
-        options: Option<&str>,
         transaction_timeout: TransactionTimeout,
     ) -> Result<Connection, Error> {
-        let keys = connect_keys(dsn, kind, options, transaction_timeout);
-        let mut parameters = Vec::new();
-        for (key, value) in &keys {
-            parameters.push((*key, value.as_str()));
+        let seconds = CONNECT_TIMEOUT.as_secs().to_string();
+        let mut before = Vec::new();
+        if resolved.connect_timeout.is_none() {
+            before.push(("connect_timeout", seconds.as_str()));
         }
-        let mut connection = Connection(straum_libpq::connect(&parameters)?);
+        let replication = match kind {
+            ConnectionKind::Sql => "false",
+            ConnectionKind::Replication => "database",
+        };
+        let options = startup_options(resolved.options.as_deref(), transaction_timeout);
+        let fixed = [
+            ("application_name", APPLICATION_NAME),
+            ("client_encoding", "UTF8"),
+            ("replication", replication),
+            ("options", options.as_str()),
+        ];
+        let mut connection = Connection(straum_libpq::connect(&before, dsn, &fixed)?);
         // A server that falls silent after the sign-in fails the start, as
         // one silent before it does, and the error names it.
         connection.set_read_timeout(CONNECT_TIMEOUT);
@@ -129,7 +117,7 @@ impl Connection {
                     io::ErrorKind::TimedOut,
                     format!(
                         "PostgreSQL at {} sent nothing for {} s while the connection started",
-                        dsn.place(),
+                        connection.place(),
                         CONNECT_TIMEOUT.as_secs()
                     ),
                 )));
@@ -138,6 +126,11 @@ impl Connection {
         }
         connection.clear_read_timeout();
         Ok(connection)
+    }
+
+    /// Where the connection reached PostgreSQL, as [`place_of`] says it.
+    pub(crate) fn place(&self) -> String {
+        place_of(&self.0.host(), &self.0.port())
     }
 
     /// Runs one simple query and returns every row of its result, owned,
@@ -213,83 +206,18 @@ fn startup_options(user: Option<&str>, transaction_timeout: TransactionTimeout) 
     options
 }
 
-/// The keys of libpq's that a connection of `kind` to `dsn` gives, in
-/// order: a later key wins over an earlier one.
-fn connect_keys(
-    dsn: &Dsn,
-    kind: ConnectionKind,
-    options: Option<&str>,
-    transaction_timeout: TransactionTimeout,
-) -> Vec<(&'static str, String)> {
-    let mut keys = Vec::new();
-    // First, so that a service file or PGCONNECT_TIMEOUT can't be passed
-    // over: only an unset timeout gets Straum's.
-    if straum_libpq::default_value("connect_timeout").is_none() {
-        keys.push(("connect_timeout", CONNECT_TIMEOUT.as_secs().to_string()));
+/// Where a connection to `host` and `port` reaches PostgreSQL, with no
+/// password: the host and port, or the file of the Unix socket in its
+/// directory. An IPv6 address goes in brackets, so its colons stay its
+/// own.
+fn place_of(host: &str, port: &str) -> String {
+    if host.starts_with(['/', '@']) {
+        format!("{host}/.s.PGSQL.{port}")
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
-    keys.extend([
-        ("host", dsn.host.clone()),
-        ("port", dsn.port.to_string()),
-        ("user", dsn.user.clone()),
-        ("dbname", dsn.database.clone()),
-    ]);
-    if let Some(password) = &dsn.password {
-        keys.push(("password", password.clone()));
-    }
-    keys.extend(tls_keys(&dsn.tls, openssl_roots(), &CA_BUNDLES));
-    let replication = match kind {
-        ConnectionKind::Sql => "false",
-        ConnectionKind::Replication => "database",
-    };
-    keys.extend([
-        ("application_name", APPLICATION_NAME.to_owned()),
-        ("client_encoding", "UTF8".to_owned()),
-        ("replication", replication.to_owned()),
-        ("options", startup_options(options, transaction_timeout)),
-    ]);
-    keys
-}
-
-/// The keys of libpq's for `tls`: plain TCP, or TLS that checks the
-/// certificate and the host name against the roots of [`tls_roots`].
-fn tls_keys(tls: &Tls, openssl: Option<&OsStr>, bundles: &[&str]) -> Vec<(&'static str, String)> {
-    match tls {
-        Tls::Off => vec![("sslmode", "disable".to_owned())],
-        Tls::Verify { root_cert } => vec![
-            ("sslmode", "verify-full".to_owned()),
-            (
-                "sslrootcert",
-                tls_roots(root_cert.as_deref(), openssl, bundles),
-            ),
-        ],
-    }
-}
-
-/// The roots of a TLS connection: the DSN's `sslrootcert`, else the first
-/// of `bundles` that exists, else libpq's `system`, the roots OpenSSL
-/// finds. A variable of OpenSSL's, `openssl`, passes the bundles over.
-fn tls_roots(root_cert: Option<&str>, openssl: Option<&OsStr>, bundles: &[&str]) -> String {
-    if let Some(file) = root_cert {
-        return file.to_owned();
-    }
-    if openssl.is_none() {
-        for bundle in bundles {
-            if Path::new(bundle).is_file() {
-                return (*bundle).to_owned();
-            }
-        }
-    }
-    "system".to_owned()
-}
-
-/// The first variable of OpenSSL's that names its roots, if one is set.
-fn openssl_roots() -> Option<&'static OsStr> {
-    for name in OPENSSL_ROOTS {
-        if env::var_os(name).is_some_and(|value| !value.is_empty()) {
-            return Some(OsStr::new(name));
-        }
-    }
-    None
 }
 
 /// The plain connection kept in `kept`, connecting first when it is empty;
@@ -339,107 +267,17 @@ mod tests {
         assert!(options.starts_with("endpoint=ep-1 -c row_security=off "));
     }
 
-    /// The DSN's own roots win; without them, the first bundle that exists.
+    /// A place names a host and its port, an IPv6 address in brackets, or
+    /// the file of a Unix socket.
     #[test]
-    fn the_dsns_roots_win_then_the_first_bundle_that_exists() {
-        let bundle = std::env::temp_dir().join(format!("straum-{}-bundle.pem", std::process::id()));
-        std::fs::write(&bundle, b"").unwrap();
-        let bundle = bundle.to_str().unwrap().to_owned();
-        let bundles = ["/nonexistent/a.pem", bundle.as_str()];
-        assert_eq!(tls_roots(Some("ca.pem"), None, &bundles), "ca.pem");
-        assert_eq!(tls_roots(None, None, &bundles), bundle);
-        // A variable of OpenSSL's names the roots, so libpq asks OpenSSL.
-        let file = Some(OsStr::new("SSL_CERT_FILE"));
-        assert_eq!(tls_roots(None, file, &bundles), "system");
-        std::fs::remove_file(&bundle).unwrap();
-    }
-
-    /// TLS gives verify-full with the DSN's roots, else the first bundle
-    /// that exists; plain TCP gives sslmode=disable alone.
-    #[test]
-    fn the_tls_keys_name_the_roots() {
-        let bundle = std::env::temp_dir().join(format!("straum-{}-keys.pem", std::process::id()));
-        std::fs::write(&bundle, b"").unwrap();
-        let bundle = bundle.to_str().unwrap().to_owned();
-        let bundles = ["/nonexistent/a.pem", bundle.as_str()];
-        let verify = |root_cert: Option<&str>| Tls::Verify {
-            root_cert: root_cert.map(str::to_owned),
-        };
-        let keys = |file: &str| {
-            vec![
-                ("sslmode", "verify-full".to_owned()),
-                ("sslrootcert", file.to_owned()),
-            ]
-        };
-        assert_eq!(tls_keys(&verify(None), None, &bundles), keys(&bundle));
+    fn a_place_names_where_the_connection_went() {
+        assert_eq!(place_of("db.example", "5432"), "db.example:5432");
+        assert_eq!(place_of("::1", "6543"), "[::1]:6543");
         assert_eq!(
-            tls_keys(&verify(Some("ca.pem")), None, &bundles),
-            keys("ca.pem")
+            place_of("/var/run/postgresql", "5432"),
+            "/var/run/postgresql/.s.PGSQL.5432"
         );
-        assert_eq!(
-            tls_keys(&Tls::Off, None, &bundles),
-            [("sslmode", "disable".to_owned())]
-        );
-        std::fs::remove_file(&bundle).unwrap();
-    }
-
-    /// A connection with TLS and no roots of the DSN's gives libpq a CA
-    /// bundle of the host, which each host of the tests has. A variable of
-    /// OpenSSL's that names the roots passes the bundles over. The keys
-    /// name the server and fix what Straum fixes.
-    #[test]
-    fn a_connection_gives_the_hosts_bundle() {
-        let dsn = Dsn::parse("postgres://u:p@db.example:6543/app").unwrap();
-        let keys = connect_keys(
-            &dsn,
-            ConnectionKind::Replication,
-            None,
-            TransactionTimeout::TurnedOff,
-        );
-        let value = |key: &str| {
-            let mut found = None;
-            for (name, value) in &keys {
-                if *name == key {
-                    found = Some(value.clone());
-                }
-            }
-            found.unwrap()
-        };
-        let roots = value("sslrootcert");
-        match openssl_roots() {
-            Some(_) => assert_eq!(roots, "system"),
-            None => assert!(
-                CA_BUNDLES.contains(&roots.as_str()) && Path::new(&roots).is_file(),
-                "{roots}"
-            ),
-        }
-        assert_eq!(
-            [
-                value("host"),
-                value("port"),
-                value("user"),
-                value("password"),
-                value("dbname")
-            ],
-            ["db.example", "6543", "u", "p", "app"]
-        );
-        assert_eq!(
-            [
-                value("sslmode"),
-                value("replication"),
-                value("application_name"),
-                value("client_encoding")
-            ],
-            ["verify-full", "database", "straum", "UTF8"]
-        );
-    }
-
-    /// With no bundle on the host, libpq's `system` is left: the OpenSSL
-    /// that is built in then finds no roots, and TLS fails.
-    #[test]
-    fn without_a_bundle_the_roots_are_openssls() {
-        assert_eq!(tls_roots(None, None, &["/nonexistent/a.pem"]), "system");
-        assert_eq!(tls_roots(None, None, &[]), "system");
+        assert_eq!(place_of("@straum", "5432"), "@straum/.s.PGSQL.5432");
     }
 
     /// With no options of the user's, Straum's stand alone; a start

@@ -136,8 +136,8 @@ try --help` lists the other flags.
 Once the answers hold, `straum plan usage.sql --wal logical` (or
 `--wal physical`) prints the setup SQL, which a table owner runs once
 ([Setting up PostgreSQL](postgresql.md)). Then start `straum run
-usage.sql` with the same `--wal` and `STRAUM_DSN` or libpq's `PGHOST`
-and the rest set, and ask.
+usage.sql` with the same `--wal` and a DSN in `STRAUM_DSN`, or with
+libpq's variables, as psql takes them, and ask.
 
 For a dev stack beside your app, copy the `plan`, `apply` and `straum`
 services of

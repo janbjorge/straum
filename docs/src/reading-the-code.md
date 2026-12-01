@@ -25,7 +25,8 @@ it.
    `source.rs` is the one trait PostgreSQL sits behind; `lag.rs` keeps
    the write-ahead log (WAL) readings `as_of` comes from.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
-   `lib.rs` is all of it, and holds every `unsafe` block of the client.
+   `lib.rs` is all of it but its tests, and holds every `unsafe` block
+   of the client.
 5. `straum-pg`: talks to PostgreSQL. `wire.rs` connects through
    `straum-libpq` with Straum's rules. `source.rs` is where it meets
    `straum-app`: it checks the setup (`catalog/`), loads each table

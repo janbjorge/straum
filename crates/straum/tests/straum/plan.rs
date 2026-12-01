@@ -1,7 +1,11 @@
-//! `straum plan`: the setup SQL, printed or written, from the DSN or
-//! libpq's variables, the tables of several specs, and the copy scripts.
+//! `straum plan`: the setup SQL, printed or written, with the role and
+//! password that libpq reads from the DSN, its variables or the password
+//! file, the tables of several specs, and the copy scripts.
 
 use std::fs;
+use std::io;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 
 use crate::{SPEC, Scratch, output, straum};
 
@@ -132,10 +136,153 @@ fn plan_prints_the_setup_sql() {
     bad.env("STRAUM_DSN", "mysql://reader@db/app");
     let (code, _, stderr) = output(&mut bad);
     assert_eq!(code, Some(1));
-    assert_eq!(
-        stderr,
-        "straum: DSN must start with postgres:// or postgresql://\n"
+    assert_eq!(stderr, "straum: DSN: missing \"=\" after \"...\"\n");
+}
+
+/// The role and its password come from a DSN of `key=value` pairs as from
+/// a URL, and from the password file in the home directory when the DSN
+/// has no password. A file that others may read gives none, as libpq
+/// warns. The password is never printed, only its verifier.
+#[test]
+fn plan_takes_the_password_as_libpq_reads_it() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let verifier = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
+    let mut pairs = straum(&["plan", "--wal", "logical", &spec]);
+    pairs.env(
+        "STRAUM_DSN",
+        "host=db user=reader password='plain-pw' dbname=app",
     );
+    let (code, stdout, stderr) = output(&mut pairs);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.contains(verifier), "{stdout}");
+    assert!(!stdout.contains("plain-pw"), "{stdout}");
+    let passfile = scratch.file(".pgpass", "db:5432:app:reader:file-pw\n");
+    let with_home = |mode: u32| {
+        fs::set_permissions(&passfile, fs::Permissions::from_mode(mode)).unwrap();
+        let mut command = straum(&["plan", "--wal", "logical", &spec]);
+        command
+            .env("STRAUM_DSN", "host=db user=reader dbname=app")
+            .env("HOME", &scratch.path);
+        output(&mut command)
+    };
+    let (code, stdout, stderr) = with_home(0o600);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.contains(verifier), "{stdout}");
+    assert!(!stdout.contains("file-pw"), "{stdout}");
+    let (code, stdout, stderr) = with_home(0o644);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("has group or world access"), "{stderr}");
+    assert!(
+        stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION;\n"),
+        "{stdout}"
+    );
+}
+
+/// A raw `@` or `/` in the password of a URL is refused, with no part of
+/// the DSN in the error: libpq would read a part of the password as the
+/// host or the database. A percent-encoded password is taken.
+#[test]
+fn plan_refuses_a_raw_at_in_a_url_password() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let refused = "straum: DSN has an @ past its host; percent-encode @, ? and / in the \
+                   password as %40, %3F and %2F\n";
+    for dsn in [
+        "postgres://reader:p@ss@db.example.com/app",
+        "postgres://reader:pa/ss@db.example.com/app",
+    ] {
+        let mut plan = straum(&["plan", "--wal", "logical", &spec]);
+        let (code, stdout, stderr) = output(plan.env("STRAUM_DSN", dsn));
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (Some(1), "", refused)
+        );
+    }
+    let mut encoded = straum(&["plan", "--wal", "logical", &spec]);
+    encoded.env(
+        "STRAUM_DSN",
+        "postgres://reader:p%40ss%2F@db.example.com/app",
+    );
+    let (code, stdout, stderr) = output(&mut encoded);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let verifier = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
+    assert!(stdout.contains(verifier), "{stdout}");
+}
+
+/// Only the variables that name the server or the sign-in make libpq's
+/// user the role: `PGTZ` alone leaves the role `straum`. libpq's error
+/// about a variable says that it is libpq's, not the DSN's.
+#[test]
+fn plan_takes_the_role_from_the_connection_variables() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let with = |variables: &[(&str, &str)]| {
+        let mut plan = straum(&["plan", "--wal", "logical", &spec]);
+        output(plan.envs(variables.iter().copied()))
+    };
+    let (code, stdout, stderr) = with(&[("PGTZ", "UTC")]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(
+        stdout.contains("CREATE ROLE \"straum\" LOGIN REPLICATION;\n"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = with(&[("PGUSER", "reader")]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(
+        stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION;\n"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = with(&[("PGUSER", "reader"), ("PGSSLMODE", "x")]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr, "straum: libpq: invalid sslmode value: \"x\"\n");
+}
+
+/// A DSN file that is empty, or holds only blanks, fails: a secret mounted
+/// empty by mistake must not fall back to libpq's variables. An empty
+/// `STRAUM_DSN` stays unset.
+#[test]
+fn plan_refuses_an_empty_dsn_file() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    for (name, text) in [("empty", ""), ("blank", " \n\t\n")] {
+        let file = scratch.file(name, text);
+        let mut plan = straum(&["plan", "--wal", "logical", &spec, "--dsn-file", &file]);
+        let (code, stdout, stderr) = output(plan.env("PGUSER", "reader"));
+        assert_eq!((code, stdout.as_str()), (Some(1), ""));
+        assert_eq!(stderr, format!("straum: the DSN file {file} is empty\n"));
+    }
+    let file = scratch.file("dsn", "host=db user=owner dbname=app\n");
+    let mut plan = straum(&["plan", "--wal", "logical", &spec, "--dsn-file", &file]);
+    let (code, stdout, stderr) = output(plan.env("PGUSER", "reader"));
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.contains("CREATE ROLE \"owner\""), "{stdout}");
+    let mut unset = straum(&["plan", "--wal", "logical", &spec]);
+    let (code, stdout, stderr) = output(unset.env("STRAUM_DSN", "").env("PGUSER", "reader"));
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.contains("CREATE ROLE \"reader\""), "{stdout}");
+}
+
+/// `straum plan` reads the DSN and opens no connection: the server that
+/// it names sees none. `straum check` with the same DSN does connect.
+#[test]
+fn plan_opens_no_connection() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dsn = format!("host=127.0.0.1 port={port} user=reader password=p connect_timeout=2");
+    let mut plan = straum(&["plan", "--wal", "logical", &spec]);
+    let (code, stdout, stderr) = output(plan.env("STRAUM_DSN", &dsn));
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.contains("CREATE ROLE \"reader\""), "{stdout}");
+    let error = listener.accept().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let mut check = straum(&["check", "--wal", "logical", &spec]);
+    let (code, _, stderr) = output(check.env("STRAUM_DSN", &dsn));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(listener.accept().is_ok(), "{stderr}");
 }
 
 #[test]

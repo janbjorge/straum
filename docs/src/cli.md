@@ -102,7 +102,7 @@ changes and answers [asks](asks.md) over HTTP.
 | `--allow-hosts NAME:PORT,...` | On loopback its names, else any | The only `Host` names a request may name, each with the port the client writes, `localhost:8080` say; a name without one means port 80. Any other gets 421 ([Who can ask](deploy.md#who-can-ask)). |
 | `--wal logical\|physical` | Required | Logical decoding through the publication, or the [physical write-ahead log (WAL)](postgresql.md#physical-wal) that `wal_level = replica` writes. |
 | `--publication NAME` | `straum` | The publication `straum plan` made. |
-| `--dsn-file FILE` | `STRAUM_DSN_FILE`, else `STRAUM_DSN`, else libpq's variables, when any of `PGHOST`, `PGUSER`, `PGPASSWORD` and the rest is set | A file holding the [data source name (DSN)](postgresql.md#2-connect). |
+| `--dsn-file FILE` | `STRAUM_DSN_FILE`, else `STRAUM_DSN`, else none: libpq's variables, service file and defaults, as for psql | A file holding the [data source name (DSN)](postgresql.md#2-connect), a libpq connection string. An empty file fails. |
 | `--max-lag SECONDS` | `30` | How far behind PostgreSQL before `/readyz` turns off. |
 | `--max-retained-wal BYTES` | `4Gi` | WAL retained for the slot before Straum stops. The [watchdog](postgresql.md#what-straum-costs-the-server) checks it every second, during loads too. |
 | `--max-transaction-rows ROWS` | `100000` | Rows one transaction may change in the spec's tables before Straum [stops](how-it-works.md#following) instead of applying it. A row counts once, however many views and dims read its table ([Large transactions](deploy.md#large-transactions)). |
@@ -150,8 +150,8 @@ with the columns both read.
 | --- | --- | --- |
 | `--wal logical\|physical` | Required for the SQL | The setup for that stream: the physical one needs no publication or `REPLICA IDENTITY FULL`. |
 | `--publication NAME` | `straum` | The publication to make; give `straum run` the same name. |
-| `--role NAME` | The DSN's user, else `straum` | The role `straum run` connects as. |
-| `--dsn-file FILE` | `STRAUM_DSN`, else libpq's variables, when any of `PGHOST`, `PGUSER`, `PGPASSWORD` and the rest is set | Only the DSN's user gets the DSN's password, as a SCRAM-SHA-256 verifier. Another role gets a `\password` line. |
+| `--role NAME` | The user that libpq signs in as, when a DSN is set or one of `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE` and `PGSERVICE`; else `straum` | The role `straum run` connects as. |
+| `--dsn-file FILE` | `STRAUM_DSN`, else libpq's variables and service file | Only the user that libpq signs in as gets libpq's password, from the DSN, `PGPASSWORD` or the password file, as a SCRAM-SHA-256 verifier. Another role gets a `\password` line. Straum reads the files and opens no connection. With a list of hosts, the password file gives the password of the first host. |
 | `--copy DIR` | | Write `export.sql` and `load.sql` into `DIR` instead of the SQL. No DSN is read. |
 | `--tables` | | Print the tables the specs name instead of the SQL: one per line, quoted, in the order the setup lists them, for `pg_dump -t`. No DSN is read. |
 | `--out FILE` | stdout | Write the SQL, or the tables, to this file. |
@@ -209,7 +209,7 @@ free slot, or a table can change in between.
 | --- | --- | --- |
 | `--wal logical\|physical` | Required | The stream to check for, as `straum run` takes it. |
 | `--publication NAME` | `straum` | The publication `straum run` reads. |
-| `--dsn-file FILE` | `STRAUM_DSN`, else libpq's variables | The DSN `straum run` connects with. |
+| `--dsn-file FILE` | `STRAUM_DSN`, else none: libpq's variables, service file and defaults, as for psql | The DSN `straum run` connects with. An empty file fails. |
 
 ## straum status
 

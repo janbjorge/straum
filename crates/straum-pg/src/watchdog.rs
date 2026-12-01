@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use postgres_protocol::escape::escape_literal;
 
-use crate::dsn::Dsn;
+use crate::Dsn;
 use crate::error::Error;
 use straum_app::Lsn;
 

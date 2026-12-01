@@ -9,8 +9,8 @@ use straum_domain::{ColumnType, Datum};
 
 use super::streams::*;
 use super::support::*;
+use crate::Dsn;
 use crate::catalog::Checked;
-use crate::dsn::Dsn;
 use crate::physical::{self, Physical};
 use crate::source::parse_lsn;
 use crate::value::{self};

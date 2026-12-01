@@ -14,17 +14,19 @@ unversioned stream that users pulled by default.
 ## Decision
 
 TLS is libpq's, on an OpenSSL that the build compiles from source and
-links static (`openssl-sys` with `vendored`). `sslmode=disable` is
-plain TCP; `require`, `verify-ca`, `verify-full` and no `sslmode` all
-verify the chain and host name, as libpq's `verify-full`; `allow` and
-`prefer` are refused. Roots are the PEM file that `sslrootcert` names.
-Else they are the first CA bundle that exists of five common paths of
-Linux and macOS; libpq reads them at each connect. `SSL_CERT_FILE` or
-`SSL_CERT_DIR` passes the paths over for libpq's `sslrootcert=system`.
-Straum looks for the bundles because the OpenSSL that is built in looks
-only in a folder of the build machine. The image sets `SSL_CERT_FILE`
-to its CA bundle. Until 2026-12-01 TLS was `rustls` on
-`rustls-graviola`, pure Rust, under Straum's own client (ADR-0007).
+links static (`openssl-sys` with `vendored`). Straum adds no rule to
+`sslmode` or to the roots. The DSN's `sslmode` and each `ssl` key go to
+libpq as they are, so a DSN means to Straum what it means to psql.
+Without `sslmode`, libpq uses `prefer`, which checks no certificate.
+`sslrootcert=system` trusts the roots of OpenSSL. The OpenSSL that is
+built in looks for them only in a folder of the build machine, or where
+`SSL_CERT_FILE` or `SSL_CERT_DIR` says. The image sets `SSL_CERT_FILE`
+to its CA bundle. On 2026-12-01 Straum stopped giving every `sslmode`
+but `disable` the checks of `verify-full`. It also stopped refusing
+`allow` and `prefer`, and stopped looking for a CA bundle of the host.
+Those rules made a DSN mean one thing to psql and another to Straum.
+Until 2026-12-01 TLS was `rustls` on `rustls-graviola`, pure Rust,
+under Straum's own client (ADR-0007).
 
 The image is the static musl binary from `rust:1.100.0-alpine` in
 `gcr.io/distroless/static-debian13:nonroot`, both pinned by digest,
@@ -72,11 +74,14 @@ render without a tag.
   C, which needs a C compiler, perl and make. `cargo audit` and
   Dependabot see both crates. A fix in libpq comes only with a release
   of `pq-src`.
-- A host with none of the five bundles and no `SSL_CERT_FILE` has no
-  roots, so TLS fails there until the DSN names `sslrootcert`.
-- No DSN is weaker than libpq's `verify-full`. The chart mounts a CA
-  bundle from a Secret for a chain needing `sslrootcert`, as Amazon
-  RDS's and Cloud SQL's do.
+- Outside the image, `sslrootcert=system` has no roots until
+  `SSL_CERT_FILE` or `SSL_CERT_DIR` names them, so `verify-full`
+  fails there. A DSN can name a file of roots instead.
+- A DSN without `sslmode`, or with `allow`, `prefer` or `require`,
+  checks no certificate, as for psql. The guide warns about it, and its
+  examples give `sslmode=verify-full` with `sslrootcert`. The chart
+  mounts a CA bundle from a Secret for a chain needing `sslrootcert`,
+  as Amazon RDS's and Cloud SQL's do.
 - One replica: more throughput is a bigger pod. The binary is its own
   client in the pod (ADR-0011). The AKS test cluster never runs it.
 - `rg -i straum` finds every rename site. Trademarks are unchecked, so

@@ -1,6 +1,6 @@
 # ADR-0011: Operators read plain text through the binary
 
-Status: Accepted 2026-11-10; revised 2026-11-30
+Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
@@ -14,16 +14,23 @@ was one block printed on every argument error.
 
 ## Decision
 
-A DSN never comes from an argument. `straum plan` and `straum run`
-read `STRAUM_DSN` or `--dsn-file`. When neither is set, they read
-libpq's variables, `PGHOST` and the rest. A set `STRAUM_DSN` wins.
+A DSN never comes from an argument. `straum plan`, `straum check` and
+`straum run` read `STRAUM_DSN` or `--dsn-file`. The DSN is a connection
+string of libpq's, as psql takes it. libpq takes each key that the DSN
+leaves out from its variables, the service file or its defaults. When
+neither is set, libpq takes every key so, as psql does with no DSN.
 `straum run` also takes the file from `STRAUM_DSN_FILE`, after
 `--dsn-file` and before `STRAUM_DSN` (ADR-0019).
 Arguments are read by hand, as getopt reads long options: a flag takes
 the next word or the text after `=`.
-`straum plan` makes the DSN's user the role, with its password as a
-SCRAM-SHA-256 verifier; without a DSN it prints a setup for the
-default role `straum`.
+`straum plan` makes the user that libpq signs in as the role, with
+libpq's password as a SCRAM-SHA-256 verifier. libpq reads both from the
+DSN, its variables and the password file, and opens no connection.
+Without a DSN or a variable of libpq's that names the server or the
+sign-in, it prints a setup for the default role `straum`. A DSN file
+that is empty fails, so that a secret mounted empty does not fall back
+to libpq's variables. Straum refuses a raw `@` or `/` in the password
+of a URL, which libpq would read as a part of the host.
 
 Help follows clig.dev: `straum help` lists the commands a line each;
 `straum <command> --help`, `-h` anywhere or `straum help <command>`

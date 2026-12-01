@@ -18,9 +18,9 @@ use postgres_protocol::escape::{escape_identifier, escape_literal};
 use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Source, SourceError, Wal};
 use straum_domain::{Identifier, Spec, Store};
 
+use crate::Dsn;
 use crate::catalog::{self, Checked, ColumnVersions, Followed, Tables};
 use crate::decode::Decoder;
-use crate::dsn::Dsn;
 use crate::error::Error;
 use crate::load;
 use crate::physical::{self, Physical};

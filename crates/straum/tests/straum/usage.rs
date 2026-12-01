@@ -77,18 +77,13 @@ fn says_what_is_wrong() {
         ),
         (
             &["run", "--wal", "logical", &spec],
-            None,
-            "straum: set STRAUM_DSN, pass --dsn-file, or set PGHOST\n".to_owned(),
+            Some("mysql://straum:secret@db/straum"),
+            "straum: DSN: missing \"=\" after \"...\"\n".to_owned(),
         ),
         (
             &["check", "--wal", "logical", &spec],
-            None,
-            "straum: set STRAUM_DSN, pass --dsn-file, or set PGHOST\n".to_owned(),
-        ),
-        (
-            &["run", "--wal", "logical", &spec],
-            Some("mysql://straum@db/straum"),
-            "straum: DSN must start with postgres:// or postgresql://\n".to_owned(),
+            Some("host=db password=my secret"),
+            "straum: DSN: missing \"=\" after \"...\"\n".to_owned(),
         ),
         (
             &["run", "--wal", "logical", &spec, "--dsn-file", &missing],

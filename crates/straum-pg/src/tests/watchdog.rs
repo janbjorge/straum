@@ -14,7 +14,7 @@ use straum_app::{Lsn, Source};
 
 use super::references::*;
 use super::support::*;
-use crate::dsn::Dsn;
+use crate::Dsn;
 use crate::error::Error;
 use crate::source::{Postgres, Replication, parse_lsn};
 use crate::watchdog::{UNWATCHED, Verdict, Watchdog, Watching, past_limit};
@@ -366,7 +366,7 @@ fn reader(db: &mut Db, pg: &PostgresContainer) -> Dsn {
          GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO reader;
          CHECKPOINT",
     );
-    dsn_as(&pg.dsn, "reader", "r")
+    pg.dsn_as("reader", "r")
 }
 
 /// PostgreSQL at `wal_level = replica` with [`SMALL_SEND_BUFFERS`].

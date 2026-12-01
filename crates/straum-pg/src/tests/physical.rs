@@ -814,7 +814,7 @@ fn says_what_a_physical_start_waits_for() {
     // The server just started: its last checkpoint is the shutdown one,
     // which logs no RUNNING_XACTS, and the background writer logs the
     // first 15 seconds in. An online checkpoint would log one.
-    let mut source = source_over(dsn_as(&pg.dsn, "reader", "r"), "waits", PHYSICAL);
+    let mut source = source_over(pg.dsn_as("reader", "r"), "waits", PHYSICAL);
     source.settings.consistent_wait = Duration::from_secs(2);
     let error = source.open(&spec).unwrap_err().to_string();
     assert!(

@@ -33,7 +33,7 @@ use straum_app::{App, MemoryReadings, SourceError, Step, Writer};
 use straum_domain::{Ask, Definition, Literal, Spec};
 use straum_http::{AskSyntax, Listeners, QueryError, ServeLimits};
 use straum_notation::SqlError;
-use straum_pg::{Dsn, DsnError, PgEnv, Postgres, Replication};
+use straum_pg::{Dsn, Postgres, Replication};
 
 use crate::client::{ClientError, Server};
 use crate::command_line::{
@@ -78,9 +78,16 @@ enum Failure {
         path: String,
         error: straum_notation::Error,
     },
-    Dsn(DsnError),
-    /// No DSN in `--dsn-file`, `STRAUM_DSN` or libpq's variables.
-    NoDsn,
+    /// libpq refused the DSN, in its words, with no part of the DSN.
+    Dsn(String),
+    /// A raw `@` or `/` in the password of a URL, which libpq would read
+    /// as a part of the host or the database.
+    StrayAt,
+    /// A DSN file that holds nothing, as a secret mounted empty does.
+    EmptyDsnFile(String),
+    /// libpq refused its settings, in its words: those of the DSN, its
+    /// variables or the service file.
+    Libpq(String),
     /// `straum check` found a problem, or could not read PostgreSQL.
     Check(SourceError),
     /// A role name with a control character, which would end a comment
@@ -117,8 +124,13 @@ impl Display for Failure {
                 }
                 formatter.write_str(&lines.join("\n"))
             }
-            Failure::Dsn(error) => error.fmt(formatter),
-            Failure::NoDsn => formatter.write_str("set STRAUM_DSN, pass --dsn-file, or set PGHOST"),
+            Failure::Dsn(error) => write!(formatter, "DSN: {error}"),
+            Failure::StrayAt => formatter.write_str(
+                "DSN has an @ past its host; percent-encode @, ? and / in the password as \
+                 %40, %3F and %2F",
+            ),
+            Failure::EmptyDsnFile(path) => write!(formatter, "the DSN file {path} is empty"),
+            Failure::Libpq(error) => write!(formatter, "libpq: {error}"),
             Failure::Check(error) => error.fmt(formatter),
             Failure::RoleControl(role) => {
                 write!(formatter, "the role {role:?} holds a control character")
@@ -151,12 +163,6 @@ impl Failure {
 impl From<ClientError> for Failure {
     fn from(error: ClientError) -> Failure {
         Failure::Client(error)
-    }
-}
-
-impl From<DsnError> for Failure {
-    fn from(error: DsnError) -> Failure {
-        Failure::Dsn(error)
     }
 }
 
@@ -300,8 +306,9 @@ fn read_spec(path: &str) -> Result<SpecFile, Failure> {
     }
 }
 
-/// The role and its password come from the DSN when there is one, so the
-/// setup and `straum run` agree on them without being told twice.
+/// The role and its password are libpq's, as `straum run` signs in, when
+/// a DSN or a variable of libpq's names a connection. Then the setup and
+/// `straum run` agree on them without being told twice.
 /// `--out` writes the SQL there. Otherwise it is printed. `--tables` and
 /// `--copy` take several specs and need no DSN.
 fn plan(plan: &Plan) -> Result<(), Failure> {
@@ -321,18 +328,28 @@ fn plan_setup(specs: &[Spec], plan: &Plan, replication: Replication) -> Result<(
     let Some(spec) = specs.first() else {
         return Ok(());
     };
-    let dsn = read_dsn(plan.dsn_file.as_deref())?;
-    let role = match (&plan.role, &dsn) {
+    let dsn = match read_dsn(plan.dsn_file.as_deref())? {
+        Some(dsn) => Some(dsn),
+        None if connection_variable_is_set() => Some(empty_dsn()),
+        None => None,
+    };
+    // libpq reads the password file and the service file, and opens no
+    // connection.
+    let resolved = match dsn {
+        Some(dsn) => Some(dsn.resolve().map_err(libpq_failure)?),
+        None => None,
+    };
+    let role = match (&plan.role, &resolved) {
         (Some(role), _) => role.as_str(),
-        (None, Some(dsn)) => dsn.user(),
+        (None, Some(resolved)) => resolved.user.as_str(),
         (None, None) => ROLE,
     };
     if role.chars().any(char::is_control) {
         return Err(Failure::RoleControl(role.to_owned()));
     }
-    // The password is the DSN user's, so another --role gets none.
-    let password = match &dsn {
-        Some(dsn) if dsn.user() == role => dsn.password(),
+    // The password is libpq's user's, so another --role gets none.
+    let password = match &resolved {
+        Some(resolved) if resolved.user == role => resolved.password.as_deref(),
         _ => None,
     };
     let sql = straum_pg::plan(spec, &plan.publication, role, password, replication);
@@ -343,9 +360,7 @@ fn plan_setup(specs: &[Spec], plan: &Plan, replication: Replication) -> Result<(
 /// they passed.
 fn check(check: &Check) -> Result<(), Failure> {
     let SpecFile { spec, .. } = read_spec(&check.spec)?;
-    let Some(dsn) = read_dsn(check.dsn_file.as_deref())? else {
-        return Err(Failure::NoDsn);
-    };
+    let dsn = read_dsn(check.dsn_file.as_deref())?.unwrap_or_else(empty_dsn);
     let checked = straum_pg::check(dsn, &spec, &check.publication, check.replication);
     checked.map_err(Failure::Check)?;
     print(&format!(
@@ -432,32 +447,90 @@ fn read_ask(query: &str, parameters: &[Literal]) -> Result<Ask, Vec<QueryError>>
     Err(errors)
 }
 
-/// From the file, else from `STRAUM_DSN`, else from libpq's variables.
+/// From the file, else from `STRAUM_DSN`; `None` when neither is set.
 /// Never from the command line, where other users of the machine can read
-/// it. A set `STRAUM_DSN` wins, even when libpq's are set too. An empty
-/// one is unset, as an empty `STRAUM_` variable is.
+/// it. An empty `STRAUM_DSN` is unset, as an empty `STRAUM_` variable is.
 fn read_dsn(file: Option<&str>) -> Result<Option<Dsn>, Failure> {
     let text = match (file, env::var("STRAUM_DSN")) {
-        (Some(path), _) => read_file(path)?,
+        (Some(path), _) => {
+            let text = read_file(path)?;
+            // A secret mounted empty must not fall back to libpq's variables.
+            if text.trim().is_empty() {
+                return Err(Failure::EmptyDsnFile(path.to_owned()));
+            }
+            text
+        }
         (None, Ok(text)) if !text.trim().is_empty() => text,
-        (None, _) => return Dsn::from_pg(&pg_env()).map_err(Failure::Dsn),
+        (None, _) => return Ok(None),
     };
-    Ok(Some(Dsn::parse(text.trim())?))
+    let text = text.trim();
+    if stray_at(text) {
+        return Err(Failure::StrayAt);
+    }
+    Ok(Some(Dsn::parse(text).map_err(dsn_failure)?))
 }
 
-/// What libpq would read from the environment.
-fn pg_env() -> PgEnv {
-    PgEnv {
-        host: env::var("PGHOST").ok(),
-        host_addr: env::var("PGHOSTADDR").ok(),
-        port: env::var("PGPORT").ok(),
-        user: env::var("PGUSER").ok(),
-        os_user: env::var("USER").ok(),
-        password: env::var("PGPASSWORD").ok(),
-        database: env::var("PGDATABASE").ok(),
-        sslmode: env::var("PGSSLMODE").ok(),
-        ssl_root_cert: env::var("PGSSLROOTCERT").ok(),
+/// Whether a raw `@` or `/` in the password of a `postgres://` URL
+/// makes libpq read a part of the password as the host or the database.
+/// libpq ends the user and the password at the first `@`, unless a `/`
+/// comes first. An `@` after that and before the `?` was the password's.
+fn stray_at(dsn: &str) -> bool {
+    let rest = match dsn.strip_prefix("postgresql://") {
+        Some(rest) => rest,
+        None => match dsn.strip_prefix("postgres://") {
+            Some(rest) => rest,
+            None => return false,
+        },
+    };
+    let after_sign_in = match rest.find(['@', '/']) {
+        Some(at) if rest[at..].starts_with('@') => &rest[at + 1..],
+        _ => rest,
+    };
+    let before_query = match after_sign_in.find('?') {
+        Some(query) => &after_sign_in[..query],
+        None => after_sign_in,
+    };
+    before_query.contains('@')
+}
+
+/// The empty DSN: libpq takes each key from its variables, the service
+/// file or its defaults, as for psql.
+fn empty_dsn() -> Dsn {
+    Dsn::parse("").expect("libpq takes the empty connection string")
+}
+
+/// The variables of libpq's that name the server or the sign-in.
+const CONNECTION_VARIABLES: [&str; 8] = [
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSERVICE",
+];
+
+/// Whether a variable of [`CONNECTION_VARIABLES`] is set, and not empty.
+fn connection_variable_is_set() -> bool {
+    for name in CONNECTION_VARIABLES {
+        if env::var_os(name).is_some_and(|value| !value.is_empty()) {
+            return true;
+        }
     }
+    false
+}
+
+/// A DSN that libpq refused, in libpq's words.
+// `impl Display`: libpq's error, a type that straum-pg does not name.
+fn dsn_failure(error: impl Display) -> Failure {
+    Failure::Dsn(error.to_string())
+}
+
+/// Settings that libpq refused, in libpq's words.
+// `impl Display`: libpq's error, a type that straum-pg does not name.
+fn libpq_failure(error: impl Display) -> Failure {
+    Failure::Libpq(error.to_string())
 }
 
 fn run(
@@ -476,9 +549,7 @@ fn run(
     }: Run,
 ) -> Result<(), Failure> {
     let SpecFile { spec, definitions } = read_spec(&spec)?;
-    let Some(dsn) = read_dsn(dsn_file.as_deref())? else {
-        return Err(Failure::NoDsn);
-    };
+    let dsn = read_dsn(dsn_file.as_deref())?.unwrap_or_else(empty_dsn);
     let Bound { listener, address } = bind(listen)?;
     let health = match health_listen {
         Some(listen) => Some(bind(listen)?),
@@ -753,10 +824,6 @@ mod tests {
                 "reading s: gone",
             ),
             (
-                Failure::NoDsn,
-                "set STRAUM_DSN, pass --dsn-file, or set PGHOST",
-            ),
-            (
                 Failure::RoleControl("a\nb".into()),
                 "the role \"a\\nb\" holds a control character",
             ),
@@ -881,6 +948,60 @@ mod tests {
         })
     }
 
+    /// Each failure about the DSN or libpq's settings says which.
+    #[test]
+    fn dsn_failures_say_what_failed() {
+        let cases = [
+            (
+                Failure::Dsn("invalid connection option \"...\"".into()),
+                "DSN: invalid connection option \"...\"",
+            ),
+            (
+                Failure::StrayAt,
+                "DSN has an @ past its host; percent-encode @, ? and / in the password as \
+                 %40, %3F and %2F",
+            ),
+            (
+                Failure::EmptyDsnFile("/run/secrets/dsn".into()),
+                "the DSN file /run/secrets/dsn is empty",
+            ),
+            (
+                Failure::Libpq("invalid sslmode value: \"x\"".into()),
+                "libpq: invalid sslmode value: \"x\"",
+            ),
+        ];
+        for (failure, said) in cases {
+            assert_eq!(failure.to_string(), said);
+        }
+    }
+
+    /// A raw `@` or `/` in the password of a URL is refused: libpq would
+    /// read a part of the password as the host or the database. A
+    /// percent-encoded password, an `@` in the query and `key=value` text
+    /// are taken.
+    #[test]
+    fn a_raw_at_or_slash_in_a_url_password_is_refused() {
+        for refused in [
+            "postgres://straum:p@ss@db.example.com/app",
+            "postgresql://u:pa/ss@evil/taxi",
+            "postgres://u:a@b/c@h/db",
+            "postgres://u:p?x@y@h/db",
+        ] {
+            assert!(stray_at(refused), "{refused}");
+        }
+        for taken in [
+            "postgres://straum:p%40ss%2Fx@db.example.com/app",
+            "postgres://u:p?x@h/db",
+            "postgres://u@h/db?application_name=a@b",
+            "postgres://u@[::1]:5432/db",
+            "postgres://h/db",
+            "host=h password='p@ss/x@y'",
+            "",
+        ] {
+            assert!(!stray_at(taken), "{taken}");
+        }
+    }
+
     #[test]
     fn not_ready_exits_with_its_own_code() {
         let loading = refused("HTTP/1.1 503 Service Unavailable");
@@ -890,7 +1011,7 @@ mod tests {
         assert!(HELP.contains(&format!("{NOT_READY} Straum not\nready")));
         let wrong = refused("HTTP/1.1 400 Bad Request");
         assert_eq!(wrong.exit_code(), ExitCode::FAILURE);
-        assert_eq!(Failure::NoDsn.exit_code(), ExitCode::FAILURE);
+        assert_eq!(Failure::Dsn(String::new()).exit_code(), ExitCode::FAILURE);
     }
 
     const TOO_MANY_ROWS: &str = "HTTP/1.1 400 Bad Request\r\n\r\n\
