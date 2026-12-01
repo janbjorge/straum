@@ -94,6 +94,28 @@ TOOLS = [
         None,
         "the PostgreSQL tests and just image",
     ),
+    # libpq and OpenSSL build from C source in each crate recipe.
+    Tool(
+        "cc",
+        ["cc", "--version"],
+        VERSION,
+        None,
+        "libpq and OpenSSL in the crate recipes",
+    ),
+    Tool(
+        "perl",
+        ["perl", "-e", "print $^V"],
+        VERSION,
+        None,
+        "OpenSSL in the crate recipes",
+    ),
+    Tool(
+        "make",
+        ["make", "--version"],
+        r"(\d+\.\d+(?:\.\d+)?)",
+        None,
+        "OpenSSL in the crate recipes",
+    ),
 ]
 
 

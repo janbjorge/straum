@@ -14,10 +14,13 @@ commits and loads tables.
 
 ## Decision
 
-Straum is clean architecture as Cargo crates: `straum-domain`, with no
-dependencies and no I/O; `straum-app`, with the use cases and the
-ports; the adapters `straum-notation`, `straum-pg` and `straum-http`;
-and the `straum` binary as composition root. Crates depend inward only,
+Straum is clean architecture as Cargo crates. `straum-domain` has no
+dependencies and no I/O, and `straum-app` holds the use cases and the
+ports. The adapters are `straum-notation`, `straum-pg` and
+`straum-http`, and the `straum` binary is the composition root.
+`straum-libpq` is a driver under `straum-pg`. It holds libpq,
+PostgreSQL's own C client, with no rule of Straum's and no port. Crates
+depend inward only,
 enforced by `scripts/check-layers.py` over Cargo's whole resolved graph
 and the files a crate pulls in by path: the domain and the use cases
 reach no outside crate and name no `std` I/O, and only `straum-http`
@@ -34,9 +37,10 @@ concrete structs, enums and functions.
 
 Straum is synchronous. `App` is a core that never waits, driven by a
 `Writer` loop that does the I/O and applies commits in order.
-`straum-pg` is a synchronous client with one thread that owns the
-stream, answering keepalives and reporting the applied LSN while the
-writer applies or loads. Protocol code works on bytes, not sockets.
+`straum-pg` is a synchronous client on libpq. One thread owns the
+stream: it answers keepalives and reports the applied LSN while the
+writer applies or loads. libpq holds the sockets; Straum's own
+protocol code, for pgoutput, binary `COPY` and the WAL, works on bytes.
 Only `straum-http` runs tokio, as hyper 1 with no framework and no
 macros.
 

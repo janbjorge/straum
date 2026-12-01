@@ -18,7 +18,7 @@ use crate::dsn::Dsn;
 use crate::error::Error;
 use crate::source::{Postgres, Replication, parse_lsn};
 use crate::watchdog::{UNWATCHED, Verdict, Watchdog, Watching, past_limit};
-use crate::wire::{Connection, ConnectionKind, HANDSHAKE_TIMEOUT};
+use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
 
 /// Counts every byte of WAL a slot keeps, as for a logical slot.
 const ALL_WAL: Lsn = Lsn(0);
@@ -65,14 +65,14 @@ fn a_slot_is_past_the_limit_only_above_it() {
 }
 
 /// A reader stuck in a start that never ends still leaves the stream a
-/// bound: the clock ends it after `unwatched`, long before the handshake
-/// gives up, and shuts the stream's sockets.
+/// bound. The clock ends it after `unwatched`, long before the connect
+/// timeout gives up, and shuts the stream's sockets.
 #[test]
 fn the_clock_ends_the_stream_while_the_reader_hangs() {
-    let stalled = scripted(vec![later(SILENCE, Vec::new())]);
-    let stream_server = scripted(vec![now(signed_in()), later(SILENCE, Vec::new())]);
+    let stalled = silent(SILENCE);
+    let stream_server = scripted(vec![later(SILENCE, Vec::new())]);
     let mut stream = Connection::connect(&stream_server.dsn, ConnectionKind::Sql).unwrap();
-    stream.set_read_timeout(SHORT_UNWATCHED).unwrap();
+    stream.set_read_timeout(SHORT_UNWATCHED);
     let watching = Watching {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: SHORT_UNWATCHED,
@@ -91,7 +91,7 @@ fn the_clock_ends_the_stream_while_the_reader_hangs() {
             break verdict;
         }
         assert!(
-            clock.elapsed() < HANDSHAKE_TIMEOUT,
+            clock.elapsed() < CONNECT_TIMEOUT,
             "the clock waited on the reader"
         );
         thread::sleep(Duration::from_millis(20));

@@ -24,7 +24,10 @@ it.
    applies the stream; `held.rs` reports what the store holds.
    `source.rs` is the one trait PostgreSQL sits behind; `lag.rs` keeps
    the write-ahead log (WAL) readings `as_of` comes from.
-4. `straum-pg`: talks to PostgreSQL. `source.rs` is where it meets
+4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
+   `lib.rs` is all of it, and holds every `unsafe` block of the client.
+5. `straum-pg`: talks to PostgreSQL. `wire.rs` connects through
+   `straum-libpq` with Straum's rules. `source.rs` is where it meets
    `straum-app`: it checks the setup (`catalog/`), loads each table
    (`load.rs`), then hands a thread the stream (`stream.rs`), which
    reads pgoutput (`pgoutput.rs`, `decode.rs`) or the physical WAL
@@ -34,12 +37,12 @@ it.
    changes), `xact.rs` and `transactions.rs` (commits), `messages.rs`
    and `tuple.rs` (messages and values), `pipeline.rs` (all of it in a
    row).
-5. `straum-http`: serves asks, subscriptions and status over HTTP.
+6. `straum-http`: serves asks, subscriptions and status over HTTP.
    `lib.rs` is the server loop; `routes.rs` picks the handler for each
    request, once `host.rs` has checked its `Host` header.
    `routes/subscribe.rs` keeps a subscription open, and the feed of its
    ask sends its events through `events.rs`.
-6. `straum`: the binary. `main.rs` starts it all.
+7. `straum`: the binary. `main.rs` starts it all.
 
 Every file opens with a few lines saying what it holds; they tell you
 whether you need the rest.
@@ -70,4 +73,4 @@ review holds the rest.
 | `[lints] workspace = true` in each crate | Lint settings of one crate |
 | Names and signatures from the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) | |
 | Functions under 70 lines, files under 1000 | |
-| `unsafe` only in the two counting allocators, of the cost tests and the WAL tests | `unsafe` anywhere else, macros of our own |
+| `unsafe` only in `straum-libpq`, each block with a `SAFETY` line, and in the two counting allocators, of the cost tests and the WAL tests | `unsafe` anywhere else, macros of our own |

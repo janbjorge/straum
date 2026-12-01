@@ -4,21 +4,27 @@ Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
-Managed PostgreSQL requires TLS. OpenSSL and `ring` need a C compiler,
-which the static musl image avoids, and libpq's `sslmode` has modes
-that silently skip verification. A chart usually brings an HPA, a PDB
-and an Ingress, but each Straum replica makes its own slot and loads
-the whole spec, sharing nothing. Image and binary must be what CI
-built and checked, traceable to one commit, and an image per commit
-to `main` was an unversioned stream users pulled by default.
+Managed PostgreSQL requires TLS, and libpq's `sslmode` has modes that
+silently skip verification. A chart usually brings an HPA, a PDB and an
+Ingress. But each Straum replica makes its own slot and loads the whole
+spec, sharing nothing. Image and binary must be what CI built and
+checked, traceable to one commit. An image per commit to `main` was an
+unversioned stream that users pulled by default.
 
 ## Decision
 
-TLS is `rustls` 0.23 on `rustls-graviola`, pure Rust. `sslmode=disable`
-is plain TCP; `require`, `verify-ca`, `verify-full` and no `sslmode`
-all verify the chain and host name; `allow` and `prefer` are refused.
-Roots are `webpki-roots` or the PEM `sslrootcert` names, read at each
-connect.
+TLS is libpq's, on an OpenSSL that the build compiles from source and
+links static (`openssl-sys` with `vendored`). `sslmode=disable` is
+plain TCP; `require`, `verify-ca`, `verify-full` and no `sslmode` all
+verify the chain and host name, as libpq's `verify-full`; `allow` and
+`prefer` are refused. Roots are the PEM file that `sslrootcert` names.
+Else they are the first CA bundle that exists of five common paths of
+Linux and macOS; libpq reads them at each connect. `SSL_CERT_FILE` or
+`SSL_CERT_DIR` passes the paths over for libpq's `sslrootcert=system`.
+Straum looks for the bundles because the OpenSSL that is built in looks
+only in a folder of the build machine. The image sets `SSL_CERT_FILE`
+to its CA bundle. Until 2026-12-01 TLS was `rustls` on
+`rustls-graviola`, pure Rust, under Straum's own client (ADR-0007).
 
 The image is the static musl binary from `rust:1.100.0-alpine` in
 `gcr.io/distroless/static-debian13:nonroot`, both pinned by digest,
@@ -62,8 +68,12 @@ render without a tag.
 
 ## Consequences
 
-- graviola needs AES, AVX, AVX2, ADX, BMI1/2 and PCLMULQDQ on x86_64,
-  or AES, NEON, PMULL and SHA2 on aarch64, else it panics and aborts.
+- The build compiles libpq (`pq-src`) and OpenSSL (`openssl-src`) from
+  C, which needs a C compiler, perl and make. `cargo audit` and
+  Dependabot see both crates. A fix in libpq comes only with a release
+  of `pq-src`.
+- A host with none of the five bundles and no `SSL_CERT_FILE` has no
+  roots, so TLS fails there until the DSN names `sslrootcert`.
 - No DSN is weaker than libpq's `verify-full`. The chart mounts a CA
   bundle from a Secret for a chain needing `sslrootcert`, as Amazon
   RDS's and Cloud SQL's do.

@@ -25,10 +25,13 @@ sudo install -m 755 straum-x86_64-unknown-linux-musl /usr/local/bin/straum
 `gh attestation verify straum-x86_64-unknown-linux-musl --repo
 janbjorge/straum` checks it was built by this repository's CI;
 `gh attestation verify oci://ghcr.io/janbjorge/straum:X.Y.Z --repo
-janbjorge/straum` does the same for an image.
+janbjorge/straum` does the same for an image. Outside the image, the
+binary trusts the CA bundle of the host for TLS
+([Connect](postgresql.md#2-connect)).
 
 A release has no binary for macOS or another system. Build one with
-Rust 1.100 or newer: `STRAUM_VERSION=X.Y.Z cargo install --locked straum
+Rust 1.100 or newer, a C compiler, perl and make, which libpq and
+OpenSSL need: `STRAUM_VERSION=X.Y.Z cargo install --locked straum
 --git https://github.com/janbjorge/straum --tag vX.Y.Z`. The variable
 sets the version that it prints.
 
@@ -371,9 +374,9 @@ quarter of `maxMemory` ([Connections](#connections)).
 Without `maxMemory`, they may hold `maxStreamMemory`, on top of the
 cells.
 
-A certificate authority (CA) Straum does not already trust, such as
-Amazon RDS's or Cloud SQL's ([Connect](postgresql.md#2-connect)), is a
-Secret named by `rootCert.existingSecret`, mounted at
+A certificate authority (CA) that is not in the image's CA bundle, such
+as Amazon RDS's or Cloud SQL's ([Connect](postgresql.md#2-connect)), is
+a Secret named by `rootCert.existingSecret`, mounted at
 `/etc/straum-tls/ca.pem`. The DSN names that path:
 
 ```text
@@ -406,8 +409,8 @@ are built into an image on top of the release's. The build needs
 `spec.sql` and the Amazon RDS
 [`global-bundle.pem`](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem)
 beside the Dockerfile. The DSN names the roots with
-`sslrootcert=/etc/straum-tls/ca.pem`. For a server that the built-in
-roots check, remove the last `COPY` line of the Dockerfile. The DSN
+`sslrootcert=/etc/straum-tls/ca.pem`. For a server that the image's CA
+bundle checks, remove the last `COPY` line of the Dockerfile. The DSN
 arrives as `STRAUM_DSN`. The task gives `--max-stream-memory 256Mi`,
 so the memory on top of the cells stays well under its 2 GiB. Run one
 task, and let the new one become ready before the old one stops:

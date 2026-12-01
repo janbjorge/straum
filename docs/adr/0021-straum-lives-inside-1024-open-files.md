@@ -1,6 +1,6 @@
 # ADR-0021: Straum lives inside 1024 open files
 
-Status: Accepted 2026-11-28; revised 2026-11-30
+Status: Accepted 2026-11-28; revised 2026-12-01
 
 ## Context
 
@@ -36,13 +36,21 @@ listeners, the status file of the memory watch, three files of the
 runtime, three Unix sockets for its signals and ten PostgreSQL
 connections. A spec of three tables held the same 22.
 
-Two more files cover the root certificate file that a TLS connection
-reads when it starts. The writer and the watchdog can connect at the
-same time, and the runs used no TLS. So `MAX_CONNECTIONS` is
-1024 - 16 - 24 = 984. Then 1,100 clients on the main port and 15 on the
-health port, held for 40 s, gave a peak of 1021 files with
-`--wal physical` and 1018 with `--wal logical`. `/livez` on the
-health port answered 200 to each probe, and Straum ran on.
+Two more files cover a file that libpq reads while a connection
+starts: the root certificates, the password file or the service file.
+libpq opens one at a time and closes it before the connection is open.
+The writer and the watchdog can connect at the same time. So
+`MAX_CONNECTIONS` is 1024 - 16 - 24 = 984. Then 1,100 clients on the
+main port and 15 on the health port were held for 40 s. The runs used
+no TLS, and gave a peak of 1021 files with `--wal physical` and 1018
+with `--wal logical`. `/livez` on the health port answered 200 to each
+probe, and Straum ran on.
+
+On 2026-12-01 the same runs went again with libpq and TLS on, and the
+DSN named a root file. The thread read `/proc/self/fd` each
+millisecond. With no client the peaks were 22 and 19 again. With the
+clients they were 1020 and 1017, and `/livez` answered 200 to each
+probe. The thread caught no file of libpq's open at a peak.
 
 An accept that fails for a reason of Straum ends Straum: `serve`
 returns the error, and `straum run` logs it and exits with 1

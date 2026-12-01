@@ -5,25 +5,9 @@
 
 use std::fmt;
 
-use postgres_protocol::authentication::sasl::SCRAM_SHA_256;
-
 /// One thing PostgreSQL sent that Straum didn't expect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unexpected {
-    SslAnswer(u8),
-    SaslMechanisms(Vec<String>),
-    PasswordRequestWithoutPassword,
-    SaslContinue,
-    SaslFinal,
-    /// `AuthenticationOk` in a SCRAM exchange the server never finished:
-    /// it signed Straum in without proving it knows the password.
-    ScramUnproven,
-    /// `ReadyForQuery` while signing in, before `AuthenticationOk`.
-    ReadyBeforeSignIn,
-    AuthenticationRequest,
-    MessageDuringQuery,
-    MessageDuringCopy,
-    NoCopyBothResponse,
     Copy(BinaryCopy),
     TupleWidth {
         columns: usize,
@@ -83,32 +67,6 @@ impl fmt::Display for BinaryCopy {
 impl fmt::Display for Unexpected {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unexpected::SslAnswer(answer) => {
-                write!(formatter, "{answer:#04x} as its answer to SSLRequest")
-            }
-            Unexpected::SaslMechanisms(offered) => write!(
-                formatter,
-                "SASL mechanisms {offered:?}; Straum needs {SCRAM_SHA_256}"
-            ),
-            Unexpected::PasswordRequestWithoutPassword => {
-                formatter.write_str("a password request; the DSN has none")
-            }
-            Unexpected::SaslContinue => formatter.write_str("SASL continue"),
-            Unexpected::SaslFinal => formatter.write_str("SASL final"),
-            Unexpected::ScramUnproven => formatter
-                .write_str("AuthenticationOk before its SCRAM proof that it knows the password"),
-            Unexpected::ReadyBeforeSignIn => {
-                formatter.write_str("ReadyForQuery before AuthenticationOk")
-            }
-            Unexpected::AuthenticationRequest => formatter.write_str(
-                "an authentication request Straum doesn't support; \
-                 Straum signs in with SCRAM-SHA-256 or trust",
-            ),
-            Unexpected::MessageDuringQuery => formatter.write_str("a message during a query"),
-            Unexpected::MessageDuringCopy => formatter.write_str("a message during a copy"),
-            Unexpected::NoCopyBothResponse => {
-                formatter.write_str("a message instead of CopyBothResponse")
-            }
             Unexpected::Copy(copy) => fmt::Display::fmt(copy, formatter),
             Unexpected::TupleWidth {
                 columns,
@@ -154,14 +112,6 @@ mod tests {
     #[test]
     fn each_says_what_postgresql_sent() {
         let cases = [
-            (
-                Unexpected::SslAnswer(b'X'),
-                "0x58 as its answer to SSLRequest",
-            ),
-            (
-                Unexpected::SaslMechanisms(vec!["PLAIN".into()]),
-                "SASL mechanisms [\"PLAIN\"]; Straum needs SCRAM-SHA-256",
-            ),
             (
                 Unexpected::Copy(BinaryCopy::RowWidth {
                     fields: 3,

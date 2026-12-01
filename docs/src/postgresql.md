@@ -134,15 +134,28 @@ postgres://straum:PASSWORD@db.example.com:5432/app
 
 The scheme is `postgres://` or `postgresql://`. The port defaults to
 5432 and the database to the user's name. Percent-encode `@`, `?` and
-`/` in the password; a raw `?` or `/` is refused. Only the parameters
-`sslmode` and `sslrootcert` are taken. An error about a parameter
-never repeats its text, which could be a password's.
+`/` in the password; a raw `?` or `/` is refused. The URL names one
+host. Only the parameters `sslmode` and `sslrootcert` are taken. An
+error about a parameter never repeats its text, which could be a
+password's.
 
 An empty `STRAUM_DSN` counts as unset. With neither the file nor
 `STRAUM_DSN`, Straum reads libpq's variables: `PGHOST` or `PGHOSTADDR`,
 `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
 `PGSSLROOTCERT`. They default as the URL does, and `PGUSER` to the OS
-user. `PGHOST` names one host.
+user. `PGHOST` names one host, and not a Unix socket.
+
+Straum connects through libpq, PostgreSQL's own client. It signs in
+with each method that psql takes, except GSSAPI and OAuth: the libpq
+that Straum builds in has neither. libpq takes what the DSN leaves out
+as for psql. That is a password from `PGPASSWORD` or the password file,
+`~/.pgpass` or the file `PGPASSFILE` names. It is also `PGOPTIONS`,
+`PGCONNECT_TIMEOUT`, a client certificate and the rest of its
+variables. A connection that does not start within 10 s fails, unless
+`PGCONNECT_TIMEOUT` gives another time. libpq writes two things to
+stderr. One is a notice that the server sends while the connection
+starts. The other is its warning about a password file that others can
+read.
 
 Use the server's direct endpoint, not a pooler: the replication
 connection needs a session of its own.
@@ -156,10 +169,16 @@ root and names the host for every `sslmode` but `disable`:
 | `disable` | Plain TCP |
 | `allow`, `prefer` | Refused, since they fall back to plain TCP |
 
-The built-in roots are Mozilla's, and `sslrootcert=system` (libpq's
-word for the system's roots) means them. If your provider signs with
-its own certificate authority (CA), as Amazon RDS and Cloud SQL do,
-download its bundle and name it with `sslrootcert`. The
+Without `sslrootcert`, or with `sslrootcert=system`, Straum trusts the
+first CA bundle of the host that it finds of these:
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,
+`/etc/ssl/ca-bundle.pem` and `/etc/ssl/cert.pem`. When `SSL_CERT_FILE`
+or `SSL_CERT_DIR` is set, OpenSSL reads the roots from it instead. The
+image sets `SSL_CERT_FILE` to its CA bundle. On a host with none of
+these, Straum trusts no root, and TLS fails. Your provider may sign with
+its own certificate authority (CA), as Amazon RDS and Cloud SQL do.
+Then download its bundle and name it with `sslrootcert`. The
 [chart](deploy.md#kubernetes) mounts its bundle at
 `/etc/straum-tls/ca.pem`:
 

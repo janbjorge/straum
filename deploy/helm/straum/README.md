@@ -16,7 +16,7 @@ a checkout needs `image.tag`. `image.repository` names a mirror or an
 image you built.
 
 The DSN is a Secret named by `dsn.existingSecret`. The chart never
-holds it. For a CA that is not one of the roots built in, such as
+holds it. For a CA that is not in the image's CA bundle, such as
 Amazon RDS or Cloud SQL, name the Secret in `rootCert.existingSecret`.
 The chart mounts it at `/etc/straum-tls/ca.pem`, and the DSN names
 that path with `sslrootcert`.

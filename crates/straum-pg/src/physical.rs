@@ -75,7 +75,7 @@ impl Physical {
             "START_REPLICATION SLOT {slot} PHYSICAL {}",
             Lsn(records.wanted())
         ))?;
-        connection.set_read_timeout(POLL)?;
+        connection.set_read_timeout(POLL);
         let physical = Physical {
             connection,
             slot,
@@ -245,17 +245,11 @@ pub(crate) struct Chunk {
 /// saying `start` is applied.
 #[cfg(test)]
 pub(crate) fn next_chunk(connection: &mut Connection, start: u64) -> Result<Option<Chunk>, Error> {
-    use postgres_protocol::message::backend::Message as Backend;
-
     use crate::pgoutput::{self, CopyMessage};
     use crate::stream::status_update;
-    use crate::wire::server_error;
     loop {
-        let message = match connection.try_read()? {
-            None => return Ok(None),
-            Some(Backend::CopyData(body)) => body,
-            Some(Backend::ErrorResponse(body)) => return Err(server_error(&body)),
-            Some(_) => return Err(Error::Protocol(Unexpected::StreamEnded)),
+        let Some(message) = connection.try_read()? else {
+            return Ok(None);
         };
         match pgoutput::copy_message(message.data())? {
             CopyMessage::XLogData { start, bytes } => {

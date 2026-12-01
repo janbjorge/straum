@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use postgres_protocol::message::backend::Message as Backend;
 use straum_app::{Commit, Lsn};
 
 use crate::decode::{self, Decoder};
@@ -29,7 +28,7 @@ use crate::unexpected::Unexpected;
 use crate::value;
 use crate::wal::pipeline::Sight;
 use crate::wal::transactions::{Consistency, TransactionSnapshot};
-use crate::wire::{Closer, Connection, server_error};
+use crate::wire::{Closer, Connection};
 
 /// How long a read waits before the thread checks whether a status update
 /// is due or it should stop.
@@ -142,7 +141,7 @@ impl Stream {
         start: Lsn,
         max_stream_memory: usize,
     ) -> Result<Stream, Error> {
-        connection.set_read_timeout(POLL)?;
+        connection.set_read_timeout(POLL);
         let closer = connection.closer()?;
         let (commits, receiver) = mpsc::channel();
         let shared = Arc::new(Shared::new(start));
@@ -334,17 +333,12 @@ impl StreamThread {
             if !self.before_load()? {
                 return Ok(());
             }
-            match self.connection.try_read()? {
-                // A walsender may warn or change a setting at any time, as
-                // any backend may; neither says anything of the stream.
-                None | Some(Backend::NoticeResponse(_) | Backend::ParameterStatus(_)) => {}
-                Some(Backend::CopyData(body)) => {
-                    if !self.copy_data(body.data())? {
-                        return Ok(());
-                    }
-                }
-                Some(Backend::ErrorResponse(body)) => return Err(server_error(&body)),
-                Some(_) => return Err(Error::Protocol(Unexpected::StreamEnded)),
+            // libpq takes the notices and settings a walsender may send at
+            // any time; the end of the stream is an error.
+            if let Some(data) = self.connection.try_read()?
+                && !self.copy_data(data.data())?
+            {
+                return Ok(());
             }
             if self.last_report.elapsed() >= REPORT_INTERVAL {
                 self.report()?;
@@ -580,7 +574,7 @@ const STATUS_UPDATE_SIZE: usize = 1 + 8 * STATUS_UPDATE_POSITIONS + 8 + 1;
 mod tests {
     use super::*;
 
-    use crate::tests::support::{STREAM_MEMORY, later, now, scripted, signed_in};
+    use crate::tests::support::{STREAM_MEMORY, later, scripted};
     use crate::wire::ConnectionKind;
     use straum_app::Change;
     use straum_domain::{Datum, Identifier};
@@ -618,7 +612,7 @@ mod tests {
     /// The writer's end and the thread's end of a stream from a fake
     /// server, the thread's end not yet running, the tables loading.
     fn ends(max_stream_memory: usize) -> (Stream, StreamThread) {
-        let server = scripted(vec![now(signed_in())]);
+        let server = scripted(Vec::new());
         let connection = Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap();
         let closer = connection.closer().unwrap();
         let (commits, receiver) = mpsc::channel();
@@ -680,7 +674,7 @@ mod tests {
             assert!(thread.deliver(Ok(commit_of(1))).unwrap());
         }
         // A server that has not ended the stream, so the shutdown takes.
-        let server = scripted(vec![now(signed_in()), later(STALL, Vec::new())]);
+        let server = scripted(vec![later(STALL, Vec::new())]);
         thread.connection = Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap();
         thread.connection.closer().unwrap().close();
         assert!(thread.report().is_err());

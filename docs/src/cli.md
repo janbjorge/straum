@@ -127,8 +127,7 @@ The estimates come from PostgreSQL's catalog: rows as the last
 `ANALYZE` or `VACUUM` counted them, `unknown rows` for a table neither
 has read, and the size of the table's main file. A failure logs a line per
 problem and exits with 1. A failed connection names the host and port
-it tried, as does a server that sends nothing for 10 s while the
-connection starts.
+it tried, as does a connection that does not start within 10 s.
 
 On SIGTERM or SIGINT it stops accepting, finishes the asks in flight
 for at most 10 seconds and exits; PostgreSQL drops the slot as the

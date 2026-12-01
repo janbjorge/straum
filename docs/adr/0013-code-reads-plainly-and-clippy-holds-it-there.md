@@ -8,10 +8,11 @@ Agents write most of Straum's code, and people read it. It leaned on
 one-letter names, closures bound to `let`, long `Option` chains and
 100-line functions; a written rule alone didn't hold, and 721
 one-letter names came in after AGENTS.md asked for whole words. Every
-crate forbids `unsafe`, yet testing that an ask allocates per group
-and never per cell, or that the physical stream allocates a fixed few
-times per row, needs a counting allocator, and `GlobalAlloc` is an
-unsafe trait.
+crate forbids `unsafe`. A test that an ask allocates per group and
+never per cell needs a counting allocator. So does a test that the
+physical stream allocates a fixed few times per row, and `GlobalAlloc`
+is an unsafe trait. libpq, the PostgreSQL client (ADR-0007), is a C library,
+and each call into it is `unsafe`.
 
 ## Decision
 
@@ -39,12 +40,16 @@ functions at 70 lines. `missing_errors_doc`, `missing_panics_doc` and
 `shadow_unrelated` stays off, as it flags test steps like `let (code,
 out) = run(..)`. A lint is silenced with `#[expect]` and a reason.
 
-Two counting global allocators are the only `unsafe` in the
-repository: `crates/straum-domain/tests/cost/main.rs`, and
+`unsafe` is in three places. Two are counting global allocators:
+`crates/straum-domain/tests/cost/main.rs`, and
 `crates/straum-pg/src/wal/test_support.rs`, whose WAL internals only
-the crate's own test build reaches. Library and binary crates keep
-`#![forbid(unsafe_code)]`; `straum-pg`'s test build has `deny` instead,
-so that one allocator can carry an `#[expect]`. Don't revisit.
+the crate's own test build reaches. The third is
+`crates/straum-libpq/src/lib.rs`, the calls into libpq, where a
+one-line `SAFETY` comment says why each `unsafe` block is sound. Every
+other library and binary crate keeps `#![forbid(unsafe_code)]`;
+`straum-pg`'s test build has `deny` instead, so that one allocator can
+carry an `#[expect]`. Until 2026-12-01 this record said "Don't
+revisit". Then the maintainer chose libpq, and with it the third place.
 
 ## Consequences
 
@@ -57,3 +62,9 @@ so that one allocator can carry an `#[expect]`. Don't revisit.
 - A hot path keeps its dense form and says which measurement keeps it.
 - A per-cell allocation, or one more per WAL row, fails a test instead
   of hiding in timing noise.
+- `PQgetCopyData` allocates in C for each `CopyData` message. The
+  counting allocators see only the allocations of Rust, so the tests of
+  allocations per row do not cover the client.
+- A wrong `SAFETY` reason in `straum-libpq` can corrupt memory, and no
+  check of Rust's finds it. The crate stays one file, small enough to
+  read whole.

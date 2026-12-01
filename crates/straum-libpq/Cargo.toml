@@ -1,0 +1,18 @@
+[package]
+name = "straum-libpq"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# libpq, PostgreSQL's own client, built from source and linked static, so
+# each connection key means what it means to psql (ADR-0007).
+pq-sys = { version = "0.7.10", default-features = false, features = ["bundled"] }
+# The OpenSSL that libpq links for TLS, built from source, so the musl
+# binary stays static and cargo audit sees its version (ADR-0012). Its
+# SSL_pending tells of bytes that a poll of the socket can't see.
+openssl-sys = { version = "0.9.118", features = ["vendored"] }
+
+[lints]
+workspace = true

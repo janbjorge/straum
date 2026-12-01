@@ -7,5 +7,5 @@ COPY spec.sql /etc/straum/spec.sql
 # Amazon RDS's roots, for ?sslrootcert=/etc/straum-tls/ca.pem in the DSN.
 # The build needs global-bundle.pem beside this file. Download it from
 # https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem. For a
-# server that the built-in roots check, remove this COPY line.
+# server that the image's CA bundle checks, remove this COPY line.
 COPY global-bundle.pem /etc/straum-tls/ca.pem

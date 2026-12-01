@@ -1,16 +1,17 @@
 # ADR-0015: Straum writes the copy and psql runs it
 
-Status: Accepted 2026-11-19
+Status: Accepted 2026-11-19; revised 2026-12-01
 
 ## Context
 
 Trying Straum on real data needs the spec's tables in a throwaway
 PostgreSQL. `straum copy` (v0.11.0 to v0.11.2) did it with Straum's own
 client: one read-only snapshot, the columns and enums, the rows. That
-client signs in with SCRAM-SHA-256 or trust only, so a server asking
-for another method, as an Azure server did, stopped it. Teaching it
-every method libpq knows would grow a second client beside the one the
-stream needs.
+client signed in with SCRAM-SHA-256 or trust only, so a server asking
+for another method, as an Azure server did, stopped it. Since
+2026-12-01 Straum connects through libpq, which signs in with each
+method but GSSAPI and OAuth (ADR-0007). A copy is still a second task
+for the client.
 
 `pg_dump` signs in every way, but a dump of a table's rows also reads
 each sequence the table owns. A role with `SELECT` on the tables alone
@@ -45,9 +46,10 @@ of them reads. The setup SQL still takes one spec, since one
 `straum run` serves one. `bench/try_your_data.py` and
 `docs/compose/try.yaml` load such a directory.
 
-Rejected: auth methods beyond SCRAM in Straum's client, a second client
-for one task; `pg_dump`, which fails for a read-only role; DuckDB and
-`pgcopydb`, a dependency each where psql is in every PostgreSQL install.
+Rejected: a copy through Straum's client, a second task for it; and
+`pg_dump`, which fails for a read-only role. DuckDB and `pgcopydb` were
+rejected too: each is a dependency, and psql is in every PostgreSQL
+install.
 
 ## Consequences
 

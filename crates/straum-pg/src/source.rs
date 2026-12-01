@@ -210,7 +210,7 @@ fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<S
     // PostgreSQL makes the slot once every transaction that writes and
     // was open when it began has ended: at most `wait`, then the start
     // names them, as a physical start does.
-    replication.set_read_timeout(wait)?;
+    replication.set_read_timeout(wait);
     let created = replication.rows(&format!(
         "CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')"
     ));
@@ -219,7 +219,7 @@ fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<S
     {
         return Err(waited_for(wait.as_secs(), slot_wait(dsn, &slot)?));
     }
-    replication.clear_read_timeout()?;
+    replication.clear_read_timeout();
     let created = match created {
         Ok(created) => created,
         // Without the wal_level logical decoding needs, PostgreSQL's error
@@ -373,7 +373,7 @@ fn start_physical_stream(
     // The stream thread reads layouts on this one after DDL: a server
     // that falls silent there must not hold it, nor a stop that joins it.
     let layouts_connection = Connection::connect(dsn, ConnectionKind::Sql)?;
-    layouts_connection.set_read_timeout(physical::DDL_WAIT)?;
+    layouts_connection.set_read_timeout(physical::DDL_WAIT);
     let layouts_closer = layouts_connection.closer()?;
     guard.watch(
         dsn,

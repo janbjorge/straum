@@ -1,6 +1,6 @@
 # ADR-0009: A change that can't apply stops Straum
 
-Status: Accepted 2026-11-10; revised 2026-11-28
+Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
@@ -68,11 +68,15 @@ as long as the socket stays full, and keeps the slot (PostgreSQL 17,
 while it is blocked, ends it without sending. Ten seconds without a
 reading end the stream the same way: an unwatched slot has no
 bound. A second watchdog thread, which touches no network, keeps that
-time, so a reader stuck in DNS, a connect or a silent server can't
-stretch it. Every connection also gives a server 10 seconds of silence
-while it starts before giving up. Checking from the stream thread was
-rejected: it stops reading the socket while its queue is full, which
-a stuck writer causes, so it never learns the server's position then.
+time. So a reader stuck in DNS, a connect or a silent server can't
+stretch it. Every connection also gives up when it has not started
+within 10 seconds. That is libpq's `connect_timeout`, a total for each
+address of the host, from the socket to the sign-in. Straum sets it
+only when neither a service file nor `PGCONNECT_TIMEOUT` sets one.
+After the sign-in, the server has 10 seconds to answer the `SET` of the
+dates. Checking from the stream thread was rejected. It stops reading
+the socket while its queue is full, which a stuck writer causes, so it
+never learns the server's position then.
 
 About once a second the writer reads `pg_current_wal_insert_lsn()` and
 its slot's `restart_lsn`, beside Straum's own applied position: the

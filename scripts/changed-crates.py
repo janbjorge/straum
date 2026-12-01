@@ -8,8 +8,8 @@ recipes when no crate is named.
 
 It prints their names on one line, space separated: every crate with a
 file git sees changed against HEAD, staged or not, or untracked and not
-ignored. Nothing changed prints an empty line, which the justfile
-refuses.
+ignored, and each crate whose tests run its code (TESTED_BY). Nothing
+changed prints an empty line, which the justfile refuses.
 """
 
 import pathlib
@@ -18,15 +18,24 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CRATES = "crates"
+# A crate whose code the tests of another crate run as well. straum-pg's
+# tests reach straum-libpq through servers, real and fake; straum-libpq's
+# own tests have none. Without them its coverage stays under the 98% that
+# just cov asks for.
+TESTED_BY = {"straum-libpq": "straum-pg"}
 
 
 def crate_names(paths: list[str]) -> list[str]:
-    """The sorted crates that `paths`, relative to the root, fall in."""
+    """The sorted crates that `paths`, relative to the root, fall in, and
+    the crates whose tests run their code."""
     names = set()
     for path in paths:
         parts = path.split("/")
         if len(parts) >= 3 and parts[0] == CRATES and parts[1]:
             names.add(parts[1])
+    for name in list(names):
+        if name in TESTED_BY:
+            names.add(TESTED_BY[name])
     return sorted(names)
 
 

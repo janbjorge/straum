@@ -1,14 +1,14 @@
-//! What every PostgreSQL test shares: the servers PostgreSQL runs as,
-//! each a Compose project from `compose`,
-//! `Db`, a SQL connection to one test's schema, `Rng`, the seeded random
-//! numbers workloads draw from, and a fake server that plays back scripted
-//! bytes of the PostgreSQL wire protocol (the messages a client and
-//! server exchange) for the error paths a real server never takes.
+//! What every PostgreSQL test shares. The servers PostgreSQL runs as are
+//! each a Compose project from `compose`. `Db` is a SQL connection to one
+//! test's schema, and `Rng` holds the seeded random numbers that workloads
+//! draw from. A fake server signs libpq in, then plays back scripted bytes
+//! of the PostgreSQL wire protocol (the messages a client and server
+//! exchange). It takes the error paths that a real server never takes.
 
 use std::fmt::Debug;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::slice;
@@ -243,6 +243,7 @@ pub(crate) fn load_taxi_month(root: &Path, container: &Stack) {
 /// Runs `service` with the tests' password and waits until PostgreSQL
 /// takes connections.
 pub(super) fn start(service: Service) -> Stack {
+    environment_is_overridden();
     let service = service
         .with_env_var("POSTGRES_PASSWORD", PASSWORD)
         .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256");
@@ -768,9 +769,21 @@ pub(crate) fn message(tag: u8, body: &[u8]) -> Vec<u8> {
     framed
 }
 
-/// `AuthenticationOk`, then `ReadyForQuery`.
+/// `AuthenticationOk`, the server's version, then `ReadyForQuery`: a
+/// sign-in as libpq takes it.
 pub(crate) fn signed_in() -> Vec<u8> {
     let mut messages = message(b'R', &0_i32.to_be_bytes());
+    messages.extend(message(
+        b'S',
+        &[b"server_version\0".as_slice(), b"18.0\0"].concat(),
+    ));
+    messages.extend(message(b'Z', b"I"));
+    messages
+}
+
+/// The answer to the `SET` of the dates that each connection sends.
+pub(super) fn set_done() -> Vec<u8> {
+    let mut messages = message(b'C', b"SET\0");
     messages.extend(message(b'Z', b"I"));
     messages
 }
@@ -817,48 +830,161 @@ pub(crate) struct FakeServer {
     pub(crate) received: thread::JoinHandle<Vec<u8>>,
 }
 
-/// A fake for PostgreSQL: writes each part after its pause, then stops
-/// writing, reads until the client hangs up and returns what it sent.
+/// A fake for PostgreSQL: signs the client in, then plays `parts` as the
+/// answer to its first query, as [`serve`] does.
 pub(crate) fn scripted(parts: Vec<Part>) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dsn = fake_dsn(&listener);
+    let received = thread::spawn(move || serve(&listener, &signed_in(), now(set_done()), parts));
+    FakeServer { dsn, received }
+}
+
+/// A fake for PostgreSQL that takes the connection and says nothing for
+/// `silence`.
+pub(crate) fn silent(silence: Duration) -> FakeServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dsn = fake_dsn(&listener);
+    let received = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        thread::sleep(silence);
+        drop(socket);
+        Vec::new()
+    });
+    FakeServer { dsn, received }
+}
+
+/// A DSN for the fake server on `listener`, without TLS. Its password
+/// keeps libpq from looking for one in the environment or a file.
+pub(super) fn fake_dsn(listener: &TcpListener) -> Dsn {
+    environment_is_overridden();
     let port = listener.local_addr().unwrap().port();
-    let received = thread::spawn(move || serve(&listener, parts));
-    let dsn = format!("postgres://straum@127.0.0.1:{port}/straum?sslmode=disable");
-    FakeServer {
-        dsn: Dsn::parse(&dsn).unwrap(),
-        received,
+    Dsn::parse(&format!(
+        "postgres://straum:{PASSWORD}@127.0.0.1:{port}/straum?sslmode=disable"
+    ))
+    .unwrap()
+}
+
+/// The variables of libpq's that the tests give values of their own. Each
+/// DSN names the host, port, user, database, password and sslmode, and the
+/// roots with TLS. Straum fixes the application name and the encoding, and
+/// sets the dates after the start.
+const OVERRIDDEN: [&str; 12] = [
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGDATABASE",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGAPPNAME",
+    "PGCLIENTENCODING",
+    "PGTZ",
+    "PGDATESTYLE",
+];
+
+/// Set in a run of the test binary that a test of its own starts, with the
+/// environment that the test chose.
+pub(super) const CHILD: &str = "STRAUM_PG_TEST_CHILD";
+
+/// Fails at once, naming the variable, when the environment sets a
+/// variable that libpq reads and the tests do not override. libpq would
+/// take it for each connection.
+pub(super) fn environment_is_overridden() {
+    if std::env::var_os(CHILD).is_some() {
+        return;
+    }
+    for name in straum_libpq::environment_variables() {
+        assert!(
+            std::env::var_os(&name).is_none() || OVERRIDDEN.contains(&name.as_str()),
+            "{name} is set, and the tests do not override it; unset it"
+        );
     }
 }
 
-/// Plays `parts` to the first client of `listener` and returns what it
-/// sent.
-pub(super) fn serve(listener: &TcpListener, parts: Vec<Part>) -> Vec<u8> {
+/// A run of `test` alone in this test binary, with no variable that
+/// starts with PG but `variables`.
+pub(super) fn run_alone(test: &str, variables: &[(&str, &str)]) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", test]);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("PG") {
+            command.env_remove(name);
+        }
+    }
+    command.envs(variables.iter().copied());
+    command
+}
+
+/// Plays to the first client of `listener`, and returns what it sent. It
+/// answers the startup with `start` and the `SET` of the dates with
+/// `dates`. Then it writes each part after its pause, once the client has
+/// sent its next query. libpq drops what a server sends while it waits for
+/// nothing. Last, it stops writing and reads until the client hangs up.
+pub(super) fn serve(
+    listener: &TcpListener,
+    start: &[u8],
+    dates: Part,
+    parts: Vec<Part>,
+) -> Vec<u8> {
     let (mut socket, _) = listener.accept().unwrap();
-    for Part { pause, bytes } in parts {
-        thread::sleep(pause);
-        // The client may hang up first.
-        if socket.write_all(&bytes).is_err() {
-            break;
+    let mut received = Vec::new();
+    if read_frame(&mut socket, &mut received, Frame::Startup)
+        && socket.write_all(start).is_ok()
+        && read_frame(&mut socket, &mut received, Frame::Message)
+        && written(&mut socket, dates)
+        && read_frame(&mut socket, &mut received, Frame::Message)
+    {
+        for part in parts {
+            // The client may hang up first.
+            if !written(&mut socket, part) {
+                break;
+            }
         }
     }
     // The client sees the end of the stream once it has read the parts.
     let _ = socket.shutdown(Shutdown::Write);
-    let mut received = Vec::new();
     let _ = socket.read_to_end(&mut received);
     received
+}
+
+/// Writes `part` after its pause; false once the client has hung up.
+fn written(socket: &mut TcpStream, part: Part) -> bool {
+    let Part { pause, bytes } = part;
+    thread::sleep(pause);
+    socket.write_all(&bytes).is_ok()
+}
+
+/// What a client sends: first its startup, with no tag, then messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Frame {
+    Startup,
+    Message,
+}
+
+/// Reads one frame of the client's into `received`; false once the client
+/// has hung up.
+pub(super) fn read_frame(socket: &mut TcpStream, received: &mut Vec<u8>, frame: Frame) -> bool {
+    let header = match frame {
+        Frame::Startup => 4,
+        Frame::Message => 5,
+    };
+    let mut head = vec![0; header];
+    if socket.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let length = i32::from_be_bytes(head[header - 4..].try_into().unwrap());
+    let mut body = vec![0; usize::try_from(length).unwrap() - 4];
+    let whole = socket.read_exact(&mut body).is_ok();
+    received.extend(head);
+    received.extend(body);
+    whole
 }
 
 /// A connection of `kind` to a fake server that plays `parts`.
 pub(super) fn connect(parts: Vec<Part>, kind: ConnectionKind) -> Result<Connection, Error> {
     let server = scripted(parts);
     Connection::connect(&server.dsn, kind)
-}
-
-/// `AuthenticationSASL` offering `mechanisms`.
-pub(super) fn sasl(mechanisms: &str) -> Vec<u8> {
-    let mut body = 10_i32.to_be_bytes().to_vec();
-    body.extend(mechanisms.as_bytes());
-    message(b'R', &body)
 }
 
 /// What comes after `key` in `line`.

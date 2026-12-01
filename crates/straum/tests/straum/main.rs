@@ -176,17 +176,12 @@ impl Drop for Scratch {
 fn straum(args: &[&str]) -> Command {
     let mut command = Command::new(STRAUM);
     command.args(args).env_remove("STRAUM_DSN");
-    for variable in [
-        "PGHOST",
-        "PGHOSTADDR",
-        "PGPORT",
-        "PGUSER",
-        "PGPASSWORD",
-        "PGDATABASE",
-        "PGSSLMODE",
-        "PGSSLROOTCERT",
-    ] {
-        command.env_remove(variable);
+    // Straum and libpq read the variables that start with PG; the tester's
+    // own must not reach a test.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("PG") {
+            command.env_remove(name);
+        }
     }
     command
 }

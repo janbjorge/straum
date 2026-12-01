@@ -4,20 +4,25 @@ Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
-`tokio-postgres` has no replication mode, `supabase/etl` owns the slot
-and the copy, and the replication crates on crates.io build C for TLS,
-which the static build can't take. The
-first load ran one `GROUP BY` per fact in PostgreSQL: it hashed the
-whole table there, could spill, ran spec text on the server and came
-back as text, 9.4 s on the taxi month. Taking a row out of a cell
-needs the old row. A Parquet feed once saved the benchmark a minute,
-at the cost of two crates, a second binary, an unauthenticated socket
-and a manifest format.
+`tokio-postgres` has no replication mode, and `supabase/etl` owns the
+slot and the copy. Straum's own client on `postgres-protocol`, about
+1,400 lines with its TLS, signed in with SCRAM-SHA-256 or trust only.
+It had no password file, service file, client certificate or Unix
+socket, and each was more code to own. The first load ran one
+`GROUP BY` per fact in PostgreSQL. It hashed the whole table there,
+could spill and ran spec text on the server. It came back as text,
+9.4 s on the taxi month. Taking a row out of a cell needs the old row.
+A Parquet feed once saved the benchmark a minute, at the cost of two
+crates, a second binary, an unauthenticated socket and a manifest
+format.
 
 ## Decision
 
-`straum-pg` is Straum's own replication client on `postgres-protocol`
-(framing, SCRAM), decoding pgoutput v1 itself. The slot is temporary.
+`straum-pg` connects through libpq, PostgreSQL's own C client, built
+from source and linked static (`straum-libpq`). libpq does the
+connection, the sign-in, TLS, the queries and the copies; Straum
+decodes pgoutput v1, binary `COPY` and the WAL itself. Its own client
+was dropped on 2026-12-01. The slot is temporary.
 It exports its snapshot, and a plain connection takes that up and
 reads the catalog and the first load in it, so load and stream meet at
 one point. The slot's connection starts streaming only once the
@@ -60,9 +65,13 @@ parser for the physical stream (ADR-0008).
 
 ## Consequences
 
-- The build stays pure Rust and static. Straum owns only the protocol
-  it uses: simple query on the replication connection, binary `COPY`,
-  pgoutput, keepalives (ADR-0002).
+- The build compiles libpq and OpenSSL from C, and stays static
+  (ADR-0012). Straum owns only the protocol work on bytes: binary
+  `COPY`, pgoutput, keepalives and the WAL (ADR-0002). Each sign-in
+  method of libpq works but two: GSSAPI and OAuth. `pq-src` defines no
+  `ENABLE_GSS` and builds no libcurl for OAuth. libpq takes each key
+  that the DSN leaves out from its variables or a service file, as for
+  psql.
 - A load holds about 1.2 MB per column beside the store. The taxi month
   loads in 1.9 to 2.0 s; PostgreSQL alone copies it out in 1.4 s.
   Nothing from the spec runs in PostgreSQL.

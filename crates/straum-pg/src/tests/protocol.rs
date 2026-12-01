@@ -1,16 +1,16 @@
-//! The PostgreSQL wire protocol against a fake server: signing in,
-//! queries, copies and the replication stream, with each error a broken
-//! or hostile server can cause, and the reading of the server's WAL.
+//! The PostgreSQL client against a fake server: the start, queries,
+//! copies and the replication stream. Each error that a broken or hostile
+//! server can cause is here, and the reading of the server's WAL.
 //! What the stream reports is tested apart from any server, in
 //! `stream.rs`.
 
+use std::env;
 use std::io::Write;
 use std::net::TcpListener;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{slice, thread};
 
-use postgres_protocol::message::backend::Message;
 use straum_app::{LoadCounts, Lsn, Source};
 use straum_domain::{Spec, Store};
 
@@ -20,7 +20,7 @@ use crate::decode::Decoder;
 use crate::dsn::Dsn;
 use crate::source::{Replication, WAL_READ_TIMEOUT, plain, read_wal};
 use crate::stream::{Reader, Stream};
-use crate::wire::{Connection, ConnectionKind, HANDSHAKE_TIMEOUT};
+use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
 
 #[test]
 fn connection_errors() {
@@ -34,7 +34,9 @@ fn connection_errors() {
     nothing_to_read_before_open(&db, &spec);
 }
 
-/// A wrong password, and a DSN with none, fail to sign in.
+/// A wrong password, and a DSN with none, fail to sign in. The role's
+/// password is new to this run, so no password in the environment or a
+/// password file knows it.
 fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
     let mut source = source_over(
         dsn_as(&pg.dsn, "postgres", "wrong"),
@@ -43,18 +45,27 @@ fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
     );
     let error = source.open(spec).unwrap_err().to_string();
     assert!(
-        error.contains("password authentication failed") && error.contains("(28P01)"),
+        error.contains("password authentication failed for user \"postgres\""),
         "{error}"
     );
 
-    let bare = Dsn::parse(&pg.dsn.to_string()).unwrap();
-    let error = source_over(bare, "p", Replication::Logical)
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut admin = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    admin
+        .execute(&format!(
+            "CREATE ROLE unknown LOGIN PASSWORD 'p{}'",
+            since.as_nanos()
+        ))
+        .unwrap();
+    let bare = dsn_text(&pg.dsn, "unknown", "x").replace("unknown:x@", "unknown@");
+    let error = source_over(Dsn::parse(&bare).unwrap(), "p", Replication::Logical)
         .open(spec)
         .unwrap_err()
         .to_string();
-    assert_eq!(
-        error,
-        "PostgreSQL sent a password request; the DSN has none"
+    assert!(
+        error.contains("no password supplied")
+            || error.contains("password authentication failed for user \"unknown\""),
+        "{error}"
     );
 }
 
@@ -74,19 +85,24 @@ fn a_failed_query_keeps_the_connection(db: &mut Db) {
 /// A connection that fails names where it tried: a port nothing
 /// listens on, and a host no name server knows.
 fn nothing_listens_on_port_1(spec: &Spec) {
-    for (dsn, place) in [
-        ("postgres://straum@127.0.0.1:1/straum", "127.0.0.1:1"),
+    // libpq's text names a connection that it started; Straum's prefix
+    // names one that never started.
+    for (dsn, start) in [
+        (
+            "postgres://straum@127.0.0.1:1/straum",
+            "connection to server at \"127.0.0.1\", port 1 failed: ",
+        ),
         (
             "postgres://straum@nowhere.invalid:5432/straum",
-            "nowhere.invalid:5432",
+            "connection to PostgreSQL: could not translate host name \"nowhere.invalid\" to \
+             address: ",
         ),
     ] {
         let error = source_over(Dsn::parse(dsn).unwrap(), "p", Replication::Logical)
             .open(spec)
             .unwrap_err()
             .to_string();
-        let start = format!("connection to PostgreSQL: {place}: ");
-        assert!(error.starts_with(&start), "{error}");
+        assert!(error.starts_with(start), "{error}");
     }
 }
 
@@ -119,82 +135,30 @@ fn nothing_to_read_before_open(db: &Db, spec: &Spec) {
     assert_eq!(error.unwrap_err().to_string(), stopped);
 }
 
+/// Each startup turns the session's timeouts off in its options, so a
+/// setting on the database or the role never ends the connection before
+/// that. It names Straum, UTF-8 and no replication. The dates follow
+/// as a `SET`, and no timeout does.
 #[test]
-fn sign_in_errors() {
-    let cases = [
-        (
-            message(b'R', &3_i32.to_be_bytes()),
-            "PostgreSQL sent an authentication request Straum doesn't support; \
-             Straum signs in with SCRAM-SHA-256 or trust",
-        ),
-        (
-            sasl("SCRAM-SHA-256-PLUS\0\0"),
-            "PostgreSQL sent SASL mechanisms [\"SCRAM-SHA-256-PLUS\"]; Straum needs SCRAM-SHA-256",
-        ),
-        (
-            message(b'R', &11_i32.to_be_bytes()),
-            "PostgreSQL sent SASL continue",
-        ),
-        (
-            message(b'R', &12_i32.to_be_bytes()),
-            "PostgreSQL sent SASL final",
-        ),
-        (
-            error_response("28000", "no pg_hba.conf entry"),
-            "PostgreSQL: no pg_hba.conf entry (28000)",
-        ),
-    ];
-    for (reply, expected) in cases {
-        let error = connect(vec![now(reply)], ConnectionKind::Sql)
-            .err()
-            .unwrap();
-        assert_eq!(error.to_string(), expected);
-    }
-    // A SCRAM exchange begun must end with the server's proof, which the
-    // real server gives: signed in without it, Straum refuses.
-    let mut unproven = sasl("SCRAM-SHA-256\0\0");
-    unproven.extend(signed_in());
-    let server = scripted(vec![now(unproven)]);
-    let dsn = server.dsn.to_string().replace("straum@", "straum:secret@");
-    let error = Connection::connect(&Dsn::parse(&dsn).unwrap(), ConnectionKind::Sql);
-    assert_eq!(
-        error.err().unwrap().to_string(),
-        "PostgreSQL sent AuthenticationOk before its SCRAM proof that it knows the password"
-    );
-    // Ready with no AuthenticationOk at all: after a SCRAM exchange begun,
-    // or with no sign-in, Straum refuses. The honest exchange signs in to
-    // the real server in `connection_errors`.
-    let mut skipped = sasl("SCRAM-SHA-256\0\0");
-    skipped.extend(message(b'Z', b"I"));
-    for reply in [skipped, message(b'Z', b"I")] {
-        let server = scripted(vec![now(reply)]);
-        let dsn = server.dsn.to_string().replace("straum@", "straum:secret@");
-        let error = Connection::connect(&Dsn::parse(&dsn).unwrap(), ConnectionKind::Sql);
-        assert_eq!(
-            error.err().unwrap().to_string(),
-            "PostgreSQL sent ReadyForQuery before AuthenticationOk"
-        );
-    }
-    // Notices and parameters along the way are fine.
-    let mut chatty = message(b'N', b"SNOTICE\0Mhello\0\0");
-    chatty.extend(message(b'S', b"TimeZone\0UTC\0"));
-    chatty.extend(signed_in());
-    assert!(connect(vec![now(chatty)], ConnectionKind::Replication).is_ok());
-}
-
-/// Each startup turns `transaction_timeout` off, so a setting on the
-/// database or the role never ends the connection before that.
-#[test]
-fn the_startup_turns_the_transaction_timeout_off() {
-    let server = scripted(vec![now(signed_in())]);
+fn the_startup_turns_the_timeouts_off() {
+    let server = scripted(Vec::new());
     drop(Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap());
     let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
+    for sent in [
+        "-c statement_timeout=0 ",
+        "-c idle_session_timeout=0 -c transaction_timeout=0\u{0}",
+        "application_name\u{0}straum\u{0}",
+        "client_encoding\u{0}UTF8\u{0}",
+        "SET DateStyle = 'ISO'; SET TimeZone = 'UTC'",
+    ] {
+        assert!(received.contains(sent), "{sent}: {received:?}");
+    }
     assert!(
-        received.contains("transaction_timeout\u{0}0\u{0}"),
+        !received.contains("SET transaction_timeout"),
         "{received:?}"
     );
     assert!(
-        !received.contains("SET transaction_timeout"),
+        !received.contains("replication\u{0}database"),
         "{received:?}"
     );
 }
@@ -208,45 +172,52 @@ fn a_server_without_the_transaction_timeout_gets_a_second_startup() {
         "42704",
         "unrecognized configuration parameter \"transaction_timeout\"",
     );
-    let (dsn, received) = served_twice(vec![now(unknown)], vec![now(signed_in())]);
+    let (dsn, received) = served_twice(&unknown);
     drop(Connection::connect(&dsn, ConnectionKind::Sql).unwrap());
     let [first, second] = received
         .join()
         .unwrap()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    assert!(first.contains("transaction_timeout\0"), "{first:?}");
+    assert!(first.contains("-c transaction_timeout=0"), "{first:?}");
     assert!(!second.contains("transaction_timeout"), "{second:?}");
-    assert!(
-        second.contains("statement_timeout\u{0}0\u{0}"),
-        "{second:?}"
-    );
+    assert!(second.contains("-c statement_timeout=0"), "{second:?}");
 
+    // Another unknown setting fails the start, which no second start
+    // follows.
     let other = error_response("42704", "unrecognized configuration parameter \"nope\"");
-    let error = connect(vec![now(other)], ConnectionKind::Sql)
+    let (dsn, _) = served_twice(&other);
+    let error = Connection::connect(&dsn, ConnectionKind::Sql)
         .err()
-        .unwrap();
-    assert_eq!(
-        error.to_string(),
-        "PostgreSQL: unrecognized configuration parameter \"nope\" (42704)"
+        .unwrap()
+        .to_string();
+    assert!(
+        error.starts_with("connection to server at \"127.0.0.1\"")
+            && error.ends_with("ERROR: unrecognized configuration parameter \"nope\""),
+        "{error}"
     );
 }
 
-/// A fake server that plays `first` to its first client and `second` to
-/// the next, and returns what each sent.
-fn served_twice(first: Vec<Part>, second: Vec<Part>) -> (Dsn, thread::JoinHandle<[Vec<u8>; 2]>) {
+/// A fake server that answers its first client's startup with `start`
+/// and signs the next one in, and returns what each sent.
+fn served_twice(start: &[u8]) -> (Dsn, thread::JoinHandle<[Vec<u8>; 2]>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let received = thread::spawn(move || [serve(&listener, first), serve(&listener, second)]);
-    let dsn = format!("postgres://straum@127.0.0.1:{port}/straum?sslmode=disable");
-    (Dsn::parse(&dsn).unwrap(), received)
+    let dsn = fake_dsn(&listener);
+    let start = start.to_vec();
+    let received = thread::spawn(move || {
+        [
+            serve(&listener, &start, now(set_done()), Vec::new()),
+            serve(&listener, &signed_in(), now(set_done()), Vec::new()),
+        ]
+    });
+    (dsn, received)
 }
 
 /// A server that takes the socket and then says nothing fails the start
-/// at the handshake timeout, not never, naming the server's host and port.
+/// at the connect timeout, not never, naming the server's host and port.
 #[test]
 fn a_silent_server_fails_the_start() {
-    let silence = HANDSHAKE_TIMEOUT * 6;
-    let server = scripted(vec![later(silence, signed_in())]);
+    let silence = CONNECT_TIMEOUT * 6;
+    let server = silent(silence);
     let clock = Instant::now();
     let error = Connection::connect(&server.dsn, ConnectionKind::Sql)
         .err()
@@ -255,86 +226,198 @@ fn a_silent_server_fails_the_start() {
     assert_eq!(
         error.to_string(),
         format!(
-            "connection to PostgreSQL: PostgreSQL at 127.0.0.1:{} sent nothing for 10 s \
-             while the connection started",
+            "connection to server at \"127.0.0.1\", port {} failed: \
+             timeout expired",
             server.dsn.port
         )
     );
 }
 
-/// A server that answers the start with an error fails it in its own
-/// words, with no host and port and no word of silence.
+/// What a wait for a timeout may end before it.
+const SLACK: Duration = Duration::from_millis(100);
+
+/// A server that falls silent after the sign-in, before it answers the
+/// `SET` of the dates, fails the start. It fails at the connect timeout,
+/// as a server silent before the sign-in does. An answer within the
+/// timeout starts the connection.
 #[test]
-fn a_server_that_answers_fails_the_start_without_the_place() {
-    let server = scripted(vec![now(error_response("28000", "no pg_hba.conf entry"))]);
+fn a_server_silent_after_the_sign_in_fails_the_start() {
+    let silence = CONNECT_TIMEOUT * 3;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dsn = fake_dsn(&listener);
+    thread::spawn(move || {
+        serve(
+            &listener,
+            &signed_in(),
+            later(silence, set_done()),
+            Vec::new(),
+        )
+    });
+    let clock = Instant::now();
+    let error = Connection::connect(&dsn, ConnectionKind::Sql)
+        .err()
+        .unwrap();
+    assert!(clock.elapsed() < silence, "the start waited out the server");
+    // The poll counts whole milliseconds, so it may end one early.
+    assert!(
+        clock.elapsed() >= CONNECT_TIMEOUT.saturating_sub(SLACK),
+        "{:?}",
+        clock.elapsed()
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "connection to PostgreSQL: PostgreSQL at 127.0.0.1:{} sent nothing for 10 s \
+             while the connection started",
+            dsn.port
+        )
+    );
+    assert!(crate::wire::timed_out(&match error {
+        crate::error::Error::Io(error) => error,
+        other => panic!("{other}"),
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dsn = fake_dsn(&listener);
+    let quick = Duration::from_secs(1);
+    thread::spawn(move || {
+        serve(
+            &listener,
+            &signed_in(),
+            later(quick, set_done()),
+            Vec::new(),
+        )
+    });
+    assert!(Connection::connect(&dsn, ConnectionKind::Sql).is_ok());
+}
+
+/// The start takes `PGOPTIONS` before Straum's options, so Straum's win,
+/// and `PGCONNECT_TIMEOUT` instead of Straum's 10 s. A test starts this one
+/// with the variables set and unset. Run alone, it reads the tester's
+/// environment, which `environment_is_overridden` keeps free of them.
+#[test]
+fn the_start_takes_the_environment() {
+    let server = scripted(Vec::new());
+    drop(Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap());
+    let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
+    let straums = "-c row_security=off";
+    let options = match env::var("PGOPTIONS") {
+        Ok(user) if !user.is_empty() => format!("options\0{user} {straums}"),
+        _ => format!("options\0{straums}"),
+    };
+    assert!(received.contains(&options), "{received:?}");
+    let Ok(seconds) = env::var("PGCONNECT_TIMEOUT") else {
+        return;
+    };
+    let wait = Duration::from_secs(seconds.parse().unwrap());
+    let server = silent(CONNECT_TIMEOUT * 3);
+    let clock = Instant::now();
     let error = Connection::connect(&server.dsn, ConnectionKind::Sql)
         .err()
         .unwrap()
         .to_string();
-    assert_eq!(error, "PostgreSQL: no pg_hba.conf entry (28000)");
-    assert!(!error.contains("127.0.0.1"), "{error}");
+    assert!(error.ends_with("timeout expired"), "{error}");
+    // libpq's poll counts whole milliseconds, so it may end one early.
+    let waited = clock.elapsed();
+    assert!(
+        wait.saturating_sub(SLACK) <= waited && waited < CONNECT_TIMEOUT,
+        "{waited:?}"
+    );
 }
 
-/// Once started, a connection waits on a quiet server past the handshake
+/// A run with `PGOPTIONS` and `PGCONNECT_TIMEOUT` set, and one with
+/// neither, of [`the_start_takes_the_environment`].
+#[test]
+fn the_environment_reaches_the_start() {
+    let set = [
+        ("PGOPTIONS", "-c search_path=pg_catalog"),
+        ("PGCONNECT_TIMEOUT", "2"),
+    ];
+    for variables in [&set[..], &[]] {
+        let test = "tests::protocol::the_start_takes_the_environment";
+        let output = run_alone(test, variables).env(CHILD, "1").output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{variables:?}: {printed}");
+        assert!(printed.contains("1 passed"), "{variables:?}: {printed}");
+    }
+}
+
+/// Run alone, passes when the environment sets no variable of libpq's
+/// that the tests do not override. A test starts it with others.
+#[test]
+fn the_environment_is_the_tests_own() {
+    environment_is_overridden();
+}
+
+/// A variable that libpq does not read, as PGDATA, leaves the tests
+/// alone. One that it reads and the tests do not override, as PGSERVICE,
+/// stops them, naming it.
+#[test]
+fn only_libpqs_variables_stop_the_tests() {
+    let test = "tests::protocol::the_environment_is_the_tests_own";
+    let output = run_alone(test, &[("PGDATA", "/nonexistent")])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    let output = run_alone(test, &[("PGSERVICE", "nonexistent")])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("PGSERVICE is set"), "{printed}");
+}
+
+/// Once started, a connection waits on a quiet server past the connect
 /// timeout, as a replication connection on a quiet database must.
 #[test]
-fn a_started_connection_waits_past_the_handshake_timeout() {
+fn a_started_connection_waits_past_the_connect_timeout() {
     let mut done = message(b'C', b"SELECT 1\0");
     done.extend(message(b'Z', b"I"));
-    let quiet = HANDSHAKE_TIMEOUT + Duration::from_secs(1);
-    let mut connection = connect(
-        vec![now(signed_in()), later(quiet, done)],
-        ConnectionKind::Sql,
-    )
-    .unwrap();
+    let quiet = CONNECT_TIMEOUT + Duration::from_secs(1);
+    let mut connection = connect(vec![later(quiet, done)], ConnectionKind::Sql).unwrap();
     connection.execute("SELECT 1").unwrap();
 }
 
+/// The errors of a query: what the server sends that a query can't take,
+/// and a hang-up. A FATAL error before the hang-up says why.
 #[test]
 fn query_errors() {
     // CopyInResponse: Straum never copies in.
-    let mut connection = connect(
-        vec![now(signed_in()), now(message(b'G', &[0, 0, 0]))],
-        ConnectionKind::Sql,
-    )
-    .unwrap();
+    let mut connection =
+        connect(vec![now(message(b'G', &[0, 0, 0]))], ConnectionKind::Sql).unwrap();
     let error = connection.execute("SELECT 1").unwrap_err().to_string();
-    assert_eq!(error, "PostgreSQL sent a message during a query");
+    assert_eq!(error, "connection to PostgreSQL: the query started a copy");
 
     let mut row = 1_i16.to_be_bytes().to_vec();
     row.extend(1_i32.to_be_bytes());
     row.push(0xff);
-    let mut connection = connect(
-        vec![now(signed_in()), now(message(b'D', &row))],
-        ConnectionKind::Sql,
-    )
-    .unwrap();
+    let mut reply = text_columns(1);
+    reply.extend(message(b'D', &row));
+    reply.extend(message(b'C', b"SELECT 1\0"));
+    reply.extend(message(b'Z', b"I"));
+    let mut connection = connect(vec![now(reply)], ConnectionKind::Sql).unwrap();
     let error = connection.execute("SELECT 1").unwrap_err().to_string();
-    assert!(
-        error.starts_with("connection to PostgreSQL: invalid utf-8"),
-        "{error}"
+    assert_eq!(
+        error,
+        "connection to PostgreSQL: the server sent a value that is not UTF-8"
     );
 
     // The server hangs up mid-query, between messages and inside one.
-    let mut connection = connect(vec![now(signed_in())], ConnectionKind::Sql).unwrap();
-    let error = connection.execute("SELECT 1").unwrap_err().to_string();
-    assert_eq!(
-        error,
-        "connection to PostgreSQL: PostgreSQL closed the connection"
-    );
-    let mut connection = connect(
-        vec![now(signed_in()), now(b"D".to_vec())],
-        ConnectionKind::Sql,
-    )
-    .unwrap();
-    let error = connection.execute("SELECT 1").unwrap_err().to_string();
-    assert_eq!(
-        error,
-        "connection to PostgreSQL: PostgreSQL closed the connection"
-    );
+    for parts in [Vec::new(), vec![now(b"D".to_vec())]] {
+        let mut connection = connect(parts, ConnectionKind::Sql).unwrap();
+        let error = connection.execute("SELECT 1").unwrap_err().to_string();
+        assert!(
+            error
+                .starts_with("connection to PostgreSQL: server closed the connection unexpectedly"),
+            "{error}"
+        );
+        // libpq has let the socket go: there is none left to shut.
+        assert!(connection.closer().is_err());
+    }
     // A FATAL error, then the hang-up: the error says why.
     let fatal = error_response("57P01", "terminating connection");
-    let mut connection = connect(vec![now(signed_in()), now(fatal)], ConnectionKind::Sql).unwrap();
+    let mut connection = connect(vec![now(fatal)], ConnectionKind::Sql).unwrap();
     let error = connection.execute("SELECT 1").unwrap_err().to_string();
     assert_eq!(error, "PostgreSQL: terminating connection (57P01)");
 }
@@ -348,72 +431,68 @@ fn copy_both_errors() {
         ),
         (
             message(b'C', b"SELECT 1\0"),
-            "PostgreSQL sent a message instead of CopyBothResponse",
+            "connection to PostgreSQL: the server started no copy",
         ),
     ];
     for (reply, expected) in cases {
-        let mut connection = connect(
-            vec![now(signed_in()), now(reply)],
-            ConnectionKind::Replication,
-        )
-        .unwrap();
+        let mut connection = connect(vec![now(reply)], ConnectionKind::Replication).unwrap();
         let error = connection.copy_both("START_REPLICATION").unwrap_err();
         assert_eq!(error.to_string(), expected);
     }
 }
 
 /// A message cut by a read timeout reads whole once the rest comes: each
-/// read that times out keeps the bytes before it, and adds none.
+/// read that times out gives nothing, and loses nothing.
 #[test]
 fn a_message_split_across_a_read_timeout_reads_whole() {
     // Its tag and its length.
     const MESSAGE_HEADER_BYTES: usize = 5;
     let whole = keepalive(0x18);
     let (first, rest) = whole.split_at(whole.len() / 2);
+    let mut started = message(b'W', &[0, 0, 0]);
+    started.extend(first);
+    let rest = rest.to_vec();
     let (send_rest, rest_asked) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let first = [signed_in(), first.to_vec()].concat();
-    let rest = rest.to_vec();
+    let dsn = fake_dsn(&listener);
     // The server holds the rest back until the test asks for it, so the
     // reads before that see half a message on any machine, however slow.
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        socket.write_all(&first).unwrap();
+        let mut received = Vec::new();
+        for (frame, answer) in [
+            (Frame::Startup, signed_in()),
+            (Frame::Message, set_done()),
+            (Frame::Message, started),
+        ] {
+            assert!(read_frame(&mut socket, &mut received, frame));
+            socket.write_all(&answer).unwrap();
+        }
         rest_asked.recv().unwrap();
         socket.write_all(&rest).unwrap();
         socket
     });
-    let dsn = format!("postgres://straum@127.0.0.1:{port}/straum?sslmode=disable");
-    let dsn = Dsn::parse(&dsn).unwrap();
     let mut connection = Connection::connect(&dsn, ConnectionKind::Replication).unwrap();
-    connection
-        .set_read_timeout(Duration::from_millis(50))
-        .unwrap();
-    // Half a message gives nothing: once for the first half, then once
-    // timed out.
+    connection.copy_both("START_REPLICATION").unwrap();
+    connection.set_read_timeout(Duration::from_millis(50));
     for _ in 0..2 {
         assert!(connection.try_read().unwrap().is_none());
     }
     send_rest.send(()).unwrap();
     let wait = Wait::new("the rest of the message");
-    let message = loop {
-        if let Some(message) = connection.try_read().unwrap() {
-            break message;
+    let data = loop {
+        if let Some(data) = connection.try_read().unwrap() {
+            break data;
         }
         wait.check();
     };
-    let Message::CopyData(body) = message else {
-        panic!("not CopyData");
-    };
-    assert_eq!(body.data(), &whole[MESSAGE_HEADER_BYTES..]);
+    assert_eq!(data.data(), &whole[MESSAGE_HEADER_BYTES..]);
     drop(server.join().unwrap());
 }
 
 /// A stream from a fake server that sends `parts` once it has started.
 fn scripted_stream(parts: Vec<Part>) -> Stream {
-    let mut start = signed_in();
-    start.extend(message(b'N', b"SNOTICE\0Mstarting\0\0"));
+    let mut start = message(b'N', b"SNOTICE\0Mstarting\0\0");
     start.extend(message(b'W', &[0, 0, 0]));
     let mut script = vec![now(start)];
     script.extend(parts);
@@ -444,12 +523,13 @@ fn stream_errors() {
         ),
         (
             Vec::new(),
-            "connection to PostgreSQL: PostgreSQL closed the connection",
+            "connection to PostgreSQL: server closed the connection unexpectedly",
         ),
     ];
     for (reply, expected) in cases {
         let mut fake = scripted_stream(vec![now(reply)]);
-        assert_eq!(fake.next(LONG).unwrap_err().to_string(), expected);
+        let error = fake.next(LONG).unwrap_err().to_string();
+        assert!(error.starts_with(expected), "{error}");
     }
 }
 
@@ -609,9 +689,22 @@ fn wal_reply() -> Vec<u8> {
 
 /// The reply to the reading of the WAL, with `columns` as its row.
 fn wal_reply_of(columns: [&str; 3]) -> Vec<u8> {
-    let mut description = i16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
-    let mut row = description.clone();
-    for (column, value) in columns.iter().enumerate() {
+    let mut row = i16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
+    for value in columns {
+        row.extend(i32::try_from(value.len()).unwrap().to_be_bytes());
+        row.extend(value.as_bytes());
+    }
+    let mut reply = text_columns(columns.len());
+    reply.extend(message(b'D', &row));
+    reply.extend(message(b'C', b"SELECT 1\0"));
+    reply.extend(message(b'Z', b"I"));
+    reply
+}
+
+/// `RowDescription` of `width` text columns.
+fn text_columns(width: usize) -> Vec<u8> {
+    let mut description = i16::try_from(width).unwrap().to_be_bytes().to_vec();
+    for column in 0..width {
         description.extend(format!("c{column}\0").as_bytes());
         // Table, column number, type, length, modifier, text format.
         description.extend([0; 4]);
@@ -620,14 +713,8 @@ fn wal_reply_of(columns: [&str; 3]) -> Vec<u8> {
         description.extend((-1_i16).to_be_bytes());
         description.extend((-1_i32).to_be_bytes());
         description.extend([0; 2]);
-        row.extend(i32::try_from(value.len()).unwrap().to_be_bytes());
-        row.extend(value.as_bytes());
     }
-    let mut reply = message(b'T', &description);
-    reply.extend(message(b'D', &row));
-    reply.extend(message(b'C', b"SELECT 1\0"));
-    reply.extend(message(b'Z', b"I"));
-    reply
+    message(b'T', &description)
 }
 
 /// The reading of the WAL fails once its server stays silent for the
@@ -637,12 +724,9 @@ fn wal_reply_of(columns: [&str; 3]) -> Vec<u8> {
 fn a_silent_server_fails_the_reading_of_the_wal() {
     let slack = Duration::from_secs(2);
     let just_within = WAL_READ_TIMEOUT.saturating_sub(slack);
-    let silent = scripted(vec![
-        now(signed_in()),
-        later(WAL_READ_TIMEOUT * 3, Vec::new()),
-    ]);
+    let quiet = scripted(vec![later(WAL_READ_TIMEOUT * 3, Vec::new())]);
     let mut connection = None;
-    let reading = plain(&mut connection, &silent.dsn).unwrap();
+    let reading = plain(&mut connection, &quiet.dsn).unwrap();
     let clock = Instant::now();
     assert!(read_wal(reading, "straum", Lsn(0), Lsn(0)).is_err());
     assert!(clock.elapsed() >= just_within);
@@ -651,7 +735,7 @@ fn a_silent_server_fails_the_reading_of_the_wal() {
         "the reading waited out the server"
     );
 
-    let slow = scripted(vec![now(signed_in()), later(just_within, wal_reply())]);
+    let slow = scripted(vec![later(just_within, wal_reply())]);
     let mut connection = None;
     let reading = plain(&mut connection, &slow.dsn).unwrap();
     let wal = read_wal(reading, "straum", Lsn(0), Lsn(0x200_0000)).unwrap();
@@ -671,7 +755,7 @@ fn retained_wal_counts_from_where_the_slot_was_made() {
         (Lsn(0x180_0000), Lsn(0x180_0000)),
         (Lsn(0x80_0000), restart),
     ] {
-        let server = scripted(vec![now(signed_in()), now(wal_reply())]);
+        let server = scripted(vec![now(wal_reply())]);
         let mut connection = None;
         let reading = plain(&mut connection, &server.dsn).unwrap();
         let wal = read_wal(reading, "straum", from, Lsn(0)).unwrap();
@@ -684,7 +768,7 @@ fn retained_wal_counts_from_where_the_slot_was_made() {
 #[test]
 fn a_slot_row_that_does_not_read_is_no_wal_position() {
     let reply = wal_reply_of(["x", "0/1000000", "16777216"]);
-    let server = scripted(vec![now(signed_in()), now(reply)]);
+    let server = scripted(vec![now(reply)]);
     let mut connection = None;
     let reading = plain(&mut connection, &server.dsn).unwrap();
     let error = read_wal(reading, "straum", Lsn(0), Lsn(0))

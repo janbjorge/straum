@@ -31,9 +31,9 @@ dsn:
   key: "dsn"
 
 # rootCert says where the PEM roots come from that check PostgreSQL's
-# certificate, for a server whose CA isn't one of the public roots built
-# into straum, such as Amazon RDS's or Cloud SQL's. The chart mounts them
-# at /etc/straum-tls/ca.pem; the DSN names them with
+# certificate. It is for a server whose CA isn't in the image's CA bundle,
+# such as Amazon RDS's or Cloud SQL's. The chart mounts them at
+# /etc/straum-tls/ca.pem; the DSN names them with
 # ?sslrootcert=/etc/straum-tls/ca.pem.
 rootCert:
   # rootCert.existingSecret names the Secret that holds the roots; empty

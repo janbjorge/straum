@@ -1,16 +1,16 @@
-//! Connections over TLS: Straum follows a server with ssl on, trusts
-//! only the roots it is given, and names what went wrong when the TLS
-//! handshake fails against a fake server.
+//! Connections over TLS: Straum follows a server with ssl on, and trusts
+//! only the roots it is given. A closer on another thread wakes a read
+//! that waits on the server, over TLS and over plain TCP.
 
-use std::path::Path;
+use std::net::TcpListener;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::references::*;
 use super::support::*;
 use crate::dsn::Dsn;
 use crate::error::Error;
-use crate::wire::{Connection, ConnectionKind};
+use crate::wire::{Closer, Connection, ConnectionKind, first_row_value};
 
 #[test]
 fn follows_the_database_over_tls() {
@@ -74,114 +74,93 @@ fn tls_trusts_only_its_roots() {
     let (plain, _) = dsn.split_once('?').unwrap();
     assert_eq!(ssl(&format!("{plain}?sslmode=disable")).unwrap(), "f");
 
-    // The roots built in don't know the test's CA.
+    // The system's roots don't know the test's CA.
     let error = ssl(&format!("{plain}?sslmode=require")).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "TLS to PostgreSQL: invalid peer certificate: UnknownIssuer"
+    let refused = "connection to server at \"127.0.0.1\"";
+    let unknown = "SSL error: certificate verify failed";
+    assert!(
+        error.to_string().starts_with(refused) && error.to_string().ends_with(unknown),
+        "{error}"
     );
     // The certificate names 127.0.0.1, not localhost; verify-ca checks the
     // name too.
     let localhost = dsn.replace("127.0.0.1", "localhost") + "&sslmode=verify-ca";
-    let error = ssl(&localhost).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "TLS to PostgreSQL: invalid peer certificate: certificate not valid for name \"localhost\"; \
-         certificate is only valid for IpAddress(127.0.0.1)"
+    let error = ssl(&localhost).unwrap_err().to_string();
+    assert!(
+        error.contains("does not match host name \"localhost\""),
+        "{error}"
     );
 }
 
+/// A TLS connection refuses a server that answers N to its request for
+/// TLS: no startup goes out without TLS, so no password does.
 #[test]
-fn tls_start_errors() {
-    for case in refusals_without_a_ca_file() {
-        expect_tls_start_error(&case);
-    }
-    let missing = std::env::temp_dir().join("straum-no-such-ca.pem");
-    let empty = TempFile::new("empty.pem", b"");
-    let junk = TempFile::new(
-        "junk.pem",
-        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+fn a_server_without_tls_is_refused() {
+    environment_is_overridden();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || serve(&listener, b"N", now(set_done()), Vec::new()));
+    let dsn = format!("postgres://straum:{PASSWORD}@127.0.0.1:{port}/straum?sslmode=require");
+    let error = ssl(&dsn).unwrap_err().to_string();
+    assert!(
+        error.ends_with("server does not support SSL, but SSL was required"),
+        "{error}"
     );
-    let open = TempFile::new("open.pem", b"-----BEGIN CERTIFICATE-----\nAAAA\n");
-    let cases = [
-        trusting(
-            &missing,
-            "TLS to PostgreSQL: reading {}: I/O error: No such file or directory (os error 2)",
-        ),
-        trusting(&empty.0, "TLS to PostgreSQL: {} holds no CA certificate"),
-        trusting(&junk.0, "TLS to PostgreSQL: {} holds no CA certificate"),
-        trusting(
-            &open.0,
-            "TLS to PostgreSQL: reading {}: missing section end marker",
-        ),
-    ];
-    for case in cases {
-        expect_tls_start_error(&case);
+    // The request for TLS, 8 bytes, and nothing after it.
+    assert_eq!(server.join().unwrap().len(), 8);
+}
+
+/// A closer on another thread wakes a read that waits on the server, over
+/// TLS and plain TCP. The read is a query, or a stream read with no
+/// timeout. Until the closer shuts its socket, each read waits.
+#[test]
+fn a_closer_wakes_a_waiting_read() {
+    let pg = postgres_tls();
+    let dsn = dsn_text(&pg.dsn, "postgres", PASSWORD);
+    let (plain, _) = dsn.split_once('?').unwrap();
+    for (round, text) in [dsn.clone(), format!("{plain}?sslmode=disable")]
+        .iter()
+        .enumerate()
+    {
+        let dsn = Dsn::parse(text).unwrap();
+        let mut sleeper = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+        let closer = sleeper.closer().unwrap();
+        woken(&closer, move || sleeper.execute("SELECT pg_sleep(60)"));
+
+        let mut stream = Connection::connect(&dsn, ConnectionKind::Replication).unwrap();
+        let created = stream
+            .rows(&format!(
+                "CREATE_REPLICATION_SLOT woken_{round} TEMPORARY LOGICAL pgoutput \
+                 (SNAPSHOT 'nothing')"
+            ))
+            .unwrap();
+        let at = first_row_value(&created, 1).unwrap();
+        stream
+            .copy_both(&format!(
+                "START_REPLICATION SLOT woken_{round} LOGICAL {at} \
+                 (proto_version '1', publication_names 'none')"
+            ))
+            .unwrap();
+        let closer = stream.closer().unwrap();
+        woken(&closer, move || {
+            loop {
+                stream.try_read()?;
+            }
+        });
     }
 }
 
-/// A fake server's answer to `SSLRequest`, the CA file the client trusts,
-/// or the roots built in, and the start of the error the client gets.
-struct TlsCase {
-    answer: Vec<u8>,
-    ca: Option<String>,
-    expected: String,
-}
-
-/// Answers that fail before any certificate is read.
-fn refusals_without_a_ca_file() -> [TlsCase; 4] {
-    [
-        answered(
-            b"N",
-            "TLS to PostgreSQL: PostgreSQL has ssl off; turn it on, \
-             or use sslmode=disable on a trusted network",
-        ),
-        answered(b"E", "PostgreSQL sent 0x45 as its answer to SSLRequest"),
-        answered(b"", "connection to PostgreSQL: failed to fill whole buffer"),
-        answered(
-            b"Snot a TLS record",
-            "TLS to PostgreSQL: received corrupt message of type InvalidContentType",
-        ),
-    ]
-}
-
-/// The server answers `answer`; the client trusts the roots built in.
-fn answered(answer: &[u8], expected: &str) -> TlsCase {
-    TlsCase {
-        answer: answer.to_vec(),
-        ca: None,
-        expected: expected.to_owned(),
+/// Runs `reading` on a thread, which must wait until `closer` shuts the
+/// socket, then end at once with an error.
+fn woken(closer: &Closer, reading: impl FnOnce() -> Result<(), Error> + Send + 'static) {
+    let reader = thread::spawn(reading);
+    thread::sleep(Duration::from_millis(500));
+    assert!(!reader.is_finished(), "the read ended before the closer");
+    closer.close();
+    let clock = Instant::now();
+    while !reader.is_finished() {
+        assert!(clock.elapsed() < LONG, "the read stayed blocked");
+        thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The server agrees to TLS; the client trusts the CA file `file`, whose
-/// path takes the place of `{}` in `expected`.
-fn trusting(file: &Path, expected: &str) -> TlsCase {
-    let path = file.display().to_string();
-    TlsCase {
-        answer: b"S".to_vec(),
-        expected: expected.replace("{}", &path),
-        ca: Some(path),
-    }
-}
-
-fn expect_tls_start_error(case: &TlsCase) {
-    let error = tls_start_error(case.answer.clone(), case.ca.clone());
-    let expected = &case.expected;
-    assert!(error.starts_with(expected), "{error:?} is not {expected:?}");
-}
-
-/// The error a TLS connection gets from a server that answers `answer`,
-/// trusting `ca`, or the roots built in.
-fn tls_start_error(answer: Vec<u8>, ca: Option<String>) -> String {
-    let server = scripted(vec![now(answer)]);
-    let tls = match ca {
-        Some(ca) => format!("sslrootcert={ca}"),
-        None => "sslmode=require".to_owned(),
-    };
-    let dsn = Dsn::parse(&server.dsn.to_string().replace("sslmode=disable", &tls)).unwrap();
-    Connection::connect(&dsn, ConnectionKind::Sql)
-        .err()
-        .unwrap()
-        .to_string()
+    assert!(reader.join().unwrap().is_err());
 }

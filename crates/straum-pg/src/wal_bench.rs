@@ -155,7 +155,7 @@ fn physical_wal_bench() {
             Lsn(records.wanted())
         ))
         .unwrap();
-    stream.set_read_timeout(POLL).unwrap();
+    stream.set_read_timeout(POLL);
     let wal = Wal {
         start: setup.start,
         segment_size: setup.segment_size,

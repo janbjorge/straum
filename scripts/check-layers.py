@@ -47,7 +47,8 @@ ALLOWED = {
     "straum-domain": set(),
     "straum-app": {"straum-domain"},
     "straum-notation": {"straum-domain"},
-    "straum-pg": {"straum-app", "straum-domain"},
+    "straum-libpq": set(),
+    "straum-pg": {"straum-app", "straum-domain", "straum-libpq"},
     "straum-http": {"straum-app", "straum-domain"},
     "straum": {
         "straum-app",

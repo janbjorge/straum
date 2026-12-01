@@ -4,6 +4,7 @@
 //! timeouts each connection turns off. Each reading of the WAL checks
 //! `synchronous_standby_names` again.
 
+use std::thread;
 use std::time::{Duration, Instant};
 
 use straum_app::Source;
@@ -145,6 +146,65 @@ fn a_connection_turns_the_transaction_timeout_off() {
     let mut replication = Connection::connect(&pg.dsn, ConnectionKind::Replication).unwrap();
     let shown = replication.rows("SHOW transaction_timeout").unwrap();
     assert_eq!(shown, [[Some("0".to_owned())]]);
+}
+
+/// What each session of Straum's runs under, as one row.
+const SESSION: &str = "SELECT current_setting('TimeZone'), current_setting('DateStyle'),
+    current_setting('statement_timeout'), current_setting('lock_timeout'),
+    current_setting('idle_in_transaction_session_timeout'),
+    current_setting('idle_session_timeout'), current_setting('transaction_timeout'),
+    current_setting('row_security'), current_setting('work_mem')";
+
+/// Straum's session settings win over the role's and over the user's own
+/// startup options, on both kinds of connection. The role's
+/// `idle_session_timeout` never ends a connection of Straum's, and an
+/// option of the user's that Straum doesn't set stays. A connection
+/// without Straum's settings takes the role's.
+#[test]
+fn the_session_settings_win_over_the_role_and_the_options() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "settings", "");
+    db.run(
+        "CREATE ROLE settled LOGIN REPLICATION PASSWORD 's';
+         ALTER ROLE settled SET statement_timeout = '1ms';
+         ALTER ROLE settled SET lock_timeout = '7s';
+         ALTER ROLE settled SET idle_in_transaction_session_timeout = '5min';
+         ALTER ROLE settled SET idle_session_timeout = '100ms';
+         ALTER ROLE settled SET transaction_timeout = '1min';
+         ALTER ROLE settled SET row_security = on;
+         ALTER ROLE settled SET TimeZone = 'Asia/Tokyo';
+         ALTER ROLE settled SET DateStyle = 'SQL, DMY'",
+    );
+    let dsn = dsn_as(&pg.dsn, "settled", "s");
+    let options = Some("-c TimeZone=America/New_York -c statement_timeout=2ms -c work_mem=7MB");
+    for kind in [ConnectionKind::Sql, ConnectionKind::Replication] {
+        let mut connection = Connection::start(&dsn, kind, options).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let session = connection.rows(SESSION).unwrap();
+        let expected = ["UTC", "ISO, DMY", "0", "0", "0", "0", "0", "off", "7MB"];
+        assert_eq!(
+            session[0],
+            expected.map(|value| Some(value.to_owned())),
+            "{kind:?}"
+        );
+        connection.execute("SELECT pg_sleep(0.05)").unwrap();
+    }
+    let mut bare = straum_libpq::connect(&[
+        ("host", dsn.host.as_str()),
+        ("port", &dsn.port.to_string()),
+        ("user", "settled"),
+        ("password", "s"),
+        ("dbname", "postgres"),
+        ("sslmode", "disable"),
+    ])
+    .unwrap();
+    let shown = bare.rows("SHOW TimeZone").unwrap();
+    assert_eq!(shown, [[Some("Asia/Tokyo".to_owned())]]);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        bare.execute("SELECT 1").is_err(),
+        "the role's idle timeout spared it"
+    );
 }
 
 /// The catalog read gives the server's version and passes; changed by

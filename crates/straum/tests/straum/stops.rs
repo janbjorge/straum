@@ -83,11 +83,11 @@ fn answers_not_ready_until_a_silent_server_ends_it() {
     not_ready_exits_with_3(&format!("http://{}", straum.address));
     let (code, log) = straum.exited();
     assert_eq!(code, Some(1), "{log}");
-    // The DSN's host and port lie between `@` and the database.
-    let (_, place) = dsn.split_once('@').unwrap();
-    let (place, _) = place.split_once('/').unwrap();
-    assert!(place.starts_with("127.0.0.1:"), "{place}");
-    let named = format!("PostgreSQL at {place} sent nothing for 10 s");
+    // The DSN's port lies between the host and the database.
+    let (_, port) = dsn.split_once("@127.0.0.1:").unwrap();
+    let (port, _) = port.split_once('/').unwrap();
+    let named =
+        format!("connection to server at \"127.0.0.1\", port {port} failed: timeout expired");
     assert!(log.contains(&named), "{log}");
 }
 

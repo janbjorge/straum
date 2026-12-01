@@ -24,6 +24,9 @@ open.
 - **Adapter**: a crate between the use cases and the outside:
   `straum-http`, `straum-notation`, and `straum-pg`, which implements
   `Source` ([Architecture](design.md#architecture)).
+- **Driver**: a crate under an adapter that wraps an outside library and
+  holds no rule of Straum's: `straum-libpq`, around libpq, PostgreSQL's
+  own client ([Architecture](design.md#architecture)).
 
 ## Spec
 

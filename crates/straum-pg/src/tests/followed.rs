@@ -392,7 +392,7 @@ fn a_table_locked_away_fails_the_start_in_time() {
     let mut connection = Connection::connect(&db.dsn, ConnectionKind::Sql).unwrap();
     // A hang would otherwise outlast the test.
     let hang = Duration::from_secs(30);
-    connection.set_read_timeout(hang).unwrap();
+    connection.set_read_timeout(hang);
     let begin = "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ";
     connection.execute(begin).unwrap();
     let logical = Replication::Logical;

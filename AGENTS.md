@@ -10,7 +10,9 @@ in CI. Run `just` to list the recipes. Do not run the command in a
 recipe directly.
 
 Run each crate recipe only on the crates that you change. CI runs
-`all`. PostgreSQL tests need Docker with Compose. If you do not have
+`all`. Name `straum-pg` with `straum-libpq`: the tests of `straum-pg`
+run most of the code of `straum-libpq`. With no crate named, the
+recipes add it. PostgreSQL tests need Docker with Compose. If you do not have
 rustup, set `LLVM_COV` and `LLVM_PROFDATA` to the tools in
 `$(brew --prefix llvm)/bin`. `just doctor` shows each tool that is
 missing, or not at the version that CI pins.

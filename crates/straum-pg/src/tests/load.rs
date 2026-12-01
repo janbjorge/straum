@@ -301,7 +301,7 @@ fn copied(messages: &[Vec<u8>], after: &[u8]) -> Result<Vec<Vec<Datum>>, Error> 
         reply.extend(copy_data(body));
     }
     reply.extend(after);
-    let mut connection = connect(vec![now(signed_in()), now(reply)], ConnectionKind::Sql)?;
+    let mut connection = connect(vec![now(reply)], ConnectionKind::Sql)?;
     let mut rows = Vec::new();
     load::copy(&mut connection, &two_ints(), |batch| {
         rows.extend(batch.chunks(2).map(<[Datum]>::to_vec));
@@ -363,11 +363,7 @@ fn copies_hand_over_bounded_batches() {
         reply.extend(copy_data(body));
     }
     reply.extend(copy_done());
-    let mut connection = connect(
-        vec![now(signed_in()), now(reply.clone())],
-        ConnectionKind::Sql,
-    )
-    .unwrap();
+    let mut connection = connect(vec![now(reply.clone())], ConnectionKind::Sql).unwrap();
     let mut batches = Vec::new();
     let mut next = 0;
     load::copy(&mut connection, &two_ints(), |batch| {
@@ -383,7 +379,7 @@ fn copies_hand_over_bounded_batches() {
     assert_eq!(batches, [full, full, 7]);
 
     // A failed batch stops the copy, and its error is the one returned.
-    let mut connection = connect(vec![now(signed_in()), now(reply)], ConnectionKind::Sql).unwrap();
+    let mut connection = connect(vec![now(reply)], ConnectionKind::Sql).unwrap();
     let mut calls = 0;
     let error = load::copy(&mut connection, &two_ints(), |_| {
         calls += 1;
@@ -412,8 +408,14 @@ fn binary_copy_errors() {
     failed.extend(message(b'Z', b"I"));
     let error = copied(&[joined(&[&header, &row])], &failed).unwrap_err();
     assert_eq!(error.to_string(), "PostgreSQL: canceling statement (57014)");
-    let error = copied(&[header], &message(b'D', &0_i16.to_be_bytes())).unwrap_err();
-    assert_eq!(error.to_string(), "PostgreSQL sent a message during a copy");
+    // libpq ends the copy at a message that is not CopyData, then reads a
+    // DataRow with no RowDescription before it, and fails.
+    let error = copied(&[header], &message(b'D', &0_i16.to_be_bytes()))
+        .unwrap_err()
+        .to_string();
+    let refused = "connection to PostgreSQL: server sent data (\"D\" message) without prior \
+                   row description (\"T\" message)";
+    assert!(error.starts_with(refused), "{error}");
     // Notices and parameters along the way are fine.
     let mut chatty = message(b'N', b"SNOTICE\0Mhello\0\0");
     chatty.extend(message(b'S', b"TimeZone\0UTC\0"));

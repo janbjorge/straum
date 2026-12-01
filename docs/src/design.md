@@ -20,15 +20,17 @@ the log.
 
 ## Architecture
 
-The code is six crates, and every dependency points inward
+The code is seven crates, and every dependency points inward
 (architecture decision record ADR-0002). `scripts/check-layers.py`
 fails the build when one points out.
 
-![The six crates and their dependencies, inward only](diagrams/crates.svg)
+![The seven crates and their dependencies, inward only](diagrams/crates.svg)
 
-*The binary depends on every crate. The adapters `straum-pg` and
-`straum-http` depend on the use cases in `straum-app`; the adapter
-`straum-notation` needs only the domain.*
+*The binary depends on every crate but `straum-libpq`. The adapters
+`straum-pg` and `straum-http` depend on the use cases in `straum-app`;
+the adapter `straum-notation` needs only the domain. `straum-pg`
+reaches PostgreSQL through `straum-libpq`, which needs no crate of
+Straum's.*
 
 At the centre, `straum-domain` says what a view is and how its cells
 add up, in plain structs, enums and functions with no dependency and no
@@ -43,12 +45,15 @@ port, `Source`, the trait PostgreSQL sits behind, so the tests run the
 same writer over an in-memory fake. Like the domain, it takes no
 outside crate and does no I/O; it reads only the clock.
 
-No adapter depends on another. `straum-pg` implements `Source`, and
-`straum-http` serves the endpoints and is the only crate that runs
-tokio. HTTP still has to read an ask and word its errors, which takes
-Straum SQL, so the binary hands it both as `AskSyntax`, a reader and the
-words for `AskError` from `straum-notation`. Only the tests of
-`straum-http` depend on the notation.
+No adapter depends on another. `straum-pg` implements `Source` on
+libpq, PostgreSQL's own client, through `straum-libpq`. That crate is a
+driver with no rule of Straum's and no port. It holds every `unsafe`
+block of the client. `straum-http` serves the endpoints and is the only
+crate that runs tokio. HTTP still has to read an ask and word its
+errors, which takes Straum SQL. So the binary hands it both as
+`AskSyntax`: a reader, and the words for `AskError` from
+`straum-notation`. Only the tests of `straum-http` depend on the
+notation.
 
 At run time data flows against the arrows. PostgreSQL feeds
 `straum-pg`, which hands commits to the writer, which applies them to

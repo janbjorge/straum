@@ -6,8 +6,9 @@
 //! `COPY` (`load.rs`) while the thread reads on, as `watchdog.rs` keeps
 //! the slot from holding too much WAL. `source::check` runs the setup
 //! check alone, for `straum check`.
-//! `wire.rs` is the connection under all of it. `copy_scripts.rs` writes
-//! the psql scripts that copy the spec's tables into another database.
+//! `wire.rs` is the connection under all of it, on libpq through
+//! `straum-libpq`. `copy_scripts.rs` writes the psql scripts that copy
+//! the spec's tables into another database.
 
 // The test build counts allocations with the one `unsafe` it allows,
 // in `wal/test_support.rs` (ADR-0013); `forbid` would refuse even that.
@@ -29,7 +30,6 @@ mod source;
 mod stream;
 #[cfg(test)]
 mod tests;
-mod tls;
 mod unexpected;
 mod value;
 mod wal;

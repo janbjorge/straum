@@ -1,7 +1,8 @@
 # Run `just` to list the recipes.
 #
 # lint, test, cov and check take crate names, or all for the workspace.
-# With no crate named, they take the crates that changed since HEAD:
+# With no crate named, they take the crates that changed since HEAD,
+# and straum-pg with straum-libpq, whose code its tests run:
 #
 #   just test
 #   just test straum-pg -- NAME
@@ -22,7 +23,8 @@ set positional-arguments
 postgres := env("STRAUM_TEST_POSTGRES", "18")
 export STRAUM_TEST_POSTGRES := postgres
 
-# The crates that changed since HEAD, untracked files included
+# The crates that changed since HEAD, untracked files included, and those
+# whose tests run their code
 changed := `scripts/changed-crates.py`
 
 [private]

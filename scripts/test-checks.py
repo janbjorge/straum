@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -863,6 +864,16 @@ class ChangedCrates(unittest.TestCase):
         paths = ["crates", "crates/README.md", "docs/crates/x/y.md", "justfile", ""]
         self.assertEqual(changed.crate_names(paths), [])
 
+    def test_a_crate_brings_the_crate_whose_tests_run_its_code(self):
+        libpq = ["crates/straum-libpq/src/lib.rs"]
+        self.assertEqual(changed.crate_names(libpq), ["straum-libpq", "straum-pg"])
+        # The other way round brings nothing: straum-pg's tests are its own.
+        pg = ["crates/straum-pg/src/wire.rs"]
+        self.assertEqual(changed.crate_names(pg), ["straum-pg"])
+        # Planted break: without the table, straum-libpq comes alone.
+        with unittest.mock.patch.dict(changed.TESTED_BY, clear=True):
+            self.assertEqual(changed.crate_names(libpq), ["straum-libpq"])
+
 
 class Doctor(unittest.TestCase):
     def workflow(self) -> str:
@@ -879,7 +890,7 @@ class Doctor(unittest.TestCase):
     def test_reads_each_pin_of_ci_yml(self):
         workflow = self.workflow()
         unpinned = [t.name for t in doctor.TOOLS if doctor.pin(t, workflow) is None]
-        self.assertEqual(unpinned, ["uv", "docker compose"])
+        self.assertEqual(unpinned, ["uv", "docker compose", "cc", "perl", "make"])
         self.assertEqual(self.failed(workflow, self.pinned()), [])
 
     def test_a_tool_missing_or_at_another_version_fails(self):

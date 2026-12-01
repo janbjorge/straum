@@ -11,7 +11,6 @@ use straum_domain::RowError;
 
 use crate::pgoutput::DecodeError;
 use crate::problem::Problem;
-use crate::tls::TlsProblem;
 use crate::unexpected::Unexpected;
 use crate::value::ValueError;
 use crate::wal::WalError;
@@ -26,6 +25,9 @@ pub(crate) enum Error {
         code: String,
         message: String,
     },
+    /// An error of the client, libpq, in its own words: a connection that
+    /// failed to start, TLS, or a connection lost.
+    Libpq(String),
     /// PostgreSQL sent something Straum didn't expect.
     Protocol(Unexpected),
     Decode(DecodeError),
@@ -33,9 +35,6 @@ pub(crate) enum Error {
     Wal(WalError),
     /// A loaded row that doesn't fit its table in straum.
     Row(RowError),
-    /// TLS didn't start: the server has it off, or Straum doesn't trust its
-    /// certificate.
-    Tls(TlsProblem),
     /// The setup doesn't fit the spec; one line per problem, saying what to
     /// fix.
     Setup(Vec<Problem>),
@@ -84,6 +83,21 @@ impl From<io::Error> for Error {
     }
 }
 
+impl From<straum_libpq::Error> for Error {
+    /// A read that timed out stays an I/O timeout, which `wire::timed_out`
+    /// knows. The end of a copy-both stream is a message that ended it.
+    fn from(error: straum_libpq::Error) -> Error {
+        match error {
+            straum_libpq::Error::Server { code, message } => Error::Server { code, message },
+            straum_libpq::Error::Libpq(text) => Error::Libpq(text),
+            straum_libpq::Error::TimedOut => {
+                Error::Io(io::Error::new(io::ErrorKind::TimedOut, error.to_string()))
+            }
+            straum_libpq::Error::CopyEnded => Error::Protocol(Unexpected::StreamEnded),
+        }
+    }
+}
+
 impl From<DecodeError> for Error {
     fn from(error: DecodeError) -> Error {
         Error::Decode(error)
@@ -107,12 +121,16 @@ impl fmt::Display for Error {
         match self {
             Error::Io(error) => write!(formatter, "connection to PostgreSQL: {error}"),
             Error::Server { code, message } => write!(formatter, "PostgreSQL: {message} ({code})"),
+            // libpq's text of a failed start names the connection itself.
+            Error::Libpq(text) if text.starts_with("connection to server") => {
+                formatter.write_str(text)
+            }
+            Error::Libpq(text) => write!(formatter, "connection to PostgreSQL: {text}"),
             Error::Protocol(what) => write!(formatter, "PostgreSQL sent {what}"),
             Error::Decode(error) => write!(formatter, "{error}"),
             Error::Value(error) => write!(formatter, "{error}"),
             Error::Wal(error) => write!(formatter, "{error}"),
             Error::Row(error) => write!(formatter, "loaded {error}"),
-            Error::Tls(error) => write!(formatter, "TLS to PostgreSQL: {error}"),
             Error::Setup(problems) => {
                 for (index, problem) in problems.iter().enumerate() {
                     if index > 0 {
@@ -201,6 +219,43 @@ mod tests {
         );
     }
 
+    /// libpq's own errors read as a connection's; a read that timed out
+    /// stays an I/O timeout, and a copy that ended says so.
+    #[test]
+    fn display_libpq() {
+        let refused = "connection to server at \"h\" (10.0.0.1), port 5432 failed: \
+                       FATAL: no pg_hba.conf entry";
+        let cases = [
+            (
+                Error::from(straum_libpq::Error::Libpq(
+                    "SSL error: certificate verify failed".into(),
+                )),
+                "connection to PostgreSQL: SSL error: certificate verify failed",
+            ),
+            // A failed start names the connection, so the prefix would say
+            // it twice.
+            (
+                Error::from(straum_libpq::Error::Libpq(refused.into())),
+                refused,
+            ),
+            (
+                Error::from(straum_libpq::Error::TimedOut),
+                "connection to PostgreSQL: the server sent nothing within the read timeout",
+            ),
+            (
+                Error::from(straum_libpq::Error::CopyEnded),
+                "PostgreSQL sent a message that ended the stream",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+        }
+        let Error::Io(timed_out) = Error::from(straum_libpq::Error::TimedOut) else {
+            panic!("a read that timed out is no I/O error");
+        };
+        assert!(crate::wire::timed_out(&timed_out));
+    }
+
     #[test]
     fn display() {
         let cases = [
@@ -216,8 +271,8 @@ mod tests {
                 "PostgreSQL: relation \"x\" does not exist (42P01)",
             ),
             (
-                Error::Protocol(Unexpected::SaslFinal),
-                "PostgreSQL sent SASL final",
+                Error::Protocol(Unexpected::StreamEnded),
+                "PostgreSQL sent a message that ended the stream",
             ),
             (
                 Error::Memory {
@@ -238,10 +293,6 @@ mod tests {
             (
                 Error::Row(RowError::Missing),
                 "loaded removed row was never added",
-            ),
-            (
-                Error::Tls(TlsProblem::NoRoots("ca.pem".into())),
-                "TLS to PostgreSQL: ca.pem holds no CA certificate",
             ),
             (
                 Error::Setup(vec![

@@ -36,42 +36,6 @@ steps remain:
 
 ## Parked
 
-### A third-party PostgreSQL client
-
-Straum's client is its own, about 1,400 lines on `postgres-protocol`
-and `rustls` (ADR-0007). Surveyed on 2026-11-20:
-
-- No released, established pure-Rust client reads the physical WAL.
-  `tokio-postgres` has no replication; Materialize's fork has, from
-  git only.
-- `tokio-postgres` needs tokio inside `straum-pg`, behind functions that
-  block, which `scripts/check-layers.py` refuses today.
-- libpq does everything and needs a C compiler and OpenSSL, against
-  ADR-0007 and ADR-0012.
-
-Back when: a server asks for a sign-in Straum lacks and the fix below
-is not enough; `tokio-postgres` ships replication; or a bug in the
-client costs real time.
-
-### Sign-in beyond SCRAM-SHA-256
-
-Straum signs in with the Salted Challenge Response Authentication
-Mechanism (SCRAM) or not at all. Managed servers also ask for a
-password in the clear over TLS, which carries their identity tokens,
-for SCRAM with channel binding, and old ones for MD5.
-`postgres-protocol` has the functions; Straum doesn't call them.
-
-Back when: a server Straum should follow asks for one.
-
-### The TLS crypto
-
-`rustls-graviola` keeps the build free of a C compiler (ADR-0012). It
-calls itself very new, and aborts on a CPU without the instructions it
-needs. `ring` and `aws-lc-rs` need a C compiler on Linux.
-
-Back when: one of them builds without one, or graviola stops a start
-on a server someone runs.
-
 ### An ask that pins each part of the rollup key
 
 An ask can give each part of the rollup key with `=`. Then it reads at

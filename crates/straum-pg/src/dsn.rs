@@ -2,12 +2,10 @@
 //! (PostgreSQL's client library) takes it, or libpq's environment
 //! variables when no URL is set. `Dsn::parse` reads the URL and
 //! `Dsn::from_pg` the variables, once at start; `wire.rs` connects with
-//! the result and `tls.rs` checks the server's certificate against what
-//! it says.
+//! the result through libpq, which checks the server's certificate
+//! against what it says.
 
 use std::fmt;
-
-use rustls::pki_types::ServerName;
 
 const DEFAULT_PORT: u16 = 5432;
 
@@ -51,12 +49,9 @@ pub(crate) enum Tls {
     /// Plain TCP.
     Off,
     /// TLS, with a certificate that chains to a root Straum trusts and names
-    /// the host, as `name`: the roots in the PEM file `root_cert`, else the
-    /// roots built in.
-    Verify {
-        name: ServerName<'static>,
-        root_cert: Option<String>,
-    },
+    /// the host. The roots are those in the PEM file `root_cert`, else the
+    /// host's.
+    Verify { root_cert: Option<String> },
 }
 
 impl Dsn {
@@ -87,8 +82,8 @@ impl Dsn {
     /// checks the server's certificate and name: `require`, `verify-ca`,
     /// `verify-full` and no `sslmode` all mean that. `allow` and `prefer`,
     /// which may fall back to plain TCP, are refused. `sslrootcert=FILE`
-    /// trusts the roots in FILE instead of the ones built in. With TLS the
-    /// host must be a DNS name or IP address, which a certificate can name.
+    /// trusts the roots in FILE instead of the system's. The DSN names one
+    /// host.
     pub fn parse(url: &str) -> Result<Dsn, DsnError> {
         let rest = match url.strip_prefix("postgres://") {
             Some(rest) => rest,
@@ -118,6 +113,10 @@ impl Dsn {
         if host.is_empty() {
             return Err(DsnError::Host);
         }
+        // libpq reads a list of hosts there, and Straum keeps to one.
+        if host.contains(',') {
+            return Err(DsnError::Hosts);
+        }
         let mut transport = Transport::Tls;
         let mut root_cert = None;
         for pair in query.split('&') {
@@ -126,13 +125,13 @@ impl Dsn {
             }
             match pair.split_once('=') {
                 Some(("sslmode", mode)) => transport = transport_of(Some(mode))?,
-                // libpq's word for the system's roots: Straum's are built in.
+                // libpq's word for the system's roots.
                 Some(("sslrootcert", "system")) => root_cert = None,
                 Some(("sslrootcert", file)) if !file.is_empty() => root_cert = Some(decode(file)?),
                 _ => return Err(DsnError::Parameter(parameter_name(pair))),
             }
         }
-        let tls = tls(host, transport, root_cert)?;
+        let tls = tls(transport, root_cert)?;
         let database = match decode(database)? {
             decoded if decoded.is_empty() => user.clone(),
             decoded => decoded,
@@ -166,6 +165,10 @@ impl Dsn {
         if host.contains(',') {
             return Err(DsnError::PgHosts);
         }
+        // A URL's host can't hold a `/` or `@`; a variable's can.
+        if host.starts_with('/') || host.starts_with('@') {
+            return Err(DsnError::Socket(host.to_owned()));
+        }
         let port = match text(env.port.as_deref()) {
             Some(port) => port.parse().map_err(|_| DsnError::PgPort)?,
             None => DEFAULT_PORT,
@@ -190,7 +193,7 @@ impl Dsn {
             Some("system") | None => None,
             Some(file) => Some(file.to_owned()),
         };
-        let tls = tls(host, transport, root_cert)?;
+        let tls = tls(transport, root_cert)?;
         Ok(Some(Dsn {
             host: host.to_owned(),
             port,
@@ -217,7 +220,7 @@ impl PgEnv {
     }
 }
 
-/// What an `sslmode` asks for, before the host and roots make it a `Tls`.
+/// What an `sslmode` asks for, before the roots make it a `Tls`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
     PlainTcp,
@@ -235,14 +238,11 @@ fn transport_of(mode: Option<&str>) -> Result<Transport, DsnError> {
     }
 }
 
-fn tls(host: &str, transport: Transport, root_cert: Option<String>) -> Result<Tls, DsnError> {
+fn tls(transport: Transport, root_cert: Option<String>) -> Result<Tls, DsnError> {
     match (transport, root_cert) {
         (Transport::PlainTcp, Some(_)) => Err(DsnError::RootCert),
         (Transport::PlainTcp, None) => Ok(Tls::Off),
-        (Transport::Tls, root_cert) => match ServerName::try_from(host.to_owned()) {
-            Ok(name) => Ok(Tls::Verify { name, root_cert }),
-            Err(_) => Err(DsnError::TlsHost(host.to_owned())),
-        },
+        (Transport::Tls, root_cert) => Ok(Tls::Verify { root_cert }),
     }
 }
 
@@ -318,8 +318,11 @@ pub enum DsnError {
     Fallback(String),
     /// `sslrootcert` with `sslmode=disable`.
     RootCert,
-    /// A host no certificate can name.
-    TlsHost(String),
+    /// A Unix socket as the host, which libpq reads in a host that starts
+    /// with `/` or `@`.
+    Socket(String),
+    /// More than one host in the URL.
+    Hosts,
     /// Libpq's variables name a connection and neither `PGHOST` nor
     /// `PGHOSTADDR` is set.
     PgHost,
@@ -414,10 +417,11 @@ impl fmt::Display for DsnError {
                  or sslmode=disable on a trusted network"
             ),
             DsnError::RootCert => formatter.write_str("DSN gives sslrootcert with sslmode=disable"),
-            DsnError::TlsHost(host) => write!(
+            DsnError::Socket(host) => write!(
                 formatter,
-                "TLS needs a DNS name or IP address as the DSN host, not {host:?}"
+                "DSN host {host:?} is a Unix socket; Straum takes a host name or an IP address"
             ),
+            DsnError::Hosts => formatter.write_str("DSN names more than one host"),
             DsnError::Parameter(Some(name)) => write!(
                 formatter,
                 "DSN parameter {name} is not supported as given; Straum takes sslmode and \
@@ -472,13 +476,7 @@ mod tests {
             dsn.to_string(),
             "postgres://ann@localhost:5432/ann?sslmode=verify-full"
         );
-        assert_eq!(
-            dsn.tls,
-            Tls::Verify {
-                name: ServerName::try_from("localhost").unwrap(),
-                root_cert: None
-            }
-        );
+        assert_eq!(dsn.tls, Tls::Verify { root_cert: None });
         assert_eq!(
             (dsn.port, dsn.password, dsn.database),
             (5432, None, "ann".to_owned())
@@ -486,8 +484,7 @@ mod tests {
     }
 
     /// An IPv6 address goes in brackets, with or without a port, and
-    /// `sslrootcert=system` trusts the roots built in, as libpq's word
-    /// for the system's.
+    /// `sslrootcert=system` trusts the system's roots, as libpq says it.
     #[test]
     fn reads_ipv6_hosts_and_system_roots() {
         for (url, port) in [
@@ -514,10 +511,9 @@ mod tests {
         }
     }
 
-    /// TLS to host `h`, trusting the roots in `root_cert` if given.
+    /// TLS, trusting the roots in `root_cert` if given.
     fn verify(root_cert: Option<&str>) -> Tls {
         Tls::Verify {
-            name: ServerName::try_from("h").unwrap(),
             root_cert: root_cert.map(str::to_owned),
         }
     }
@@ -548,7 +544,7 @@ mod tests {
             "postgres://a@h:5432/d?sslmode=verify-full&sslrootcert=ca.pem"
         );
         assert_eq!(Dsn::parse(&dsn.to_string()), Ok(dsn));
-        // Without TLS no certificate names the host.
+        // libpq looks a host up, with TLS or without.
         let dsn = Dsn::parse("postgres://a@-h/d?sslmode=disable").unwrap();
         assert_eq!((dsn.host.as_str(), dsn.tls), ("-h", Tls::Off));
     }
@@ -588,10 +584,10 @@ mod tests {
                 DsnError::Parameter(Some("sslrootcert")),
             ),
             ("postgres://straum@h/taxi?sslrootcert=%g", DsnError::Escape),
-            ("postgres://straum@-h/taxi", DsnError::TlsHost("-h".into())),
+            ("postgres://straum@h1,h2/taxi", DsnError::Hosts),
             (
-                "postgres://straum@a..b/taxi?sslmode=require",
-                DsnError::TlsHost("a..b".into()),
+                "postgres://straum@h1,h2:5432/taxi?sslmode=disable",
+                DsnError::Hosts,
             ),
             (
                 "postgres://straum@h/taxi?sslcert=me.pem",
@@ -639,10 +635,6 @@ mod tests {
                 "DSN gives sslrootcert with sslmode=disable",
             ),
             (
-                DsnError::TlsHost("-h".into()),
-                "TLS needs a DNS name or IP address as the DSN host, not \"-h\"",
-            ),
-            (
                 DsnError::Parameter(Some("sslcert")),
                 "DSN parameter sslcert is not supported as given; Straum takes sslmode and \
                  sslrootcert",
@@ -656,6 +648,11 @@ mod tests {
                 "DSN has an @ past its host; percent-encode @, ? and / in the password as \
                  %40, %3F and %2F",
             ),
+            (
+                DsnError::Socket("/tmp".into()),
+                "DSN host \"/tmp\" is a Unix socket; Straum takes a host name or an IP address",
+            ),
+            (DsnError::Hosts, "DSN names more than one host"),
             (DsnError::PgHost, "set PGHOST"),
             (DsnError::PgHosts, "PGHOST names more than one host"),
             (DsnError::PgPort, "PGPORT is not a port number"),
@@ -704,7 +701,6 @@ mod tests {
         assert_eq!(
             verified.tls,
             Tls::Verify {
-                name: ServerName::try_from("db.example").unwrap(),
                 root_cert: Some("ca.pem".into()),
             }
         );
@@ -727,13 +723,7 @@ mod tests {
         );
         assert_eq!(defaults.host, "127.0.0.1");
         assert_eq!(defaults.password, None);
-        assert!(matches!(
-            defaults.tls,
-            Tls::Verify {
-                root_cert: None,
-                ..
-            }
-        ));
+        assert_eq!(defaults.tls, Tls::Verify { root_cert: None });
     }
 
     #[test]
@@ -757,6 +747,15 @@ mod tests {
         env.ssl_root_cert = Some("ca.pem".into());
         assert_eq!(Dsn::from_pg(&env), Err(DsnError::RootCert));
         env.ssl_root_cert = None;
+        // A Unix socket is refused, with TLS and without.
+        for sslmode in [Some("disable"), None] {
+            env.sslmode = sslmode.map(str::to_owned);
+            for socket in ["/var/run/postgresql", "@abstract"] {
+                env.host = Some(socket.into());
+                assert_eq!(Dsn::from_pg(&env), Err(DsnError::Socket(socket.into())));
+            }
+        }
+        env.host = Some("db".into());
         env.sslmode = Some("nope".into());
         let error = Dsn::from_pg(&env).unwrap_err();
         assert_eq!(error, DsnError::PgSslMode);
