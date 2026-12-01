@@ -30,12 +30,13 @@ values don't. An inner or semi
 ref with no match drops the cell, an anti ref with one drops it, a
 left ref reads nulls. The view's `WHERE` stands on every ask.
 
-A fact keeps bound cells, a second rollup, only when a ref's via
-column is a rollup-key part no `by` key is. They are keyed by the `by`
-keys, every column its refs read and the bucket, with the same widths
-and measures. A fact row goes into both rollups, into the bound cells
-under the dim rows it matches now. Asks read bound cells. Every other fact with refs,
-and any ref joined through another dim, binds keyed cells at ask time.
+A fact keeps bound cells, a second rollup, only when a ref's via column
+is a rollup-key part no `by` key is. They are keyed by the `by` keys,
+every column its refs read and the bucket, with the same widths and
+measures. A fact row goes into both rollups, into the bound cells under
+the dim rows it matches now. Asks read bound cells. Every other fact
+with refs, and any ref joined through another dim, binds keyed cells at
+ask time.
 
 A dim row is applied as it comes. When the rows under a key change,
 the store walks each reading fact's hot keyed cells and moves those

@@ -13,27 +13,26 @@ stated target, an aggregate could land at any speed.
 
 ## Decision
 
-`POST /ask` takes `{"query", "parameters"}`, sent as
-`application/json` and refused with 415 otherwise (ADR-0011). The query
-is one `SELECT` over a view the client names: keys then measures by
-name; `WHERE`, if
+`POST /ask` takes `{"query", "parameters"}`, sent as `application/json`
+and refused with 415 otherwise (ADR-0011). The query is one `SELECT`
+over a view the client names: keys then measures by name; `WHERE`, if
 written, holds `=` and `IN` on keys joined by `AND`, and at most one
-each of `time >= $n` and `time < $m`, `time` the name the view gives
-its time. The walk doesn't know the view; the spec check says which
-name is the time, and refuses `>=` or `<` on any other. A bound left out leaves its
-end open, at the edge of the buckets held, so an ask with no `WHERE`
-reads them all. `GROUP BY` names exactly the selected keys; `HAVING
-measure op $n [AND ...]`, `op` one of `= <> < <= > >=`, compares
-selected measures. A key may be `buckets(time, '<width>')`, the
-same in `SELECT` and `GROUP BY`: rows that width apart, at a width the
-view keeps wider than its narrowest, with bounds on its edges, so
-each row is one stored bucket. It is the spec's own `buckets`, so one
-function names the time's widths in a view and in an ask; until
-2026-11-19 an ask wrote `date_bin('<width>', time)`, PostgreSQL's name
-without the origin PostgreSQL requires, and it is now refused, naming
-the `buckets` to write. A key in `HAVING` or a measure in `WHERE` is
-refused, naming the other place. Every value is a `$n`; a literal is
-an error, so values never become query text.
+each of `time >= $n` and `time < $m`, `time` the name the view gives its
+time. The walk doesn't know the view; the spec check says which name is
+the time, and refuses `>=` or `<` on any other. A bound left out leaves
+its end open, at the edge of the buckets held, so an ask with no `WHERE`
+reads them all. `GROUP BY` names exactly the selected keys;
+`HAVING measure op $n [AND ...]`, `op` one of `= <> < <= > >=`, compares
+selected measures. A key may be `buckets(time, '<width>')`, the same in
+`SELECT` and `GROUP BY`: rows that width apart, at a width the view
+keeps wider than its narrowest, with bounds on its edges, so each row is
+one stored bucket. It is the spec's own `buckets`, so one function names
+the time's widths in a view and in an ask; until 2026-11-19 an ask wrote
+`date_bin('<width>', time)`, PostgreSQL's name without the origin
+PostgreSQL requires, and it is now refused, naming the `buckets` to
+write. A key in `HAVING` or a measure in `WHERE` is refused, naming the
+other place. Every value is a `$n`; a literal is an error, so values
+never become query text.
 
 Parameters are typed exactly. A key takes the integer, string or
 boolean of its column, else `AskError::WrongType`. A JSON number with

@@ -37,25 +37,23 @@ unit not running; `straum status` too, after printing the status. A
 script waits on 3 and gives up on 1. Prose lives in the guide.
 
 No metrics and no OTLP. Straum writes what people read, as plain text:
-`GET /status` (ready or why not, lag, apply rate, WAL held against
-the cap, resident memory against `--max-memory`, LSN, `as_of`,
-version);
+`GET /status` (ready or why not, lag, apply rate, WAL held against the
+cap, resident memory against `--max-memory`, LSN, `as_of`, version);
 `GET /views` (each view's widths with their cells, horizons, bucket
 range, typed keys and measures, each dim's rows and the view keys that
-read it);
-`GET /views/NAME` (up to 1000 rows of `App::rows_ask`, from a row
-`start` that a negative value counts from the end);
-`GET /views/NAME/spec` (the view's `CREATE VIEW` as the spec file
-wrote it, kept from the start); and `POST
-/ask` with `Accept: text/plain`. `/status` and `/views` with `Accept:
-application/json` serve programs. `GET /openapi.json` serves the
-OpenAPI 3.1 document of every route, `crates/straum-http/openapi.json`
-built into the binary; straum-http's tests check each JSON reply
-against it, and `just scripts` checks it is valid OpenAPI. The binary prints those bodies:
-`straum status`, `straum views`, `straum ask QUERY [PARAMETER...]`.
-They find Straum at `--url`, else `STRAUM_URL`, else
-`http://127.0.0.1:8080`, as `STRAUM_DSN` stands in for `--dsn-file`.
-With `--json` they print the JSON body instead, for scripts and agents.
+read it); `GET /views/NAME` (up to 1000 rows of `App::rows_ask`, from a
+row `start` that a negative value counts from the end);
+`GET /views/NAME/spec` (the view's `CREATE VIEW` as the spec file wrote
+it, kept from the start); and `POST /ask` with `Accept: text/plain`.
+`/status` and `/views` with `Accept: application/json` serve programs.
+`GET /openapi.json` serves the OpenAPI 3.1 document of every route,
+`crates/straum-http/openapi.json` built into the binary; straum-http's
+tests check each JSON reply against it, and `just scripts` checks it is
+valid OpenAPI. The binary prints those bodies: `straum status`,
+`straum views`, `straum ask QUERY [PARAMETER...]`. They find Straum at
+`--url`, else `STRAUM_URL`, else `http://127.0.0.1:8080`, as
+`STRAUM_DSN` stands in for `--dsn-file`. With `--json` they print the
+JSON body instead, for scripts and agents.
 
 The HTTP has no authentication and no TLS. `straum run` listens on
 `127.0.0.1:8080` unless told, the address those commands try first, so

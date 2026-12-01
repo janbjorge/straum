@@ -8,8 +8,9 @@ alone. [Design](design.md) names the code behind each step.
 
 `straum run` loads each view and each dim once from a snapshot, then
 streams every commit the snapshot did not see, and applies each of them
-exactly once. How the two meet depends on [the logical stream](#the-logical-stream) or [the
-physical stream](#the-physical-stream).
+exactly once. How the two meet depends on
+[the logical stream](#the-logical-stream) or
+[the physical stream](#the-physical-stream).
 
 The load is one binary `COPY` per dim and one per fact table, grouped
 into cells as rows arrive, so Straum never holds a table's rows. A table
