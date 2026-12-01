@@ -113,6 +113,7 @@ impl State {
             }
         }
         self.applied = Some(*lsn);
+        self.remember(*lsn);
         Ok(())
     }
 }
@@ -240,8 +241,12 @@ impl<S: Source> Writer<S> {
         let mut lag = Lag::new(opened);
         lag.read(&wal, self.wal_read_at);
         let mut state = self.app.write();
+        // The load touched every view before any ask could read it.
+        store.take_touched();
         state.store = store;
         state.applied = Some(start);
+        state.touched.clear();
+        state.floor = start;
         let mut progress = self.app.progress();
         progress.loading = None;
         progress.following = Some(Following {

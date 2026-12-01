@@ -2,7 +2,8 @@
 //! a `patch` after a commit, the refusals of the first ask, the 503 past
 //! the turns of the subscriptions, `error` events, the `end` event at the
 //! deadline and at a stop, the bytes that a subscription holds until its
-//! client hangs up, and the one feed of equal asks. Each test reads the
+//! client hangs up, the one feed of equal asks, and the empty patch after a
+//! commit that touched nothing that the ask reads. Each test reads the
 //! events as the chunks of the body.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -157,6 +158,29 @@ fn a_subscription_sends_the_rows_then_a_patch_after_a_commit() {
             r#"{"upsert":[{"bucket":"2024-01-01T03:00:00Z","kind":1,"trips":1,"fare":1.00}],"#,
             r#""delete":[]}"#
         )
+    );
+    server.stop();
+}
+
+/// The commit adds a trip on 2024-01-01, so a subscription to the trips
+/// of 2024-01-02 runs no ask: its patch has no rows and the new id.
+#[test]
+fn a_commit_outside_the_range_of_a_subscription_sends_an_empty_patch() {
+    let mut writer = loaded();
+    let server = serve(writer.app().clone());
+    let next_day = ask(
+        "SELECT bucket, trips FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY bucket",
+        r#"["2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"]"#,
+    );
+    let mut subscribed = subscribe(server.address, &next_day);
+    assert_eq!(subscribed.status, 200, "{}", subscribed.head);
+    let rows = subscribed.next_event().unwrap();
+    assert!(data(&rows, "16/B374D848", "rows").contains(r#""rows":[]"#));
+    assert_eq!(writer.step().unwrap(), Step::Applied(COMMIT));
+    let patch = subscribed.next_event().unwrap();
+    assert_eq!(
+        data(&patch, "17/0", "patch"),
+        r#"{"upsert":[],"delete":[]}"#
     );
     server.stop();
 }

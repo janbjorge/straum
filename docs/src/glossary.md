@@ -193,9 +193,13 @@ open.
   pushes each change of its answer as events
   ([Subscriptions](asks.md#subscriptions)).
 - **Feed** (`Feed`): one task for all subscriptions with an equal ask,
-  the same parsed `Ask`. It runs the ask once after each commit, and
-  sends each client the patch from the rows that it has
-  ([A subscription](design.md#a-subscription)).
+  the same parsed `Ask`. It runs the ask once after each commit that
+  touched what the ask reads, and sends each client the patch from the
+  rows that it has ([A subscription](design.md#a-subscription)).
+- **Touched** (`Touched`, `Since::Same`): what the changes of a commit
+  changed of a view: the start of the `date_bin` bucket of each fact row
+  that came or went, or all of the view. A feed skips the run of an ask
+  that no commit touched ([The store](design.md#the-store)).
 - **Event**: one message of a subscription: `rows`, `patch`, `as_of`,
   `error` or `end`. Its `id` is the applied LSN of the rows that the
   client has after it. Not a usage event.

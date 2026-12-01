@@ -2,7 +2,7 @@
 //! that clients of equal asks share, and the diff of the rows of each
 //! client against a new ask at each id.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::task::{Context, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -234,6 +234,32 @@ fn clients_with_one_state_receive_the_same_bytes() {
         Arc::ptr_eq(&current.has, &again),
         "it shares the equal rows"
     );
+}
+
+/// A run that no commit touched builds no rows. Each client with room
+/// receives an empty patch at the new id, and the new state shares the
+/// rows of the oldest client.
+#[test]
+fn a_run_that_no_commit_touched_shares_the_oldest_rows() {
+    let rows = vec![row(0, Datum::Int(1), 1, 100, 1)];
+    let mut subscribers = Vec::new();
+    let mut bodies = Vec::new();
+    for lsn in [2, 1] {
+        let (subscriber, mut events) = subscriber(&answered(lsn, rows.clone()));
+        next_chunk(&mut events).unwrap();
+        subscribers.push(subscriber);
+        bodies.push(events);
+    }
+    let oldest = Arc::clone(&subscribers[1].has);
+    let new = send_same(Lsn(3), &mut subscribers, &budget()).unwrap();
+    assert!(Arc::ptr_eq(&new.rows, &oldest.rows));
+    for (subscriber, events) in subscribers.iter().zip(&mut bodies) {
+        assert!(Arc::ptr_eq(&subscriber.has, &new));
+        assert_eq!(
+            next_chunk(events).unwrap(),
+            "id: 0/3\nevent: patch\ndata: {\"upsert\":[],\"delete\":[]}\n\n"
+        );
+    }
 }
 
 /// A row whose JSON does not change is not sent, though its raw value
@@ -625,11 +651,21 @@ impl Fed {
         self.clients.push(Client::new(events));
     }
 
-    /// One run of the feed at `answered`, as the task does it.
-    fn run(&mut self, answered: &Answered) {
+    /// One run of the feed at `lsn`, as the task does it. It sends an
+    /// empty patch when no commit after the oldest rows of a client is in
+    /// `touched`.
+    fn run(&mut self, answers: &BTreeMap<String, Answered>, touched: &BTreeSet<Lsn>, lsn: u64) {
         let listed = self.listed.as_ref().unwrap();
         self.subscribers.append(&mut listed.take_joined());
-        let latest = send(answered, &mut self.subscribers);
+        let since = oldest(&self.subscribers).id;
+        let applied = Lsn(lsn);
+        let untouched =
+            since == applied || touched.range(Lsn(since.0 + 1)..=applied).next().is_none();
+        let latest = if untouched {
+            send_same(applied, &mut self.subscribers, &budget()).unwrap()
+        } else {
+            send(&answers[&applied.to_string()], &mut self.subscribers)
+        };
         lock(&listed.feed.joins).latest = latest;
     }
 }
@@ -638,13 +674,16 @@ impl Fed {
 /// ask at that id, whatever each client reads and when. Clients join the
 /// feed at random steps, and one client is slow. Each patch holds only
 /// the rows that changed, and an `as_of` names the rows that the client
-/// has.
+/// has. Some commits touch nothing that the ask reads, and a run after
+/// them reads no rows.
 #[test]
 fn events_give_the_rows_of_a_new_ask_at_each_id() {
     for seed in 0..SEEDS {
         let mut random = Random(seed);
         let mut lsn = 1;
         let mut answers = BTreeMap::new();
+        // The commits that touched what the ask reads.
+        let mut touched = BTreeSet::new();
         answers.insert(Lsn(lsn).to_string(), random_answer(&mut random, lsn));
         let mut fed = Fed {
             shares: Shares::new(2, 1 << 30),
@@ -655,17 +694,23 @@ fn events_give_the_rows_of_a_new_ask_at_each_id() {
         fed.join(&answers[&Lsn(lsn).to_string()]);
         for _ in 0..STEPS {
             let applied = Lsn(lsn).to_string();
-            match random.below(6) {
+            match random.below(7) {
                 0 => {
                     lsn += 1;
+                    touched.insert(Lsn(lsn));
                     let next = random_answer(&mut random, lsn);
                     answers.insert(Lsn(lsn).to_string(), next);
                 }
+                1 => {
+                    let rows = answers[&applied].answer.rows.clone();
+                    lsn += 1;
+                    answers.insert(Lsn(lsn).to_string(), answered(lsn, rows));
+                }
                 // A run even when a channel is full: then that client keeps
                 // its rows.
-                1 => fed.run(&answers[&applied]),
-                2 => fed.join(&answers[&applied]),
-                3 | 4 => {
+                2 => fed.run(&answers, &touched, lsn),
+                3 => fed.join(&answers[&applied]),
+                4 | 5 => {
                     let clients = u64::try_from(fed.clients.len()).unwrap();
                     let reader = usize::try_from(random.below(clients)).unwrap();
                     // Client 0 is slow: it seldom reads.
@@ -680,7 +725,7 @@ fn events_give_the_rows_of_a_new_ask_at_each_id() {
             client.read(&answers);
         }
         let applied = Lsn(lsn).to_string();
-        fed.run(&answers[&applied]);
+        fed.run(&answers, &touched, lsn);
         for client in &mut fed.clients {
             client.read(&answers);
             assert_eq!(client.id, applied, "seed {seed}");

@@ -4,12 +4,13 @@
 //! writer's progress, and so the status, go behind a lock of their own,
 //! so they never wait on an ask.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use straum_domain::{Answer, Ask, AskError, Cut, Spec, Store, Window, WindowAnswer};
+use straum_domain::{Answer, Ask, AskError, Cut, Spec, Store, Touched, Window, WindowAnswer};
 
 use crate::lag::Lag;
 use crate::loading::Loading;
@@ -26,6 +27,10 @@ const PROGRESS_POISONED: &str = "a thread panicked while it held the writer's pr
 /// while an ask holds the store with a stream applied the progress
 /// follows that stream.
 const FOLLOWING: &str = "the progress follows a stream while the store has one applied";
+
+/// `State::touched` keeps what each of this many last commits touched. An
+/// ask since an older commit runs in full.
+const TOUCHED_COMMITS: usize = 1_024;
 
 /// How far behind the server Straum may fall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +71,45 @@ pub(crate) struct State {
     /// Every commit up to here is in the store. `None` until every table
     /// is loaded, and again after a failure.
     pub(crate) applied: Option<Lsn>,
+    /// What each commit after `floor` touched, oldest first: the last
+    /// [`TOUCHED_COMMITS`] at most. It holds no rows and no values.
+    pub(crate) touched: VecDeque<Touches>,
+    /// `touched` holds every commit after this one, up to `applied`.
+    pub(crate) floor: Lsn,
+}
+
+/// What one commit touched of each view.
+pub(crate) struct Touches {
+    lsn: Lsn,
+    views: Vec<Touched>,
+}
+
+impl State {
+    /// Keeps what the commit at `lsn` touched, and forgets the oldest
+    /// commit past [`TOUCHED_COMMITS`].
+    pub(crate) fn remember(&mut self, lsn: Lsn) {
+        if self.touched.len() == TOUCHED_COMMITS
+            && let Some(oldest) = self.touched.pop_front()
+        {
+            self.floor = oldest.lsn;
+        }
+        let views = self.store.take_touched();
+        self.touched.push_back(Touches { lsn, views });
+    }
+
+    /// Whether no commit after `since`, up to `applied`, touched what
+    /// `ask` reads. False when `touched` can lack such a commit.
+    fn untouched(&self, ask: &Ask, since: Lsn, applied: Lsn) -> bool {
+        if since < self.floor || since > applied {
+            return false;
+        }
+        for commit in &self.touched {
+            if commit.lsn > since && self.store.touches(&commit.views, ask) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// What the writer did, beside the store.
@@ -110,6 +154,16 @@ pub struct Answered {
     pub as_of: SystemTime,
 }
 
+/// What [`App::ask_since`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Since {
+    /// No commit after the LSN given touched what the ask reads. So the
+    /// answer at this applied LSN is the answer at that LSN.
+    Same(Lsn),
+    /// The answer, as [`App::ask_window`] gives it.
+    Whole(Answered),
+}
+
 /// What [`App::status`] reports, read at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -149,6 +203,8 @@ impl App {
             state: Arc::new(RwLock::new(State {
                 store: Store::new(spec),
                 applied: None,
+                touched: VecDeque::new(),
+                floor: Lsn(0),
             })),
             progress: Arc::new(Mutex::new(Progress {
                 following: None,
@@ -173,6 +229,19 @@ impl App {
     /// As [`App::ask`], building only the rows `window` shows.
     pub fn ask_window(&self, ask: &Ask, window: Window) -> Result<Answered, AnswerError> {
         self.answer(ask, Some(window))
+    }
+
+    /// As [`App::ask_window`], unless no commit after `since` touched what
+    /// the ask reads. Then the answer is the one at `since`, and no cell
+    /// is read. One lock holds the store, the applied LSN and what each
+    /// commit touched, so they agree.
+    pub fn ask_since(&self, ask: &Ask, window: Window, since: Lsn) -> Result<Since, AnswerError> {
+        let state = self.read();
+        let applied = state.applied.ok_or(AnswerError::NotReady)?;
+        if state.untouched(ask, since, applied) {
+            return Ok(Since::Same(applied));
+        }
+        self.answer_in(&state, ask, Some(window)).map(Since::Whole)
     }
 
     fn answer(&self, ask: &Ask, window: Option<Window>) -> Result<Answered, AnswerError> {

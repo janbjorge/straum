@@ -2,8 +2,10 @@
 //! the ask and runs it as `POST /ask` does, before the reply. Then the
 //! subscription joins the feed of its ask: one task for all subscriptions
 //! with an equal ask. The task runs the ask again after each commit, and
-//! sends the rows that changed to each client. It keeps the row key and a
-//! hash of each row that a client has, not the rows.
+//! sends the rows that changed to each client. It skips the run when no
+//! commit since the oldest rows of a client touched what the ask reads
+//! (ADR-0024). It keeps the row key and a hash of each row that a client
+//! has, not the rows.
 //!
 //! Each event is one Server-Sent Events (SSE) message. Its `id` is the
 //! applied LSN of the rows that the client has, and its data is one line
@@ -39,14 +41,14 @@ use http_body_util::Either;
 use hyper::Response;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
-use straum_app::{Answered, Lsn, Status};
+use straum_app::{Answered, Lsn, Since, Status};
 use straum_domain::{AnswerRow, Ask, Datum};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::{
-    Parsed, Refusal, Reply, Reservation, Unwritten, Writing, answer_error, busy, every_row,
-    one_answer_bytes, range_refusal, read_ask, refusal, take_turn,
+    Parsed, Refusal, Reply, Reservation, Unwritten, Writing, answer_error, answer_window, busy,
+    every_row, one_answer_bytes, range_refusal, read_ask, refusal, take_turn, within_answer_rows,
 };
 use crate::answer::{self, RowWriter};
 use crate::events::{self, Events, Sender};
@@ -292,9 +294,11 @@ fn written(out: String, bytes: Budget) -> Bytes {
 struct State {
     /// The applied LSN of the rows: the id of the event.
     id: Lsn,
-    /// Sorted by row key, as the rows of an answer are.
-    rows: Vec<Held>,
-    /// The bytes that `rows` holds in memory.
+    /// Sorted by row key, as the rows of an answer are. A state at a later
+    /// LSN whose rows no commit changed shares them.
+    rows: Arc<Vec<Held>>,
+    /// The bytes that `rows` holds in memory. Each state that shares the
+    /// rows holds them, as the old and the new state of a run do.
     bytes: usize,
     /// These bytes of the budget, once `hold` takes them.
     held: Budget,
@@ -327,7 +331,7 @@ impl State {
         }
         State {
             id: answered.applied,
-            rows,
+            rows: Arc::new(rows),
             bytes,
             held: budget,
         }
@@ -376,7 +380,7 @@ fn first(
     fits(out.len(), max_bytes, &mut event)?;
     let mut state = State {
         id: answered.applied,
-        rows,
+        rows: Arc::new(rows),
         bytes,
         held: budget,
     };
@@ -405,7 +409,7 @@ fn patch(
     let mut upserts = 0;
     // The first row that the client has and that this pass has not met.
     let mut next = 0;
-    for (row, held) in answered.answer.rows.iter().zip(&new.rows) {
+    for (row, held) in answered.answer.rows.iter().zip(new.rows.iter()) {
         while next < has.len() && has[next].key < held.key {
             gone.push(&has[next].key);
             next += 1;
@@ -589,6 +593,44 @@ fn send_patches(
     Ok(new)
 }
 
+/// Sends an empty `patch` at `applied` to each client with room, as a run
+/// whose rows are the same does. No commit after the oldest rows of a
+/// client touched what the ask reads, so the new state shares those rows.
+fn send_same(
+    applied: Lsn,
+    subscribers: &mut [Subscriber],
+    budget: &Budget,
+) -> Result<Arc<State>, Unwritten> {
+    let oldest = oldest(subscribers);
+    let mut new = State {
+        id: applied,
+        rows: Arc::clone(&oldest.rows),
+        bytes: oldest.bytes,
+        held: budget.empty(),
+    };
+    new.hold()?;
+    let new = Arc::new(new);
+    let patch = event("patch", applied, r#"{"upsert":[],"delete":[]}"#);
+    for subscriber in subscribers {
+        if subscriber.has.id == applied || subscriber.sender.try_send(patch.clone()).is_ok() {
+            subscriber.has = Arc::clone(&new);
+        }
+    }
+    Ok(new)
+}
+
+/// The state of the client with the oldest rows. A feed that runs has a
+/// client.
+fn oldest(subscribers: &[Subscriber]) -> &Arc<State> {
+    let mut oldest = &subscribers[0].has;
+    for subscriber in subscribers {
+        if subscriber.has.id < oldest.id {
+            oldest = &subscriber.has;
+        }
+    }
+    oldest
+}
+
 /// The patch that `sent` holds from `has`, if any.
 fn sent_from(sent: &[Sent], has: &Arc<State>) -> Option<Bytes> {
     for each in sent {
@@ -611,17 +653,25 @@ fn needs_run(subscribers: &[Subscriber], applied: Option<Lsn>) -> bool {
     false
 }
 
-/// Runs the ask once, and sends the patches.
+/// Runs the ask once, and sends the patches. If no commit after the
+/// oldest rows of a client touched what the ask reads, it reads no cell
+/// and sends an empty patch.
 fn run(
     served: &Served,
     ask: &Ask,
     max_rows: usize,
     subscribers: &mut [Subscriber],
 ) -> Result<Arc<State>, Unwritten> {
-    let answered = every_row(&served.app, ask, max_rows)?;
+    let since = oldest(subscribers).id;
     let shares = &served.subscriptions;
     let budget = Budget::new(&shares.bytes, &served.answer_bytes);
-    send_patches(&answered, subscribers, &budget, shares.max_bytes)
+    match served.app.ask_since(ask, answer_window(max_rows), since)? {
+        Since::Same(applied) => send_same(applied, subscribers, &budget),
+        Since::Whole(answered) => {
+            within_answer_rows(answered.cut, max_rows)?;
+            send_patches(&answered, subscribers, &budget, shares.max_bytes)
+        }
+    }
 }
 
 /// Sends the `as_of` event to each client whose rows show the store at

@@ -8,7 +8,7 @@ use crate::rollup::{Direction, LevelBucket, LevelIndex, Rollup, RowError};
 use crate::value::{ColumnType, Datum};
 
 use super::bound::{Bound, KeyedCell, Overlay, cell_holds};
-use super::{DimIndex, FactIndex, IN_SPEC, POURED, Store};
+use super::{DimIndex, FactIndex, IN_SPEC, POURED, Store, Touched};
 
 /// One dim row and whether it goes into the projection or out of it.
 struct DimRowChange<'r> {
@@ -20,11 +20,12 @@ struct DimRowChange<'r> {
 impl Store {
     /// Sets the types of a row of `table`, a fact's [`Fact::columns`] or
     /// a dim's [`Dim::columns`]. Only the source knows them, so a load
-    /// sets them.
+    /// sets them. They touch every view.
     ///
     /// [`Fact::columns`]: crate::spec::Fact::columns
     /// [`Dim::columns`]: crate::spec::Dim::columns
     pub fn set_types(&mut self, table: &str, types: &[ColumnType]) -> Result<(), RowError> {
+        self.touch_all();
         if let Some(fact) = self.fact_index(table) {
             self.rollups[fact.0].set_types(types)?;
         } else {
@@ -54,11 +55,12 @@ impl Store {
     pub fn add_rows(&mut self, table: &str, rows: &[Datum]) -> Result<(), RowError> {
         let added = self.add_rows_coded(table, rows);
         self.reclaim_codes();
-        added
+        self.touch_if_failed(added)
     }
 
     fn add_rows_coded(&mut self, table: &str, rows: &[Datum]) -> Result<(), RowError> {
         if let Some(fact) = self.fact_index(table) {
+            self.touched[fact.0] = Touched::All;
             self.rollups[fact.0].add_rows(rows)?;
             let Some(bound) = &mut self.bound[fact.0] else {
                 return Ok(());
@@ -80,11 +82,12 @@ impl Store {
     pub fn add_row(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
         let added = self.add_row_coded(table, row);
         self.reclaim_codes();
-        added
+        self.touch_if_failed(added)
     }
 
     fn add_row_coded(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
         if let Some(fact) = self.fact_index(table) {
+            self.touch_row(fact, row);
             self.rollups[fact.0].add(row)?;
             return self.bind(fact, row, Direction::Add);
         }
@@ -101,11 +104,12 @@ impl Store {
     pub fn remove_row(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
         let removed = self.remove_row_coded(table, row);
         self.reclaim_codes();
-        removed
+        self.touch_if_failed(removed)
     }
 
     fn remove_row_coded(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
         if let Some(fact) = self.fact_index(table) {
+            self.touch_row(fact, row);
             self.rollups[fact.0].remove(row)?;
             return self.bind(fact, row, Direction::Remove);
         }
@@ -129,11 +133,12 @@ impl Store {
         if let Some(dim) = self.dim_index(table)
             && old == new
         {
-            return self.projections[dim.0].check(old);
+            let checked = self.projections[dim.0].check(old);
+            return self.touch_if_failed(checked);
         }
         let updated = self.update_row_coded(table, old, new);
         self.reclaim_codes();
-        updated
+        self.touch_if_failed(updated)
     }
 
     fn update_row_coded(
@@ -186,6 +191,7 @@ impl Store {
     /// Drops every row of a table after a truncate.
     pub fn clear(&mut self, table: &str) {
         if let Some(fact) = self.fact_index(table) {
+            self.touched[fact.0] = Touched::All;
             self.rollups[fact.0].clear();
             if let Some(bound) = &mut self.bound[fact.0] {
                 bound.rollup.clear();
@@ -218,6 +224,7 @@ impl Store {
         if old == self.projections[dim.0].matches(key) {
             return Ok(());
         }
+        self.touch_dim(dim);
         for fact in self.facts_reading(dim) {
             self.retarget(fact, dim, key, &old)?;
         }
@@ -302,6 +309,7 @@ impl Store {
     /// The dim was replaced wholesale: pour the keyed cells into a
     /// fresh bound rollup.
     fn rebuild_dim(&mut self, dim: DimIndex) {
+        self.touch_dim(dim);
         for fact in self.facts_reading(dim) {
             if !self.rollups[fact.0].holds_cells() {
                 continue;

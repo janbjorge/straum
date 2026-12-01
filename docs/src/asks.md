@@ -370,11 +370,12 @@ replaces all rows. Skip each event and each field that you do not know,
 because Straum can add more.
 
 Straum looks for a new commit every 250 ms. When the applied LSN moved,
-it answers the ask again and sends a `patch` with the rows that changed.
-It sends the `patch` also when no row changed. So the reply is not
-silent while Straum applies commits that change other rows. While no
-commit comes, the `as_of` event comes every 15 s. The reply is silent
-for longer only while Straum skips the runs of the subscription.
+it answers the ask again, unless no commit touched what the ask reads.
+It sends a `patch` with the rows that changed, also when no row
+changed. So the reply is not silent while Straum applies commits that
+change other rows. While no commit comes, the `as_of` event comes every
+15 s. The reply is silent for longer only while no turn is free for the
+runs of the subscription.
 
 Subscriptions with an equal ask share one run. Straum answers the ask
 once and sends the same `patch` to each of them. Two asks are equal

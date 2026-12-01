@@ -1,14 +1,15 @@
 //! Random writes, dropped connections and a new writer after each
 //! failure, the zones moving too. After every step the writer's answers
 //! must equal a fresh load of the database at the same LSN, dims and
-//! facts.
+//! facts. An ask that is the same since an earlier LSN of the stream must
+//! equal a fresh load at that LSN.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use straum_app::{AnswerError, App, Error, Lsn, Step, Writer};
-use straum_domain::{Ask, Condition, Datum, Literal};
+use straum_app::{AnswerError, App, Error, Lsn, Since, Step, Writer};
+use straum_domain::{Ask, Condition, Datum, Literal, Start, Window};
 
 use crate::common::{
     BOROUGHS, DAY, Harness, LIMITS, RANGE, RIDERS, aside, ask, database, int, spec, text, watching,
@@ -306,6 +307,8 @@ fn some_of<'a>(random: &mut Rng, items: &[&'a str], percent: usize) -> Vec<&'a s
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Seen {
     answered: usize,
+    /// Asks that were the same since an LSN before the applied one.
+    same: usize,
     failed: usize,
     /// Failures from a change that no longer fit.
     unfit: usize,
@@ -323,8 +326,16 @@ fn check_aside(app: &App) -> usize {
     2
 }
 
-/// Asks against a fresh load of the database at `lsn`.
-fn check(app: &App, database: &Database, lsn: Lsn, random: &mut Rng, tally: &mut Seen) {
+/// Every row of an answer.
+const EVERY_ROW: Window = Window {
+    start: Start::FromFirst(0),
+    count: usize::MAX,
+};
+
+/// Asks against a fresh load of the database at `lsn`, and since an LSN
+/// that the stream `reached` before.
+fn check(app: &App, database: &Database, reached: &[Lsn], random: &mut Rng, tally: &mut Seen) {
+    let lsn = reached[reached.len() - 1];
     let reference = database.store_at(&spec(), lsn);
     for _ in 0..4 {
         let ask = random_ask(random);
@@ -335,6 +346,17 @@ fn check(app: &App, database: &Database, lsn: Lsn, random: &mut Rng, tally: &mut
         assert_eq!(answered.applied, lsn);
         assert_eq!(answered.answer, reference.ask(&ask).unwrap(), "{ask:?}");
         tally.answered += 1;
+        let since = random.pick(reached).unwrap();
+        match app.ask_since(&ask, EVERY_ROW, since) {
+            Ok(Since::Same(applied)) => {
+                assert_eq!(applied, lsn);
+                let then = database.store_at(&spec(), since).ask(&ask).unwrap();
+                assert_eq!(answered.answer, then, "the same since {since}: {ask:?}");
+                tally.same += usize::from(since < lsn);
+            }
+            Ok(Since::Whole(whole)) => assert_eq!(whole.answer, answered.answer),
+            Err(error) => panic!("{error} since {since} for {ask:?}"),
+        }
     }
 }
 
@@ -378,6 +400,8 @@ fn follow(seed: u64, tally: &mut Seen) {
     } = harness;
     let mut next_key = 0;
     let mut position = None;
+    // The LSNs that the stream of this writer reached.
+    let mut reached = Vec::new();
     for _ in 0..150 {
         for _ in 0..random.below(4) {
             let transaction = random_writes(&mut random, &database.borrow(), &mut next_key);
@@ -395,9 +419,17 @@ fn follow(seed: u64, tally: &mut Seen) {
             let Some(lsn) = position else {
                 // As whatever runs Straum starts it again.
                 writer = checking_aside(&database, &aside);
+                reached.clear();
                 continue;
             };
-            check(writer.app(), &database.borrow(), lsn, &mut random, tally);
+            reached.push(lsn);
+            check(
+                writer.app(),
+                &database.borrow(),
+                &reached,
+                &mut random,
+                tally,
+            );
         }
         assert!(writer.app().status().ready, "seed {seed}");
     }
@@ -426,6 +458,7 @@ fn follows_the_database() {
     }
     // The run went through every path it claims to test.
     assert!(seen.answered > 1_000, "{seen:?}");
+    assert!(seen.same > 100, "{seen:?}");
     assert!(seen.failed > seen.unfit, "{seen:?}");
     assert!(seen.unfit > 0, "{seen:?}");
     assert!(seen.aside > 0, "{seen:?}");

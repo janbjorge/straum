@@ -11,6 +11,7 @@ mod cell_loop;
 mod change;
 mod groups;
 mod lookup;
+mod touched;
 
 use std::ops::Range;
 
@@ -21,6 +22,7 @@ use crate::spec::{Fact, Key, KeyPart, Ref, Spec};
 use crate::value::{ColumnType, Datum, Value};
 
 use bound::Bound;
+pub use touched::Touched;
 
 const CHECKED: &str = "checked by Spec::new or Spec::check";
 const IN_SPEC: &str = "the table is in the spec";
@@ -54,6 +56,8 @@ pub struct Store {
     /// bound cells would be as many as its keyed cells, and for one with
     /// a ref through another dim.
     bound: Vec<Option<Bound>>,
+    /// Per fact: what changes touched since the writer last took it.
+    touched: Vec<Touched>,
 }
 
 /// One row per group, sorted by key: the values of the ask's `by`, then its
@@ -167,6 +171,7 @@ impl Store {
             projections.push(Projection::new(dim));
         }
         Store {
+            touched: touched::untouched(rollups.len()),
             spec,
             rollups,
             projections,
@@ -177,10 +182,15 @@ impl Store {
     /// Moves the horizon of every width kept for a time to `at`, in Unix
     /// seconds, dropping the buckets before it. An earlier `at` than
     /// before moves none back. The keyed and bound cells move together, so
-    /// a dim change finds the same buckets in both.
+    /// a dim change finds the same buckets in both. A horizon that moves
+    /// touches its view.
     pub fn advance(&mut self, at: i64) {
-        for rollup in &mut self.rollups {
+        for (rollup, touched) in self.rollups.iter_mut().zip(&mut self.touched) {
+            let before = rollup.horizons();
             rollup.advance(at);
+            if rollup.horizons() != before {
+                *touched = Touched::All;
+            }
         }
         for bound in self.bound.iter_mut().flatten() {
             bound.rollup.advance(at);

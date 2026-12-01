@@ -17,7 +17,9 @@ nothing else: no raw rows, no column store, no log of changes. Beside
 them sits only what a join needs of a dim (ADR-0006) and, in physical
 mode, page state (ADR-0008). Outside the store, each subscription keeps
 the row key and a 128-bit hash of each row that it sent, but not the
-rows (ADR-0022).
+rows (ADR-0022). Beside the store, a ring of the last 1024 commits keeps
+the views and `date_bin` buckets that each commit touched, but no rows
+and no values (ADR-0024).
 
 Cell state is per input column, shared by measures, one enum with no
 accumulator trait. Sum and avg share a sum and a null count; the

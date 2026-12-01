@@ -257,6 +257,13 @@ truncate or load makes them again from the keyed cells
 (`Store::rebuild_dim`); a dim update that reads the same changes nothing
 (`Store::update_row`).
 
+Each `&mut` method of the store marks what it changed of each view
+(`Touched`): the `date_bin` bucket of each fact row that came or went,
+or the whole view. After each commit the writer takes the marks into a
+ring of the last 1024 commits, beside the applied LSN under the store's
+lock (`State::remember`). A feed reads the ring to skip a run that no
+commit touched ([A subscription](#a-subscription), ADR-0024).
+
 `Rollup::add` puts one row in its cells. Here is the row from
 [Cells](how-it-works.md#cells):
 
@@ -455,11 +462,15 @@ The task repeats these steps:
    if each client with room in its channel has the rows at that LSN.
 3. Take one of the turns that subscriptions may hold, and an ask turn,
    with `try_acquire`. Go to step 1 if either is not free.
-4. Answer the ask once on a blocking thread, as `POST /ask` does.
-   Compare its rows with each state that a client with room has.
+4. On a blocking thread, call `App::ask_since` with the LSN of the
+   oldest state. It answers the ask as `POST /ask` does, unless no
+   commit after that LSN touched what the ask reads (`Since::Same`).
+   Compare the rows of the answer with each state that a client with
+   room has. With no answer, no row changed.
 5. Send each client the `patch` from its state, with no rows if none
    changed. Clients with one state receive clones of the same `Bytes`.
-   Then change the state of each client that received a patch.
+   Then change the state of each client that received a patch. With no
+   answer, the new state shares the rows of the oldest state.
 
 The rows of an answer are unique and sorted by row key, so one pass
 over the two lists finds each change. If a client did not read the
@@ -608,6 +619,7 @@ a property test.
 | Bound cells are the keyed cells, bound as the dims are now. | They exist only for a fact whose joins all read fact columns, one of them no key; any other fact's would be as many as its keyed cells (`Bound::new`). A dim change moves the ones that name its key (`Store::retarget`): one walk for an update that keeps the key, none for a key the join columns never coded. A dim truncate or load makes them again (`Store::rebuild_dim`). An ask reads them whenever the fact keeps them (`Store::reading`). |
 | Lag never understates. | Readings merge only toward older (`Lag::read`); `matches_every_reading_kept` checks it against a reference that keeps every reading. |
 | A process loads once. | The writer loads one new store and swaps it in for the empty one, and a step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. A start after a failure is a new process. |
+| A skipped run misses no change. | Each `&mut` method of `Store` marks the views and `date_bin` buckets that it changed (`Touched`), and a failed change marks every view. `App::ask_since` skips an ask only when no commit after its LSN touched the view or a bucket of its range, and the ring of the last 1024 commits holds each such commit (ADR-0024). Property tests hold this rule against the answers in the domain, the app and the feed (`an_ask_that_no_commit_touched_answers_as_before`, `follows_the_database`, `events_give_the_rows_of_a_new_ask_at_each_id`). |
 | The events of a subscription give its answer. | The `rows` event and each `patch` after it, up to an LSN, give the rows of a new ask at that LSN. A property test holds this rule for the clients of one feed, which join at random steps, one of them slow (`events_give_the_rows_of_a_new_ask_at_each_id`, ADR-0022). |
 | One name, one thing, per view. | The time, keys, dim columns and measures share a namespace, and an answer's columns are its names (`Spec::new`, `Spec::check_ask`). |
 

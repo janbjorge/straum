@@ -20,6 +20,7 @@ mod reference;
 mod retention;
 mod retention_random;
 mod rows;
+mod touched;
 mod views;
 mod workload;
 

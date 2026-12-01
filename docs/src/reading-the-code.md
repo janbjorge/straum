@@ -61,6 +61,7 @@ review holds the rest.
 | A named index type: `FactIndex` | A bare `usize` |
 | A plain type | A lifetime, generic or `impl Trait` one type would do; where one stays, a comment says why |
 | A trait only at a port: `Source` | A trait anywhere else |
+| A `&mut` method of `Store` that marks what it changed (`Touched`, ADR-0024) | A change of the store that no mark shows |
 | A hand-written error enum with `Display` and `From` | `thiserror`, `anyhow`, a panic on input |
 | A walk's errors pushed onto a list, then `Err(Reported)`, so a spec reports them all | Returning the first error of a spec |
 | Dense code, such as `#[inline]` or a closure in a hot loop, where a benchmark measured the plain form slower, naming it | Dense code no measurement asks for |

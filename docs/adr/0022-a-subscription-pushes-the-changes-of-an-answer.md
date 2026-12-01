@@ -47,7 +47,8 @@ keeps the subscription state of each client. It repeats these steps:
 2. Read the applied LSN. Go to step 1 if each client has its rows.
 3. Take an ask turn with `try_acquire`. Go to step 1 if none is free.
 4. Run the ask once, as `POST /ask` does. Compare its rows with the
-   subscription state of each client.
+   subscription state of each client. Skip the run when no commit after the
+   oldest state touched what the ask reads (ADR-0024). Then no row changed.
 5. Send a `patch` event to each client. Then change the state of that client.
 
 The row key is the `GROUP BY` columns of the ask. The rows of an answer are
@@ -146,9 +147,7 @@ Straum does not take these alternatives:
 This record does not decide these later changes. Each works behind the same
 events:
 
-- A list of the cells that each commit changed. A subscription then skips a
-  run that cannot change its answer. This changes the domain and requires its
-  own record.
+- A run of only the buckets that commits touched (ADR-0024).
 - A resume from an LSN, as a new field of the body.
 - Admission by the measured time of each run, so that a heavy ask counts
   more than a light one.
@@ -157,11 +156,12 @@ events:
 
 - A client does not poll. It sees a change within the gap after the writer
   applies the commit.
-- One feed runs a full ask at each gap while commits come. The patch sends
-  fewer bytes, but it does not use less CPU time. Equal asks share that cost,
-  and different asks do not. In the bench at 10 commits a second, 100
-  subscriptions to one ask used 3.8% of a core, and 100 to different asks
-  used 123.7% (`just subscribe`, `docs/src/performance.md`).
+- One feed runs a full ask at each gap while commits that touch its ask
+  come (ADR-0024). The patch sends fewer bytes, but it does not use less
+  CPU time. Equal asks share that cost, and different asks do not. In the
+  bench at 10 commits a second, 100 subscriptions to one ask used 3.8% of a
+  core, and 100 to different asks used 123.7% (`just subscribe`,
+  `docs/src/performance.md`).
 - On a host with one core, the one turn of the subscriptions is also the only
   ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
   subscriptions, this can occur often.
