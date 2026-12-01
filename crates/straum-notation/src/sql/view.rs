@@ -445,8 +445,13 @@ impl Walker {
             grouped.push(position);
         }
         if grouped != positions {
+            // The GROUP BY's own line; a view without one is told at SELECT.
+            let written_at = match expressions.first() {
+                Some(first) => line(first),
+                None => at,
+            };
             self.error(
-                at,
+                written_at,
                 format!(
                     "GROUP BY {} must list the keys' positions in SELECT: GROUP BY {}",
                     comma_list(&grouped),

@@ -817,13 +817,13 @@ fn group_by_takes_the_key_positions() {
         (
             "GROUP BY 1, 2, 3, 4",
             "GROUP BY 1, 2, 3, 4, 9",
-            2,
+            6,
             "GROUP BY 1, 2, 3, 4, 9 must list the keys' positions in SELECT",
         ),
         (
             "GROUP BY 1, 2, 3, 4",
             "GROUP BY 0, 1, 2, 3, 4",
-            2,
+            6,
             "GROUP BY 0, 1, 2, 3, 4 must list the keys' positions in SELECT",
         ),
         (

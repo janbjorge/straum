@@ -178,7 +178,7 @@ fn a_ref_reads_what_the_view_selects() {
     assert_eq!(
         errors,
         [SqlError {
-            line: Some(2),
+            line: Some(7),
             message: "GROUP BY 1, 2 must list the keys' positions in SELECT: GROUP BY 1, 2, 3"
                 .into()
         }]
