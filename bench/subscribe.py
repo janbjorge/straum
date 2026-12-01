@@ -10,9 +10,11 @@
 
 The script loads January's trips into a PostgreSQL of its own. It builds
 Straum and starts `straum run` on bench/trips.sql, as bench/taxi.py does.
-Then it opens the subscriptions to one ask of bench/taxi.py. A writer
-inserts copies of random trips of 2024-01-17 at the given rate. Each copy
-changes the answer of each ask that --ask accepts.
+Then it opens the subscriptions to one ask of bench/taxi.py. With
+--different-asks, the range of each ask starts one hour earlier than the
+range of the ask before it, so no two subscriptions send an equal ask. A
+writer inserts copies of random trips of 2024-01-17 at the given rate.
+Each copy changes the answer of each ask that --ask accepts.
 
 The table gives these measures:
 
@@ -23,9 +25,10 @@ The table gives these measures:
   without and with the subscriptions. The difference is the cost of the
   subscriptions.
 
-After the last commit, the script sends the ask to POST /ask. The rows
-event and the patches of each subscription must give the rows of that
-answer at the same LSN. If they do not, the script stops with an error.
+After the last commit, the script sends each ask to POST /ask. The rows
+event and the patches of each subscription must give the rows of the
+answer to its ask at the same LSN. If they do not, the script stops with
+an error.
 
 One Python process reads all subscriptions. With many subscriptions,
 this client can make the time to a patch longer.
@@ -34,6 +37,7 @@ this client can make the time to a patch longer.
 import argparse
 import asyncio
 import bisect
+import datetime
 import os
 import random
 import resource
@@ -95,8 +99,9 @@ class Subscription:
     """One open POST /subscribe: its rows by row key, and the LSN, the
     arrival time and the bytes of each rows and patch event."""
 
-    def __init__(self, response: aiohttp.ClientResponse) -> None:
+    def __init__(self, response: aiohttp.ClientResponse, body: bytes) -> None:
         self.response = response
+        self.body = body
         self.key: list[str] | None = None
         self.rows: dict[tuple, dict] = {}
         self.ids: list[int] = []
@@ -236,6 +241,12 @@ def main() -> int:
         + "; ".join(ASKS)
         + f" (default {DEFAULT_ASK})",
     )
+    parser.add_argument(
+        "--different-asks",
+        action="store_true",
+        help="start the range of each ask one hour earlier than the ask before it,"
+        " so that no two subscriptions send an equal ask (default: equal asks)",
+    )
     args = parser.parse_args()
     if not 0 < args.seconds < LONGEST_SECONDS:
         parser.error(f"give --seconds more than 0 and less than {LONGEST_SECONDS}")
@@ -287,11 +298,7 @@ async def run(
             f"INSERT INTO yellow_trips ({columns})"
             f" SELECT {columns} FROM yellow_trips WHERE id = $1"
         )
-        body = next(
-            orjson.dumps({"query": query, "parameters": parameters})
-            for name, _, query, parameters in taxi.ASKS
-            if name == args.ask
-        )
+        bodies = ask_bodies(args.ask, args.subscriptions, args.different_asks)
         dsn = f"postgres://straum:{password}@127.0.0.1:{port}/postgres?sslmode=disable"
         async with (
             taxi.serve(straum, dsn, "--wal", "logical") as (
@@ -317,7 +324,7 @@ async def run(
             log(f"opening {args.subscriptions} subscriptions")
             subscriptions: list[Subscription] = []
             try:
-                for _ in range(args.subscriptions):
+                for body in bodies:
                     subscriptions.append(await subscribe(streams, body))
                 log(f"measuring the CPU time with {args.subscriptions} subscriptions")
                 idle_some = await idle_cpu(process)
@@ -327,7 +334,7 @@ async def run(
                     process, pg, insert, trips, args
                 )
                 await settle(subscriptions, commits[-1][0])
-                ask_bytes, answer_rows = await verify(http, body, subscriptions)
+                ask_bytes, answer_rows = await verify(http, subscriptions)
             finally:
                 for each in subscriptions:
                     each.close()
@@ -342,6 +349,7 @@ async def run(
     patch = statistics.median(patches)
     table = [
         ("Ask", args.ask),
+        ("Different asks", "yes" if args.different_asks else "no"),
         ("Rows of the answer", f"{answer_rows:,}"),
         ("Subscriptions", f"{len(subscriptions):,}"),
         ("Commits", f"{len(commits):,}, {len(commits) / elapsed:.1f} a second"),
@@ -367,6 +375,39 @@ async def run(
     return 0
 
 
+def ask_bodies(name: str, count: int, different: bool) -> list[bytes]:
+    """The body of each subscription: the ask `name` of bench/taxi.py. With
+    `different`, the range of each ask starts one hour earlier than the
+    range of the ask before it. One hour keeps the start on a bucket edge."""
+    query, parameters = next(
+        (query, parameters)
+        for each, _, query, parameters in taxi.ASKS
+        if each == name
+    )
+    if not different:
+        return [orjson.dumps({"query": query, "parameters": parameters})] * count
+    if len(parameters) < 2:
+        raise SystemExit(f"subscribe: the ask {name!r} has no range to move")
+    *rest, start, end = parameters
+    first = datetime.datetime.fromisoformat(start)
+    return [
+        orjson.dumps(
+            {
+                "query": query,
+                "parameters": [
+                    *rest,
+                    # Straum takes Z, not +00:00, for a zero offset.
+                    (first - datetime.timedelta(hours=number))
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                    end,
+                ],
+            }
+        )
+        for number in range(count)
+    ]
+
+
 async def subscribe(http: aiohttp.ClientSession, body: bytes) -> Subscription:
     """A subscription once its rows event came."""
     response = await http.post("/subscribe", data=body)
@@ -377,7 +418,7 @@ async def subscribe(http: aiohttp.ClientSession, body: bytes) -> Subscription:
             f"subscribe: POST /subscribe replied {response.status}"
             f" {response.content_type}: {said[:200]}"
         )
-    opened = Subscription(response)
+    opened = Subscription(response, body)
     try:
         await asyncio.wait_for(opened.ready.wait(), SETTLE_SECONDS)
     except TimeoutError:
@@ -453,11 +494,8 @@ async def settle(subscriptions: list[Subscription], position: int) -> None:
         await asyncio.sleep(0.01)
 
 
-async def verify(
-    http: aiohttp.ClientSession, body: bytes, subscriptions: list[Subscription]
-) -> tuple[int, int]:
-    """Stops unless the rows of each subscription are the rows of a new
-    POST /ask at the same LSN. Gives the bytes and the rows of that ask."""
+async def ask_now(http: aiohttp.ClientSession, body: bytes) -> tuple[bytes, str]:
+    """The reply of a new POST /ask of `body`, and its Straum-LSN header."""
     async with http.post("/ask", data=body) as response:
         reply = await response.read()
     if response.status != 200:
@@ -468,9 +506,23 @@ async def verify(
     at = response.headers.get("Straum-LSN", "")
     if "/" not in at:
         raise SystemExit(f"subscribe: POST /ask gave the Straum-LSN header {at!r}")
+    return reply, at
+
+
+async def verify(
+    http: aiohttp.ClientSession, subscriptions: list[Subscription]
+) -> tuple[int, int]:
+    """Stops unless the rows of each subscription are the rows of a new
+    POST /ask of its ask at the same LSN. Gives the bytes and the rows of
+    the answer to the ask of the first subscription."""
     stop_on_failure(subscriptions)
-    expected = keyed(orjson.loads(reply)["rows"], subscriptions[0].key or [])
+    answers: dict[bytes, tuple[bytes, str, dict[tuple, dict]]] = {}
     for number, each in enumerate(subscriptions, 1):
+        if each.body not in answers:
+            reply, at = await ask_now(http, each.body)
+            rows = keyed(orjson.loads(reply)["rows"], each.key or [])
+            answers[each.body] = (reply, at, rows)
+        reply, at, expected = answers[each.body]
         if each.last != taxi.lsn(at):
             raise SystemExit(
                 f"subscribe: subscription {number} is at {lsn_text(each.last)},"
@@ -486,6 +538,7 @@ async def verify(
                 f"subscribe: subscription {number}: {len(differ)} rows are not"
                 f" the rows of POST /ask at {at}, for example the row key {differ[0]}"
             )
+    reply, _, expected = answers[subscriptions[0].body]
     return len(reply), len(expected)
 
 
