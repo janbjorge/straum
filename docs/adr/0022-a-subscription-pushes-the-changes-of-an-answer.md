@@ -54,9 +54,26 @@ The row key is the `GROUP BY` columns of the ask. The rows of an answer are
 unique and sorted by row key. So one pass over two sorted lists finds each
 change.
 
-The subscription state is the row key and a 64-bit SipHash of the JSON of each
-row. It does not hold the rows. A hash collision hides one change until the
-row changes again.
+The subscription state is the row key and a 128-bit hash of the JSON of each
+row. It does not hold the rows. The hash is two lanes of 64 bits from std
+`RandomState`, each with its own random keys. All states of one process use
+the same keys, so nobody can find a collision without them. A collision stays
+possible, at odds of about 2.9e-39 for each changed row. It hides one change
+until the row changes again, and the client cannot find it.
+
+The comparison has these assumptions and limits:
+
+- The client keeps the rows in a map by row key, and sorts them as an
+  answer is sorted. The order of the rows in a patch is not fixed.
+- The rows of an answer are unique by row key.
+- A hash is valid only in its process. Straum does not send it or write it
+  to disk.
+- The hash is of the JSON. A change of a value that keeps its JSON sends
+  no row. A new form of the JSON comes only with a new process, and thus
+  with a `rows` event.
+
+This record does not decide an exact comparison of the rows, a digest of the
+rows on the `as_of` event, or a hash of the typed values.
 
 Two asks are equal when the syntax reads the same `Ask` from their query and
 parameters. The events do not depend on `Accept`. Only the writer changes the

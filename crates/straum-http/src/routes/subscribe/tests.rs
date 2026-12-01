@@ -251,6 +251,34 @@ fn a_row_whose_json_is_the_same_is_not_sent() {
     );
 }
 
+/// Equal texts give equal hashes in one process. Another text, or a change
+/// of one byte, gives another hash.
+#[test]
+fn a_hash_changes_with_each_byte_of_the_json() {
+    let text = r#"{"bucket":"2024-01-01T03:00:00Z","kind":1,"trips":1,"fare":1.00}"#;
+    assert_eq!(hash_of(text), hash_of(text));
+    assert_ne!(
+        hash_of(text),
+        hash_of(r#"{"bucket":"2024-01-01T04:00:00Z","kind":null}"#)
+    );
+    for index in 0..text.len() {
+        let mut changed = text.as_bytes().to_vec();
+        changed[index] ^= 1;
+        let changed = String::from_utf8(changed).unwrap();
+        assert_ne!(hash_of(text), hash_of(&changed), "byte {index}");
+    }
+}
+
+/// The two lanes of a hash have different keys, so they give different
+/// hashes of one text. A hash with one lane twice, or with no second lane,
+/// fails here.
+#[test]
+fn the_two_lanes_of_a_hash_differ() {
+    let [first, second] = hash_of(r#"{"kind":1}"#);
+    assert_ne!(first, second);
+    assert_ne!(second, 0);
+}
+
 /// Straum as it stands at `applied`, which it applied at `as_of_at`.
 fn status(applied: Option<u64>) -> Status {
     Status {

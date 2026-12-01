@@ -384,9 +384,8 @@ when Straum reads the same ask from their query and parameters.
 A client that does not read receives fewer events: Straum sends it no
 event while it has not read the last event. The next `patch` then
 holds each change after the last `rows` or `patch` event that Straum
-sent. Straum keeps the row key and a 64-bit hash of each row that it
-sent, not the row. A change that gives a row the same hash comes only
-with the next change of that row.
+sent. Straum keeps the row key and a 128-bit hash of each row that it
+sent, not the row ([Limits of the hash](#limits-of-the-hash)).
 
 Read the reply with `fetch`: `EventSource` cannot send a `POST`.
 Straum does not read `Last-Event-ID`, because it keeps no log of
@@ -422,6 +421,32 @@ first answer past that limit gets 400 with the error
 `the answer has at least N bytes, past the M that one answer may hold`.
 Here M is that limit. A later event past the limit ends the
 subscription with an `error` event with the same text.
+
+### Limits of the hash
+
+Straum compares the hash of each new row with the hash of the row that
+the client has. These rules and limits apply:
+
+- Keep the rows in a map by row key. Apply the `rows` event and each
+  `patch` to that map. The order of the rows in a patch is not fixed.
+  For the order of `POST /ask`, sort the rows as [The
+  answer](#the-answer) tells.
+- The rows of an answer are unique by row key. A `patch` names a row
+  only by its row key.
+- The hash keys are random in each process. Thus a hash is valid only
+  in that process. Straum does not send a hash, and does not write one
+  to disk.
+- Two rows can have the same hash. The odds are about 2.9e-39 for each
+  changed row. Then the client receives the change only with the next
+  change of that row. The client cannot find this lost change.
+- The hash is of the JSON that an event writes. A change of a value
+  that keeps its JSON sends no row. A new form of the JSON, for example
+  after an upgrade, comes only with a new process. Then the client opens
+  a new subscription, and its `rows` event holds all rows.
+- Straum does not compare the rows exactly. It sends no digest of the
+  rows in the `as_of` event, so a client cannot check its rows. It does
+  not hash the typed values. These are later changes and are not
+  decided.
 
 ## Endpoints
 

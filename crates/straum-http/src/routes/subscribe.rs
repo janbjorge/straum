@@ -27,11 +27,11 @@
 //!   The body ends after it.
 
 use std::future::{Future, poll_fn};
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::{BuildHasher, RandomState};
 use std::mem::{self, size_of, size_of_val};
 use std::panic;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -225,7 +225,7 @@ impl AsRef<[u8]> for Written {
 struct Held {
     key: Vec<Datum>,
     /// The hash of the row's JSON, as an event writes it.
-    hash: u64,
+    hash: [u64; 2],
 }
 
 /// The bytes in memory of the `Held` of a row with `key`. Text counts
@@ -240,14 +240,17 @@ fn held_bytes(key: &[Datum]) -> usize {
     bytes
 }
 
-/// A 64-bit `SipHash` of a row's JSON. `DefaultHasher::new` has fixed keys,
-/// so one text gives one hash in one process. A new Rust release can
-/// change its algorithm, but the hashes never leave the process. The
-/// `SipHasher` of `std` names its algorithm, but it is deprecated.
-fn hash_of(json: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(json.as_bytes());
-    hasher.finish()
+/// The keys of the two lanes of `hash_of`. The process makes them once,
+/// so all states of the process are comparable.
+static LANES: OnceLock<[RandomState; 2]> = OnceLock::new();
+
+/// A 128-bit hash of a row's JSON: two lanes of 64 bits, each with its own
+/// random keys. Nobody can find a collision without the keys. `RandomState`
+/// is `SipHash` today, and a new Rust release can change it. The hashes
+/// never leave the process, so that change does no harm.
+fn hash_of(json: &str) -> [u64; 2] {
+    let [first, second] = LANES.get_or_init(|| [RandomState::new(), RandomState::new()]);
+    [first.hash_one(json), second.hash_one(json)]
 }
 
 /// The start of an event, up to its data: its id and its name.

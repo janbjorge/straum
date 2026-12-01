@@ -202,7 +202,7 @@ open.
 - **Patch**: the event with the rows that changed after the last `rows`
   or `patch` event, in `upsert` and `delete`. A patch with no rows
   gives only a new `id`.
-- **Subscription state** (`State`): the row key and a 64-bit hash of
+- **Subscription state** (`State`): the row key and a 128-bit hash of
   each row that a client of a feed has. Clients at one LSN share one
   state. It holds no rows ([A subscription](design.md#a-subscription)).
 - **Gap**: the wait of 250 ms before a feed looks for a new commit again

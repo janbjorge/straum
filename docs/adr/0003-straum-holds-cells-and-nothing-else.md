@@ -1,6 +1,6 @@
 # ADR-0003: Straum holds cells and nothing else
 
-Status: Accepted 2026-11-10; revised 2026-11-30
+Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
@@ -16,7 +16,7 @@ Straum keeps aggregate cells keyed by rollup key and bucket, and
 nothing else: no raw rows, no column store, no log of changes. Beside
 them sits only what a join needs of a dim (ADR-0006) and, in physical
 mode, page state (ADR-0008). Outside the store, each subscription keeps
-the row key and a 64-bit hash of each row that it sent, but not the
+the row key and a 128-bit hash of each row that it sent, but not the
 rows (ADR-0022).
 
 Cell state is per input column, shared by measures, one enum with no

@@ -438,11 +438,13 @@ subscriptions only when no feed runs its ask (`Shares::runs`). Then
 `Shares::join` adds it to the feed of its ask, or starts a new feed.
 
 The feed keeps a subscription state (`State`) for each client: the row
-key and a 64-bit SipHash of the JSON of each row that the client has.
-Only the writer changes the store, so equal asks at one applied LSN
-give equal rows. Thus clients at one LSN share one state through an
-`Arc`, and the bytes of equal asks count once. A new client whose
-first ask has the LSN of the last run shares the state of that run.
+key and a 128-bit hash of the JSON of each row that the client has.
+The hash is two lanes of std `RandomState`, each with its own random
+keys, which the process makes once. Only the writer changes the store,
+so equal asks at one applied LSN give equal rows. Thus clients at one
+LSN share one state through an `Arc`, and the bytes of equal asks count
+once. A new client whose first ask has the LSN of the last run shares
+the state of that run.
 
 The task repeats these steps:
 

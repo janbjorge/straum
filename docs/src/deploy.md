@@ -187,7 +187,7 @@ time that a bench measured.
 Subscriptions may run at most half as many asks at once as Straum has
 cores, at least one. They may also hold at most half of the bytes
 above. The open subscriptions hold some of these bytes for the row key
-and a 64-bit hash of each row of their answers, once for each ask. One
+and a 128-bit hash of each row of their answers, once for each ask. One
 event may hold at most half of the bytes, so a first answer larger than
 that gets 400 ([Subscriptions](asks.md#subscriptions)).
 
