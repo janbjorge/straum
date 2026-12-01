@@ -172,8 +172,8 @@ and this glossary. The clashes at the end are open.
 - **Cover** (`Rollup::cover`): the buckets an ask reads, widest in the
   middle ([Answering an ask](how-it-works.md#answering-an-ask)).
 - **Limit**: what a `--max-*` flag caps
-  ([straum run](cli.md#straum-run)); `Limits` holds `--max-lag` and
-  `--max-retained-wal`.
+  ([straum run](cli.md#straum-run)); `Limits` holds `--max-lag`,
+  `--max-retained-wal` and `--max-stream-memory`.
 - **Answer** (`Answer`, `Answered`): `as_of` and rows, as JSON or a
   table ([The answer](asks.md#the-answer)). Also "reply" for the HTTP
   message.
@@ -183,11 +183,11 @@ and this glossary. The clashes at the end are open.
   an answer are unique and sorted by it
   ([Subscriptions](asks.md#subscriptions)).
 - **Ask turn** (`turns`): a permit to read the store, one for each core.
-  An ask, `GET /views`, a view's rows and each run of a subscription
-  take one. When none is free, an ask gets 503 busy and a subscription
-  skips a run ([Answering an ask](design.md#answering-an-ask)).
-  Subscriptions may hold at most half of them, at least one. Also
-  "turn".
+  An ask, `GET /views`, a view's rows, `GET /llms.txt`, the markdown of
+  `GET /` and each run of a subscription take one. When none is free, an
+  ask gets 503 busy and a subscription skips a run ([Answering an
+  ask](design.md#answering-an-ask)). Subscriptions may hold at most half
+  of them, at least one. Also "turn".
 - **Subscription**: an ask that stays open at `POST /subscribe`. It
   pushes each change of its answer as events
   ([Subscriptions](asks.md#subscriptions)).
@@ -269,8 +269,9 @@ and this glossary. The clashes at the end are open.
   they get no reading of the slot for too long
   ([What Straum costs the server](postgresql.md#what-straum-costs-the-server)).
 - **Memory watch** (`memory.rs`): the thread that reads Straum's
-  resident memory, `VmRSS` on Linux or `ps` elsewhere, each second for `/status`, and ends
-  Straum when it passes `--max-memory` ([straum run](cli.md#straum-run)).
+  resident memory, `VmRSS` on Linux or `ps` elsewhere, each second for
+  `/status`, and ends Straum when it passes `--max-memory` or can no
+  longer read a figure ([straum run](cli.md#straum-run)).
 - **Status** (`Status`): what `GET /status` and `straum status` show;
   not the stream's status report (`StreamThread::report`).
 - **Held** (`App::held`): what `GET /views` and `straum views` show

@@ -69,6 +69,7 @@ What the synopsis can't show:
 | A spec | One or more views, `;` between them, never empty. `CREATE OR REPLACE VIEW` and view options such as `WITH (...)` are refused. |
 | A view | One time, at least one measure, any number of keys, in any order. |
 | Columns | The time, a measure and a null-ness key read the fact table; a key or a condition may read a dim too. |
+| `::text` | Only on an enum column, wherever the view reads it: a key, a null-ness key, a `FILTER` and `WHERE` ([Enum columns](#enum-columns)). |
 | `keep` | Only in a view's `buckets`, on the narrowest widths and never the widest; its rules are under [Keeping a width for a time](#keeping-a-width-for-a-time). |
 | `IN` | Two values or more; for one, write `=`. |
 | `EXISTS` | In the view's `WHERE` only, not in a `FILTER`. |
@@ -124,8 +125,9 @@ Each layer uses only its own names:
 
 Neither the schema nor the alias is ever left out, not even for
 `public`: Straum has no search path, and `FROM events` is refused with
-`table events must be schema.table`. Setup SQL and start checks print
-tables as `public.events`, as PostgreSQL resolves them.
+`table events must be schema.table`. Setup SQL prints tables as
+`"public"."events"`, and start checks as `public.events`, as
+PostgreSQL resolves them.
 
 The fact table needs no primary key. On the logical stream the old
 row of an update or delete comes from `REPLICA IDENTITY FULL`, which

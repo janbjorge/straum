@@ -25,8 +25,8 @@ fails the build when one points out.
 
 ![The six crates and their dependencies, inward only](diagrams/crates.svg)
 
-*The binary depends on every crate. The adapters, `straum-pg` and
-`straum-http`, depend on the use cases in `straum-app`;
+*The binary depends on every crate. The adapters `straum-pg` and
+`straum-http` depend on the use cases in `straum-app`; the adapter
 `straum-notation` needs only the domain.*
 
 At the centre, `straum-domain` says what a view is and how its cells
@@ -42,12 +42,12 @@ port, `Source`, the trait PostgreSQL sits behind, so the tests run the
 same writer over an in-memory fake. Like the domain, it takes no
 outside crate and does no I/O; it reads only the clock.
 
-Neither adapter depends on the other. `straum-pg` implements `Source`, and
+No adapter depends on another. `straum-pg` implements `Source`, and
 `straum-http` serves the endpoints and is the only crate that runs
 tokio. HTTP still has to read an ask and word its errors, which takes
 Straum SQL, so the binary hands it both as `AskSyntax`, a reader and the
-words for `AskError` from `straum-notation`. `straum-http` never depends
-on the notation.
+words for `AskError` from `straum-notation`. Only the tests of
+`straum-http` depend on the notation.
 
 At run time data flows against the arrows. PostgreSQL feeds
 `straum-pg`, which hands commits to the writer, which applies them to
@@ -170,12 +170,13 @@ reach the slot's redo point. It reads each spec table's `Layout`
 (`physical::read_layouts`) after the slot exists, so a rewrite between
 the two is in the WAL it reads.
 
-The stream thread starts at once, with a `Pipeline`
-(`wal/pipeline.rs`) of four stages. `Records` cuts the bytes into
-records and passes by those of other tables' pages, `Heap` keeps the
-pages, `Transactions` holds changes by transaction id (xid), and
+The stream thread starts at once. `Records` cuts the bytes into
+records and passes by those of other tables' pages. A `Pipeline`
+(`wal/pipeline.rs`) of four stages takes each record: `Heap` keeps the
+pages, `Transactions` holds changes by transaction id (xid),
 `Publisher` turns each commit into the pgoutput messages the logical
-stream gets, for the same `Decoder`. The pipeline reads no socket. When
+stream gets, and the same `Decoder` reads them. The pipeline reads no
+socket. When
 DDL changes a table, its layout comes in
 again through a closure given the DDL's xid, and
 `physical::read_layouts_seeing` reads it in a snapshot that sees that
@@ -219,7 +220,7 @@ every entry is zero (`Counts`); a column of sums widens from 32 to 64
 to 128 bits as its values need (`Sums`, ADR-0003). An `Index` finds a
 cell by its key codes. It is a table of positions only, and the keys
 stay in their column. A cell goes with its last row (`Rollup::remove`).
-Once a bucket's cells fill an eighth of its index, it indexes them
+Once a bucket's cells fall to an eighth of its index, it indexes them
 anew and gives back the room of the cells gone (`Cells::swap_remove`),
 so a bucket holds about what its cells need, not its peak.
 
@@ -288,8 +289,9 @@ failed, the reading gives the stream's error. PostgreSQL
 dropped the slot when the stream's connection closed, and the stream's
 error gives the cause. The check runs under a 200 ms
 `lock_timeout`, because `pg_publication_tables` locks each published
-table. At that timeout, the reading skips the check and keeps the
-position. Then it asks
+table. The checks that read no table run first, and a problem they
+find still stops Straum. At that timeout, the reading skips only the
+check of the publication's tables and keeps the position. Then it asks
 `Source::next_commit` for a commit, waiting no longer than the next
 reading is due. With one in hand, it takes the write lock and applies
 it whole (`State::apply`): each change to its rollup or projection,
@@ -326,15 +328,15 @@ reader is stuck on, it shuts the same sockets.
 
 ## Answering an ask
 
-An ask comes in through the HTTP handler in `straum-http`
-(`routes.rs`). It takes a turn, of which there is one per core, or is
-503 busy when none is free, and holds it until its answer is written,
-so asks can't queue on the read lock without end and keep the writer
-from it. Subscriptions (`routes/subscribe.rs`) may hold at most half
-of the turns, at least one ([A subscription](#a-subscription)). On a
-blocking thread, it reads at most 1 MiB of body, parses the query with
-the parameters bound to `$n` and refuses a range jiff can't print.
-`App::ask_window` then takes the read lock and checks the
+An ask comes in through the HTTP handler in `straum-http` (`routes.rs`).
+It reads at most 1 MiB of body, then takes a turn, of which there is one
+per core, or is 503 busy when none is free. It holds the turn until its
+answer is written, so asks can't queue on the read lock without end and
+keep the writer from it. Subscriptions (`routes/subscribe.rs`) may hold
+at most half of the turns, at least one ([A
+subscription](#a-subscription)). On a blocking thread, it parses the
+query with the parameters bound to `$n`. Then it refuses a range jiff
+can't print, and `App::ask_window` takes the read lock and checks the
 ask against the spec, refusing any ask it can't answer exactly; an
 invalid ask is 400 even while loading. Until a load is in, with no
 applied LSN in the `State`, the answer is 503 not ready.
@@ -368,13 +370,13 @@ few permits are free. The writer stops at the first row past all the
 permits, or past a `u32`, which one take of permits counts: that answer
 is 400. A body that grows may take twice its bytes for a moment, while
 the system copies it. When the body is complete, the writer gives back
-the permits that the body does not need. The turn ends when the answer is written,
-before hyper sends it.
-The permits go in the body's `Bytes`, because hyper drops the body once
-it queues the last frame. They come back when hyper sends the last byte
-or drops the connection, so a client that does not read holds its
-answer's bytes. An ask's body takes its permits from the same semaphore
-before Straum reads it, and gives them back once it is parsed.
+the permits that the body does not need. The turn ends when the answer
+is written, before hyper sends it. The permits go in the body's
+`Bytes`, because hyper drops the body once it queues the last frame.
+They come back when hyper sends the last byte or drops the connection,
+so a client that does not read holds its answer's bytes. An ask's body
+takes its permits from the same semaphore as its bytes come, and gives
+them back once it is parsed.
 
 The answer carries `as_of` from the `Lag`, the applied LSN in the
 `Straum-LSN` header and `Cache-Control: no-store`. It is JSON, or a

@@ -7,6 +7,7 @@ of New York taxi trips, checks that the answers are equal, then times
 both. [Against a materialized view](#against-a-materialized-view) asks
 the same of a materialized view and measures its refresh,
 [Transactions](#transactions) what one large transaction costs Straum,
+[Subscriptions](#subscriptions) what 100 subscriptions cost Straum,
 [Physical write-ahead log (WAL)](#physical-wal) how fast Straum reads
 the physical WAL, and [Memory](#memory) how many bytes a
 cell takes, on the taxi month and on a copy of a warehouse's tables.

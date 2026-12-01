@@ -155,7 +155,7 @@ Every other measure, `DISTINCT` ones included, answers a number and
 compares exactly with a number parameter: `avg_amount > 44.27` is true
 of 44.273058, and `amount = 1875.7` of 1875.70. A variance or a
 standard deviation compares before the answer rounds it:
-`amount_sd > 0.7071` is true of 0.70710678..., which prints as 0.7071.
+`amount_sd < 0.707107` is true of 0.70710678..., which prints as 0.707107.
 
 ## Parameters
 
@@ -314,7 +314,7 @@ the process rather than answering from a store that may be half written.
 {"errors": ["the view's time is a timestamp, so PostgreSQL does not use the offset of a bound; write the wall clock time of the bound with Z"]}
 {"errors": ["bucket width '2 days' is not kept by the view; it keeps 1 hour, 1 day, 7 days"]}
 {"errors": ["1 hour buckets are kept only from 2024-03-01T00:00:00Z; bound the view's time from there, or read a wider width"]}
-{"errors": ["account_id is an integer, so it can't be the text \"7\""]}
+{"errors": ["account_id is a uuid, so it can't be the text \"7\"; write a uuid as lowercase hex in groups of 8-4-4-4-12, such as a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]}
 {"errors": ["the answer has 105120 rows, past the 100000 an ask may get; narrow the ask: a shorter range, fewer keys or a filter"]}
 ```
 
@@ -420,7 +420,7 @@ subscription with an `error` event with the same text.
 | `POST /ask` | An ask sent with `Content-Type: application/json`, as JSON; as a table with `Accept: text/plain`. |
 | `POST /subscribe` | An ask sent as to `POST /ask`, answered as SSE that push each change of the answer ([Subscriptions](#subscriptions)). |
 | `GET /readyz` | 200 `ready`, or 503 `not ready: ` and why ([States](deploy.md#states)). |
-| `GET /` | The text of `GET /llms.txt` with `Content-Type: text/markdown; charset=utf-8`, to a request whose `Accept` gives `text/markdown` a higher weight (`q`) than `text/html`. At the same weight, the media range listed first wins. A request that names only `*/*` or `text/*` gets no markdown. Each other request gets 404. Each reply carries `Vary: Accept`. Each reply that is not 404 carries `Link: </llms.txt>; rel="alternate"; type="text/markdown"` (ADR-0023). |
+| `GET /` | The text of `GET /llms.txt` with `Content-Type: text/markdown; charset=utf-8`, to a request whose `Accept` gives `text/markdown` a higher weight (`q`) than `text/html`. At the same weight, the media range listed first wins. A request that names only `*/*` or `text/*` gets no markdown. Each other `GET /` gets 404. Each reply carries `Vary: Accept`. Each reply that is not 404 carries `Link: </llms.txt>; rel="alternate"; type="text/markdown"` (ADR-0023). |
 | `GET /livez` | 200 `live` while the process serves. Lag never fails it. |
 | `GET /llms.txt` | How to ask this Straum, for an agent, as markdown in plain text. It gives the rules of an ask in short with links to this page, then each view as `GET /views` prints it, with an example ask. 503 `not ready: ` and why until every table is loaded. |
 | `GET /openapi.json` | The OpenAPI 3.1 document of these endpoints. Its JSON schemas are the contract; plain text is for people and may change. |

@@ -105,10 +105,11 @@
   <text x="234" y="109" class="h">App</text>
   <text x="234" y="130" class="s ink2">clones share it;</text>
   <text x="234" y="149" class="s ink2">holds the Spec</text>
-  <rect class="box" x="250" y="194" width="186" height="80" rx="8"/>
+  <rect class="box" x="250" y="194" width="186" height="96" rx="8"/>
   <text x="264" y="219" class="h">Limits</text>
   <text x="264" y="240" class="mono ink2">--max-lag</text>
   <text x="264" y="259" class="mono ink2">--max-retained-wal</text>
+  <text x="264" y="278" class="mono ink2">--max-stream-memory</text>
   <rect class="box" x="470" y="84" width="226" height="80" rx="8"/>
   <text x="484" y="109" class="h">State</text>
   <text x="484" y="130" class="s ink2">one, behind the read-write</text>

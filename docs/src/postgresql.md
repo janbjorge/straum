@@ -4,7 +4,8 @@ Straum needs PostgreSQL 17 or newer, self-hosted or managed, and no
 extension; its tests run on 17, 18 and 19. It connects as a role that
 is not a superuser; a superuser runs a few setup lines once.
 
-`--wal` picks the stream; `straum run` and `straum plan` both need it.
+`--wal` picks the stream. `straum run` needs it, and so does
+`straum plan` when it prints the setup SQL.
 Logical decoding reads changes through a publication; the physical
 write-ahead log (WAL) reads the WAL itself. The server's `wal_level`
 decides which it can serve:
@@ -63,7 +64,9 @@ ALTER TABLE "public"."accounts" REPLICA IDENTITY FULL;
 ```
 
 With `--wal physical`, the `ALTER SYSTEM`, publication and `REPLICA
-IDENTITY` lines go, and one comes in:
+IDENTITY` lines go, with their comments. A comment says that
+`wal_level` and `full_page_writes` keep their defaults, and one grant
+comes in:
 
 ```sql
 -- Lets Straum start without waiting for the next checkpoint; a superuser grants it.

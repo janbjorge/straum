@@ -22,13 +22,15 @@ Run this command in the repository to make the events and open Straum
 on them:
 
 ```sh
-just usage-events
+just usage-events --port 8080
 ```
 
 The recipe loads the events into Docker with the `usage` view of
-`bench/usage.sql`, then opens `straum shell`. It prints the port that
-Straum answers on. Add `--days 1` to make only the first day. The
-recipe gives each other flag to `just try`, as `--image`.
+`bench/usage.sql`, then opens `straum shell`. With `--port 8080`,
+Straum answers on the port of the examples below; without it, the
+recipe picks a free port and prints it. Add `--days 1` to make only
+the first day. The recipe gives each other flag to `just try`, as
+`--image`.
 
 ## The bill for a month
 

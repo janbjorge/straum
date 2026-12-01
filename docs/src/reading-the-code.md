@@ -69,4 +69,4 @@ review holds the rest.
 | `[lints] workspace = true` in each crate | Lint settings of one crate |
 | Names and signatures from the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) | |
 | Functions under 70 lines, files under 1000 | |
-| `unsafe` only in the two counting allocators of the cost tests | `unsafe` anywhere else, macros of our own |
+| `unsafe` only in the two counting allocators, of the cost tests and the WAL tests | `unsafe` anywhere else, macros of our own |

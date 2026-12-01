@@ -75,8 +75,9 @@ stopped answering.
 `status` exits with 3 while `/status` says not ready, as `/readyz`
 does with a 503: Straum is loading, or further behind PostgreSQL than
 `--max-lag`. `views` and `ask` exit
-with 3 only while it loads, or while every core answers another ask
-([Errors](asks.md#errors)); a Straum that lags still answers. A script
+with 3 only while it loads, or while it is busy: every core answers
+another ask, or unread answers hold the memory that the ask needs
+([Errors](asks.md#errors)). A Straum that lags still answers. A script
 waits on 3 and tries again; the other failures need a change first.
 
 On a pipe, `straum shell` goes on past a failed command, one that met
@@ -325,7 +326,7 @@ A parameter's type is read from how it is written:
 
 | Written | Sent as |
 | --- | --- |
-| `7`, `-7`, `9223372036854775808` | A number, exactly as written, however many digits. |
+| `7`, `-7`, `+7`, `9223372036854775808` | A number, exactly as written but without a leading `+`, however many digits. |
 | `20.5`, `-0.05` | A number, exactly as written: digits on both sides of the point. |
 | `true`, `false` | A boolean. |
 | `'7'`, `'20.5'`, `'true'` | The string inside the single quotes. |
