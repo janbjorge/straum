@@ -27,16 +27,10 @@ janbjorge/straum` checks it was built by this repository's CI;
 `gh attestation verify oci://ghcr.io/janbjorge/straum:X.Y.Z --repo
 janbjorge/straum` does the same for an image.
 
-A release has no binary for another system, such as macOS. There, build
-one from the release's tag with Rust 1.100 or newer.
-`STRAUM_VERSION` sets the version that it prints:
-
-```sh
-STRAUM_VERSION=X.Y.Z cargo install --locked straum \
-  --git https://github.com/janbjorge/straum --tag vX.Y.Z
-```
-
-CI did not build that binary, so no attestation checks it.
+A release has no binary for macOS or another system. Build one with
+Rust 1.100 or newer: `STRAUM_VERSION=X.Y.Z cargo install --locked straum
+--git https://github.com/janbjorge/straum --tag vX.Y.Z`. The variable
+sets the version that it prints.
 
 The image is the binary at `/straum`, its entrypoint, on a distroless
 base with no shell and no package manager. It runs as user 65532.
@@ -59,10 +53,8 @@ instead, as `STRAUM_MAX_MEMORY` for `--max-memory`
 Compose `environment` and an ECS `environment` can each hold them. The
 spec stays an argument.
 
-Check a new spec before you deploy it, for example in CI.
-`straum plan usage.sql --tables` reads no database. It names each
-error in the spec and exits with 1 ([straum plan](cli.md#straum-plan)).
-Otherwise each start of the new Straum fails on the error.
+`straum plan usage.sql --tables` checks a spec and reads no database,
+so CI can check a spec before a deploy ([straum plan](cli.md#straum-plan)).
 
 ## Who can ask
 
@@ -298,12 +290,9 @@ straum: Straum holds 1843.2 MiB of resident memory, past the --max-memory limit 
 `straum status` says which state it is in and why
 ([Command line](cli.md#straum-status)).
 
-Straum serves no metrics. To watch a Straum, read `GET /status` with
-`Accept: application/json` ([endpoints](asks.md#endpoints)). Compare
-`lag_ms` with `max_lag_ms`, `wal_retained_bytes` with
-`max_retained_wal_bytes`, and `resident_bytes` with
-`max_memory_bytes`. Past each limit, `/readyz` turns off or Straum
-stops, so warn before a value gets near its limit.
+Straum serves no metrics. To watch it, read the JSON of `GET /status`,
+which gives the lag, WAL retained and memory with their limits
+([endpoints](asks.md#endpoints)).
 
 ### Large transactions
 

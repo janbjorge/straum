@@ -142,12 +142,11 @@ Once the answers hold, `straum plan usage.sql --wal logical` (or
 usage.sql` with the same `--wal` and `STRAUM_DSN` or libpq's `PGHOST`
 and the rest set, and ask.
 
-To run Straum beside your app in a Compose stack for development, copy
-the `plan`, `apply` and `straum` services of
+For a dev stack beside your app, copy the `plan`, `apply` and `straum`
+services of
 [`try.yaml`](https://github.com/janbjorge/straum/blob/main/docs/compose/try.yaml).
-Start your PostgreSQL with `-c wal_level=logical`. Make `plan` wait
-for your migrations in place of `load`, because `apply` runs the setup
-SQL on the spec's tables.
+Start `plan` after your migrations, and PostgreSQL with
+`-c wal_level=logical`.
 
 Start with few keys: memory grows with each distinct combination of
 keys and bucket ([Cells](how-it-works.md#cells)).
