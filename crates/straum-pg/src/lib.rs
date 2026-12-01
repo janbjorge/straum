@@ -4,7 +4,8 @@
 //! turns pgoutput (`pgoutput.rs`, `decode.rs`) or WAL records
 //! (`physical.rs`, `wal/`) into commits, and loads each table with one
 //! `COPY` (`load.rs`) while the thread reads on, as `watchdog.rs` keeps
-//! the slot from holding too much WAL.
+//! the slot from holding too much WAL. `source::check` runs the setup
+//! check alone, for `straum check`.
 //! `wire.rs` is the connection under all of it. `copy_scripts.rs` writes
 //! the psql scripts that copy the spec's tables into another database.
 
@@ -42,4 +43,4 @@ mod wire;
 pub use copy_scripts::{CopyScripts, copy_scripts};
 pub use dsn::{Dsn, DsnError, PgEnv};
 pub use plan::{plan, table_names};
-pub use source::{Postgres, Replication};
+pub use source::{Postgres, Replication, check};

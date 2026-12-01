@@ -10,6 +10,7 @@ usage: straum <command> [flags]
 
   run     load the spec's tables, follow their changes, answer asks
   plan    print the SQL that sets PostgreSQL up for the spec
+  check   check PostgreSQL against the spec, as a start does, then exit
   status  print what a running Straum has done
   views   print the views a running Straum holds, and how much of each
   ask     ask a running Straum and print the answer as a table
@@ -96,6 +97,23 @@ psql connects, so Straum reads no database.
   --out FILE          write the SQL (or the tables) to FILE
 
 Guide: https://janbjorge.github.io/straum/postgresql.html#1-run-the-setup-sql
+";
+
+/// What `straum check --help` prints.
+pub(crate) const CHECK_HELP: &str = "\
+usage: straum check FILE --wal logical|physical [flags]
+
+Checks PostgreSQL against FILE, the spec, as straum run does at its
+start, then exits. It makes no replication slot and loads no rows. It
+logs each problem with its fix and exits with 1, or exits with 0 when
+it finds none. Run it before a deploy.
+
+  --wal logical|physical  the WAL straum run reads; required
+  --publication NAME      the publication straum run reads (straum)
+  --dsn-file FILE         a file holding the DSN; else STRAUM_DSN, else
+                          PGHOST and the other libpq variables
+
+Guide: https://janbjorge.github.io/straum/cli.html#straum-check
 ";
 
 /// What `straum status --help` prints.
@@ -386,6 +404,7 @@ mod tests {
             HELP,
             RUN_HELP,
             PLAN_HELP,
+            CHECK_HELP,
             STATUS_HELP,
             VIEWS_HELP,
             ASK_HELP,

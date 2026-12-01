@@ -256,7 +256,7 @@ fn other_straum_variables_are_ignored() {
 
 /// Only `straum run` reads the variables of its flags.
 #[test]
-fn plan_does_not_read_the_run_variables() {
+fn plan_and_check_do_not_read_the_run_variables() {
     let set = with_variables(&[
         ("STRAUM_WAL", "logical"),
         ("STRAUM_PUBLICATION", "p"),
@@ -267,6 +267,12 @@ fn plan_does_not_read_the_run_variables() {
         "straum plan needs --wal logical or --wal physical"
     );
     let line = args("plan s --wal logical");
+    assert_eq!(command(&line, &set), command_of(&line));
+    assert_eq!(
+        usage_with("check s", &set),
+        "straum check needs --wal logical or --wal physical"
+    );
+    let line = args("check s --wal logical");
     assert_eq!(command(&line, &set), command_of(&line));
 }
 
@@ -346,6 +352,30 @@ fn reads_run_and_plan() {
             max_transaction_rows: 2500,
             max_answer_rows: 50,
             max_memory: Some(2 << 30),
+        }))
+    );
+}
+
+#[test]
+fn reads_check() {
+    assert_eq!(
+        command_of(&args("check s.sql --wal logical")),
+        Ok(Command::Check(Check {
+            spec: "s.sql".into(),
+            replication: Replication::Logical,
+            publication: PUBLICATION.into(),
+            dsn_file: None,
+        }))
+    );
+    assert_eq!(
+        command_of(&args("check --dsn-file d s --publication p --wal physical")),
+        Ok(Command::Check(Check {
+            spec: "s".into(),
+            replication: Replication::Physical {
+                max_page_memory: MAX_PAGE_MEMORY,
+            },
+            publication: "p".into(),
+            dsn_file: Some("d".into()),
         }))
     );
 }
@@ -734,6 +764,7 @@ fn reads_calls_for_help_and_the_version() {
         ("help run", Name::Run),
         ("run s -h", Name::Run),
         ("plan --help", Name::Plan),
+        ("check s -h", Name::Check),
         ("status -h --url", Name::Status),
         ("views -h", Name::Views),
         ("ask --help", Name::Ask),
@@ -805,6 +836,7 @@ fn help_names_each_default() {
     let plan = Name::Plan.help();
     assert!(plan.contains(&format!("({PUBLICATION})")));
     assert!(plan.contains(&format!("else {ROLE})")));
+    assert!(Name::Check.help().contains(&format!("({PUBLICATION})")));
     for name in [Name::Status, Name::Views, Name::Ask, Name::Shell] {
         let default = format!("({URL_VARIABLE}, else {URL})");
         assert!(name.help().contains(&default), "{name:?}");
@@ -898,6 +930,10 @@ fn command_errors() {
         ("run --spec=s", "straum run takes no \"--spec\""),
         ("run", "straum run needs a spec"),
         ("plan --role r", "straum plan needs a spec"),
+        ("check --wal logical", "straum check needs a spec"),
+        ("check a b", "straum check takes one spec"),
+        ("check s --listen x", "straum check takes no \"--listen\""),
+        ("check s --tables", "straum check takes no \"--tables\""),
         ("status --spec s", "straum status takes no \"--spec\""),
         ("status --url", "--url needs a value"),
         ("views --spec s", "straum views takes no \"--spec\""),
@@ -932,6 +968,10 @@ fn wal_flags_say_what_they_take() {
         (
             "plan s",
             "straum plan needs --wal logical or --wal physical",
+        ),
+        (
+            "check s",
+            "straum check needs --wal logical or --wal physical",
         ),
         (
             "plan s --out setup.sql",

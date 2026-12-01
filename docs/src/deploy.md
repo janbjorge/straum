@@ -55,6 +55,9 @@ spec stays an argument.
 
 `straum plan usage.sql --tables` checks a spec and reads no database,
 so CI can check a spec before a deploy ([straum plan](cli.md#straum-plan)).
+`straum check usage.sql --wal logical` also checks it against the
+database, as a start does, and loads nothing
+([straum check](cli.md#straum-check)).
 
 ## Who can ask
 

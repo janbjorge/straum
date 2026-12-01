@@ -296,7 +296,7 @@ open.
 - **Setup**: the SQL `straum plan` prints
   ([Setting up PostgreSQL](postgresql.md#1-run-the-setup-sql)).
 - **Setup check** (`catalog::check`, `Error::Setup`): the catalog
-  compared with the spec at every start
+  compared with the spec at every start and by `straum check`
   ([What Straum checks](postgresql.md#what-straum-checks-at-start)).
   Also "start check", "catalog check".
 - **Problem**: one line of a failed setup check.

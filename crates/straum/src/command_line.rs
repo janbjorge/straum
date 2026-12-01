@@ -1,6 +1,6 @@
 //! Reading a command line into a `Command`. `command` takes the words
-//! after `straum`: the first names the command. `run` and `plan` take
-//! the spec as the word that is not a flag, `plan --copy` and `plan
+//! after `straum`: the first names the command. `run`, `plan` and
+//! `check` take the spec as the word that is not a flag, `plan --copy` and `plan
 //! --tables` several; `ask` takes its query
 //! and parameters after the flags. `Flags::read` checks the flags
 //! against the ones that command takes, and each `*_command` function
@@ -15,7 +15,9 @@ use straum_domain::closest;
 use straum_pg::Replication;
 
 use crate::client::{Output, Server, TIMEOUT};
-use crate::help::{ASK_HELP, HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP, VIEWS_HELP};
+use crate::help::{
+    ASK_HELP, CHECK_HELP, HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP, VIEWS_HELP,
+};
 
 /// Where `straum run` listens unless told: this host only, as Straum
 /// has no authentication or TLS.
@@ -116,6 +118,7 @@ const ALLOW_HOSTS_TAKES: &str = "names with their port, as localhost:8080,127.0.
 pub(crate) enum Name {
     Run,
     Plan,
+    Check,
     Status,
     Views,
     Ask,
@@ -123,9 +126,10 @@ pub(crate) enum Name {
 }
 
 impl Name {
-    const ALL: [Name; 6] = [
+    const ALL: [Name; 7] = [
         Name::Run,
         Name::Plan,
+        Name::Check,
         Name::Status,
         Name::Views,
         Name::Ask,
@@ -145,6 +149,7 @@ impl Name {
         match self {
             Name::Run => "run",
             Name::Plan => "plan",
+            Name::Check => "check",
             Name::Status => "status",
             Name::Views => "views",
             Name::Ask => "ask",
@@ -157,6 +162,7 @@ impl Name {
         match self {
             Name::Run => RUN_HELP,
             Name::Plan => PLAN_HELP,
+            Name::Check => CHECK_HELP,
             Name::Status => STATUS_HELP,
             Name::Views => VIEWS_HELP,
             Name::Ask => ASK_HELP,
@@ -189,6 +195,7 @@ impl Name {
                 OUT_FLAG,
                 COPY_FLAG,
             ],
+            Name::Check => &[WAL_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
             Name::Status | Name::Views | Name::Ask | Name::Shell => &[URL_FLAG, TIMEOUT_FLAG],
         }
     }
@@ -198,7 +205,7 @@ impl Name {
         match self {
             Name::Status | Name::Views | Name::Ask => &[JSON_FLAG],
             Name::Plan => &[TABLES_FLAG],
-            Name::Run | Name::Shell => &[],
+            Name::Run | Name::Check | Name::Shell => &[],
         }
     }
 }
@@ -208,6 +215,7 @@ impl Name {
 pub(crate) enum Command {
     Run(Run),
     Plan(Plan),
+    Check(Check),
     Status {
         server: Server,
         output: Output,
@@ -264,6 +272,15 @@ pub(crate) struct Plan {
     /// Where to write the setup SQL. `None` prints it.
     pub(crate) out: Option<String>,
     pub(crate) printed: Printed,
+}
+
+/// What `straum check` was told.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Check {
+    pub(crate) spec: String,
+    pub(crate) replication: Replication,
+    pub(crate) publication: String,
+    pub(crate) dsn_file: Option<String>,
 }
 
 /// What `straum plan` makes: the setup SQL, the specs' tables, one per
@@ -538,6 +555,7 @@ fn flags(name: Name, rest: &[String], environment: &Environment) -> Result<Comma
             ask_command(&Flags::read(name, rest)?, query, url)
         }
         Name::Plan => plan_command(&Flags::read(name, rest)?),
+        Name::Check => check_command(&Flags::read(name, rest)?),
         Name::Run => {
             let mut flags = Flags::read(name, rest)?;
             flags.add_variables(environment);
@@ -600,6 +618,18 @@ fn printed(flags: &Flags) -> Result<Printed, UsageError> {
         });
     }
     Ok(Printed::Copy { directory })
+}
+
+fn check_command(flags: &Flags) -> Result<Command, UsageError> {
+    let Some(spec) = flags.specs.first().cloned() else {
+        return Err(UsageError::NeedsSpec(Name::Check));
+    };
+    Ok(Command::Check(Check {
+        spec,
+        replication: flags.replication(Name::Check)?,
+        publication: flags.publication(),
+        dsn_file: flags.text(DSN_FILE_FLAG),
+    }))
 }
 
 fn run_command(flags: &Flags) -> Result<Command, UsageError> {
@@ -710,11 +740,11 @@ struct Flags {
 }
 
 impl Flags {
-    /// A flag takes the next word, so for `run` and `plan` the spec is
-    /// whichever word is left. Only `plan` takes several, and
+    /// A flag takes the next word, so for `run`, `plan` and `check` the
+    /// spec is whichever word is left. Only `plan` takes several, and
     /// `plan_command` says when.
     fn read(name: Name, rest: &[String]) -> Result<Flags, UsageError> {
-        let takes_spec = matches!(name, Name::Run | Name::Plan);
+        let takes_spec = matches!(name, Name::Run | Name::Plan | Name::Check);
         let mut flags = Flags {
             given: Vec::new(),
             switches: Vec::new(),

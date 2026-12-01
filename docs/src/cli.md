@@ -1,12 +1,13 @@
 # Command line
 
-`straum` is one binary with eight commands. The examples run against
+`straum` is one binary with nine commands. The examples run against
 the [quick start](quick-start.md)'s trips.
 
 | Command | Does |
 | --- | --- |
 | [`run`](#straum-run) | Loads the spec's tables, follows their changes and answers asks over HTTP. |
 | [`plan`](#straum-plan) | Prints the setup SQL for a spec, the tables of specs, or scripts that copy them. |
+| [`check`](#straum-check) | Checks PostgreSQL against a spec as a start does, then exits. |
 | [`status`](#straum-status) | Prints what a running Straum has done. |
 | [`views`](#straum-views) | Prints the views a running Straum holds, and how much of each. |
 | [`ask`](#straum-ask) | Asks a running Straum and prints the answer. |
@@ -42,8 +43,8 @@ rules apply:
   one set of variables can serve `--wal logical` and `--wal physical`.
 - Straum ignores each other `STRAUM_` name, such as `STRAUM_PORT`, which
   a Kubernetes Service can add to a pod.
-- Only `straum run` reads these variables. `straum plan` reads only
-  `STRAUM_DSN`.
+- Only `straum run` reads these variables. `straum plan` and `straum
+  check` read only `STRAUM_DSN`.
 
 ## Reaching a running Straum
 
@@ -188,6 +189,28 @@ then runs `ANALYZE`. Indexes, keys and defaults are left behind.
 
 Both print each table as they reach it. The first error stops either,
 and psql exits with 3. `-v dir=PATH` points them at another directory.
+
+## straum check
+
+```text
+straum check FILE --wal logical|physical [flags]
+```
+
+Runs the checks of a `straum run` start, then exits. It makes no slot
+and loads no rows. It reads the catalog as a start does
+([What Straum checks at start](postgresql.md#what-straum-checks-at-start)),
+then opens a replication connection, which fails for a role without
+`REPLICATION`. It logs each problem and exits with 1, or prints one
+line and exits with 0.
+
+A start can still fail after a check passes: the server can have no
+free slot, or a table can change in between.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--wal logical\|physical` | Required | The stream to check for, as `straum run` takes it. |
+| `--publication NAME` | `straum` | The publication `straum run` reads. |
+| `--dsn-file FILE` | `STRAUM_DSN`, else libpq's variables | The DSN `straum run` connects with. |
 
 ## straum status
 

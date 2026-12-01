@@ -16,6 +16,7 @@ fn prints_help_and_version() {
     assert_eq!(stdout, format!("straum {}\n", env!("CARGO_PKG_VERSION")));
     for (command, usage) in [
         ("views", "usage: straum views [flags]"),
+        ("check", "usage: straum check FILE --wal"),
         ("ask", "usage: straum ask [flags] QUERY [PARAMETER...]"),
         ("shell", "usage: straum shell [flags]"),
     ] {
@@ -76,6 +77,11 @@ fn says_what_is_wrong() {
         ),
         (
             &["run", "--wal", "logical", &spec],
+            None,
+            "straum: set STRAUM_DSN, pass --dsn-file, or set PGHOST\n".to_owned(),
+        ),
+        (
+            &["check", "--wal", "logical", &spec],
             None,
             "straum: set STRAUM_DSN, pass --dsn-file, or set PGHOST\n".to_owned(),
         ),

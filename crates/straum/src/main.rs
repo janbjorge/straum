@@ -29,7 +29,7 @@ use std::process::{self, ExitCode};
 use std::thread;
 
 use rustyline::error::ReadlineError;
-use straum_app::{App, MemoryReadings, Step, Writer};
+use straum_app::{App, MemoryReadings, SourceError, Step, Writer};
 use straum_domain::{Ask, Definition, Literal, Spec};
 use straum_http::{AskSyntax, Listeners, QueryError, ServeLimits};
 use straum_notation::SqlError;
@@ -37,7 +37,7 @@ use straum_pg::{Dsn, DsnError, PgEnv, Postgres, Replication};
 
 use crate::client::{ClientError, Server};
 use crate::command_line::{
-    Command, Environment, Plan, Printed, ROLE, RUN_VARIABLES, Run, URL_VARIABLE, command,
+    Check, Command, Environment, Plan, Printed, ROLE, RUN_VARIABLES, Run, URL_VARIABLE, command,
 };
 use crate::help::HELP;
 use crate::memory::MemoryError;
@@ -81,6 +81,8 @@ enum Failure {
     Dsn(DsnError),
     /// No DSN in `--dsn-file`, `STRAUM_DSN` or libpq's variables.
     NoDsn,
+    /// `straum check` found a problem, or could not read PostgreSQL.
+    Check(SourceError),
     /// A role name with a control character, which would end a comment
     /// line of the setup SQL and start a statement.
     RoleControl(String),
@@ -117,6 +119,7 @@ impl Display for Failure {
             }
             Failure::Dsn(error) => error.fmt(formatter),
             Failure::NoDsn => formatter.write_str("set STRAUM_DSN, pass --dsn-file, or set PGHOST"),
+            Failure::Check(error) => error.fmt(formatter),
             Failure::RoleControl(role) => {
                 write!(formatter, "the role {role:?} holds a control character")
             }
@@ -197,6 +200,7 @@ fn execute(command: Command) -> Result<(), Failure> {
         }
         Command::Version => print(&format!("straum {}\n", straum_http::VERSION)),
         Command::Plan(args) => plan(&args),
+        Command::Check(args) => check(&args),
         Command::Run(args) => run(args),
         Command::Status { server, output } => {
             let status = client::status(&server, output)?;
@@ -333,6 +337,21 @@ fn plan_setup(specs: &[Spec], plan: &Plan, replication: Replication) -> Result<(
     };
     let sql = straum_pg::plan(spec, &plan.publication, role, password, replication);
     write_or_print(plan.out.as_deref(), &sql)
+}
+
+/// Runs the checks of a start, with no slot and no load, and prints that
+/// they passed.
+fn check(check: &Check) -> Result<(), Failure> {
+    let SpecFile { spec, .. } = read_spec(&check.spec)?;
+    let Some(dsn) = read_dsn(check.dsn_file.as_deref())? else {
+        return Err(Failure::NoDsn);
+    };
+    let checked = straum_pg::check(dsn, &spec, &check.publication, check.replication);
+    checked.map_err(Failure::Check)?;
+    print(&format!(
+        "{}: the setup check found no problem\n",
+        check.spec
+    ))
 }
 
 /// Every spec's tables, each once, a line each.
@@ -741,6 +760,7 @@ mod tests {
                 Failure::RoleControl("a\nb".into()),
                 "the role \"a\\nb\" holds a control character",
             ),
+            (Failure::Check("gone".into()), "gone"),
             (Failure::NotReady, "not ready"),
             (Failure::CommandsFailed(2), "commands that failed: 2"),
             (Failure::ReadingCommands(gone()), "reading commands: gone"),

@@ -176,6 +176,8 @@ no table inherits from; a partitioned table, a view or a TimescaleDB
 hypertable is refused. A table that inherits from a spec table after
 the start stops Straum too ([Following](how-it-works.md#following)).
 A line starts with the view, or with the dim, such as `accounts:`.
+[`straum check`](cli.md#straum-check) runs these checks and loads
+nothing.
 
 Straum connects with `application_name` `straum` and confirms each
 commit it reads. A `synchronous_standby_names` holding `*` or `straum`

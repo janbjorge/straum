@@ -434,6 +434,26 @@ fn seen_snapshot(
     }
 }
 
+/// `straum check`: the checks of a start, with no slot and no load. The
+/// setup check reads the catalog, then a replication connection shows
+/// that the role may stream.
+pub fn check(
+    dsn: Dsn,
+    spec: &Spec,
+    publication: &str,
+    replication: Replication,
+) -> Result<(), SourceError> {
+    // A check streams and loads nothing, so no limit applies.
+    let settings = Settings::new(dsn, publication, 0, replication, 0);
+    let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
+    read_in_time(&mut connection, spec, &settings, AfterRead::Nothing)?;
+    drop(Connection::connect(
+        &settings.dsn,
+        ConnectionKind::Replication,
+    )?);
+    Ok(())
+}
+
 /// Reads the catalog, and holds the tables when `after` says so, waiting
 /// at most `LOCK_WAIT` for each lock: `pg_publication_tables` locks each
 /// table it reads. Later statements wait on no lock timeout.

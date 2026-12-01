@@ -30,10 +30,8 @@ steps remain:
 
 1. Run `just agent-eval` against a model and record the score. The
    eval is in `bench/agent_eval.py`.
-2. Add `straum check SPEC`, which runs the checks of `straum run`
-   without a load.
-3. Add `straum verify VIEW`, which compares a view with PostgreSQL.
-4. Give each error a kind in `details`, only if the eval shows that
+2. Add `straum verify VIEW`, which compares a view with PostgreSQL.
+3. Give each error a kind in `details`, only if the eval shows that
    agents need it.
 
 ## Parked
