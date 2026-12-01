@@ -48,6 +48,11 @@ instead, as `STRAUM_MAX_MEMORY` for `--max-memory`
 Compose `environment` and an ECS `environment` can each hold them. The
 spec stays an argument.
 
+Check a new spec before you deploy it, for example in CI.
+`straum plan usage.sql --tables` reads no database. It names each
+error in the spec and exits with 1 ([straum plan](cli.md#straum-plan)).
+Otherwise each start of the new Straum fails on the error.
+
 ## Who can ask
 
 Straum has no authentication and no TLS: anyone who reaches its port
