@@ -22,6 +22,20 @@ These steps remain:
 2. Find out if users want this. Show it in a Show HN post and in a
    Railway template.
 
+## Next: agents
+
+An agent can drive Straum through the `straum` command, the
+`openapi.json` of the HTTP crate and `/llms.txt` (ADR-0023). These
+steps remain:
+
+1. Run `just agent-eval` against a model and record the score. The
+   eval is in `bench/agent_eval.py`.
+2. Add `straum check SPEC`, which runs the checks of `straum run`
+   without a load.
+3. Add `straum verify VIEW`, which compares a view with PostgreSQL.
+4. Give each error a kind in `details`, only if the eval shows that
+   agents need it.
+
 ## Parked
 
 ### A third-party PostgreSQL client

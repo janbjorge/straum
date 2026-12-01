@@ -144,7 +144,8 @@ input is PostgreSQL's replication stream.
 > [!WARNING]
 > Straum is not stable yet. The spec, the asks and the flags may change.
 
-[llms.txt](llms.txt) lists these pages for an agent.
+[llms.txt](llms.txt) lists these pages for an agent. A running Straum
+serves its own `/llms.txt` ([Endpoints](asks.md#endpoints)).
 
 Next: the [quick start](quick-start.md) runs Straum in Docker with one
 command on a month of New York taxi trips and leaves you in its shell.
