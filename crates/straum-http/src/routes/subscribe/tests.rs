@@ -1,6 +1,6 @@
 //! The tests of `subscribe.rs`: the events of a subscription, the feed
 //! that clients of equal asks share, and the diff of the rows of each
-//! client against a new ask at each id.
+//! client against a new ask at each id, from whole answers and from parts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
@@ -260,6 +260,60 @@ fn a_run_that_no_commit_touched_shares_the_oldest_rows() {
             "id: 0/3\nevent: patch\ndata: {\"upsert\":[],\"delete\":[]}\n\n"
         );
     }
+}
+
+/// A row of `trips` trips at `seconds`, of kind 1.
+fn row_at(seconds: i64, trips: i128) -> AnswerRow {
+    AnswerRow {
+        keys: vec![Datum::Int(seconds), Datum::Int(1)],
+        values: vec![Value::Int(trips), Value::Null],
+    }
+}
+
+/// A part upserts each row that it holds, also a row that did not
+/// change, and deletes each row in its spans that it lacks. A span holds
+/// its start and its last second, and not its end. The new state keeps
+/// each row outside the spans.
+#[test]
+fn a_part_upserts_its_rows_and_deletes_the_rows_of_its_spans_that_it_lacks() {
+    let rows = vec![
+        row_at(3_599, 1),
+        row_at(3_600, 1),
+        row_at(5_400, 1),
+        row_at(7_199, 1),
+        row_at(7_200, 1),
+    ];
+    let (subscriber, mut events) = subscriber(&answered(1, rows));
+    next_chunk(&mut events).unwrap();
+    let mut subscribers = [subscriber];
+    let part = answered(2, vec![row_at(3_600, 1), row_at(5_400, 2)]);
+    let spans = [Range {
+        start: 3_600,
+        end: 7_200,
+    }];
+    let new = send_part(&part, &spans, &mut subscribers, &budget(), usize::MAX, 4).unwrap();
+    assert_eq!(
+        next_chunk(&mut events).unwrap(),
+        concat!(
+            "id: 0/2\nevent: patch\ndata: ",
+            r#"{"upsert":[{"bucket":"1970-01-01T01:00:00Z","kind":1,"trips":1,"fare_avg":null},"#,
+            r#"{"bucket":"1970-01-01T01:30:00Z","kind":1,"trips":2,"fare_avg":null}],"#,
+            r#""delete":[{"bucket":"1970-01-01T01:59:59Z","kind":1}]}"#,
+            "\n\n"
+        )
+    );
+    let mut times = Vec::new();
+    for held in new.rows.iter() {
+        times.push(held.key[0].clone());
+    }
+    let expected = [3_599, 3_600, 5_400, 7_200].map(Datum::Int);
+    assert_eq!(times, expected);
+    assert!(Arc::ptr_eq(&subscribers[0].has, &new));
+    let refused = send_part(&part, &spans, &mut subscribers, &budget(), usize::MAX, 3);
+    assert!(matches!(
+        refused,
+        Err(Unwritten::TooManyRows { total: 4, .. })
+    ));
 }
 
 /// A row whose JSON does not change is not sent, though its raw value
@@ -549,6 +603,52 @@ fn random_answer(random: &mut Random, lsn: u64) -> Answered {
     answered(lsn, rows)
 }
 
+/// Some of the hours of [`random_answer`], each one time in three.
+fn random_hours(random: &mut Random) -> BTreeSet<i64> {
+    let mut hours = BTreeSet::new();
+    for hour in 0..3 {
+        if random.below(3) == 0 {
+            hours.insert(hour);
+        }
+    }
+    hours
+}
+
+/// The answer at `lsn`: the rows of `before` outside `hours`, and
+/// random rows in them.
+fn random_part(
+    random: &mut Random,
+    before: &Answered,
+    hours: &BTreeSet<i64>,
+    lsn: u64,
+) -> Answered {
+    let mut rows = Vec::new();
+    for row in random_answer(random, lsn).answer.rows {
+        if hours.contains(&hour_of(&row)) {
+            rows.push(row);
+        }
+    }
+    for row in &before.answer.rows {
+        if !hours.contains(&hour_of(row)) {
+            rows.push(row.clone());
+        }
+    }
+    rows.sort_by(|left, right| left.keys.cmp(&right.keys));
+    answered(lsn, rows)
+}
+
+fn hour_of(row: &AnswerRow) -> i64 {
+    let Datum::Int(seconds) = row.keys[0] else {
+        panic!("a bucket is a time");
+    };
+    seconds / 3_600
+}
+
+/// The JSON of the bucket of `hour`, as a row writes it.
+fn bucket_json(hour: i64) -> Json {
+    Json::from(format!("1970-01-01T{hour:02}:00:00Z"))
+}
+
 /// Each row of an answer by its row key, as a new ask writes it.
 fn by_key(rows: &[Json]) -> BTreeMap<String, Json> {
     let mut keyed = BTreeMap::new();
@@ -586,8 +686,9 @@ impl Client {
     }
 
     /// Reads the next event, if one is in the channel, and checks it
-    /// against a new ask at its id.
-    fn read(&mut self, answers: &BTreeMap<String, Answered>) {
+    /// against a new ask at its id. `parts` holds the touched hours of
+    /// each id that a part gave.
+    fn read(&mut self, answers: &BTreeMap<String, Answered>, parts: &BTreeMap<String, Vec<Json>>) {
         let Some(chunk) = next_chunk(&mut self.events) else {
             return;
         };
@@ -598,7 +699,7 @@ impl Client {
         let data: Json = serde_json::from_str(data).unwrap();
         match name {
             "rows" => self.rows = by_key(data["rows"].as_array().unwrap()),
-            "patch" => self.patch(&data),
+            "patch" => self.patch(&data, parts.get(id).map_or(&[][..], Vec::as_slice)),
             "as_of" => {
                 assert_eq!(id, self.id, "an as_of names other rows");
                 let lsn = answers[id].applied.0;
@@ -612,11 +713,14 @@ impl Client {
         id.clone_into(&mut self.id);
     }
 
-    /// Applies a patch. Each row that it names changes.
-    fn patch(&mut self, data: &Json) {
+    /// Applies a patch. Each row that it names changes, but a part can
+    /// upsert a row of a touched bucket that did not change.
+    fn patch(&mut self, data: &Json, touched: &[Json]) {
         for row in data["upsert"].as_array().unwrap() {
             let old = self.rows.insert(key_of(row), row.clone());
-            assert_ne!(old.as_ref(), Some(row), "an upsert that changes nothing");
+            if !touched.contains(&row["bucket"]) {
+                assert_ne!(old.as_ref(), Some(row), "an upsert that changes nothing");
+            }
         }
         for key in data["delete"].as_array().unwrap() {
             let old = self.rows.remove(&key_of(key));
@@ -638,6 +742,14 @@ struct Fed {
     listed: Option<Listed>,
     subscribers: Vec<Subscriber>,
     clients: Vec<Client>,
+    /// The touched hours of each id that a part gave.
+    parts: BTreeMap<String, Vec<Json>>,
+}
+
+/// The commits that touched what the ask reads: the hours that each
+/// touched, or `None` for all.
+struct Commits {
+    touched: BTreeMap<Lsn, Option<BTreeSet<i64>>>,
 }
 
 impl Fed {
@@ -653,18 +765,55 @@ impl Fed {
 
     /// One run of the feed at `lsn`, as the task does it. It sends an
     /// empty patch when no commit after the oldest rows of a client is in
-    /// `touched`.
-    fn run(&mut self, answers: &BTreeMap<String, Answered>, touched: &BTreeSet<Lsn>, lsn: u64) {
+    /// `commits`, and a part when each such commit touched some hours.
+    /// It keeps the touched hours of a part in `parts`.
+    fn run(&mut self, answers: &BTreeMap<String, Answered>, commits: &Commits, lsn: u64) {
         let listed = self.listed.as_ref().unwrap();
         self.subscribers.append(&mut listed.take_joined());
         let since = oldest(&self.subscribers).id;
         let applied = Lsn(lsn);
-        let untouched =
-            since == applied || touched.range(Lsn(since.0 + 1)..=applied).next().is_none();
-        let latest = if untouched {
-            send_same(applied, &mut self.subscribers, &budget()).unwrap()
-        } else {
-            send(&answers[&applied.to_string()], &mut self.subscribers)
+        let mut hours = Some(BTreeSet::new());
+        if since < applied {
+            for touched in commits.touched.range(Lsn(since.0 + 1)..=applied) {
+                if let (Some(all), Some(touched)) = (&mut hours, touched.1) {
+                    all.extend(touched);
+                } else {
+                    hours = None;
+                }
+            }
+        }
+        let answer = &answers[&applied.to_string()];
+        let latest = match hours {
+            None => send(answer, &mut self.subscribers),
+            Some(hours) if hours.is_empty() => {
+                send_same(applied, &mut self.subscribers, &budget()).unwrap()
+            }
+            Some(hours) => {
+                let mut spans = Vec::new();
+                let mut buckets = Vec::new();
+                for hour in &hours {
+                    spans.push(hour * 3_600..(hour + 1) * 3_600);
+                    buckets.push(bucket_json(*hour));
+                }
+                let mut rows = Vec::new();
+                for row in &answer.answer.rows {
+                    if hours.contains(&hour_of(row)) {
+                        rows.push(row.clone());
+                    }
+                }
+                let part = answered(lsn, rows);
+                self.parts.insert(applied.to_string(), buckets);
+                let subscribers = &mut self.subscribers;
+                send_part(
+                    &part,
+                    &spans,
+                    subscribers,
+                    &budget(),
+                    usize::MAX,
+                    usize::MAX,
+                )
+                .unwrap()
+            }
         };
         lock(&listed.feed.joins).latest = latest;
     }
@@ -672,32 +821,42 @@ impl Fed {
 
 /// The `rows` event and each patch up to an id give the rows of a new
 /// ask at that id, whatever each client reads and when. Clients join the
-/// feed at random steps, and one client is slow. Each patch holds only
-/// the rows that changed, and an `as_of` names the rows that the client
-/// has. Some commits touch nothing that the ask reads, and a run after
-/// them reads no rows.
+/// feed at random steps, and one client is slow. In half of the seeds the
+/// first answer has no rows, so the first clients build all rows from
+/// patches. Each patch holds only the rows that changed, but a part can
+/// upsert a row of a touched hour that did not change. An `as_of` names
+/// the rows that the client has. Some commits touch nothing that the ask
+/// reads, and a run after them reads no rows. Some touch only some hours,
+/// and a run after them sends a part.
 #[test]
 fn events_give_the_rows_of_a_new_ask_at_each_id() {
+    let mut parts = 0;
     for seed in 0..SEEDS {
         let mut random = Random(seed);
         let mut lsn = 1;
         let mut answers = BTreeMap::new();
-        // The commits that touched what the ask reads.
-        let mut touched = BTreeSet::new();
-        answers.insert(Lsn(lsn).to_string(), random_answer(&mut random, lsn));
+        let mut commits = Commits {
+            touched: BTreeMap::new(),
+        };
+        let mut first = random_answer(&mut random, lsn);
+        if seed % 2 == 0 {
+            first = answered(lsn, Vec::new());
+        }
+        answers.insert(Lsn(lsn).to_string(), first);
         let mut fed = Fed {
             shares: Shares::new(2, 1 << 30),
             listed: None,
             subscribers: Vec::new(),
             clients: Vec::new(),
+            parts: BTreeMap::new(),
         };
         fed.join(&answers[&Lsn(lsn).to_string()]);
         for _ in 0..STEPS {
             let applied = Lsn(lsn).to_string();
-            match random.below(7) {
-                0 => {
+            match random.below(8) {
+                0 if random.below(4) == 0 => {
                     lsn += 1;
-                    touched.insert(Lsn(lsn));
+                    commits.touched.insert(Lsn(lsn), None);
                     let next = random_answer(&mut random, lsn);
                     answers.insert(Lsn(lsn).to_string(), next);
                 }
@@ -706,29 +865,38 @@ fn events_give_the_rows_of_a_new_ask_at_each_id() {
                     lsn += 1;
                     answers.insert(Lsn(lsn).to_string(), answered(lsn, rows));
                 }
+                0 | 2 => {
+                    let hours = random_hours(&mut random);
+                    lsn += 1;
+                    let next = random_part(&mut random, &answers[&applied], &hours, lsn);
+                    commits.touched.insert(Lsn(lsn), Some(hours));
+                    answers.insert(Lsn(lsn).to_string(), next);
+                }
                 // A run even when a channel is full: then that client keeps
                 // its rows.
-                2 => fed.run(&answers, &touched, lsn),
-                3 => fed.join(&answers[&applied]),
-                4 | 5 => {
+                3 => fed.run(&answers, &commits, lsn),
+                4 => fed.join(&answers[&applied]),
+                5 | 6 => {
                     let clients = u64::try_from(fed.clients.len()).unwrap();
                     let reader = usize::try_from(random.below(clients)).unwrap();
                     // Client 0 is slow: it seldom reads.
                     if reader > 0 || random.below(SLOW) == 0 {
-                        fed.clients[reader].read(&answers);
+                        fed.clients[reader].read(&answers, &fed.parts);
                     }
                 }
                 _ => send_as_of(&status(Some(lsn)), &fed.subscribers),
             }
         }
         for client in &mut fed.clients {
-            client.read(&answers);
+            client.read(&answers, &fed.parts);
         }
         let applied = Lsn(lsn).to_string();
-        fed.run(&answers, &touched, lsn);
+        fed.run(&answers, &commits, lsn);
         for client in &mut fed.clients {
-            client.read(&answers);
+            client.read(&answers, &fed.parts);
             assert_eq!(client.id, applied, "seed {seed}");
         }
+        parts += fed.parts.len();
     }
+    assert!(parts > 500, "{parts} parts");
 }

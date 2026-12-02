@@ -406,32 +406,36 @@ cost of the subscriptions. After the last commit, the rows of each
 subscription must be the rows of a new `POST /ask` of its ask, or the
 run stops. `just subscribe --help` lists the flags.
 
-Two runs on 2026-12-01, on the machine of the [Results](#results),
+Runs on 2026-12-02, on the machine of the [Results](#results),
 PostgreSQL 18, `--seconds 20`, the ask "Trips per hour by borough,
 one month" with 4,454 rows:
 
-| Measure | Equal asks | Different asks |
-| --- | ---: | ---: |
-| Commits | 200, 10.0 a second | 200, 10.0 a second |
-| Patch events | 7,800 | 5,098 |
-| Commit to event, median | 139.4 ms | 202.9 ms |
-| Commit to event, p99 | 265.4 ms | 1,120.6 ms |
-| Commit to event, max | 268.4 ms | 1,991.1 ms |
-| Bytes of a patch, median | 230 | 267 |
-| Bytes of a `POST /ask` | 287,372 | 287,372 |
-| Straum CPU, no commits, no subscriptions | 0.6% of a core | 0.6% of a core |
-| Straum CPU, no commits, 100 subscriptions | 0.7% of a core | 1.1% of a core |
-| Straum CPU, commits, no subscriptions | 0.7% of a core | 0.7% of a core |
-| Straum CPU, commits, 100 subscriptions | 3.8% of a core | 123.7% of a core |
+| Measure | 100 equal asks | 20 different asks | 100 different asks |
+| --- | ---: | ---: | ---: |
+| Commits | 200, 10.0 a second | 200, 10.0 a second | 200, 10.0 a second |
+| Patch events | 8,000 | 1,590 | 5,905 |
+| Commit to event, median | 134.4 ms | 129.0 ms | 172.7 ms |
+| Commit to event, p99 | 254.7 ms | 251.6 ms | 1,382.2 ms |
+| Commit to event, max | 260.0 ms | 254.6 ms | 3,514.0 ms |
+| Bytes of a patch, median | 956 | 965 | 1,222 |
+| Bytes of a `POST /ask` | 287,372 | 287,372 | 287,372 |
+| Straum CPU, no commits, no subscriptions | 0.6% of a core | 0.6% of a core | 0.5% of a core |
+| Straum CPU, no commits, with the subscriptions | 0.6% of a core | 0.8% of a core | 0.8% of a core |
+| Straum CPU, commits, no subscriptions | 0.7% of a core | 0.7% of a core | 0.5% of a core |
+| Straum CPU, commits, with the subscriptions | 2.0% of a core | 5.1% of a core | 14.6% of a core |
+| Straum CPU of the subscriptions, commits | 1.4% of a core | 4.4% of a core | 14.1% of a core |
 
 The subscriptions to equal asks share one feed. Straum answers the ask
-once at each gap and writes one patch for all of them. So the 100
-subscriptions used 3.1% of a core while commits came. Each of the 100
-different asks has its own feed, and each run answers the full ask.
-They used 123.1% of a core, about 1.2% each. A patch has less than 0.1%
-of the bytes of a `POST /ask`.
+once at each gap and writes one patch for all of them. Each of the
+different asks has its own feed. A commit touches one hour, so each run
+reads only the hours that the commits touched ([What a run
+reads](asks.md#what-a-run-reads)). The 100 different asks used
+14.1% of a core while commits came, about 0.14% each. A patch holds each
+row of the touched hours, about 0.4% of the bytes of a `POST /ask`.
 
-The median is less than the gap of 250 ms. One Python process reads all
+The median is less than the gap of 250 ms. With 100 different asks, a
+run often finds no free turn of the subscriptions. Then it waits for the
+next gap, which makes the p99 longer. One Python process reads all
 subscriptions, and this client can make the time to an event longer.
 With no commits, the subscriptions used almost no CPU time.
 

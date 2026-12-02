@@ -2,6 +2,7 @@
 //! the limits, and helpers that write rows, build asks and start a writer.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
@@ -211,6 +212,26 @@ pub fn count_aside(app: &App, fact: &str) -> Result<Value, AnswerError> {
 /// The answer a fresh load of the database gives now.
 pub fn reference_answer(database: &Database, ask: &Ask) -> Answer {
     database.store_at(&spec(), database.lsn()).ask(ask).unwrap()
+}
+
+/// The rows of `then` outside `spans` and the rows of `part`, sorted by
+/// row key, as a client merges a part into the rows that it has.
+pub fn merged(then: &Answer, part: &Answer, spans: &[Range<i64>]) -> Answer {
+    let time = then.columns.iter().position(|column| column.is_time);
+    let mut rows = part.rows.clone();
+    for row in &then.rows {
+        let Datum::Int(seconds) = row.keys[time.unwrap()] else {
+            panic!("a time key is a bucket start");
+        };
+        if !spans.iter().any(|span| span.contains(&seconds)) {
+            rows.push(row.clone());
+        }
+    }
+    rows.sort_by(|left, right| left.keys.cmp(&right.keys));
+    Answer {
+        columns: part.columns.clone(),
+        rows,
+    }
 }
 
 /// An answer row of one key and one count.

@@ -2,9 +2,10 @@
 //! a `patch` after a commit, the refusals of the first ask, the 503 past
 //! the turns of the subscriptions, `error` events, the `end` event at the
 //! deadline and at a stop, the bytes that a subscription holds until its
-//! client hangs up, the one feed of equal asks, and the empty patch after a
-//! commit that touched nothing that the ask reads. Each test reads the
-//! events as the chunks of the body.
+//! client hangs up, the one feed of equal asks, the empty patch after a
+//! commit that touched nothing that the ask reads, and the patch of an ask
+//! with no time key, which runs in full. Each test reads the events as the
+//! chunks of the body.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -181,6 +182,32 @@ fn a_commit_outside_the_range_of_a_subscription_sends_an_empty_patch() {
     assert_eq!(
         data(&patch, "17/0", "patch"),
         r#"{"upsert":[],"delete":[]}"#
+    );
+    server.stop();
+}
+
+/// An ask with no time key adds up all its range, so a commit in it runs
+/// the whole ask. The patch holds the one row that changed.
+#[test]
+fn a_commit_in_the_range_of_an_ask_with_no_time_key_runs_it_in_full() {
+    let mut writer = loaded();
+    let server = serve(writer.app().clone());
+    let by_kind = ask(
+        "SELECT kind, trips FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY kind",
+        r#"["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]"#,
+    );
+    let mut subscribed = subscribe(server.address, &by_kind);
+    assert_eq!(subscribed.status, 200, "{}", subscribed.head);
+    data(&subscribed.next_event().unwrap(), "16/B374D848", "rows");
+    assert_eq!(writer.step().unwrap(), Step::Applied(COMMIT));
+    let patch = subscribed.next_event().unwrap();
+    let answer = call(server.address, "POST", "/ask", &by_kind).body;
+    let kind_1 = r#"{"kind":1,"#;
+    let row = &answer[answer.find(kind_1).unwrap()..];
+    let row = &row[..=row.find('}').unwrap()];
+    assert_eq!(
+        data(&patch, "17/0", "patch"),
+        format!(r#"{{"upsert":[{row}],"delete":[]}}"#)
     );
     server.stop();
 }

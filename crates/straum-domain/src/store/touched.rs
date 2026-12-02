@@ -1,10 +1,12 @@
 //! What changes touched of each view since the writer last took it: the
 //! `date_bin` buckets of the fact rows that came or went, or the whole
 //! view. Each `&mut` method of the store marks what it changed, so an ask
-//! that no change touched still has the answer it had (ADR-0024).
+//! that no change touched still has the answer it had, and an ask by the
+//! time has it outside the spans of the touched buckets (ADR-0024).
 
 use std::collections::BTreeSet;
 use std::mem;
+use std::ops::Range;
 
 use crate::ask::Ask;
 use crate::rollup::RowError;
@@ -15,6 +17,9 @@ use super::{DimIndex, FactIndex, Store};
 /// More buckets than this in one take touch the whole view, so what the
 /// writer keeps of each commit stays small.
 const MOST_BUCKETS: usize = 256;
+
+/// More spans than this run the whole ask: each span is an ask of its own.
+const MOST_SPANS: usize = 16;
 
 /// What changes touched of one view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,22 +46,48 @@ impl Store {
         mem::replace(&mut self.touched, none)
     }
 
-    /// Whether `touched`, as [`Store::take_touched`] gave it, can change
-    /// the answer to `ask`. An ask reads only the buckets of its range.
-    /// An open end reads to the buckets held, and any change can move
-    /// them.
-    pub fn touches(&self, touched: &[Touched], ask: &Ask) -> bool {
-        // An ask of no view runs, so that the spec refuses it.
-        let Some(fact) = self.fact_index(ask.view.as_str()) else {
-            return true;
-        };
-        let Some(Touched::Buckets(starts)) = touched.get(fact.0) else {
-            return true;
-        };
+    /// The spans of the range of `ask` whose rows `commits` can change,
+    /// each commit as [`Store::take_touched`] gave it: the bucket of the
+    /// ask's time key around each touched bucket, merged where they meet.
+    /// Empty when no commit touched what the ask reads. `None` when a
+    /// commit can change any row: it touched the whole view, or a bucket
+    /// that an ask with an open end or with no time key reads. More than
+    /// [`MOST_SPANS`] spans also give `None`.
+    pub fn spans(&self, commits: &[&[Touched]], ask: &Ask) -> Option<Vec<Range<i64>>> {
+        // An ask of no view, or of an empty range, runs, so that the spec
+        // refuses it.
+        let fact = self.fact_index(ask.view.as_str())?;
+        let mut starts = BTreeSet::new();
+        for touched in commits {
+            let Some(Touched::Buckets(touched)) = touched.get(fact.0) else {
+                return None;
+            };
+            starts.extend(touched);
+        }
+        // An open end reads to the buckets held, and any change can move
+        // them.
         let (Some(from), Some(to)) = (ask.from, ask.to) else {
-            return !starts.is_empty();
+            return starts.is_empty().then(Vec::new);
         };
-        from < to && starts.range(from..to).next().is_some()
+        if from >= to {
+            return None;
+        }
+        let mut width = None;
+        for key in &ask.keys {
+            width = width.or(self.fact(fact).time_width(key));
+        }
+        let mut spans: Vec<Range<i64>> = Vec::new();
+        for &start in starts.range(from..to) {
+            // Each row of an ask with no time key adds up the whole range.
+            let width = width?;
+            let row = width.bucket_start(start)?;
+            let end = row.saturating_add(i64::from(width.seconds)).min(to);
+            match spans.last_mut() {
+                Some(last) if last.end >= row => last.end = end,
+                _ => spans.push(row.max(from)..end),
+            }
+        }
+        (spans.len() <= MOST_SPANS).then_some(spans)
     }
 
     /// Marks the `date_bin` bucket of `row`, a row of `fact`. No ask

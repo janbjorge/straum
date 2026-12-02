@@ -420,7 +420,7 @@
       },
       "Patch": {
         "type": "object",
-        "description": "The data of a patch event: the rows that changed after the last rows or patch event. The order of the rows in a patch is not fixed. A patch with no rows gives only a new id.",
+        "description": "The data of a patch event: the rows that changed after the last rows or patch event. The order of the rows in a patch is not fixed. A patch can also upsert a row that did not change, so upsert each row by row key. A patch with no rows gives only a new id.",
         "required": ["upsert", "delete"],
         "additionalProperties": false,
         "properties": {

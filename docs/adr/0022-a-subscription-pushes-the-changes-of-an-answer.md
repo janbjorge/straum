@@ -1,6 +1,6 @@
 # ADR-0022: A subscription pushes the changes of an answer
 
-Status: Accepted 2026-11-30; revised 2026-12-01
+Status: Accepted 2026-11-30; revised 2026-12-02
 
 ## Context
 
@@ -48,7 +48,8 @@ keeps the subscription state of each client. It repeats these steps:
 3. Take an ask turn with `try_acquire`. Go to step 1 if none is free.
 4. Run the ask once, as `POST /ask` does. Compare its rows with the
    subscription state of each client. Skip the run when no commit after the
-   oldest state touched what the ask reads (ADR-0024). Then no row changed.
+   oldest state touched what the ask reads. Then no row changed. Read only
+   the touched buckets of an ask by the time with both ends (ADR-0024).
 5. Send a `patch` event to each client. Then change the state of that client.
 
 The row key is the `GROUP BY` columns of the ask. The rows of an answer are
@@ -66,6 +67,8 @@ The comparison has these assumptions and limits:
 
 - The client keeps the rows in a map by row key, and sorts them as an
   answer is sorted. The order of the rows in a patch is not fixed.
+- A run of only the touched buckets compares no hash. Its patch upserts
+  each row of these buckets, also a row that did not change (ADR-0024).
 - The rows of an answer are unique by row key.
 - A hash is valid only in its process. Straum does not send it or write it
   to disk.
@@ -147,7 +150,6 @@ Straum does not take these alternatives:
 This record does not decide these later changes. Each works behind the same
 events:
 
-- A run of only the buckets that commits touched (ADR-0024).
 - A resume from an LSN, as a new field of the body.
 - Admission by the measured time of each run, so that a heavy ask counts
   more than a light one.
@@ -156,12 +158,12 @@ events:
 
 - A client does not poll. It sees a change within the gap after the writer
   applies the commit.
-- One feed runs a full ask at each gap while commits that touch its ask
-  come (ADR-0024). The patch sends fewer bytes, but it does not use less
-  CPU time. Equal asks share that cost, and different asks do not. In the
-  bench at 10 commits a second, 100 subscriptions to one ask used 3.8% of a
-  core, and 100 to different asks used 123.7% (`just subscribe`,
-  `docs/src/performance.md`).
+- One feed runs its ask at each gap while commits that touch its ask
+  come. An ask by the time with both ends reads only the touched buckets
+  (ADR-0024). Equal asks share the cost of a run, and different asks do
+  not. In the bench at 10 commits a second, 100 subscriptions to one ask
+  used 1.4% of a core, and 100 to different asks used 14.1%
+  (`just subscribe`, `docs/src/performance.md`).
 - On a host with one core, the one turn of the subscriptions is also the only
   ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
   subscriptions, this can occur often.
@@ -175,5 +177,5 @@ events:
   buffer the reply. The guide says so.
 - A property test holds this rule. The `rows` event and all patches up to LSN
   L give the rows of a new ask at L. Its clients join one feed at random
-  steps, and one client is slow. A planted bug, such as a lost delete, makes
-  it fail.
+  steps, one client is slow, and runs read the whole ask or a part. A
+  planted bug, such as a lost delete, makes it fail.

@@ -2,7 +2,8 @@
 //! failure, the zones moving too. After every step the writer's answers
 //! must equal a fresh load of the database at the same LSN, dims and
 //! facts. An ask that is the same since an earlier LSN of the stream must
-//! equal a fresh load at that LSN.
+//! equal a fresh load at that LSN. The part of an ask since such an LSN,
+//! merged into the answer at that LSN, must equal the answer.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +13,8 @@ use straum_app::{AnswerError, App, Error, Lsn, Since, Step, Writer};
 use straum_domain::{Ask, Condition, Datum, Literal, Start, Window};
 
 use crate::common::{
-    BOROUGHS, DAY, Harness, LIMITS, RANGE, RIDERS, aside, ask, database, int, spec, text, watching,
-    zone,
+    BOROUGHS, DAY, Harness, LIMITS, RANGE, RIDERS, aside, ask, database, int, merged, spec, text,
+    watching, zone,
 };
 use crate::fake::{Database, Fake, Row, Write, id};
 
@@ -309,6 +310,8 @@ struct Seen {
     answered: usize,
     /// Asks that were the same since an LSN before the applied one.
     same: usize,
+    /// Asks that gave a part since an LSN before the applied one.
+    parts: usize,
     failed: usize,
     /// Failures from a change that no longer fit.
     unfit: usize,
@@ -353,6 +356,13 @@ fn check(app: &App, database: &Database, reached: &[Lsn], random: &mut Rng, tall
                 let then = database.store_at(&spec(), since).ask(&ask).unwrap();
                 assert_eq!(answered.answer, then, "the same since {since}: {ask:?}");
                 tally.same += usize::from(since < lsn);
+            }
+            Ok(Since::Part { part, spans }) => {
+                assert_eq!(part.applied, lsn);
+                let then = database.store_at(&spec(), since).ask(&ask).unwrap();
+                let merged = merged(&then, &part.answer, &spans);
+                assert_eq!(answered.answer, merged, "a part since {since}: {ask:?}");
+                tally.parts += 1;
             }
             Ok(Since::Whole(whole)) => assert_eq!(whole.answer, answered.answer),
             Err(error) => panic!("{error} since {since} for {ask:?}"),
@@ -459,6 +469,7 @@ fn follows_the_database() {
     // The run went through every path it claims to test.
     assert!(seen.answered > 1_000, "{seen:?}");
     assert!(seen.same > 100, "{seen:?}");
+    assert!(seen.parts > 100, "{seen:?}");
     assert!(seen.failed > seen.unfit, "{seen:?}");
     assert!(seen.unfit > 0, "{seen:?}");
     assert!(seen.aside > 0, "{seen:?}");

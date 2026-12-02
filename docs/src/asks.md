@@ -358,7 +358,7 @@ is one line of JSON.
 | Event | `data` |
 | --- | --- |
 | `rows` | The answer that `POST /ask` gives for the ask, then `key`: the names of the row key, the keys that `GROUP BY` names. It replaces all rows. |
-| `patch` | `upsert` holds each row that is new or changed, in the form of a row of `rows`. `delete` holds the row key of each row that is gone, as an object such as `{"bucket": "2026-11-11T00:00:00Z"}`. The order of the rows in a patch is not fixed. A patch with no rows, `{"upsert":[],"delete":[]}`, gives only the new `id`. |
+| `patch` | `upsert` holds each row that is new or changed, in the form of a row of `rows`. It can also hold a row that did not change ([What a run reads](#what-a-run-reads)). `delete` holds the row key of each row that is gone, as an object such as `{"bucket": "2026-11-11T00:00:00Z"}`. The order of the rows in a patch is not fixed. A patch with no rows, `{"upsert":[],"delete":[]}`, gives only the new `id`. |
 | `as_of` | The `as_of` of [the answer](#the-answer), as a JSON string. Straum sends it every 15 s while the applied LSN stays at the `id` of the last event. The rows are then still the answer at that time. |
 | `error` | A JSON string: the lines of `errors` that `POST /ask` gives for the error, joined with a newline. The reply ends after it. |
 | `end` | `{}`. Straum stops, or the connection reaches its deadline, 5 minutes after it opened ([Connections](deploy.md#connections)). The reply ends after it. |
@@ -371,11 +371,14 @@ because Straum can add more.
 
 Straum looks for a new commit every 250 ms. When the applied LSN moved,
 it answers the ask again, unless no commit touched what the ask reads.
-It sends a `patch` with the rows that changed, also when no row
-changed. So the reply is not silent while Straum applies commits that
-change other rows. While no commit comes, the `as_of` event comes every
-15 s. The reply is silent for longer only while no turn is free for the
-runs of the subscription.
+When it can, it reads only the buckets that the commits touched ([What
+a run reads](#what-a-run-reads)).
+
+It sends a `patch` with the rows that changed, also when no row changed.
+So the reply is not silent while Straum applies commits that change
+other rows. While no commit comes, the `as_of` event comes every 15 s.
+The reply is silent for longer only while no turn is free for the runs
+of the subscription.
 
 Subscriptions with an equal ask share one run. Straum answers the ask
 once and sends the same `patch` to each of them. Two asks are equal
@@ -423,10 +426,42 @@ first answer past that limit gets 400 with the error
 Here M is that limit. A later event past the limit ends the
 subscription with an `error` event with the same text.
 
+### What a run reads
+
+Straum records what each commit changes of each view: the `date_bin`
+bucket of each fact row that comes or goes, or all of the view. A run
+reads only what the commits after the oldest rows of its clients
+touched:
+
+- When no commit touched a bucket in the range of the ask, the run reads
+  no cell. Its `patch` has no rows.
+- An ask by the time, `bucket` or `buckets()`, with both ends of the
+  range reads only the spans of the touched buckets. A span is the
+  bucket of the rows of the ask around a touched bucket. More than 16
+  spans read the whole ask.
+- Each other ask reads its whole range: an ask with no time key, and an
+  ask with an open end.
+
+These rules and limits apply:
+
+- A `patch` after a run of spans upserts each row of the spans, also a
+  row that did not change. So put each row of `upsert` in place by row
+  key. The `patch` is as large as the rows of the touched buckets.
+- Straum records a touch for each `date_bin` bucket, not for each key
+  value. So the `patch` holds each row of a touched bucket, not only the
+  rows of the key values that changed.
+- A dim change that the view joins, a truncate, a load, a horizon that
+  moves, or a change that fails touches all of the view. Then the next
+  run reads the whole ask.
+- Straum keeps what the last 1024 commits touched. When the rows of a
+  client are older, the run reads the whole ask.
+- A run of the whole ask compares the hashes of the rows ([Limits of
+  the hash](#limits-of-the-hash)).
+
 ### Limits of the hash
 
-Straum compares the hash of each new row with the hash of the row that
-the client has. These rules and limits apply:
+A run of the whole ask compares the hash of each new row with the hash
+of the row that the client has. These rules and limits apply:
 
 - Keep the rows in a map by row key. Apply the `rows` event and each
   `patch` to that map. The order of the rows in a patch is not fixed.
@@ -438,8 +473,8 @@ the client has. These rules and limits apply:
   in that process. Straum does not send a hash, and does not write one
   to disk.
 - Two rows can have the same hash. The odds are about 2.9e-39 for each
-  changed row. Then the client receives the change only with the next
-  change of that row. The client cannot find this lost change.
+  changed row. Then the client receives the change only with a later
+  `patch` that holds that row. The client cannot find this lost change.
 - The hash is of the JSON that an event writes. A change of a value
   that keeps its JSON sends no row. A new form of the JSON, for example
   after an upgrade, comes only with a new process. Then the client opens

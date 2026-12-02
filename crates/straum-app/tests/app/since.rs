@@ -1,11 +1,17 @@
 //! `App::ask_since`: an ask that no commit since an LSN touched has the
-//! answer that it had there, and reads no cell. Any doubt runs the ask in
-//! full: a touched bucket of its range, or a commit that the app forgot.
+//! answer that it had there, and reads no cell. An ask by the bucket reads
+//! only the spans of the touched buckets. Any doubt runs the ask in full:
+//! a touched bucket of an ask with no time key or an open end, a dim
+//! change, or a commit that the app forgot.
+
+use std::ops::Range;
 
 use straum_app::{App, Since, Step};
 use straum_domain::{Ask, Start, Window};
 
-use crate::common::{DAY, Harness, ask, insert, int, login, setup, text, trip, zone};
+use crate::common::{
+    DAY, Harness, ask, insert, int, login, merged, setup, text, trip, update, zone,
+};
 
 /// Every row of an answer.
 const EVERY_ROW: Window = Window {
@@ -31,11 +37,68 @@ fn same(app: &App, ask: &Ask, since: straum_app::Lsn, applied: straum_app::Lsn) 
             assert_eq!(at, applied);
             true
         }
-        Since::Whole(answered) => {
-            assert_eq!(answered.applied, applied);
+        Since::Part { part, .. } | Since::Whole(part) => {
+            assert_eq!(part.applied, applied);
             false
         }
     }
+}
+
+/// A trip touches only the bucket of its hour. An ask by the bucket since
+/// an LSN before it reads only that span. Its part, merged into the
+/// answer at that LSN, is the answer. A window that cuts the part, an
+/// open end, and a zone that the view joins, run the ask in full.
+#[test]
+fn an_ask_by_the_bucket_reads_only_the_touched_spans() {
+    let Harness {
+        database,
+        mut writer,
+    } = setup();
+    database
+        .borrow_mut()
+        .commit(vec![zone(1, "Bronx"), trip(1, 1, 1, 10)]);
+    let Step::Started(start) = writer.step().unwrap() else {
+        panic!("not started");
+    };
+    let app = writer.app().clone();
+    let by_hour = ask("trips", &["trips"], &["bucket", "kind"]);
+    let before = app.ask(&by_hour).unwrap().answer;
+    let hour = DAY + 3_600;
+    let later = vec![int(hour), int(2), int(1), int(5), text("bo")];
+    let tripped = database
+        .borrow_mut()
+        .commit(vec![insert("trips", 2, later)]);
+    writer.step().unwrap();
+    let Since::Part { part, spans } = app.ask_since(&by_hour, EVERY_ROW, start).unwrap() else {
+        panic!("a trip touches one bucket");
+    };
+    let end = hour + 3_600;
+    assert_eq!(spans, vec![Range { start: hour, end }]);
+    assert_eq!(part.applied, tripped);
+    assert_eq!(part.answer.rows.len(), 1);
+    let now = app.ask(&by_hour).unwrap().answer;
+    assert_eq!(merged(&before, &part.answer, &spans), now);
+    // A window that cuts the rows of the part reads the whole ask.
+    let none = Window {
+        start: Start::FromFirst(0),
+        count: 0,
+    };
+    let cut = app.ask_since(&by_hour, none, start).unwrap();
+    assert!(matches!(cut, Since::Whole(_)));
+    let mut open = by_hour.clone();
+    open.to = None;
+    assert!(matches!(
+        app.ask_since(&open, EVERY_ROW, start).unwrap(),
+        Since::Whole(_)
+    ));
+    database
+        .borrow_mut()
+        .commit(vec![update("zones", 1, vec![int(1), text("Queens")])]);
+    writer.step().unwrap();
+    assert!(matches!(
+        app.ask_since(&by_hour, EVERY_ROW, tripped).unwrap(),
+        Since::Whole(_)
+    ));
 }
 
 /// A commit of logins touches no trips, and a commit of a trip touches

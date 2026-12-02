@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -97,18 +98,20 @@ impl State {
         self.touched.push_back(Touches { lsn, views });
     }
 
-    /// Whether no commit after `since`, up to `applied`, touched what
-    /// `ask` reads. False when `touched` can lack such a commit.
-    fn untouched(&self, ask: &Ask, since: Lsn, applied: Lsn) -> bool {
+    /// The spans of `ask` that commits after `since`, up to `applied`,
+    /// touched, as [`Store::spans`] gives them. `None` when `touched` can
+    /// lack such a commit.
+    fn spans(&self, ask: &Ask, since: Lsn, applied: Lsn) -> Option<Vec<Range<i64>>> {
         if since < self.floor || since > applied {
-            return false;
+            return None;
         }
+        let mut commits = Vec::new();
         for commit in &self.touched {
-            if commit.lsn > since && self.store.touches(&commit.views, ask) {
-                return false;
+            if commit.lsn > since {
+                commits.push(commit.views.as_slice());
             }
         }
-        true
+        self.store.spans(&commits, ask)
     }
 }
 
@@ -160,6 +163,13 @@ pub enum Since {
     /// No commit after the LSN given touched what the ask reads. So the
     /// answer at this applied LSN is the answer at that LSN.
     Same(Lsn),
+    /// Commits after the LSN given touched only the rows whose time is in
+    /// `spans`. `part` holds these rows of the answer, sorted by row key.
+    /// Each other row is as it was at that LSN.
+    Part {
+        part: Answered,
+        spans: Vec<Range<i64>>,
+    },
     /// The answer, as [`App::ask_window`] gives it.
     Whole(Answered),
 }
@@ -231,15 +241,26 @@ impl App {
         self.answer(ask, Some(window))
     }
 
-    /// As [`App::ask_window`], unless no commit after `since` touched what
-    /// the ask reads. Then the answer is the one at `since`, and no cell
-    /// is read. One lock holds the store, the applied LSN and what each
-    /// commit touched, so they agree.
+    /// As [`App::ask_window`], unless commits after `since` touched only
+    /// some buckets of what the ask reads. With no bucket touched, the
+    /// answer is the one at `since`, and no cell is read. Else an ask by
+    /// the time with both ends reads only the spans of those buckets. An
+    /// error or a window that cuts their rows reads the whole ask. One
+    /// lock holds the store, the applied LSN and what each commit
+    /// touched, so they agree.
     pub fn ask_since(&self, ask: &Ask, window: Window, since: Lsn) -> Result<Since, AnswerError> {
         let state = self.read();
         let applied = state.applied.ok_or(AnswerError::NotReady)?;
-        if state.untouched(ask, since, applied) {
-            return Ok(Since::Same(applied));
+        if let Some(spans) = state.spans(ask, since, applied) {
+            if spans.is_empty() {
+                return Ok(Since::Same(applied));
+            }
+            if let Ok(read) = state.store.ask_spans(ask, &spans, Some(window))
+                && read.cut.count == read.cut.total
+            {
+                let part = self.answered(read, applied);
+                return Ok(Since::Part { part, spans });
+            }
         }
         self.answer_in(&state, ask, Some(window)).map(Since::Whole)
     }
@@ -259,17 +280,21 @@ impl App {
         // load knows the types the store checks.
         (state.store.spec().check_ask(ask)).map_err(AnswerError::Invalid)?;
         let applied = state.applied.ok_or(AnswerError::NotReady)?;
-        let WindowAnswer { answer, cut } =
-            (state.store.ask_window(ask, window)).map_err(AnswerError::Invalid)?;
+        let read = (state.store.ask_window(ask, window)).map_err(AnswerError::Invalid)?;
+        Ok(self.answered(read, applied))
+    }
+
+    /// `read`, which the store gave at `applied`, and how fresh it is.
+    fn answered(&self, read: WindowAnswer, applied: Lsn) -> Answered {
         // Straum never counts as applied what the store lacks, so the time
         // the progress was last caught up is never ahead of the answer.
         let as_of = self.progress().following.as_ref().expect(FOLLOWING).as_of();
-        Ok(Answered {
-            answer,
-            cut,
+        Answered {
+            answer: read.answer,
+            cut: read.cut,
             applied,
             as_of,
-        })
+        }
     }
 
     /// How Straum stands now: loaded or not, how far behind.

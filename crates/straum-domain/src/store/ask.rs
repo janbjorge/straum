@@ -22,7 +22,7 @@ use super::lookup::{
 use crate::value::{ColumnType, Threshold, Value};
 
 use super::{
-    Answer, AnswerColumn, CHECKED, FactIndex, Store, Window, WindowAnswer, bound_part_of,
+    Answer, AnswerColumn, CHECKED, Cut, FactIndex, Store, Window, WindowAnswer, bound_part_of,
     key_part_of, position_of,
 };
 
@@ -106,6 +106,39 @@ impl Store {
             answer: Answer { columns, rows },
             cut,
         })
+    }
+
+    /// The rows of the answer to `ask` whose time is in `spans`, as
+    /// [`Store::spans`] gives them, sorted by row key: an ask of each
+    /// span, cut to `window`. The cut adds up the cuts of the spans.
+    pub fn ask_spans(
+        &self,
+        ask: &Ask,
+        spans: &[Range<i64>],
+        window: Option<Window>,
+    ) -> Result<WindowAnswer, Vec<AskError>> {
+        let mut part = WindowAnswer {
+            answer: Answer {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            },
+            cut: Cut::whole(0),
+        };
+        let mut narrow = ask.clone();
+        for span in spans {
+            narrow.from = Some(span.start);
+            narrow.to = Some(span.end);
+            let WindowAnswer { answer, cut } = self.ask_window(&narrow, window)?;
+            part.answer.columns = answer.columns;
+            part.answer.rows.extend(answer.rows);
+            part.cut.count += cut.count;
+            part.cut.total += cut.total;
+        }
+        // A key before the time puts the rows of one span apart.
+        part.answer
+            .rows
+            .sort_unstable_by(|left, right| left.keys.cmp(&right.keys));
+        Ok(part)
     }
 
     /// Cells the ask reads.

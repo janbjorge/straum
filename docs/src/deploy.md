@@ -184,8 +184,11 @@ Straum serves a few subscriptions. Open them from a service that signs
 in its own clients and sends the events to them. Do not open a
 subscription for each user. Subscriptions with an equal ask share one
 run of the ask at each gap while commits that touch the ask come. Each
-other ask runs on its own. [Subscriptions](performance.md#subscriptions)
-gives the CPU time that a bench measured.
+other ask runs on its own. A run of an ask by the time with both ends
+reads only the touched buckets ([What a run
+reads](asks.md#what-a-run-reads)).
+[Subscriptions](performance.md#subscriptions) gives the CPU time that a
+bench measured.
 
 Subscriptions may run at most half as many asks at once as Straum has
 cores, at least one. They may also hold at most half of the bytes

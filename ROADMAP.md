@@ -85,5 +85,7 @@ Back when: a user asks to keep the password out of the DSN.
 - Percentile asks miss the 1 ms target; ADR-0005 lists the steps.
 - Keeping the widest width for a time, and a sliding window
   (ADR-0010).
-- A run of only the buckets that commits touched (ADR-0024), a resume
-  from an LSN, and admission by the measured time of each run (ADR-0022).
+- A touch for each key value, a part after a dim change or of an ask with
+  an open end, and states that share their rows in pieces (ADR-0024).
+- A resume from an LSN, and admission by the measured time of each run
+  (ADR-0022).

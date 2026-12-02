@@ -203,12 +203,17 @@ open.
   changed of a view: the start of the `date_bin` bucket of each fact row
   that came or went, or all of the view. A feed skips the run of an ask
   that no commit touched ([The store](design.md#the-store)).
+- **Span** (`Store::spans`, `Since::Part`): the bucket of the rows of an
+  ask around a touched bucket, in the range of the ask. Spans that meet
+  are one span. A feed runs an ask by the time with both ends only on its
+  spans ([What a run reads](asks.md#what-a-run-reads)).
 - **Event**: one message of a subscription: `rows`, `patch`, `as_of`,
   `error` or `end`. Its `id` is the applied LSN of the rows that the
   client has after it. Not a usage event.
 - **Patch**: the event with the rows that changed after the last `rows`
-  or `patch` event, in `upsert` and `delete`. A patch with no rows
-  gives only a new `id`.
+  or `patch` event, in `upsert` and `delete`. A patch after a run of
+  spans also upserts the rows of the spans that did not change. A patch
+  with no rows gives only a new `id`.
 - **Subscription state** (`State`): the row key and a 128-bit hash of
   each row that a client of a feed has. Clients at one LSN share one
   state. It holds no rows ([A subscription](design.md#a-subscription)).

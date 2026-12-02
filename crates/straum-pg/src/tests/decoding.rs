@@ -1,13 +1,16 @@
 //! The physical stream against logical decoding on one server: both read
 //! the same WAL, and the commits the physical stream yields equal a
-//! logical slot's byte for byte, for fixed and random workloads.
+//! logical slot's byte for byte, for fixed and random workloads. Over a
+//! random workload, the parts of each subscription give the answers.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use straum_app::{Commit, Lsn, Source, Step, Writer};
+use straum_app::{Commit, Lsn, Since, Source, Step, Writer};
+use straum_domain::{Answer, Ask, AskKey, Datum, Start, Width, Window};
 
 use super::references::*;
 use super::streams::*;
@@ -280,6 +283,110 @@ fn follow_from_a_random_start(
 
 /// Trip ids from here on are past every id a workload gives.
 const FIRST_ID_AFTER_THE_WORKLOAD: u64 = 1 << 40;
+
+/// Each ask of a feed across a random workload on the logical stream.
+/// After each step and a trip, the part that `App::ask_since` gives since
+/// the last LSN, merged into the rows at that LSN, is the answer of
+/// `App::ask`. The asks read trips by the hour, trips by the day and the
+/// borough of a zone, logins by the day, and trips by the hour to an open
+/// end.
+#[test]
+fn parts_merged_into_the_last_answer_follow_a_random_workload() {
+    let pg = plain(image(&tag()).with_cmd(&[
+        "-c",
+        "wal_level=logical",
+        "-c",
+        "max_prepared_transactions=8",
+    ]));
+    let every_row = Window {
+        start: Start::FromFirst(0),
+        count: usize::MAX,
+    };
+    let mut parts = 0;
+    for seed in seeds() {
+        let mut rng = Rng::new(4_000 + seed);
+        let mut db = random_db(&pg, &format!("parts{seed}"), &mut rng);
+        let mut writer = db.writer(SPEC);
+        started(&mut writer);
+        let app = writer.app().clone();
+        let asks = part_asks();
+        let mut held = Vec::new();
+        for ask in &asks {
+            held.push(app.ask(ask).unwrap());
+        }
+        let mut workload = Workload::new(&db);
+        let mut next = FIRST_ID_AFTER_THE_WORKLOAD;
+        for step in 0..STEPS / 2 {
+            workload.step(&mut rng, &mut db);
+            next += 1;
+            let written = db.run_committed(&rng.trip(next));
+            apply_through(
+                &mut writer,
+                written,
+                &Wait::new(&format!("{written} applied")),
+            );
+            for (ask, held) in asks.iter().zip(&mut held) {
+                match app.ask_since(ask, every_row, held.applied).unwrap() {
+                    Since::Same(applied) => held.applied = applied,
+                    Since::Part { part, spans } => {
+                        held.answer = merged(&held.answer, &part.answer, &spans);
+                        held.applied = part.applied;
+                        parts += 1;
+                    }
+                    Since::Whole(whole) => *held = whole,
+                }
+                let now = app.ask(ask).unwrap().answer;
+                assert_eq!(held.answer, now, "seed {seed}, step {step}, {ask:?}");
+            }
+        }
+        // A prepared transaction would hold up the slot of the next seed.
+        workload.finish(&mut db);
+    }
+    assert!(parts > 1_000, "{parts} parts");
+}
+
+/// The asks of [`parts_merged_into_the_last_answer_follow_a_random_workload`].
+fn part_asks() -> Vec<Ask> {
+    let by_hour = ask(
+        "trips",
+        &["trips", "fare", "riders", "fare_median"],
+        &["bucket", "kind"],
+    );
+    let mut by_day = ask("trips", &["trips", "tips"], &["borough"]);
+    by_day.keys.insert(
+        0,
+        AskKey::WiderBucket {
+            name: by_hour.keys[0].name().clone(),
+            width: Width { seconds: 86_400 },
+        },
+    );
+    let logins = ask("logins", &["logins"], &["bucket", "zone_id"]);
+    let open = Ask {
+        to: None,
+        ..by_hour.clone()
+    };
+    vec![by_hour, by_day, logins, open]
+}
+
+/// The rows of `then` outside `spans` and the rows of `part`, sorted by
+/// row key, as a client merges a part into the rows that it has.
+fn merged(then: &Answer, part: &Answer, spans: &[Range<i64>]) -> Answer {
+    let time = then.columns.iter().position(|column| column.is_time);
+    let mut rows = part.rows.clone();
+    for row in &then.rows {
+        let Datum::Int(seconds) = row.keys[time.unwrap()] else {
+            panic!("a time key is a bucket start");
+        };
+        if !spans.iter().any(|span| span.contains(&seconds)) {
+            rows.push(row.clone());
+        }
+    }
+    rows.sort_by(|left, right| left.keys.cmp(&right.keys));
+    Answer {
+        columns: part.columns.clone(),
+        rows,
+    }
+}
 
 /// The seeds the random workloads run: `STRAUM_TEST_SEEDS` of them (a
 /// few by default) from `STRAUM_TEST_SEED_FROM` (0), so CI can try new

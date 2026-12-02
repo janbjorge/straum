@@ -79,7 +79,7 @@ scripts:
 
 # Test both streams on random workloads; STRAUM_TEST_SEEDS=50 runs 50
 [group('check')]
-correctness: (test "straum-pg" "--" "tests::decoding::commits_what_logical_decoding_commits_at_random" "tests::decoding::follows_random_workloads_from_a_random_start" "tests::decoding::follows_random_workloads_from_a_random_logical_start")
+correctness: (test "straum-pg" "--" "tests::decoding::commits_what_logical_decoding_commits_at_random" "tests::decoding::follows_random_workloads_from_a_random_start" "tests::decoding::follows_random_workloads_from_a_random_logical_start" "tests::decoding::parts_merged_into_the_last_answer_follow_a_random_workload")
 
 # Write the heap fixtures again after a WAL layout change, for each postgres major
 [group('check')]
