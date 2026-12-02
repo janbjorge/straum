@@ -78,6 +78,19 @@ that file only when its group and others have no access to it.
 
 Back when: a user asks to keep the password out of the DSN.
 
+### An ask that waits for its write
+
+A client that needs its own write reads `caught_up` from `/status`,
+then asks
+([Seeing your own write](docs/src/asks.md#seeing-your-own-write)). The
+two requests must reach the same Straum. An `after` field could hold
+the ask until `caught_up` is at that LSN, and then answer. Then one
+request is enough, on any Straum. The field changes the API, so it
+needs an ADR.
+
+Back when: a user runs more than one Straum behind one address and
+needs their own write in the answer.
+
 ## Open in the records
 
 - A reload of one table, and applying a large commit in pieces

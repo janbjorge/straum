@@ -256,30 +256,36 @@ under the table. The layout may change; a program reads the JSON.
 
 ### Seeing your own write
 
-`Straum-LSN` is written as PostgreSQL writes a `pg_lsn`, such as
-`0/1A2B3C8`. A client that needs its own write in the answer can read
-`pg_current_wal_lsn()` on the same connection right after its commit,
-then ask until the header reaches it:
+A client that needs its own write in the answer reads
+`pg_current_wal_lsn()` on the same connection right after its commit.
+Under `synchronous_commit = off` the commit may not be written yet, so
+read `pg_current_wal_insert_lsn()` instead.
 
 ```sql
 COMMIT;
 SELECT pg_current_wal_lsn();  -- 0/1A2B3C8
 ```
 
+Then the client reads `caught_up` from `GET /status`, with
+`Accept: application/json`. When `caught_up` is at or past that log
+sequence number (LSN), the client asks. Every commit up to `caught_up`
+is applied, so the answer contains the write. WAL that holds nothing
+for Straum counts too, so `caught_up` gets past that LSN on a quiet
+database. A Straum that lags holds `caught_up` back, so give the wait
+a time limit.
+
 ```sql
-SELECT '0/1A2B3D0'::pg_lsn >= '0/1A2B3C8'::pg_lsn;  -- Straum-LSN >= mine
+SELECT '0/1A2B3D0'::pg_lsn >= '0/1A2B3C8'::pg_lsn;  -- caught_up >= mine
 ```
 
-Compare as `pg_lsn` or as two hexadecimal numbers, never as strings.
-Once the header is at or past the log sequence number (LSN) read, the
-answer contains the write. Under `synchronous_commit = off` the commit
-may not be written yet, so read `pg_current_wal_insert_lsn()` instead.
+`caught_up` and `Straum-LSN` are written as PostgreSQL writes a
+`pg_lsn`, such as `0/1A2B3C8`. Compare them as `pg_lsn` or as two
+hexadecimal numbers, never as strings. Do not wait for `Straum-LSN` to
+reach that LSN. It moves only when Straum applies a commit, so on a
+quiet database it can stay below that LSN.
 
-A header below the LSN read does not show that the write is missing.
-`pg_current_wal_lsn()` counts all WAL, including tables Straum doesn't
-follow, while the header moves only when Straum applies a commit. On a
-quiet database the header can stay below the LSN read even though the
-write is in, so give up after a timeout or fall back to `as_of`.
+Send the status read and the ask to the same Straum. Each Straum
+follows its own replication slot, so one Straum can be behind another.
 
 ## Errors
 
