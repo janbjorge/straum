@@ -207,8 +207,8 @@ const TCP: &str = "SELECT current_setting('tcp_keepalives_idle'),
     current_setting('tcp_keepalives_interval'), current_setting('tcp_keepalives_count'),
     current_setting('tcp_user_timeout')";
 
-/// Each session of Straum's, on both kinds of connection, gets Straum's
-/// TCP times. A time that the DSN's options set wins over Straum's.
+/// Each session of Straum's, on both kinds of connection, uses Straum's
+/// TCP times. A time that the DSN's options set replaces Straum's time.
 #[test]
 fn the_tcp_times_are_straums_unless_the_dsn_sets_them() {
     let pg = postgres();

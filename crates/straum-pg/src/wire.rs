@@ -40,10 +40,11 @@ const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c loc
                                -c idle_session_timeout=0";
 
 /// The TCP times of each session on the server, as startup options before
-/// the user's own, so that the user's win. After a network cut, the server
-/// on Linux ends each session after about 60 s, idle or not: 62 s to 68 s
-/// in `just tcp-cut`. Without `tcp_user_timeout`, it ends an idle session
-/// after about 120 s. Its defaults kept both kinds for more than 7 minutes.
+/// the user's own, so that the user's options replace them. After a
+/// network cut, the server on Linux ends each session after about 60 s,
+/// idle or not. `just tcp-cut` measured 62 s to 68 s. Without
+/// `tcp_user_timeout`, the server ends an idle session after about 120 s.
+/// Its defaults kept both kinds for more than 7 minutes.
 pub(crate) const TCP_TIMES: &str = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 \
                                    -c tcp_keepalives_count=6 -c tcp_user_timeout=60000";
 
@@ -247,7 +248,7 @@ fn link_local(address: &str) -> bool {
 }
 
 /// The startup options: Straum's TCP times, the user's own, then Straum's
-/// session settings. A later option wins.
+/// session settings. A later option replaces an earlier one.
 fn startup_options(user: Option<&str>, transaction_timeout: TransactionTimeout) -> String {
     let mut options = format!("{TCP_TIMES} ");
     if let Some(user) = user {
@@ -304,7 +305,7 @@ mod tests {
     use super::*;
 
     /// The user's own options come after Straum's TCP times and before
-    /// Straum's session settings: a later option wins.
+    /// Straum's session settings. A later option replaces an earlier one.
     #[test]
     fn the_users_options_come_between_straums() {
         let options = startup_options(Some("endpoint=ep-1"), TransactionTimeout::TurnedOff);

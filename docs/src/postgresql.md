@@ -169,10 +169,10 @@ Straum sets four keys after the DSN, so that they win. The
 `application_name` is `straum`, the `client_encoding` is `UTF8`, and
 `replication` is what each connection needs. `options` holds Straum's
 TCP times, then the options of the DSN, the service file or
-`PGOPTIONS`, then the session settings of Straum. A later option wins.
-Thus the user's options win over the TCP times ([What Straum costs the
-server](#what-straum-costs-the-server)), and Straum's session settings
-win over the user's options.
+`PGOPTIONS`, then the session settings of Straum. A later option
+replaces an earlier one. So the user's options replace the TCP times
+([What Straum costs the server](#what-straum-costs-the-server)).
+Straum's session settings replace the user's options.
 
 A list of hosts, a host name with several addresses and
 `load_balance_hosts=random` let libpq pick a server for each
@@ -387,7 +387,7 @@ inserts don't.
 
 Logical decoding also holds the changes of each open transaction until
 its commit. Past `logical_decoding_work_mem`, 64 MB by default, the
-server writes them to disk, and Straum gets them at the commit. Each
+server writes them to disk, and Straum receives them at the commit. Each
 role may set this value, so the DSN can raise it for Straum alone
 ([Connect](#2-connect)):
 
@@ -424,17 +424,19 @@ read the slot. The orchestrator then starts Straum again. The server
 does not see the cut. `wal_sender_timeout`, 60 s by default, ends the
 slot's session, which drops the slot. With the defaults of the server,
 the other sessions can stay for hours, and a load's session holds back
-vacuum. Thus Straum gives each of its sessions these TCP times:
+vacuum. To prevent this, Straum gives each of its sessions these TCP
+times:
 
 ```text
 -c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c tcp_user_timeout=60000
 ```
 
 On Linux, the server then ends each session about 60 s after the cut,
-idle or not. In tests on PostgreSQL 18, both kinds ended after 62 s
-to 68 s. With the defaults of the server, both were still there after
-7 minutes. A server without `tcp_user_timeout` ends an idle session after
-about 120 s. The DSN's `options` can give other values, which win. A
-value that the role or the database sets does not win.
+idle or not. In tests on PostgreSQL 18, both kinds ended after 62 s to
+68 s. With the defaults of the server, both were still there after 7
+minutes. A server without `tcp_user_timeout` ends an idle session after
+about 120 s. The DSN's `options` can give other values, and the server
+then uses them. The server does not use a value that the role or the
+database sets.
 
 Next: [Deploying Straum](deploy.md), to run it next to your apps.

@@ -4,9 +4,10 @@ Status: Accepted 2026-11-10; revised 2026-12-07
 
 ## Context
 
-Some changes can't be applied to cells: a row that doesn't fit, an
-altered table, a transaction too big to hold, or a slot that holds too
-much WAL. Each orchestrator already restarts a process that exits.
+Straum cannot apply some changes to cells. Examples are a row that does
+not fit, an altered table and a transaction too big to hold. A slot can
+also hold too much WAL. Each orchestrator already restarts a process
+that exits.
 
 ## Decision
 
@@ -16,17 +17,19 @@ start loads from a new slot. Straum also stops past
 and `--max-memory` (ADR-0010). Azure fixes `max_slot_wal_keep_size` at
 `-1`, so there `--max-retained-wal` is the only WAL limit.
 
-The stream reports the WAL that it has read, not the WAL that the
-writer has applied. A temporary slot never streams twice, so the server
-needs none of that WAL.
+The stream reports the WAL that it has read, not the WAL that the writer
+has applied. A temporary slot never streams twice, so the server does
+not use that WAL again.
 
 A watchdog on its own connection reads the WAL that the slot holds each
-second. Past the limit, or after 10 seconds without a reading, it shuts
-the sockets of the stream. Then it ends the slot's session each second
-until the slot is gone. This works when all other threads are stuck.
+second. Past the limit, or when it cannot read the slot for 10 seconds,
+it shuts the sockets of the stream. Then it ends the slot's session each
+second until the slot is gone. This works when no other thread of Straum
+moves.
 
-Lag is the time since the last `pg_current_wal_insert_lsn()` reading
-that Straum has wholly applied. `/readyz` is off past `--max-lag`.
+Once a second, the writer reads `pg_current_wal_insert_lsn()`. Lag is
+the time since the last value that Straum has wholly applied. `/readyz`
+is off past `--max-lag`.
 
 Rejected:
 
@@ -41,8 +44,9 @@ Rejected:
 
 - Straum has one recovery path: a new start.
 - A network cut stops Straum after 10 seconds. With Straum's TCP times,
-  the server ended an idle and a sending session 62 s to 68 s after a
-  cut (PostgreSQL 18, Linux). With its defaults, both were still there
-  after 7 minutes. `just tcp-cut` measures this again.
+  the server ended an idle session and a session that sent data 62 s to
+  68 s after a cut. The test used PostgreSQL 18 on Linux. With the
+  defaults of the server, both sessions were still there after 7
+  minutes. `just tcp-cut` measures this again.
 - No reply comes between a failure and the next start. The last log
   lines say why Straum stopped.
