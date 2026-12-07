@@ -127,6 +127,11 @@ cost-bench: (test "straum-domain" "--release" "--test" "cost" "--" "--ignored" "
 [group('bench')]
 agent-eval *args:
     bench/agent_eval.py "$@"
+# Time how long PostgreSQL keeps a session after a network cut; --help lists the flags
+[group('bench')]
+tcp-cut *args:
+    bench/tcp_cut.py "$@"
+
 # Time the patches of POST /subscribe on the taxi trips; --help lists the flags
 [group('bench')]
 subscribe *args:

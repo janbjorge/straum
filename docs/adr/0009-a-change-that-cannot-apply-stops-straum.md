@@ -41,8 +41,8 @@ Rejected:
 
 - Straum has one recovery path: a new start.
 - A network cut stops Straum after 10 seconds. With Straum's TCP times,
-  the server ended an idle and a sending session 62 s after a cut
-  (PostgreSQL 18, Linux). With its defaults, both were still there
-  after 7 minutes.
+  the server ended an idle and a sending session 62 s to 68 s after a
+  cut (PostgreSQL 18, Linux). With its defaults, both were still there
+  after 7 minutes. `just tcp-cut` measures this again.
 - No reply comes between a failure and the next start. The last log
   lines say why Straum stopped.

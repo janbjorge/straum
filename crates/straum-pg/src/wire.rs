@@ -41,9 +41,9 @@ const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c loc
 
 /// The TCP times of each session on the server, as startup options before
 /// the user's own, so that the user's win. After a network cut, the server
-/// on Linux ends each session after about 60 s, idle or not: 62 s in a
-/// test. Without `tcp_user_timeout`, it ends an idle session after about
-/// 120 s. Its defaults kept both kinds for more than 7 minutes.
+/// on Linux ends each session after about 60 s, idle or not: 62 s to 68 s
+/// in `just tcp-cut`. Without `tcp_user_timeout`, it ends an idle session
+/// after about 120 s. Its defaults kept both kinds for more than 7 minutes.
 pub(crate) const TCP_TIMES: &str = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 \
                                    -c tcp_keepalives_count=6 -c tcp_user_timeout=60000";
 

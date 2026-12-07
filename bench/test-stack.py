@@ -23,7 +23,8 @@ the check stop it. Stack.load_taxi_trips gets a fake loader and a psql
 that fails. bench/agent_eval.py scores an agent: its tests give it a
 fake model and fakes for HTTP and straum, and run --dry-run with no
 network and no subprocess. bench/agent_model.py makes a request from a
-conversation, and its tests read canned replies.
+conversation, and its tests read canned replies. bench/tcp_cut.py reads
+the TCP times from crates/straum-pg/src/wire.rs.
 """
 
 import argparse
@@ -70,6 +71,7 @@ materialized = load("materialized")
 retention = load("retention")
 agent_eval = load("agent_eval")
 agent_model = load("agent_model")
+tcp_cut = load("tcp_cut")
 SPEC = (BENCH / "trips.sql").read_text()
 # The newest trip, 2024-06-30T23:30:00Z, and a later server clock.
 NEWEST = 1_719_790_200
@@ -443,6 +445,18 @@ def said(text: str):
 def used(name: str, given: dict):
     """A model turn with one tool call."""
     return agent_model.Reply("", [agent_model.Call(f"call-{name}", name, given)])
+
+
+class TcpTimes(unittest.TestCase):
+    def test_reads_the_times_of_the_code(self):
+        times = tcp_cut.tcp_times(tcp_cut.WIRE.read_text())
+        self.assertIn("-c tcp_keepalives_idle=", times)
+        self.assertTrue(times.endswith("-c tcp_user_timeout=60000"), times)
+        self.assertNotIn("\\", times)
+
+    def test_a_source_without_the_times_stops(self):
+        with self.assertRaises(SystemExit):
+            tcp_cut.tcp_times("const OTHER: &str = \"-c work_mem=7MB\";")
 
 
 class FakeModel:

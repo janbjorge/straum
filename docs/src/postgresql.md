@@ -431,9 +431,9 @@ vacuum. Thus Straum gives each of its sessions these TCP times:
 ```
 
 On Linux, the server then ends each session about 60 s after the cut,
-idle or not. In a test on PostgreSQL 18, both kinds ended after 62 s,
-and with the defaults of the server both were still there after 7
-minutes. A server without `tcp_user_timeout` ends an idle session after
+idle or not. In tests on PostgreSQL 18, both kinds ended after 62 s
+to 68 s. With the defaults of the server, both were still there after
+7 minutes. A server without `tcp_user_timeout` ends an idle session after
 about 120 s. The DSN's `options` can give other values, which win. A
 value that the role or the database sets does not win.
 
