@@ -41,9 +41,9 @@ const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c loc
 
 /// The TCP times of each session on the server, as startup options before
 /// the user's own, so that the user's win. After a network cut, the server
-/// ends an idle session after about 120 s. On Linux, it ends a session
-/// after 60 s of data that Straum did not acknowledge. Its defaults can
-/// keep a session that holds back vacuum for hours.
+/// on Linux ends each session after about 60 s, idle or not: 62 s in a
+/// test. Without `tcp_user_timeout`, it ends an idle session after about
+/// 120 s. Its defaults kept both kinds for more than 7 minutes.
 pub(crate) const TCP_TIMES: &str = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 \
                                    -c tcp_keepalives_count=6 -c tcp_user_timeout=60000";
 

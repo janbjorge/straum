@@ -430,9 +430,11 @@ vacuum. Thus Straum gives each of its sessions these TCP times:
 -c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c tcp_user_timeout=60000
 ```
 
-The server then ends an idle session after about 120 s without an
-answer. On Linux, it ends a session after 60 s of data that Straum did
-not acknowledge. The DSN's `options` can give other values, which win.
-A value that the role or the database sets does not win.
+On Linux, the server then ends each session about 60 s after the cut,
+idle or not. In a test on PostgreSQL 18, both kinds ended after 62 s,
+and with the defaults of the server both were still there after 7
+minutes. A server without `tcp_user_timeout` ends an idle session after
+about 120 s. The DSN's `options` can give other values, which win. A
+value that the role or the database sets does not win.
 
 Next: [Deploying Straum](deploy.md), to run it next to your apps.
