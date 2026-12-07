@@ -1,6 +1,6 @@
 # ADR-0014: The guide is one path of fixed pages
 
-Status: Accepted 2026-11-16; revised 2026-11-25
+Status: Accepted 2026-11-16; revised 2026-12-07
 
 ## Context
 
@@ -58,8 +58,13 @@ Off the path, looked up rather than read:
   of the last hour, and the same numbers in SQL. It shows each step on
   the `usage` view, and owns no fact of the reference.
 - Contributing: `design.md` (crates, store, invariants, machines, which
-  record shaped what) and `reading-the-code.md`. Design names the code;
-  the mechanism it links to How Straum works.
+  record shaped what), `save-file.md` and `reading-the-code.md`. Design
+  names the code; the mechanism it links to How Straum works.
+  `save-file.md` is the save file: why Straum has its own format, the
+  layout from the file to the byte, the CRCs, the reader's outcomes,
+  the durable save, how a later version extends it. It owns the byte
+  maps and the example of `straum inspect`. ADR-0026 owns the decision
+  and the reasons; `cli.md` owns the command and its exit codes.
 
 Rules for every page:
 
@@ -93,7 +98,7 @@ A new page, a moved fact or a changed order edits this record first.
 - A restructure is a diff against this list, not a rewrite.
 - A reader on the path never meets a term before its page.
 - Some repetition remains on purpose: a link's sentence of context.
-- Fifteen pages to keep true: running splits into deploy and the CLI
+- Sixteen pages to keep true: running splits into deploy and the CLI
   reference, and trying Straum on your own tables has a page of its
   own, with its compose file and its script. Usage metering has a page
   of its own, because it is the first use case that we show to users

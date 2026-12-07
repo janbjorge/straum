@@ -1,0 +1,285 @@
+# The save file
+
+How does Straum write its state to disk, and how does it know that the
+file it reads back is correct? The code is in `crates/straum-disk`.
+[ADR-0026](https://github.com/janbjorge/straum/blob/main/docs/adr/0026-the-save-file-is-a-container-of-checked-sections.md)
+gives the rules and the reasons. The
+[glossary](glossary.md#saved-state) gives each term.
+
+Today, a start loads each table from PostgreSQL again. Later, a start
+will resume from a save file and skip that full load
+([research/PERSISTENCE.md](https://github.com/janbjorge/straum/blob/main/research/PERSISTENCE.md)).
+No code calls `straum-disk` yet. Only
+[`straum inspect`](cli.md#straum-inspect) reads a file.
+
+## Why Straum has its own format
+
+A disk can change a bit, cut a file or lose a write. A file from
+another build can have another layout. If Straum accepts such a file,
+it gives wrong answers. A full load is always correct, so the reader
+must refuse each file that it cannot prove whole.
+
+The research examined SQLite, RocksDB, LMDB, `redb`, `fjall`,
+Parquet, Protobuf, `serde` and Arrow IPC. Each one adds a dependency,
+a C build or `unsafe` code. Some of them also leave a part of the file
+without a check. SQLite has no page checksum by default. The page CRC
+of Parquet is optional and does not cover the page header. Protobuf
+can give two byte strings for one state.
+
+Our own format gives these gains:
+
+- Each save frame of at most 4 MiB has its own cyclic redundancy check
+  (CRC). So the CRC finds each error of 3 bits.
+- Each CRC starts with a seed. A correct part from another file or
+  another position fails its CRC.
+- The head CRC covers the tag, the flags and the length of a section.
+- The reader checks the version before any CRC. So a file of another
+  version is unsupported, not damaged.
+- A later build can add a section, and an older build can skip it.
+- The crate has no dependency and no `unsafe` code.
+
+ADR-0026 gives each alternative and the research behind each gain.
+
+## The parts of a file
+
+A save file is one stream. `FileWriter` in `write.rs` writes it from
+the first byte to the last. `FileReader` in `read.rs` reads it in
+the same order:
+
+```text
++---------+---------+----------+-----------+-----+-----------+-----+
+| magic   | version | file id  | section 0 | ... | section n | END |
+| 8 bytes | u32     | 16 bytes | HEADER    |     |           |     |
++---------+---------+----------+-----------+-----+-----------+-----+
+  byte 0    byte 8    byte 12    byte 28
+```
+
+The magic `STRAUM\0\0` never changes. The version stays at byte 8
+in each version. The file id is 16 random bytes, new for each save
+(`FileId::random`). Each integer is little-endian and has a fixed
+width, so one state gives one byte string. Section 0 is always HEADER
+(`Header`). END is the last part, and no byte follows it.
+
+## A section and its save frames
+
+A section is a head and save frames:
+
+```text
+section head: 20 bytes
++-----+-------+--------+----------+
+| tag | flags | length | head CRC |
+| u32 | u32   | u64    | u32      |
++-----+-------+--------+----------+
+save frame 0, save frame 1, ... each one:
++--------+-------------------------+-----------+
+| length | payload                 | frame CRC |
+| u32    | 1 byte to 4 MiB         | u32       |
++--------+-------------------------+-----------+
+```
+
+The payload is opaque bytes. The container does not know their
+encoding, except in HEADER. The caller tells `FileWriter::write_frame`
+where each save frame ends, for example at a record. A save frame holds
+at most `FRAME_MAX`, 4 MiB. The lengths of the save frames add up to
+the length in the head. Flag bit 0 (`CRITICAL`) marks a critical
+section.
+
+END lists each section again, so the reader can find a lost or extra
+section:
+
+```text
++-------+-------+--------------------------------+---------+
+| tag 0 | count | one entry for each section:    | END CRC |
+| u32   | u32   | tag, flags, length, section    | u32     |
+|       |       | CRC (20 bytes)                 |         |
++-------+-------+--------------------------------+---------+
+```
+
+## The bytes of HEADER and END
+
+HEADER is section 0, with tag 1 and flags `0x1` (critical). Its
+payload is `HEADER_LENGTH`, 76 bytes, in one save frame. The caller
+computes each field. The start check will compare them with PostgreSQL
+and with this build. This map gives the offsets in a file with only
+HEADER:
+
+```text
+offset  size  part
+     0     8  magic "STRAUM\0\0"
+     8     4  version, 1
+    12    16  file id
+    28     4  section head: tag, 1 (HEADER)
+    32     4  section head: flags, 0x1 (critical)
+    36     8  section head: length, 76
+    44     4  section head: head CRC
+    48     4  save frame 0: length, 76
+    52     8    log sequence number (LSN), u64
+    60     4    timeline, u32
+    64     8    system identifier, u64
+    72    32    spec hash
+   104    16    witness
+   120     8    format fingerprint, u64
+   128     4  save frame 0: frame CRC
+```
+
+The LSN is the write-ahead log (WAL) position that the saved state is
+complete up to. The timeline is the timeline of that LSN. The witness
+is the value of the witness row at the LSN. The format fingerprint
+changes when the encoding of the store changes.
+
+END follows the last section. In the same file it starts at byte 132:
+
+```text
+offset  size  part
+   132     4  tag, 0 (END)
+   136     4  count of sections, 1
+   140     4  entry 0: tag, 1
+   144     4  entry 0: flags, 0x1
+   148     8  entry 0: length, 76
+   156     4  entry 0: section CRC
+   160     4  END CRC
+   164        the end of the file
+```
+
+Each END entry has `END_ENTRY_LENGTH`, 20 bytes. So END has 12 bytes
+and 20 bytes for each section.
+
+## The CRCs
+
+Each CRC is CRC-32C, from our own safe code in `crc.rs`. Each CRC
+starts with a seed from `format.rs`:
+
+| CRC | Covers | Seed | Place |
+| --- | --- | --- | --- |
+| Head CRC | The tag, the flags and the length | File id, section index (`section_seed`) | After the head |
+| Frame CRC | The frame length and the payload | File id, section index, frame index (`frame_seed`) | After each save frame |
+| Section CRC | The payload of all save frames | File id, section index (`section_seed`) | Only in END |
+| END CRC | END up to the CRC | File id (`end_seed`) | The last 4 bytes |
+
+A CRC-32C finds each error of 3 bits only up to about 256 MiB. So
+each save frame has its own CRC, and a section can be larger than
+that. The writer computes each CRC while it writes, so it does not
+read the file again.
+
+## Whole, damaged or unsupported
+
+`FileReader::open` reads the magic, then the version, before it checks
+any CRC. A wrong magic makes the file damaged. A version that is not
+`VERSION` makes it unsupported. Then the reader checks each section in
+order: the head CRC, the flag bits, the tag and each save frame. It
+compares each length with the bytes that remain before it allocates. It
+holds one save frame at a time, so a large file uses little memory.
+
+The reader gives one of three outcomes. A file is whole when END
+matches each section and no byte follows. A `ReadError::Corrupt` gives
+the `Problem`, the byte, the section and the save frame. A
+`ReadError::Unsupported` gives another version, an unknown critical
+tag or an unknown flag bit. A `ReadError::Io` comes from the disk. In
+each case except a whole file, the caller loads in full.
+
+The caller uses the content only after `next_section` gives `None`,
+because only then did END match. `inspect` in `inspect.rs` records
+each part as the reader checks it. `straum inspect` prints that
+`Report`, and its exit code tells the three outcomes apart.
+
+## An example: a file with only HEADER
+
+The golden file `header-only.straum` has the 164 bytes of the maps
+above. `straum inspect` prints each part of it:
+
+```text
+$ straum inspect crates/straum-disk/tests/golden/header-only.straum
+file:               crates/straum-disk/tests/golden/header-only.straum, 164 bytes
+version:            1
+file id:            000102030405060708090a0b0c0d0e0f
+LSN:                1/6B374D48
+timeline:           3
+system identifier:  8286643330360056508
+spec hash:          404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+witness:            eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+format fingerprint: 0102030405060708
+section 0:          HEADER, critical, flags 0x1, 76 bytes at byte 28
+  frames:           1 read, each CRC matches
+END:                at byte 132, 1 sections, matches
+problem:            none, the file is whole
+```
+
+The lines tell this:
+
+- `file`: the path and the length of the file, 164 bytes.
+- `version` and `file id`: bytes 8 to 27. The test writes the file id
+  `00` to `0f` so that the bytes never change.
+- `LSN` to `format fingerprint`: the six fields of HEADER, from the
+  payload at byte 52. The LSN shows in the form that PostgreSQL uses.
+- `section 0`: the head at byte 28, with tag 1, flags `0x1` and the
+  length 76.
+- `frames`: the reader read one save frame, and its frame CRC matches.
+- `END`: END starts at byte 132, counts one section and matches it.
+- `problem`: the reader found no problem, so the file is whole.
+
+[Command line](cli.md#straum-inspect) gives each line of a damaged
+file and the exit code of each outcome.
+
+## A durable save
+
+`save.rs` writes a file to disk so that a crash leaves a whole file:
+
+```text
+lock straum.lock
+  -> write straum-save-RANDOM.tmp, sync_data after each 64 MiB
+  -> sync_all
+  -> rename over the old file
+  -> sync the directory
+```
+
+`Directory::lock` takes `straum.lock` with `File::try_lock`. Then it
+deletes the temp files that an earlier process left. A second process
+gets `LockError::Held`. `Directory::create_temp` gives a `TempFile`
+with a new random name. The `TempFile` calls `sync_data` after each
+`SYNC_STEP` of 64 MiB, so the dirty pages do not grow without a limit.
+`Directory::publish` calls `sync_all`, renames the temp file and syncs
+the directory.
+
+A failure before the rename keeps the old file, and the `TempFile`
+deletes itself when it drops. A failed directory sync after the rename
+leaves the old file or the new file, and each one is whole. The caller
+treats a failed save as not durable.
+
+## A later version
+
+A later build can add a section with a new tag. The caller gives a
+`Criticality` to `FileWriter::begin_section`. An older build checks
+the CRCs of an unknown optional section and skips it. An unknown
+critical section makes the file unsupported, so the older build loads
+in full. Tag 0 is END and tag 1 is HEADER, so no other section takes
+them (`WriteError::ReservedTag`).
+
+Flag bit 1 is for compressed save frames later. Version 1 does not set
+it. A version 1 reader finds the file unsupported if a section sets it.
+A change to the layout of the container changes `VERSION`. Straum has
+no reader for an older or a newer version. A change to the encoding in
+a section changes the format fingerprint in HEADER, which the caller
+computes.
+
+## Test the format
+
+Run the tests of the crate:
+
+```text
+just test straum-disk
+```
+
+The golden files in `crates/straum-disk/tests/golden` freeze the bytes
+of version 1. `tests/disk/golden.rs` writes `header-only.straum` and
+`sample.straum` again and compares each byte. It also compares them
+with the reference encoder in `tests/disk/reference.rs`. Each change of
+the bytes makes these tests fail. A new `VERSION` also changes the
+bytes, so the tests fail until the golden files have the new bytes.
+
+To change the layout, do these steps in one commit:
+
+1. Increase `VERSION` in `format.rs`.
+2. Write the new golden files by hand from the bytes of the new writer.
+   No command writes them.
+3. Check each new golden file against the reference encoder.
+4. Change the layout on this page and in ADR-0026.

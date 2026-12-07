@@ -30,4 +30,5 @@
 # Contributing
 
 - [Design](design.md)
+- [The save file](save-file.md)
 - [Reading the code](reading-the-code.md)

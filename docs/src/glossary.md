@@ -385,7 +385,7 @@ open.
 
 - **Save file**: the file that Straum saves its state in: a magic, a
   version, a file id, sections and END
-  ([The save file](design.md#the-save-file), ADR-0026).
+  ([The save file](save-file.md), ADR-0026).
 - **File id**: 16 random bytes, new for each save. Each CRC of the save
   file starts with it, so a part from another file fails (ADR-0026).
 - **Section**: a part of a save file, with a tag, flags and a length,
