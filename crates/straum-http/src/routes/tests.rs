@@ -286,3 +286,33 @@ fn an_answer_of_more_rows_is_refused_naming_them() {
          narrow the ask: a shorter range, fewer keys or a filter"
     );
 }
+
+#[test]
+fn accept_picks_the_format_with_the_highest_weight() {
+    let cases = [
+        ("text/plain;q=0.1, application/json;q=0.9", JSON, JSON),
+        ("application/json;q=0.5, text/plain", TEXT, TEXT),
+        ("text/plain;q=0.8, application/json;q=0.8", TEXT, TEXT),
+        ("application/json;q=0.8, text/plain;q=0.8", JSON, JSON),
+        ("text/plain;q=nan, application/json", JSON, JSON),
+        ("text/plain;q=2, application/json", JSON, JSON),
+        ("text/plain;q=-1, application/json", JSON, JSON),
+        ("text/plain;q=bad, application/json", JSON, JSON),
+        ("text/plain;q=2", JSON, TEXT),
+        ("application/json;q=nan", JSON, TEXT),
+        ("text/plain;q=0, text/plain;q=0.5", TEXT, TEXT),
+    ];
+    for (accept, json_default, text_default) in cases {
+        let value = HeaderValue::from_static(accept);
+        assert_eq!(
+            Format::of(Some(&value), Format::Json).content_type(),
+            json_default,
+            "default json: {accept}"
+        );
+        assert_eq!(
+            Format::of(Some(&value), Format::Text).content_type(),
+            text_default,
+            "default text: {accept}"
+        );
+    }
+}

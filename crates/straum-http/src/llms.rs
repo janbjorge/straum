@@ -221,7 +221,7 @@ fn preference(accept: &str, wanted: &str) -> Option<Preference> {
         }
         found = Some(Preference {
             specificity,
-            weight: weight(range),
+            weight: routes::weight(range),
             place,
         });
     }
@@ -239,15 +239,6 @@ fn specificity(range: &str, wanted: &str) -> Option<Specificity> {
         return Some(Specificity::Any);
     }
     None
-}
-
-/// The `q` of a media range, 1 when it has none. A `q` that does not read
-/// as a number from 0 to 1 refuses the range, as `q=0` does.
-fn weight(range: &str) -> f64 {
-    match routes::weight(range) {
-        Ok(weight) if (0.0..=1.0).contains(&weight) => weight,
-        _ => 0.0,
-    }
 }
 
 #[cfg(test)]

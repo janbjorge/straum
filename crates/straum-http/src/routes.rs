@@ -11,7 +11,6 @@
 
 use std::convert::Infallible;
 use std::fmt::{self, Display};
-use std::num::ParseFloatError;
 use std::panic;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,27 +74,51 @@ pub(crate) enum Format {
     Text,
 }
 
+/// The format chosen so far from `Accept`, and its weight.
+#[derive(Clone, Copy)]
+struct Chosen {
+    format: Format,
+    weight: f64,
+}
+
 impl Format {
-    /// The first format `Accept` names among its media ranges, whatever
-    /// their parameters or case, else the route's own. A range with
-    /// `q=0` refuses its format, so it names none.
+    /// The format `Accept` gives the highest weight among
+    /// `application/json` and `text/plain`, whatever their parameters or
+    /// case, else the route's own. At the same weight, the range listed
+    /// first wins. A range with `q=0`, or a `q` that is not a number from
+    /// 0 to 1, refuses its format.
     fn of(accept: Option<&HeaderValue>, default: Format) -> Format {
         let Some(Ok(accept)) = accept.map(HeaderValue::to_str) else {
             return default;
         };
+        let mut chosen: Option<Chosen> = None;
         for range in accept.split(',') {
-            if refused(range) {
+            let media_type = media_type(range);
+            let format = if media_type.eq_ignore_ascii_case(JSON) {
+                Format::Json
+            } else if media_type.eq_ignore_ascii_case("text/plain") {
+                Format::Text
+            } else {
+                continue;
+            };
+            let range_weight = weight(range);
+            if range_weight == 0.0 {
                 continue;
             }
-            let media_type = media_type(range);
-            if media_type.eq_ignore_ascii_case(JSON) {
-                return Format::Json;
+            if let Some(best) = chosen
+                && best.weight >= range_weight
+            {
+                continue;
             }
-            if media_type.eq_ignore_ascii_case("text/plain") {
-                return Format::Text;
-            }
+            chosen = Some(Chosen {
+                format,
+                weight: range_weight,
+            });
         }
-        default
+        match chosen {
+            Some(best) => best.format,
+            None => default,
+        }
     }
 
     fn content_type(self) -> &'static str {
@@ -333,21 +356,20 @@ pub(crate) fn media_type(value: &str) -> &str {
     value.split(';').next().unwrap_or_default().trim()
 }
 
-/// Whether a media range has a weight of zero, `q=0` or `q=0.000` say.
-fn refused(range: &str) -> bool {
-    weight(range) == Ok(0.0)
-}
-
-/// The weight of a media range: its `q` as written, 1 when it has none.
-pub(crate) fn weight(range: &str) -> Result<f64, ParseFloatError> {
+/// The `q` of a media range, 1 when it has none. A `q` that does not read
+/// as a number from 0 to 1 refuses the range, as `q=0` does.
+pub(crate) fn weight(range: &str) -> f64 {
     for parameter in range.split(';').skip(1) {
-        if let Some((name, weight)) = parameter.split_once('=')
+        if let Some((name, value)) = parameter.split_once('=')
             && name.trim().eq_ignore_ascii_case("q")
         {
-            return weight.trim().parse::<f64>();
+            return match value.trim().parse::<f64>() {
+                Ok(weight) if weight > 0.0 && weight <= 1.0 => weight,
+                _ => 0.0,
+            };
         }
     }
-    Ok(1.0)
+    1.0
 }
 
 async fn post_ask(
