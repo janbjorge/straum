@@ -377,6 +377,23 @@ With logical decoding, `REPLICA IDENTITY FULL` makes each update and
 delete of a spec table log its whole old row, so they write more WAL;
 inserts don't.
 
+Logical decoding also holds the changes of each open transaction until
+its commit. Past `logical_decoding_work_mem`, 64 MB by default, the
+server writes them to disk, and Straum gets them at the commit. Each
+role may set this value, so the DSN can raise it for Straum alone
+([Connect](#2-connect)):
+
+```text
+host=db.example.com dbname=app user=straum options='-c logical_decoding_work_mem=256MB'
+```
+
+The server then uses up to that memory while such a transaction is
+open. `pg_stat_replication_slots` shows what the slot wrote to disk:
+
+```sql
+SELECT slot_name, spill_txns, spill_bytes FROM pg_stat_replication_slots;
+```
+
 The physical stream carries the whole server's WAL, every database.
 Straum reads only its tables' pages and skips other records by their
 headers. It holds the rows of pages changed since the last checkpoint
@@ -393,5 +410,22 @@ it right after the last table loads.
 The slot is temporary, so PostgreSQL drops it when the connection
 closes, crashes and deleted pods included. It does not move to a
 standby, so after a failover the next start loads from the new primary.
+
+A network cut stops Straum after 10 seconds, since the watchdog cannot
+read the slot. The orchestrator then starts Straum again. The server
+does not see the cut. `wal_sender_timeout`, 60 s by default, ends the
+slot's session, which drops the slot. The other sessions stay until the
+server's TCP gives up, which can take hours. Until then, a load's
+session holds back vacuum. Each role may set the TCP times of its
+sessions, so the DSN can make them shorter:
+
+```text
+options='-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c tcp_user_timeout=60000'
+```
+
+With these values, the server ends an idle session after about 120 s
+without an answer. On Linux, it ends a session after 60 s of data that
+Straum did not acknowledge. A DSN has one `options` key: put each
+setting of this page in it, with a space between them.
 
 Next: [Deploying Straum](deploy.md), to run it next to your apps.

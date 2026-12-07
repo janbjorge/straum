@@ -1,6 +1,6 @@
 # ADR-0009: A change that can't apply stops Straum
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-07
 
 ## Context
 
@@ -112,7 +112,8 @@ showed more retained WAL than the watchdog counted against the limit.
 - A network cut between Straum and the server is beyond the watchdog:
   it can't reach the server, and shut sockets send the server nothing.
   A load's session, blocked writing `COPY` rows, then lasts until the
-  server's TCP gives up, unless the server sets `tcp_user_timeout`.
+  server's TCP gives up. Each role may set `tcp_user_timeout` and the
+  `tcp_keepalives_` settings, so the DSN's `options` can make it shorter.
 - Asks answer not ready while a load runs, and get no answer between a
   failure and the next start, as the port closes; the failed run's last
   log lines say why it stopped.
@@ -123,4 +124,10 @@ showed more retained WAL than the watchdog counted against the limit.
   WAL cap ends the slot.
 - Lag is up to a second longer than the truth, never shorter. The
   readings need no grant beyond the tables'.
+- The server holds a large transaction until its commit, on its disk
+  past `logical_decoding_work_mem`. Straum does not use pgoutput 2,
+  which sends such a transaction in parts before its commit. Straum
+  would hold the parts under the same `--max-stream-memory`, and drop
+  the parts of a transaction that aborts. A larger
+  `logical_decoding_work_mem` in the DSN needs no code.
 - Per-table reload and a chunked apply are open, not planned.
