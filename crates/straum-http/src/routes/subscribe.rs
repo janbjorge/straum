@@ -6,7 +6,8 @@
 //! commit since the oldest rows of a client touched what the ask reads,
 //! and reads only the spans of the touched buckets when it can (ADR-0024).
 //! It keeps the row key and a hash of each row that a client has, not the
-//! rows.
+//! rows. `patch.rs` holds that state, its byte budget, and the event
+//! writers.
 //!
 //! Each event is one Server-Sent Events (SSE) message. Its `id` is the
 //! applied LSN of the rows that the client has, and its data is one line
@@ -30,12 +31,11 @@
 //!   The body ends after it.
 
 use std::future::{Future, poll_fn};
-use std::hash::{BuildHasher, RandomState};
-use std::mem::{self, size_of, size_of_val};
+use std::mem;
 use std::ops::Range;
 use std::panic;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -44,18 +44,25 @@ use hyper::Response;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
 use straum_app::{Answered, Lsn, Since, Status};
-use straum_domain::{AnswerRow, Ask, Cut, Datum};
+use straum_domain::{Ask, Cut};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::{
-    Parsed, Refusal, Reply, Reservation, Unwritten, Writing, answer_error, answer_window, busy,
-    every_row, one_answer_bytes, range_refusal, read_ask, refusal, take_turn, within_answer_rows,
+    Parsed, Refusal, Reply, Unwritten, Writing, answer_error, answer_window, busy, every_row,
+    one_answer_bytes, range_refusal, read_ask, refusal, take_turn, within_answer_rows,
 };
 use crate::answer::{self, RowWriter};
 use crate::events::{self, Events, Sender};
 use crate::json::quoted;
 use crate::{Ends, Served, is_true};
+
+mod patch;
+
+use patch::{
+    Budget, BuiltRows, First, Held, PartPatch, State, event, first, fits, hash_of, part_patch,
+    patch, spliced,
+};
 
 /// How long the task waits before it reads the applied LSN again. A bench
 /// sets the final value.
@@ -186,267 +193,6 @@ fn take_turns(shares: &Shares, ask_turns: &Arc<Semaphore>) -> Option<Turns> {
     })
 }
 
-/// Bytes that a subscription state or an event holds, of the
-/// subscriptions' share and of the whole answer byte budget at once.
-struct Budget {
-    share: Reservation,
-    all: Reservation,
-}
-
-impl Budget {
-    fn new(share: &Arc<Semaphore>, all: &Arc<Semaphore>) -> Budget {
-        Budget {
-            share: Reservation::new(share),
-            all: Reservation::new(all),
-        }
-    }
-
-    /// A budget of no bytes, of the same semaphores.
-    fn empty(&self) -> Budget {
-        Budget::new(&self.share.answer_bytes, &self.all.answer_bytes)
-    }
-
-    /// Holds `total` bytes in all; `false` when they are not free.
-    fn hold(&mut self, total: usize) -> bool {
-        self.share.hold(total) && self.all.hold(total)
-    }
-}
-
-/// The text of an event and its bytes of the budget, which go back when
-/// hyper drops the last of the text, as for an answer.
-struct Written {
-    text: Vec<u8>,
-    _bytes: Budget,
-}
-
-impl AsRef<[u8]> for Written {
-    fn as_ref(&self) -> &[u8] {
-        &self.text
-    }
-}
-
-/// What a subscription keeps of one row that a client has.
-#[derive(Clone)]
-struct Held {
-    /// Shared, so that the states of a feed copy no key.
-    key: Arc<[Datum]>,
-    /// The hash of the row's JSON, as an event writes it.
-    hash: [u64; 2],
-}
-
-/// The bytes in memory of the `Held` of a row with `key`. Text counts
-/// whole, though it can share its bytes with the store.
-fn held_bytes(key: &[Datum]) -> usize {
-    let mut bytes = size_of::<Held>() + size_of_val(key);
-    for datum in key {
-        if let Datum::Text(text) = datum {
-            bytes += text.len();
-        }
-    }
-    bytes
-}
-
-/// The keys of the two lanes of `hash_of`. The process makes them once,
-/// so all states of the process are comparable.
-static LANES: OnceLock<[RandomState; 2]> = OnceLock::new();
-
-/// A 128-bit hash of a row's JSON: two lanes of 64 bits, each with its own
-/// random keys. Nobody can find a collision without the keys. `RandomState`
-/// is `SipHash` today, and a new Rust release can change it. The hashes
-/// never leave the process, so that change does no harm.
-fn hash_of(json: &str) -> [u64; 2] {
-    let [first, second] = LANES.get_or_init(|| [RandomState::new(), RandomState::new()]);
-    [first.hash_one(json), second.hash_one(json)]
-}
-
-/// The start of an event, up to its data: its id and its name.
-fn head(name: &str, id: Lsn) -> String {
-    format!("id: {id}\nevent: {name}\ndata: ")
-}
-
-/// An event whose data is one line of JSON.
-fn event(name: &str, id: Lsn, data: &str) -> Bytes {
-    let mut text = head(name, id);
-    text.push_str(data);
-    text.push_str("\n\n");
-    Bytes::from(text)
-}
-
-/// Refuses an event of `written` bytes past `max_bytes`, or past the bytes
-/// that `event` can hold.
-fn fits(written: usize, max_bytes: usize, event: &mut Budget) -> Result<(), Unwritten> {
-    answer::within(written, max_bytes).map_err(Unwritten::TooBig)?;
-    if !event.hold(written) {
-        return Err(Unwritten::NoBytes { needs: written });
-    }
-    Ok(())
-}
-
-/// The event whose text is `out`. Each client receives a clone of the
-/// same bytes, which hold their bytes of the budget until the last clone
-/// is sent.
-fn written(out: String, bytes: Budget) -> Bytes {
-    let written = Written {
-        text: out.into_bytes(),
-        _bytes: bytes,
-    };
-    Bytes::from_owner(written)
-}
-
-/// The rows that a client has after a `rows` or `patch` event. The
-/// clients of a feed at one id share one state.
-struct State {
-    /// The applied LSN of the rows: the id of the event.
-    id: Lsn,
-    /// Sorted by row key, as the rows of an answer are. A state at a later
-    /// LSN whose rows no commit changed shares them.
-    rows: Arc<Vec<Held>>,
-    /// The bytes that `rows` holds in memory. Each state that shares the
-    /// rows holds them, as the old and the new state of a run do.
-    bytes: usize,
-    /// These bytes of the budget, once `hold` takes them.
-    held: Budget,
-}
-
-impl State {
-    /// Takes the bytes of the rows from the budget.
-    fn hold(&mut self) -> Result<(), Unwritten> {
-        if !self.held.hold(self.bytes) {
-            return Err(Unwritten::NoBytes { needs: self.bytes });
-        }
-        Ok(())
-    }
-
-    /// The state of the rows of `answered`, which holds no bytes of
-    /// `budget` yet.
-    fn of(answered: &Answered, budget: Budget) -> State {
-        let mut writer = RowWriter::new(&answered.answer.columns);
-        let mut json = String::new();
-        let mut rows = Vec::with_capacity(answered.answer.rows.len());
-        let mut bytes = 0;
-        for row in &answered.answer.rows {
-            json.clear();
-            writer.push_row(&mut json, row);
-            bytes += held_bytes(&row.keys);
-            rows.push(Held {
-                key: Arc::from(row.keys.as_slice()),
-                hash: hash_of(&json),
-            });
-        }
-        State {
-            id: answered.applied,
-            rows: Arc::new(rows),
-            bytes,
-            held: budget,
-        }
-    }
-}
-
-/// A first answer: its ask, its `rows` event, and the state of the
-/// client once the event is sent.
-struct First {
-    ask: Ask,
-    state: State,
-    event: Bytes,
-}
-
-/// The `rows` event of `ask`: the answer as `POST /ask` writes it, and
-/// the names of the row key columns. The state holds its bytes of
-/// `budget`.
-fn first(
-    ask: Ask,
-    answered: &Answered,
-    budget: Budget,
-    max_bytes: usize,
-) -> Result<First, Unwritten> {
-    let mut event = budget.empty();
-    let mut out = head("rows", answered.applied);
-    let mut rows = Vec::with_capacity(answered.answer.rows.len());
-    let mut bytes = 0;
-    let mut keep = |row: &AnswerRow, json: &str| {
-        bytes += held_bytes(&row.keys);
-        rows.push(Held {
-            key: Arc::from(row.keys.as_slice()),
-            hash: hash_of(json),
-        });
-    };
-    let mut hold = |total: usize| event.hold(total);
-    answer::write_open(&mut out, answered, max_bytes, &mut hold, &mut keep)?;
-    out.push_str(",\"key\":[");
-    let key_columns = &answered.answer.columns[..ask.keys.len()];
-    for (index, column) in key_columns.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(&quoted(&column.name));
-    }
-    out.push_str("]}\n\n");
-    fits(out.len(), max_bytes, &mut event)?;
-    let mut state = State {
-        id: answered.applied,
-        rows: Arc::new(rows),
-        bytes,
-        held: budget,
-    };
-    state.hold()?;
-    Ok(First {
-        ask,
-        state,
-        event: written(out, event),
-    })
-}
-
-/// The `patch` event from `has`, the rows that a client has, to `new`,
-/// the state of `answered`: one pass over both, as both are sorted by
-/// row key.
-fn patch(
-    has: &[Held],
-    new: &State,
-    answered: &Answered,
-    max_bytes: usize,
-    mut event: Budget,
-) -> Result<Bytes, Unwritten> {
-    let mut writer = RowWriter::new(&answered.answer.columns);
-    let mut out = head("patch", new.id);
-    out.push_str("{\"upsert\":[");
-    let mut gone = Vec::new();
-    let mut upserts = 0;
-    // The first row that the client has and that this pass has not met.
-    let mut next = 0;
-    for (row, held) in answered.answer.rows.iter().zip(new.rows.iter()) {
-        while next < has.len() && has[next].key < held.key {
-            gone.push(&has[next].key);
-            next += 1;
-        }
-        let same_key = next < has.len() && has[next].key == held.key;
-        let changed = !same_key || has[next].hash != held.hash;
-        if same_key {
-            next += 1;
-        }
-        if changed {
-            if upserts > 0 {
-                out.push(',');
-            }
-            writer.push_row(&mut out, row);
-            upserts += 1;
-            fits(out.len(), max_bytes, &mut event)?;
-        }
-    }
-    for after in &has[next..] {
-        gone.push(&after.key);
-    }
-    out.push_str("],\"delete\":[");
-    for (index, key) in gone.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        writer.push_key(&mut out, key);
-    }
-    out.push_str("]}\n\n");
-    fits(out.len(), max_bytes, &mut event)?;
-    Ok(written(out, event))
-}
-
 /// One task for all subscriptions with an equal ask: the parsed `Ask`,
 /// which the query and its parameters give. The events do not depend on
 /// `Accept`, which only picks the form of a refusal before the 200.
@@ -568,12 +314,12 @@ fn send_patches(
     budget: &Budget,
     max_bytes: usize,
 ) -> Result<Arc<State>, Unwritten> {
-    let new = State::of(answered, budget.empty());
+    let new = BuiltRows::of(answered);
     let mut sent = Vec::new();
     for subscriber in subscribers.iter() {
-        if lacks(subscriber, &new, &sent) {
+        if lacks(subscriber, new.id, &sent) {
             let event = alone(patch(
-                &subscriber.has.rows,
+                subscriber.has.rows(),
                 &new,
                 answered,
                 max_bytes,
@@ -585,7 +331,7 @@ fn send_patches(
             });
         }
     }
-    send(new, &sent, subscribers)
+    send(new, &sent, subscribers, budget)
 }
 
 /// Sends the `patch` to `part`, the rows of an answer whose time is in
@@ -621,120 +367,42 @@ fn send_part(
             hash: hash_of(&upserts[start..]),
         });
     }
-    let new = spliced(oldest(subscribers), rows, time, spans, part.applied, budget);
+    let new = spliced(oldest(subscribers), rows, time, spans, part.applied);
     within_answer_rows(Cut::whole(new.rows.len()), max_rows)?;
+    let patch_part = PartPatch {
+        id: new.id,
+        upserts: &upserts,
+        part_rows: &part.answer.rows,
+        time,
+        spans,
+        max_bytes,
+    };
     let mut sent = Vec::new();
     for subscriber in subscribers.iter() {
-        if lacks(subscriber, &new, &sent) {
-            let mut out = head("patch", new.id);
-            out.push_str("{\"upsert\":[");
-            out.push_str(&upserts);
-            out.push_str("],\"delete\":[");
-            let part_rows = &part.answer.rows;
-            push_gone(
-                &mut out,
+        if lacks(subscriber, new.id, &sent) {
+            let event = alone(part_patch(
+                &patch_part,
                 &mut writer,
-                &subscriber.has.rows,
-                part_rows,
-                time,
-                spans,
-            );
-            out.push_str("]}\n\n");
-            let mut bytes = budget.empty();
-            let fit = fits(out.len(), max_bytes, &mut bytes);
+                subscriber.has.rows(),
+                budget.empty(),
+            ))?;
             sent.push(Sent {
                 from: Arc::clone(&subscriber.has),
-                event: alone(fit.map(|()| written(out, bytes)))?,
+                event,
             });
         }
     }
-    send(new, &sent, subscribers)
+    // Each patch now owns its copy of `upserts`, so drop the scratch text
+    // and free its budget bytes before the new state holds its bytes.
+    drop(upserts);
+    drop(upserts_bytes);
+    send(new, &sent, subscribers, budget)
 }
 
-/// The state of `base` after a part at `id`: its rows outside `spans`,
-/// and `part`, the rows of the part, in the order of the row key.
-fn spliced(
-    base: &State,
-    part: Vec<Held>,
-    time: usize,
-    spans: &[Range<i64>],
-    id: Lsn,
-    budget: &Budget,
-) -> State {
-    let mut rows = Vec::with_capacity(base.rows.len() + part.len());
-    let mut bytes = base.bytes;
-    let mut part = part.into_iter().peekable();
-    for row in base.rows.iter() {
-        if in_spans(&row.key, time, spans) {
-            bytes -= held_bytes(&row.key);
-            continue;
-        }
-        while let Some(next) = part.next_if(|next| next.key < row.key) {
-            bytes += held_bytes(&next.key);
-            rows.push(next);
-        }
-        rows.push(row.clone());
-    }
-    for next in part {
-        bytes += held_bytes(&next.key);
-        rows.push(next);
-    }
-    State {
-        id,
-        rows: Arc::new(rows),
-        bytes,
-        held: budget.empty(),
-    }
-}
-
-/// Writes the key of each row of `has` in `spans` that `part` lacks,
-/// with a comma between. Both are sorted by row key.
-fn push_gone(
-    out: &mut String,
-    writer: &mut RowWriter,
-    has: &[Held],
-    part: &[AnswerRow],
-    time: usize,
-    spans: &[Range<i64>],
-) {
-    let mut gone = 0;
-    // The first row of the part that this pass has not met.
-    let mut next = 0;
-    for held in has {
-        if !in_spans(&held.key, time, spans) {
-            continue;
-        }
-        while next < part.len() && *part[next].keys < *held.key {
-            next += 1;
-        }
-        if next < part.len() && *part[next].keys == *held.key {
-            continue;
-        }
-        if gone > 0 {
-            out.push(',');
-        }
-        writer.push_key(out, &held.key);
-        gone += 1;
-    }
-}
-
-/// Whether the time of a row with `key`, at `time` in it, is in one of
-/// `spans`.
-fn in_spans(key: &[Datum], time: usize, spans: &[Range<i64>]) -> bool {
-    for span in spans {
-        if let Datum::Int(seconds) = key[time]
-            && span.contains(&seconds)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether `subscriber` has room, lacks the rows of `new`, and has no
+/// Whether `subscriber` has room, lacks the rows at `id`, and has no
 /// patch in `sent` yet.
-fn lacks(subscriber: &Subscriber, new: &State, sent: &[Sent]) -> bool {
-    subscriber.has.id != new.id
+fn lacks(subscriber: &Subscriber, id: Lsn, sent: &[Sent]) -> bool {
+    subscriber.has.id != id
         && subscriber.sender.has_room()
         && sent_from(sent, &subscriber.has).is_none()
 }
@@ -743,9 +411,10 @@ fn lacks(subscriber: &Subscriber, new: &State, sent: &[Sent]) -> bool {
 /// new state. Clients at the id of `new` share it. A client whose patch
 /// is too big receives `error` and leaves.
 fn send(
-    mut new: State,
+    new: BuiltRows,
     sent: &[Sent],
     subscribers: &mut Vec<Subscriber>,
+    budget: &Budget,
 ) -> Result<Arc<State>, Unwritten> {
     // A client whose patch is too big leaves before the new rows take
     // their bytes. So it receives the too-big error, and not `busy`.
@@ -757,8 +426,7 @@ fn send(
     }
     // The new rows take their bytes after the events, as the rows of an
     // answer do. So an event past the most bytes is refused as too big.
-    new.hold()?;
-    let new = Arc::new(new);
+    let new = Arc::new(new.hold(budget.empty())?);
     for subscriber in subscribers {
         if subscriber.has.id == new.id {
             // Equal asks at one applied LSN give equal rows.
@@ -779,28 +447,17 @@ fn send(
 
 /// Sends an empty `patch` at `applied` to each client with room, as a run
 /// whose rows are the same does. No commit after the oldest rows of a
-/// client touched what the ask reads, so the new state shares those rows.
-fn send_same(
-    applied: Lsn,
-    subscribers: &mut [Subscriber],
-    budget: &Budget,
-) -> Result<Arc<State>, Unwritten> {
-    let oldest = oldest(subscribers);
-    let mut new = State {
-        id: applied,
-        rows: Arc::clone(&oldest.rows),
-        bytes: oldest.bytes,
-        held: budget.empty(),
-    };
-    new.hold()?;
-    let new = Arc::new(new);
+/// client touched what the ask reads, so the new state shares those rows
+/// and their byte reservation without taking new bytes.
+fn send_same(applied: Lsn, subscribers: &mut [Subscriber]) -> Arc<State> {
+    let new = Arc::new(oldest(subscribers).at(applied));
     let patch = event("patch", applied, r#"{"upsert":[],"delete":[]}"#);
     for subscriber in subscribers {
         if subscriber.has.id == applied || subscriber.sender.try_send(patch.clone()).is_ok() {
             subscriber.has = Arc::clone(&new);
         }
     }
-    Ok(new)
+    new
 }
 
 /// The state of the client with the oldest rows. A feed that runs has a
@@ -851,7 +508,7 @@ fn run(
     let shares = &served.subscriptions;
     let budget = Budget::new(&shares.bytes, &served.answer_bytes);
     match served.app.ask_since(ask, answer_window(max_rows), since)? {
-        Since::Same(applied) => send_same(applied, subscribers, &budget),
+        Since::Same(applied) => Ok(send_same(applied, subscribers)),
         Since::Part { part, spans } => send_part(
             &part,
             &spans,

@@ -3,6 +3,7 @@
 //! client against a new ask at each id, from whole answers and from parts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 use std::pin::Pin;
 use std::task::{Context, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,8 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use http_body_util::BodyExt;
 use hyper::body::Body;
 use serde_json::Value as Json;
-use straum_domain::{Answer, AnswerColumn, BoundZone, Cut, Identifier, Value};
+use straum_domain::{Answer, AnswerColumn, AnswerRow, BoundZone, Cut, Datum, Identifier, Value};
 
+use super::patch::held_bytes;
 use super::*;
 
 /// A budget with room for all that a test writes.
@@ -253,7 +255,7 @@ fn a_run_that_no_commit_touched_shares_the_oldest_rows() {
         bodies.push(events);
     }
     let oldest = Arc::clone(&subscribers[1].has);
-    let new = send_same(Lsn(3), &mut subscribers, &budget()).unwrap();
+    let new = send_same(Lsn(3), &mut subscribers);
     assert!(Arc::ptr_eq(&new.rows, &oldest.rows));
     for (subscriber, events) in subscribers.iter().zip(&mut bodies) {
         assert!(Arc::ptr_eq(&subscriber.has, &new));
@@ -305,7 +307,7 @@ fn a_part_upserts_its_rows_and_deletes_the_rows_of_its_spans_that_it_lacks() {
         )
     );
     let mut times = Vec::new();
-    for held in new.rows.iter() {
+    for held in new.rows() {
         times.push(held.key[0].clone());
     }
     let expected = [3_599, 3_600, 5_400, 7_200].map(Datum::Int);
@@ -451,7 +453,7 @@ fn a_state_holds_its_bytes_of_the_share_and_of_the_budget() {
     let refused = send_patches(&answered(2, many), &mut subscribers, &budget, 10_000);
     assert!(matches!(refused, Err(Unwritten::NoBytes { .. })));
     assert_eq!(share.available_permits(), 10_000 - held);
-    assert_eq!(subscribers[0].has.rows.len(), 1);
+    assert_eq!(subscribers[0].has.rows().len(), 1);
     drop(subscribers);
     assert_eq!(share.available_permits(), 10_000);
     assert_eq!(all.available_permits(), 20_000);
@@ -861,9 +863,7 @@ impl Fed {
         let answer = &answers[&applied.to_string()];
         let latest = match hours {
             None => send(answer, &mut self.subscribers),
-            Some(hours) if hours.is_empty() => {
-                send_same(applied, &mut self.subscribers, &budget()).unwrap()
-            }
+            Some(hours) if hours.is_empty() => send_same(applied, &mut self.subscribers),
             Some(hours) => {
                 let mut spans = Vec::new();
                 let mut buckets = Vec::new();
@@ -975,4 +975,207 @@ fn events_give_the_rows_of_a_new_ask_at_each_id() {
         parts += fed.parts.len();
     }
     assert!(parts > 500, "{parts} parts");
+}
+
+/// A row with a long text key at `hour`, sorted by `index`.
+fn wide_row(hour: i64, index: usize, width: usize) -> AnswerRow {
+    let key = format!("{index:04}-{}", "x".repeat(width));
+    row(hour, Datum::Text(key.as_str().into()), 1, 100, 1)
+}
+
+/// The `written` byte count named in a too-big `error` event.
+fn error_written(event: &str) -> usize {
+    let prefix = "id: 0/1\nevent: error\ndata: \"the answer has at least ";
+    let rest = event
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("not a too-big error: {event}"));
+    let count = rest.split(' ').next().unwrap();
+    count.parse().unwrap()
+}
+
+/// `patch` stops at the first deleted key past `max_bytes` or past the
+/// free bytes of the budget, instead of writing every deleted key first.
+#[test]
+fn a_patch_stops_at_the_first_deleted_key_past_the_byte_limit() {
+    const KEY_WIDTH: usize = 3_000;
+    let mut rows = Vec::new();
+    for index in 0..1_000 {
+        rows.push(wide_row(0, index, KEY_WIDTH));
+    }
+    let first = answered(1, rows);
+    let First { state, .. } = super::first(ask(), &first, budget(), usize::MAX).unwrap();
+    let empty = answered(2, Vec::new());
+    let new = BuiltRows::of(&empty);
+
+    let max_bytes = 10_000;
+    let Err(Unwritten::TooBig(too_big)) = patch(state.rows(), &new, &empty, max_bytes, budget())
+    else {
+        panic!("patch did not stop past max_bytes");
+    };
+    assert_eq!(too_big.max_bytes, max_bytes);
+    assert!(too_big.written > max_bytes, "{too_big}");
+    assert!(too_big.written < max_bytes + 2 * KEY_WIDTH, "{too_big}");
+
+    let free_bytes = 10_000;
+    let share = Arc::new(Semaphore::new(free_bytes));
+    let all = Arc::new(Semaphore::new(free_bytes));
+    let small = Budget::new(&share, &all);
+    let Err(Unwritten::NoBytes { needs }) = patch(state.rows(), &new, &empty, usize::MAX, small)
+    else {
+        panic!("patch did not stop past the free bytes");
+    };
+    assert!(
+        needs > free_bytes && needs < free_bytes + 2 * KEY_WIDTH,
+        "{needs}"
+    );
+}
+
+/// `send_part` stops at the first deleted key past `max_bytes` or past
+/// the free bytes of the budget, instead of writing every deleted key
+/// first.
+#[test]
+fn a_part_stops_at_the_first_deleted_key_past_the_byte_limit() {
+    const KEY_WIDTH: usize = 3_000;
+    let mut rows = Vec::new();
+    for index in 0..1_000 {
+        rows.push(wide_row(1, index, KEY_WIDTH));
+    }
+    let (subscriber, mut events) = subscriber(&answered(1, rows));
+    next_chunk(&mut events).unwrap();
+    let mut subscribers = vec![subscriber];
+    let part = answered(2, Vec::new());
+    let spans = [Range {
+        start: 3_600,
+        end: 7_200,
+    }];
+
+    let free_bytes = 10_000;
+    let share = Arc::new(Semaphore::new(free_bytes));
+    let all = Arc::new(Semaphore::new(free_bytes));
+    let small = Budget::new(&share, &all);
+    let Err(Unwritten::NoBytes { needs }) =
+        send_part(&part, &spans, &mut subscribers, &small, usize::MAX, 2_000)
+    else {
+        panic!("send_part did not stop past the free bytes");
+    };
+    assert!(
+        needs > free_bytes && needs < free_bytes + 2 * KEY_WIDTH,
+        "{needs}"
+    );
+
+    let max_bytes = 10_000;
+    let runtime = crate::runtime().unwrap();
+    let _entered = runtime.enter();
+    send_part(&part, &spans, &mut subscribers, &budget(), max_bytes, 2_000).unwrap();
+    assert!(subscribers.is_empty());
+    let error = runtime.block_on(events.collect()).unwrap().to_bytes();
+    let error = String::from_utf8(error.to_vec()).unwrap();
+    let written = error_written(&error);
+    assert!(
+        written > max_bytes && written < max_bytes + 2 * KEY_WIDTH,
+        "{error}"
+    );
+}
+
+/// A part whose upserts alone push the patch past `max_bytes` stops
+/// before writing any deleted keys.
+#[test]
+fn a_part_stops_before_deletes_when_upserts_already_pass_the_byte_limit() {
+    const KEY_WIDTH: usize = 3_000;
+    let mut initial = Vec::new();
+    for index in 0..100 {
+        initial.push(wide_row(1, index, KEY_WIDTH));
+    }
+    let (subscriber, mut events) = subscriber(&answered(1, initial));
+    next_chunk(&mut events).unwrap();
+    let mut subscribers = vec![subscriber];
+    // One upserted row of ~3 KB fits `max_bytes`, while the patch head
+    // plus upsert plus delete header passes `max_bytes`.
+    let upsert_row = wide_row(1, 9_999, KEY_WIDTH);
+    let part = answered(2, vec![upsert_row]);
+    let spans = [Range {
+        start: 3_600,
+        end: 7_200,
+    }];
+    let max_bytes = KEY_WIDTH + 90;
+    let runtime = crate::runtime().unwrap();
+    let _entered = runtime.enter();
+    send_part(&part, &spans, &mut subscribers, &budget(), max_bytes, 200).unwrap();
+    assert!(subscribers.is_empty());
+    let error = runtime.block_on(events.collect()).unwrap().to_bytes();
+    let error = String::from_utf8(error.to_vec()).unwrap();
+    let written = error_written(&error);
+    assert!(
+        written > max_bytes && written < max_bytes + 200,
+        "stopped before deletes: {error}"
+    );
+}
+
+/// A run that no commit touched shares the rows of the oldest state and
+/// takes no second reservation from the byte budget. So a subscription
+/// whose state takes more than half of the budget stays open after an
+/// untouched commit, and slow and fast clients sharing those rows hold
+/// their bytes once.
+#[test]
+fn a_run_that_no_commit_touched_takes_no_new_bytes_of_the_budget() {
+    let mut rows = Vec::new();
+    for kind in 0..30 {
+        rows.push(row(0, Datum::Int(kind), 1, 100, 1));
+    }
+    let first_answer = answered(1, rows);
+    let First {
+        state: probe_state,
+        event: probe_event,
+        ..
+    } = super::first(ask(), &first_answer, budget(), usize::MAX).unwrap();
+    let held = probe_state.bytes();
+    let event_bytes = probe_event.len();
+    assert!(
+        held > event_bytes,
+        "state ({held}) must hold more than half of held + event ({event_bytes})"
+    );
+    let total = held + event_bytes;
+
+    let share = Arc::new(Semaphore::new(total));
+    let all = Arc::new(Semaphore::new(total));
+    let budget = Budget::new(&share, &all);
+    let First { state, event, .. } =
+        super::first(ask(), &first_answer, budget.empty(), total).unwrap();
+    let shared = Arc::new(state);
+    let (fast_sender, mut fast_events) = events::channel();
+    fast_sender.try_send(event).unwrap();
+    drop(next_chunk(&mut fast_events));
+    // A slow client shares the same initial state and keeps its channel full.
+    let (slow_sender, _slow_events) = events::channel();
+    slow_sender.try_send(Bytes::from_static(b"held")).unwrap();
+    assert_eq!(share.available_permits(), total - held);
+
+    let mut subscribers = vec![
+        Subscriber {
+            sender: slow_sender,
+            has: Arc::clone(&shared),
+            deadline: Instant::now(),
+        },
+        Subscriber {
+            sender: fast_sender,
+            has: shared,
+            deadline: Instant::now(),
+        },
+    ];
+    let new = send_same(Lsn(2), &mut subscribers);
+    assert_eq!(new.id, Lsn(2));
+    assert_eq!(subscribers[0].has.id, Lsn(1));
+    assert_eq!(subscribers[1].has.id, Lsn(2));
+    assert!(Arc::ptr_eq(
+        &subscribers[0].has.rows,
+        &subscribers[1].has.rows
+    ));
+    assert_eq!(share.available_permits(), total - held);
+    assert_eq!(all.available_permits(), total - held);
+    drop(new);
+    subscribers.pop();
+    assert_eq!(share.available_permits(), total - held);
+    subscribers.clear();
+    assert_eq!(share.available_permits(), total);
+    assert_eq!(all.available_permits(), total);
 }
