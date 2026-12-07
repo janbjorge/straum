@@ -15,11 +15,13 @@ usage: straum <command> [flags]
   views   print the views a running Straum holds, and how much of each
   ask     ask a running Straum and print the answer as a table
   shell   a prompt at a running Straum: its views, their rows, asks
+  inspect print each part of a save file and the first problem in it
   version print Straum's version
   help    print this; straum help <command> prints its flags
 
 exit status: 0 done, 1 failed, 2 a command line misused, 3 Straum not
-ready yet, so ask again later
+ready yet, so ask again later, 4 a damaged save file, 5 a save file of
+a layout that this build does not read
 
 Guide: https://janbjorge.github.io/straum/
 ";
@@ -186,6 +188,24 @@ examples:
   --json     print the answer as JSON: as_of and a row object per group
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-ask
+";
+
+/// What `straum inspect --help` prints.
+pub(crate) const INSPECT_HELP: &str = "\
+usage: straum inspect FILE
+
+Reads the save file FILE and prints each part of it: the version, the
+file id, the HEADER fields, each section with its save frames and the
+CRC result of each, and END. It stops at the first problem and prints
+it with its byte, section and save frame. It only reads FILE: it does
+not lock or change it, so it works on a file that a running Straum
+holds. It reads no variable and opens no connection. In a pod:
+kubectl exec deployment/straum -- /straum inspect PATH
+
+Exits with 0 for a whole file, 4 for a damaged file, 5 for a layout that
+this build does not read, and 1 when it cannot read FILE.
+
+Guide: https://janbjorge.github.io/straum/cli.html#straum-inspect
 ";
 
 /// What `straum shell --help` prints; its indented lines are the shell's
@@ -412,6 +432,7 @@ mod tests {
             VIEWS_HELP,
             ASK_HELP,
             SHELL_HELP,
+            INSPECT_HELP,
         ];
         for help in helps {
             assert_eq!(broken_links(help), Vec::<String>::new());

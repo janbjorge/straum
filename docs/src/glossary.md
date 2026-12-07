@@ -399,6 +399,12 @@ open.
   (ADR-0026).
 - **END**: the last part of a save file. It lists each section, and no
   byte follows it (ADR-0026).
+- **Damaged file**: a save file that breaks a rule of its layout, such
+  as a CRC that does not match. `straum inspect` exits with 4
+  ([straum inspect](cli.md#straum-inspect)).
+- **Unsupported file**: a save file of another version, or with an
+  unknown critical tag or flag. It is not damage. `straum inspect` exits
+  with 5 ([straum inspect](cli.md#straum-inspect)).
 
 ## Testing
 

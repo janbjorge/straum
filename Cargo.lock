@@ -640,6 +640,7 @@ dependencies = [
  "rustyline",
  "serde_json",
  "straum-app",
+ "straum-disk",
  "straum-domain",
  "straum-http",
  "straum-notation",

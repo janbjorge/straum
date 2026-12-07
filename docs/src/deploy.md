@@ -388,6 +388,11 @@ postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/e
 
 For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
 
+To examine a save file in the pod, run
+`kubectl exec POD -- /straum inspect PATH`. The command only reads the
+file, so the pod can keep it open
+([straum inspect](cli.md#straum-inspect)).
+
 ## Docker Compose
 
 [`deploy/compose/compose.yaml`](https://github.com/janbjorge/straum/blob/main/deploy/compose/compose.yaml)

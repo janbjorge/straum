@@ -53,6 +53,7 @@ ALLOWED = {
     "straum-http": {"straum-app", "straum-domain"},
     "straum": {
         "straum-app",
+        "straum-disk",
         "straum-domain",
         "straum-http",
         "straum-notation",

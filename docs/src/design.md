@@ -542,7 +542,8 @@ resume from a save file and skip that full load
 [ADR-0026](https://github.com/janbjorge/straum/blob/main/docs/adr/0026-the-save-file-is-a-container-of-checked-sections.md)
 gives the rules, the byte layout and why Straum does not use an existing
 format. This section tells how the parts fit. No code calls
-`straum-disk` yet.
+`straum-disk` yet. Only [`straum inspect`](cli.md#straum-inspect)
+reads a file.
 
 ### The parts of a file
 
@@ -636,7 +637,8 @@ each case, the caller loads in full.
 
 The caller uses the content only after `next_section` gives `None`,
 because only then did END match. `inspect` in `inspect.rs` writes
-down each part as the reader checks it.
+down each part as the reader checks it. `straum inspect` prints that
+`Report`, and its exit code tells the three outcomes apart.
 
 ### A durable save
 

@@ -5,7 +5,8 @@
 //! on a failure, while `straum-http` serves asks. A thread watches
 //! resident memory where Linux gives it (`memory.rs`), records it for
 //! `/status` and ends the process past `--max-memory`. The other commands talk to a running
-//! Straum through `client.rs`, or prompt at it (`shell.rs`).
+//! Straum through `client.rs`, or prompt at it (`shell.rs`). `straum inspect`
+//! reads a save file only (`inspect.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +14,7 @@ mod client;
 mod command_line;
 mod complete;
 mod help;
+mod inspect;
 mod line;
 mod memory;
 mod shell;
@@ -21,7 +23,7 @@ mod testing;
 
 use std::env;
 use std::fmt::{self, Display};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::panic;
@@ -30,6 +32,7 @@ use std::thread;
 
 use rustyline::error::ReadlineError;
 use straum_app::{App, MemoryReadings, SourceError, Step, Writer};
+use straum_disk::ReadError;
 use straum_domain::{Ask, Definition, Literal, Spec};
 use straum_http::{AskSyntax, Listeners, QueryError, ServeLimits};
 use straum_notation::SqlError;
@@ -48,6 +51,10 @@ const USAGE_FAILURE: u8 = 2;
 // 3, as systemctl is-active says a unit is not running: Straum is loading
 // or too far behind, and a script may ask again later.
 const NOT_READY: u8 = 3;
+// 4 and 5 for a save file that Straum cannot use: a script tells damage
+// from a layout of another build, and both from an I/O error, which is 1.
+const DAMAGED: u8 = 4;
+const UNSUPPORTED: u8 = 5;
 
 // What a failed writer ends the process with, as every other failure.
 const WRITER_FAILED: i32 = 1;
@@ -88,6 +95,11 @@ enum Failure {
     /// libpq refused its settings, in its words: those of the DSN, its
     /// variables or the service file.
     Libpq(String),
+    /// `straum inspect` found a problem in a save file.
+    SaveFile {
+        path: String,
+        error: ReadError,
+    },
     /// `straum check` found a problem, or could not read PostgreSQL.
     Check(SourceError),
     /// A role name with a control character, which would end a comment
@@ -132,6 +144,7 @@ impl Display for Failure {
             Failure::EmptyDsnFile(path) => write!(formatter, "the DSN file {path} is empty"),
             Failure::Libpq(error) => write!(formatter, "libpq: {error}"),
             Failure::Check(error) => error.fmt(formatter),
+            Failure::SaveFile { path, error } => write!(formatter, "{path}: {error}"),
             Failure::RoleControl(role) => {
                 write!(formatter, "the role {role:?} holds a control character")
             }
@@ -149,10 +162,18 @@ impl Display for Failure {
 }
 
 impl Failure {
-    /// What the process exits with: not ready apart from every other
-    /// failure.
+    /// What the process exits with: not ready, a damaged save file and a
+    /// save file of another layout apart from every other failure.
     fn exit_code(&self) -> ExitCode {
         match self {
+            Failure::SaveFile {
+                error: ReadError::Corrupt(_),
+                ..
+            } => ExitCode::from(DAMAGED),
+            Failure::SaveFile {
+                error: ReadError::Unsupported(_),
+                ..
+            } => ExitCode::from(UNSUPPORTED),
             Failure::NotReady => ExitCode::from(NOT_READY),
             Failure::Client(error) if error.is_not_ready() => ExitCode::from(NOT_READY),
             _ => ExitCode::FAILURE,
@@ -207,6 +228,7 @@ fn execute(command: Command) -> Result<(), Failure> {
         Command::Version => print(&format!("straum {}\n", straum_http::VERSION)),
         Command::Plan(args) => plan(&args),
         Command::Check(args) => check(&args),
+        Command::Inspect { path } => inspect(&path),
         Command::Run(args) => run(args),
         Command::Status { server, output } => {
             let status = client::status(&server, output)?;
@@ -370,6 +392,23 @@ fn check(check: &Check) -> Result<(), Failure> {
         "{}: the setup check found no problem\n",
         check.spec
     ))
+}
+
+/// Prints each part of the save file at `path`, then fails with its first
+/// problem. It opens the file to read, with no lock, so a running Straum
+/// can hold it.
+fn inspect(path: &str) -> Result<(), Failure> {
+    let opened = File::open(path).and_then(|file| Ok((file.metadata()?.len(), file)));
+    let (length, file) = opened.map_err(|error| reading(path, error))?;
+    let mut report = straum_disk::inspect(file, length, inspect::KNOWN_TAGS);
+    print(&inspect::text(path, &report))?;
+    match report.problem.take() {
+        Some(error) => Err(Failure::SaveFile {
+            path: path.to_owned(),
+            error,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Every spec's tables, each once, a line each.
@@ -995,6 +1034,40 @@ mod tests {
         let wrong = refused("HTTP/1.1 400 Bad Request");
         assert_eq!(wrong.exit_code(), ExitCode::FAILURE);
         assert_eq!(Failure::Dsn(String::new()).exit_code(), ExitCode::FAILURE);
+    }
+
+    /// A damaged save file, one of another layout and an I/O error each exit
+    /// with a code of its own, and the help names each code.
+    #[test]
+    fn save_file_failures_exit_with_their_own_codes() {
+        let failure = |error| Failure::SaveFile {
+            path: "save".into(),
+            error,
+        };
+        let damaged = failure(ReadError::Corrupt(straum_disk::Corrupt {
+            problem: straum_disk::Problem::FrameCrc,
+            offset: 152,
+            section: Some(1),
+            frame: Some(0),
+        }));
+        assert_eq!(damaged.exit_code(), ExitCode::from(DAMAGED));
+        assert_eq!(
+            damaged.to_string(),
+            "save: damaged file: the CRC of the frame does not match at byte 152, section 1, frame 0"
+        );
+        let unsupported = failure(ReadError::Unsupported(straum_disk::Unsupported::Version {
+            found: 2,
+        }));
+        assert_eq!(unsupported.exit_code(), ExitCode::from(UNSUPPORTED));
+        let unread = failure(ReadError::Io(gone()));
+        assert_eq!(unread.exit_code(), ExitCode::FAILURE);
+        assert_eq!(unread.to_string(), "save: cannot read the file: gone");
+        assert!(HELP.contains(&format!("{DAMAGED} a damaged save file")));
+        assert!(HELP.contains(&format!("{UNSUPPORTED} a save file of\na layout")));
+        let codes = [USAGE_FAILURE, NOT_READY, DAMAGED, UNSUPPORTED, 1];
+        for (at, code) in codes.iter().enumerate() {
+            assert!(!codes[at + 1..].contains(code), "{code} twice");
+        }
     }
 
     const TOO_MANY_ROWS: &str = "HTTP/1.1 400 Bad Request\r\n\r\n\

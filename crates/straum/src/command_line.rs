@@ -1,7 +1,7 @@
 //! Reading a command line into a `Command`. `command` takes the words
 //! after `straum`: the first names the command. `run`, `plan` and
 //! `check` take the spec as the word that is not a flag, `plan --copy` and `plan
-//! --tables` several; `ask` takes its query
+//! --tables` several; `inspect` takes a save file there; `ask` takes its query
 //! and parameters after the flags. `Flags::read` checks the flags
 //! against the ones that command takes, and each `*_command` function
 //! builds the command from them, filling in defaults. A line Straum
@@ -16,7 +16,8 @@ use straum_pg::Replication;
 
 use crate::client::{Output, Server, TIMEOUT};
 use crate::help::{
-    ASK_HELP, CHECK_HELP, HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP, VIEWS_HELP,
+    ASK_HELP, CHECK_HELP, HELP, INSPECT_HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP,
+    VIEWS_HELP,
 };
 
 /// Where `straum run` listens unless told: this host only, as Straum
@@ -128,10 +129,11 @@ pub(crate) enum Name {
     Views,
     Ask,
     Shell,
+    Inspect,
 }
 
 impl Name {
-    const ALL: [Name; 7] = [
+    const ALL: [Name; 8] = [
         Name::Run,
         Name::Plan,
         Name::Check,
@@ -139,6 +141,7 @@ impl Name {
         Name::Views,
         Name::Ask,
         Name::Shell,
+        Name::Inspect,
     ];
 
     fn parse(text: &str) -> Option<Name> {
@@ -159,6 +162,21 @@ impl Name {
             Name::Views => "views",
             Name::Ask => "ask",
             Name::Shell => "shell",
+            Name::Inspect => "inspect",
+        }
+    }
+
+    /// What the command takes as the word that is not a flag.
+    fn operand(self) -> &'static str {
+        match self {
+            Name::Inspect => "save file",
+            Name::Run
+            | Name::Plan
+            | Name::Check
+            | Name::Status
+            | Name::Views
+            | Name::Ask
+            | Name::Shell => "spec",
         }
     }
 
@@ -172,6 +190,7 @@ impl Name {
             Name::Views => VIEWS_HELP,
             Name::Ask => ASK_HELP,
             Name::Shell => SHELL_HELP,
+            Name::Inspect => INSPECT_HELP,
         }
     }
 
@@ -202,6 +221,7 @@ impl Name {
             ],
             Name::Check => &[WAL_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
             Name::Status | Name::Views | Name::Ask | Name::Shell => &[URL_FLAG, TIMEOUT_FLAG],
+            Name::Inspect => &[],
         }
     }
 
@@ -210,7 +230,7 @@ impl Name {
         match self {
             Name::Status | Name::Views | Name::Ask => &[JSON_FLAG],
             Name::Plan => &[TABLES_FLAG],
-            Name::Run | Name::Check | Name::Shell => &[],
+            Name::Run | Name::Check | Name::Shell | Name::Inspect => &[],
         }
     }
 }
@@ -238,6 +258,10 @@ pub(crate) enum Command {
     },
     Shell {
         server: Server,
+    },
+    /// `straum inspect`, with the path of the save file.
+    Inspect {
+        path: String,
     },
     Help(Option<Name>),
     Version,
@@ -385,10 +409,12 @@ impl Display for UsageError {
                 write!(formatter, "{flag} takes {takes}, not {value:?}")
             }
             UsageError::NeedsSpec(command) => {
-                write!(formatter, "straum {} needs a spec", command.as_str())
+                let (name, operand) = (command.as_str(), command.operand());
+                write!(formatter, "straum {name} needs a {operand}")
             }
             UsageError::OneSpec(command) => {
-                write!(formatter, "straum {} takes one spec", command.as_str())
+                let (name, operand) = (command.as_str(), command.operand());
+                write!(formatter, "straum {name} takes one {operand}")
             }
             UsageError::SetupTakesOneSpec => {
                 formatter.write_str("straum plan takes one spec; --copy and --tables take several")
@@ -561,6 +587,13 @@ fn flags(name: Name, rest: &[String], environment: &Environment) -> Result<Comma
         }
         Name::Plan => plan_command(&Flags::read(name, rest)?),
         Name::Check => check_command(&Flags::read(name, rest)?),
+        Name::Inspect => {
+            let flags = Flags::read(name, rest)?;
+            let Some(path) = flags.specs.first().cloned() else {
+                return Err(UsageError::NeedsSpec(name));
+            };
+            Ok(Command::Inspect { path })
+        }
         Name::Run => {
             let mut flags = Flags::read(name, rest)?;
             flags.add_variables(environment);
@@ -741,10 +774,10 @@ struct Flags {
 
 impl Flags {
     /// A flag takes the next word, so for `run`, `plan` and `check` the
-    /// spec is whichever word is left. Only `plan` takes several, and
+    /// spec is whichever word is left, and for `inspect` the save file. Only `plan` takes several, and
     /// `plan_command` says when.
     fn read(name: Name, rest: &[String]) -> Result<Flags, UsageError> {
-        let takes_spec = matches!(name, Name::Run | Name::Plan | Name::Check);
+        let takes_spec = matches!(name, Name::Run | Name::Plan | Name::Check | Name::Inspect);
         let mut flags = Flags {
             given: Vec::new(),
             switches: Vec::new(),

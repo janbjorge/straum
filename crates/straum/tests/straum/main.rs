@@ -7,10 +7,11 @@
 //! This file holds PostgreSQL, the child process and the request helpers;
 //! the tests are split by subject: `serve.rs` a Straum serving a database
 //! through every command, `stops.rs` how it fails and stops, `plan.rs`
-//! `straum plan`, `check.rs` `straum check`, and `usage.rs` help, usage
-//! and errors.
+//! `straum plan`, `check.rs` `straum check`, `inspect.rs` `straum inspect`
+//! on a save file, and `usage.rs` help, usage and errors.
 
 mod check;
+mod inspect;
 mod plan;
 mod serve;
 mod stops;

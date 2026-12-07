@@ -41,7 +41,9 @@ README's spec. An argument error prints the error and `try: straum
 2. A command exits with 0 when done, 1 when it failed, 2 when misused
 and 3 when Straum is not ready, as `systemctl is-active` says 3 for a
 unit not running; `straum status` too, after printing the status. A
-script waits on 3 and gives up on 1. Prose lives in the guide.
+script waits on 3 and gives up on 1. `straum inspect FILE` prints each
+part of a save file. It exits with 4 for a damaged file and with 5 for
+an unsupported file (ADR-0026). Prose lives in the guide.
 
 No metrics and no OTLP. Straum writes what people read, as plain text:
 `GET /status` (ready or why not, lag, apply rate, WAL held against the

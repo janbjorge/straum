@@ -1,6 +1,6 @@
 # Command line
 
-`straum` is one binary with nine commands. The examples run against
+`straum` is one binary with ten commands. The examples run against
 the [quick start](quick-start.md)'s trips.
 
 | Command | Does |
@@ -12,6 +12,7 @@ the [quick start](quick-start.md)'s trips.
 | [`views`](#straum-views) | Prints the views a running Straum holds, and how much of each. |
 | [`ask`](#straum-ask) | Asks a running Straum and prints the answer. |
 | [`shell`](#straum-shell) | A prompt at a running Straum: its views, their rows, asks. |
+| [`inspect`](#straum-inspect) | Prints each part of a save file and the first problem in it. |
 | [`version`](#straum-version) | Prints Straum's version. |
 | [`help`](#straum-help) | Prints the commands, or one command's flags. |
 
@@ -72,6 +73,8 @@ stopped answering.
 | 1 | Failed. |
 | 2 | The command line is wrong; `straum` alone prints the help and exits with 2 too. |
 | 3 | Straum is not ready yet, or busy. |
+| 4 | `straum inspect` found damage in the save file. |
+| 5 | `straum inspect` found a save file of a layout that this build does not read. |
 
 `status` exits with 3 while `/status` says not ready, as `/readyz`
 does with a 503: Straum is loading, or further behind PostgreSQL than
@@ -475,6 +478,73 @@ too, so a file of asks with a blank line or a semicolon after each
 reads as typed. Answers go to stdout. A failed command says why on
 stderr and the next is read, as in psql. If any failed, the shell
 exits with 1 after the last, saying how many.
+
+## straum inspect
+
+```text
+straum inspect FILE
+```
+
+Reads the [save file](glossary.md#saved-state) `FILE` and prints each
+part of it: the version, the file id, the HEADER fields, each section
+and END (ADR-0026). It stops at the first problem and prints it with
+its byte offset, section and save frame. It takes no flag.
+
+The command only reads `FILE`. It does not lock or change the file, so
+you can run it on a file that a running Straum holds. It reads no
+variable and opens no connection. In a pod, run
+`kubectl exec POD -- /straum inspect PATH`.
+
+```text
+$ straum inspect /data/straum.save
+file:               /data/straum.save, 238 bytes
+version:            1
+file id:            11111111111111111111111111111111
+LSN:                1/6B374800
+timeline:           3
+system identifier:  7312345678901234567
+spec hash:          abababababababababababababababababababababababababababababababab
+witness:            cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+format fingerprint: 0123456789abcdef
+section 0:          HEADER, critical, flags 0x1, 76 bytes at byte 28
+  frames:           1 read, each CRC matches
+section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 132
+  frames:           3 read, each CRC matches
+END:                at byte 186, 2 sections, matches
+problem:            none, the file is whole
+```
+
+| Line | Shows |
+| --- | --- |
+| `file` | The path and the length of the file in bytes. |
+| `version`, `file id` | The layout version and the 16 random bytes of this save, in hex. |
+| `LSN` to `format fingerprint` | The fields of HEADER. The spec hash, the witness and the fingerprint are in hex. |
+| `section N` | The tag, `unknown` for a tag that this build does not know, critical or optional, the flags, the length and the byte where the section starts. This build knows only HEADER. |
+| `frames` | The save frames read and the CRC result of each. `not whole` shows that the reader stopped in the section. |
+| `END` | Where END starts, the sections that it counts, and whether it matches the sections. |
+| `problem` | The first problem, or `none`. |
+
+A damaged file shows the save frame that failed:
+
+```text
+section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 132
+  frames:           1 read, the CRC of frame 0 at byte 152 does not match
+END:                not read
+problem:            damaged file: the CRC of the frame does not match at byte 152, section 1, frame 0
+```
+
+The problem also goes to stderr, after the path. The exit code tells
+the three types of problem apart:
+
+| Code | Problem |
+| --- | --- |
+| 0 | None. The file is whole. |
+| 1 | Straum cannot read the file: it does not exist, or the disk gave an error. |
+| 4 | The file is damaged: a CRC, a length or END does not match. |
+| 5 | The file has a layout that this build does not read: another version, an unknown critical tag or an unknown flag. This is not damage. |
+
+The parts of the file before the problem show. A part after it shows
+as `not read`.
 
 ## straum version
 

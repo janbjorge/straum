@@ -19,6 +19,7 @@ fn prints_help_and_version() {
         ("check", "usage: straum check FILE --wal"),
         ("ask", "usage: straum ask [flags] QUERY [PARAMETER...]"),
         ("shell", "usage: straum shell [flags]"),
+        ("inspect", "usage: straum inspect FILE"),
     ] {
         let (code, stdout, _) = output(&mut straum(&[command, "--help"]));
         assert_eq!(code, Some(0));

@@ -380,6 +380,40 @@ fn reads_check() {
     );
 }
 
+/// `inspect` takes one save file, also one that starts with `-` after
+/// `--`, and no flag.
+#[test]
+fn reads_inspect() {
+    for (line, path) in [
+        ("inspect /data/save", "/data/save"),
+        ("inspect -- -save", "-save"),
+        ("inspect -- --json", "--json"),
+    ] {
+        let path = path.to_owned();
+        assert_eq!(
+            command_of(&args(line)),
+            Ok(Command::Inspect { path }),
+            "{line}"
+        );
+    }
+    for (line, error) in [
+        ("inspect", "straum inspect needs a save file"),
+        ("inspect --", "straum inspect needs a save file"),
+        ("inspect a b", "straum inspect takes one save file"),
+        ("inspect s --json", "straum inspect takes no \"--json\""),
+        ("inspect s --url u", "straum inspect takes no \"--url\""),
+        ("inspect -save", "straum inspect takes no \"-save\""),
+        (
+            "inpsect s",
+            "unknown command \"inpsect\"; did you mean inspect?",
+        ),
+    ] {
+        assert_eq!(usage(line), error, "{line}");
+    }
+    // The noun of the other commands stays the spec.
+    assert_eq!(usage("check a b"), "straum check takes one spec");
+}
+
 /// `--max-memory` is off unless set, and takes bytes with or without a
 /// suffix.
 #[test]
@@ -769,6 +803,8 @@ fn reads_calls_for_help_and_the_version() {
         ("views -h", Name::Views),
         ("ask --help", Name::Ask),
         ("shell -h", Name::Shell),
+        ("inspect save -h", Name::Inspect),
+        ("help inspect", Name::Inspect),
         ("ask --url u -h SELECT", Name::Ask),
     ] {
         assert_eq!(
@@ -1134,8 +1170,9 @@ fn reads_sizes() {
 
 /// Pieces a command line is built from: every command and flag, the
 /// shapes values take, and the characters a parser trips on.
-const PIECES: [&str; 36] = [
+const PIECES: [&str; 37] = [
     "run",
+    "inspect",
     "plan",
     "--copy",
     "status",
