@@ -83,7 +83,8 @@ fn tls_dsn(pg: &PostgresContainer, host: &str, keys: &str) -> String {
 /// checks both. The test's CA is unknown to the system's roots, and the
 /// certificate names 127.0.0.1, not localhost. A root file that does not
 /// exist stands in for a home directory without one. sslrootcert=system
-/// without sslmode is verify-full, so it refuses the test's CA.
+/// without sslmode is verify-full, so it refuses the test's CA. A
+/// replication connection checks the host name as an SQL connection does.
 #[test]
 fn each_sslmode_means_what_it_means_to_psql() {
     let pg = postgres_tls();
@@ -113,11 +114,15 @@ fn each_sslmode_means_what_it_means_to_psql() {
         "localhost",
         &format!("sslmode=verify-full sslrootcert={ca}"),
     );
-    let error = ssl(&wrong_name).unwrap_err().to_string();
-    assert!(
-        error.contains("does not match host name \"localhost\""),
-        "{error}"
-    );
+    let wrong_name = Dsn::parse(&wrong_name).unwrap();
+    for kind in [ConnectionKind::Sql, ConnectionKind::Replication] {
+        let error = Connection::connect(&wrong_name, kind).err().unwrap();
+        let error = error.to_string();
+        assert!(
+            error.contains("does not match host name \"localhost\""),
+            "{kind:?}: {error}"
+        );
+    }
     let refused = "connection to server at \"127.0.0.1\"";
     for keys in [
         "sslmode=verify-full sslrootcert=system",
