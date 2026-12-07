@@ -24,6 +24,9 @@ open.
 - **Adapter**: a crate between the use cases and the outside:
   `straum-http`, `straum-notation`, and `straum-pg`, which implements
   `Source` ([Architecture](design.md#architecture)).
+- **Client**: a program outside Straum that sends asks over HTTP, such
+  as a dashboard plugin. It reads `/views` and the frame, and is not a
+  crate (ADR-0025).
 - **Driver**: a crate under an adapter that wraps an outside library and
   holds no rule of Straum's: `straum-libpq`, around libpq, PostgreSQL's
   own client ([Architecture](design.md#architecture)).
@@ -181,6 +184,10 @@ open.
 - **Answer** (`Answer`, `Answered`): `as_of` and rows, as JSON or a
   table ([The answer](asks.md#the-answer)). Also "reply" for the HTTP
   message.
+- **Frame**: the columns of an answer, then its rows. Each column has a
+  name, a column role and a column type (ADR-0025).
+- **Column role**: `time`, `key` or `measure`; what a column of a
+  frame is in its view (ADR-0025).
 - **Row** (`AnswerRow`): one group of an answer; fact rows and dim rows
   are rows too.
 - **Row key**: the keys that the `GROUP BY` of an ask names. The rows of
