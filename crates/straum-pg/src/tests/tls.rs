@@ -82,7 +82,8 @@ fn tls_dsn(pg: &PostgresContainer, host: &str, keys: &str) -> String {
 /// either. verify-ca checks the chain and not the host name; verify-full
 /// checks both. The test's CA is unknown to the system's roots, and the
 /// certificate names 127.0.0.1, not localhost. A root file that does not
-/// exist stands in for a home directory without one.
+/// exist stands in for a home directory without one. sslrootcert=system
+/// without sslmode is verify-full, so it refuses the test's CA.
 #[test]
 fn each_sslmode_means_what_it_means_to_psql() {
     let pg = postgres_tls();
@@ -117,13 +118,18 @@ fn each_sslmode_means_what_it_means_to_psql() {
         error.contains("does not match host name \"localhost\""),
         "{error}"
     );
-    let unknown_ca = tls_dsn(&pg, "127.0.0.1", "sslmode=verify-full sslrootcert=system");
-    let error = ssl(&unknown_ca).unwrap_err().to_string();
     let refused = "connection to server at \"127.0.0.1\"";
-    assert!(
-        error.starts_with(refused) && error.ends_with("SSL error: certificate verify failed"),
-        "{error}"
-    );
+    for keys in [
+        "sslmode=verify-full sslrootcert=system",
+        "sslrootcert=system",
+    ] {
+        let unknown_ca = tls_dsn(&pg, "127.0.0.1", keys);
+        let error = ssl(&unknown_ca).unwrap_err().to_string();
+        assert!(
+            error.starts_with(refused) && error.ends_with("SSL error: certificate verify failed"),
+            "{keys}: {error}"
+        );
+    }
 }
 
 /// A DSN with verify-full and no sslrootcert fails as psql does: libpq
