@@ -673,3 +673,102 @@ fn reading_after_the_stream_failed(schema: &str, committed: bool) {
         db.sql("trips: column rider of $S.trips was dropped or changed type")
     );
 }
+
+/// A table with a single column that Straum reads.
+const ONE_COLUMN_TABLE: &str = "
+CREATE TABLE $S.events (id bigint PRIMARY KEY, at timestamptz);
+ALTER TABLE $S.events REPLICA IDENTITY FULL;
+CREATE PUBLICATION $S FOR TABLE $S.events;
+";
+
+/// A spec that reads only `at` from `events`.
+const ONE_COLUMN_SPEC: &str = "
+CREATE VIEW events AS
+SELECT buckets(e.at, '1 day', '7 days') AS bucket,
+       count(*) AS events
+FROM $S.events AS e
+GROUP BY 1;
+";
+
+/// When every column Straum reads of a table is renamed or dropped, the
+/// reading of the WAL still reports the table as altered. An unread column
+/// does not stop the stream, and a dropped table reports missing, not
+/// altered.
+#[test]
+fn dropping_or_renaming_all_read_columns_stops_the_logical_stream() {
+    let pg = postgres();
+    for (index, ddl) in [
+        "ALTER TABLE $S.events RENAME COLUMN at TO created_at",
+        "ALTER TABLE $S.events DROP COLUMN at",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut db = Db::new(&pg, &format!("allcols{index}"), ONE_COLUMN_TABLE);
+        let spec = db.spec(ONE_COLUMN_SPEC);
+        let mut source = db.pg();
+        source.open(&spec).unwrap();
+        load_all(&mut source, &spec).unwrap();
+        db.run(
+            "ALTER TABLE $S.events ADD COLUMN note text; ALTER TABLE $S.events DROP COLUMN note",
+        );
+        assert!(source.wal().is_ok());
+        db.run(ddl);
+        let error = source.wal().unwrap_err().to_string();
+        assert_eq!(
+            error,
+            db.sql("events: a column Straum reads of $S.events was altered"),
+            "{ddl}"
+        );
+    }
+
+    let mut db = Db::new(&pg, "allcols_dropped", ONE_COLUMN_TABLE);
+    let spec = db.spec(ONE_COLUMN_SPEC);
+    let mut source = db.pg();
+    source.open(&spec).unwrap();
+    load_all(&mut source, &spec).unwrap();
+    db.run("DROP TABLE $S.events");
+    let error = source.wal().unwrap_err().to_string();
+    assert_eq!(error, db.sql("events: table $S.events does not exist"));
+}
+
+/// A dead plain connection reconnects once and succeeds, while a catalog
+/// setup failure returns at once without opening a second connection.
+#[test]
+fn a_setup_failure_during_wal_read_does_not_reconnect() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "noretry", TABLES);
+    let tracker = super::watchdog::SocketTracker::to(pg.container.port);
+    let spec = db.spec(SPEC);
+    let mut source = source_over(tracker.dsn(), &db.name, Replication::Logical);
+    source.open(&spec).unwrap();
+    load_all(&mut source, &spec).unwrap();
+    source.wal().unwrap();
+    // Replication, load, watchdog and plain: four connections.
+    let wait = Wait::new("all four connections to open");
+    while tracker.taken() < 4 {
+        wait.poll();
+    }
+    assert_eq!(tracker.taken(), 4);
+
+    // A terminated plain connection reconnects once and succeeds.
+    let ended = db.rows(
+        "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity
+          WHERE application_name = 'straum' AND backend_type = 'client backend'
+            AND state = 'idle' AND query = 'COMMIT' AND pid <> pg_backend_pid()",
+    );
+    assert_ne!(ended[0][0].as_deref(), Some("0"));
+    source.wal().unwrap();
+    assert_eq!(tracker.taken(), 5);
+
+    // A catalog setup failure must not open another connection to retry.
+    db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
+    let error = source.wal().unwrap_err().to_string();
+    assert_eq!(
+        error,
+        db.sql(
+            "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips"
+        )
+    );
+    assert_eq!(tracker.taken(), 5);
+}

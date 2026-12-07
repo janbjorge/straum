@@ -310,9 +310,11 @@ batch. If a second has passed, it reads the server's position on the
 plain connection, feeds the `Lag`, fails past `--max-retained-wal` and
 checks that each spec table is still the one it follows and that
 `synchronous_standby_names` does not name Straum
-(`catalog::still_followed`), trying once more on a new connection
+(`catalog::still_followed`). A setup problem stops Straum at once; on
+any other failure, the reading tries once more on a new connection
 before it gives up. If that try also fails and the stream thread
-failed, the reading gives the stream's error. PostgreSQL
+failed, the reading gives the stream's error. Otherwise it gives the
+watchdog's verdict if the watchdog stopped the stream. PostgreSQL
 dropped the slot when the stream's connection closed, and the stream's
 error gives the cause. The check runs under a 200 ms
 `lock_timeout`, because `pg_publication_tables` locks each published

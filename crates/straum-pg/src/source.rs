@@ -32,7 +32,7 @@ use crate::unexpected::Unexpected;
 use crate::wal::pipeline::{Pipeline, Sight};
 use crate::wal::record_end;
 use crate::wal::transactions::{Consistency, TransactionSnapshot};
-use crate::watchdog::{SlotGuard, UNWATCHED, Watching};
+use crate::watchdog::{Closers, SlotGuard, UNWATCHED, Watching};
 use crate::wire::{Connection, ConnectionKind, first_row_value, plain_connection};
 
 /// Which WAL Straum streams: logical decoding's, through a publication,
@@ -241,7 +241,10 @@ fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<S
     let exported =
         first_row_value(&created, 2).ok_or(Error::Protocol(Unexpected::SlotWithoutSnapshot))?;
     let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
-    let closers = vec![replication.closer()?, connection.closer()?];
+    let closers = Closers {
+        stream: vec![replication.closer()?],
+        load: Some(connection.closer()?),
+    };
     guard.watch(dsn, &slot, LOGICAL_FROM, closers)?;
     begin_in_snapshot(&mut connection, exported)?;
     let taken = snapshot_time(&mut connection)?;
@@ -386,16 +389,11 @@ fn start_physical_stream(
     let layouts_connection = Connection::connect(dsn, ConnectionKind::Sql)?;
     layouts_connection.set_read_timeout(physical::DDL_WAIT);
     let layouts_closer = layouts_connection.closer()?;
-    guard.watch(
-        dsn,
-        stream.slot(),
-        from,
-        vec![
-            stream.closer()?,
-            connection.closer()?,
-            layouts_connection.closer()?,
-        ],
-    )?;
+    let closers = Closers {
+        stream: vec![stream.closer()?, layouts_connection.closer()?],
+        load: Some(connection.closer()?),
+    };
+    guard.watch(dsn, stream.slot(), from, closers)?;
     let layouts = physical::read_layouts(connection, &checked)?;
     let slot = stream.slot().to_owned();
     let pipeline = Pipeline::new(
@@ -727,13 +725,15 @@ impl Source for Postgres {
         }
         // A reading's connection may die on its own, terminated or cut,
         // while the stream is whole: one more try, on a new connection,
-        // before Straum stops for it.
-        if let Ok(wal) = self.read_wal_once() {
-            return Ok(wal);
-        }
+        // before Straum stops for it. A setup failure comes from a live
+        // connection and needs no retry.
         let error = match self.read_wal_once() {
             Ok(wal) => return Ok(wal),
-            Err(error) => error,
+            Err(error @ Error::Setup(_)) => error,
+            Err(_) => match self.read_wal_once() {
+                Ok(wal) => return Ok(wal),
+                Err(error) => error,
+            },
         };
         // A stream thread that fails closes its connection, and PostgreSQL
         // then drops the temporary slot. A reading fails after that, and
@@ -742,7 +742,7 @@ impl Source for Postgres {
         // last reading always finds a failure that removed the slot.
         match self.stream_error() {
             Some(cause) => Err(self.failed(cause)),
-            None => Err(error.into()),
+            None => Err(self.guard.blame(error).into()),
         }
     }
 }
@@ -800,7 +800,11 @@ impl Postgres {
     /// The next commit, streaming once the last table is loaded.
     fn next(&mut self, wait: Duration) -> Result<Option<Commit>, Error> {
         self.state = match mem::replace(&mut self.state, State::Closed) {
-            State::Loading(snapshot) => State::Streaming(stream(*snapshot)?),
+            State::Loading(snapshot) => {
+                let stream = stream(*snapshot)?;
+                self.guard.loaded();
+                State::Streaming(stream)
+            }
             other => other,
         };
         let State::Streaming(stream) = &mut self.state else {

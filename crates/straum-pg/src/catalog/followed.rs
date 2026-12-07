@@ -322,16 +322,22 @@ pub(crate) fn column_versions(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
+    // A left join keeps a table whose read columns are all gone, so it
+    // fails as altered. A dropped table leaves `pg_class` and fails as
+    // missing.
     let rows = connection.rows(&format!(
-        "SELECT a.attrelid,
-                string_agg(a.attname || ':' || a.attnum || ':' || a.atttypid || ':' || a.atttypmod,
-                           ',' ORDER BY a.attnum),
-                string_agg(a.xmin::text, ',' ORDER BY a.attnum),
+        "SELECT c.oid,
+                COALESCE(string_agg(
+                    a.attname || ':' || a.attnum || ':' || a.atttypid || ':' || a.atttypmod,
+                    ',' ORDER BY a.attnum
+                ), ''),
+                COALESCE(string_agg(a.xmin::text, ',' ORDER BY a.attnum), ''),
                 c.relfilenode
-           FROM pg_attribute a
-           JOIN pg_class c ON c.oid = a.attrelid
-           JOIN (VALUES {}) AS t(rel, col) ON a.attrelid = t.rel AND a.attname = t.col
-          GROUP BY a.attrelid, c.relfilenode",
+           FROM (VALUES {}) AS t(rel, col)
+           JOIN pg_class c ON c.oid = t.rel
+           LEFT JOIN pg_attribute a
+                  ON a.attrelid = c.oid AND a.attname = t.col AND NOT a.attisdropped
+          GROUP BY c.oid, c.relfilenode",
         wanted.join(", ")
     ))?;
     let mut found = Vec::new();

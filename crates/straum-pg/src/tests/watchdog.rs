@@ -7,6 +7,10 @@
 //! answer.
 
 use std::fmt::Write as _;
+use std::io;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +21,7 @@ use super::support::*;
 use crate::Dsn;
 use crate::error::Error;
 use crate::source::{Postgres, Replication, parse_lsn};
-use crate::watchdog::{UNWATCHED, Verdict, Watchdog, Watching, past_limit};
+use crate::watchdog::{Closers, UNWATCHED, Verdict, Watchdog, Watching, past_limit};
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
 
 /// Counts every byte of WAL a slot keeps, as for a logical slot.
@@ -73,19 +77,20 @@ fn the_clock_ends_the_stream_while_the_reader_hangs() {
     let stream_server = scripted(vec![later(SILENCE, Vec::new())]);
     let mut stream = Connection::connect(&stream_server.dsn, ConnectionKind::Sql).unwrap();
     stream.set_read_timeout(SHORT_UNWATCHED);
+    let load_server = scripted(vec![later(SILENCE, Vec::new())]);
+    let mut load = Connection::connect(&load_server.dsn, ConnectionKind::Sql).unwrap();
+    load.set_read_timeout(SHORT_UNWATCHED);
     let watching = Watching {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: SHORT_UNWATCHED,
     };
     let clock = Instant::now();
-    let watchdog = Watchdog::start(
-        &stalled.dsn,
-        "straum_stalled",
-        ALL_WAL,
-        watching,
-        vec![stream.closer().unwrap()],
-    )
-    .unwrap();
+    let closers = Closers {
+        stream: vec![stream.closer().unwrap()],
+        load: Some(load.closer().unwrap()),
+    };
+    let watchdog =
+        Watchdog::start(&stalled.dsn, "straum_stalled", ALL_WAL, watching, closers).unwrap();
     let verdict = loop {
         if let Some(verdict) = watchdog.verdict() {
             break verdict;
@@ -103,12 +108,14 @@ fn the_clock_ends_the_stream_while_the_reader_hangs() {
         }
     );
     // A shut socket fails at once rather than at its read timeout.
-    let clock = Instant::now();
-    assert!(stream.execute("SELECT 1").is_err());
-    assert!(
-        clock.elapsed() < SHORT_UNWATCHED,
-        "the stream's socket stayed open"
-    );
+    for (name, connection) in [("stream", &mut stream), ("load", &mut load)] {
+        let clock = Instant::now();
+        assert!(connection.execute("SELECT 1").is_err(), "{name}");
+        assert!(
+            clock.elapsed() < SHORT_UNWATCHED,
+            "the {name} socket stayed open"
+        );
+    }
 }
 
 /// A session that keeps its socket open, whatever its client does, still
@@ -126,7 +133,8 @@ fn ends_the_session_that_owns_the_slot() {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog = Watchdog::start(&dsn, "straum_owned", ALL_WAL, watching, Vec::new()).unwrap();
+    let watchdog =
+        Watchdog::start(&dsn, "straum_owned", ALL_WAL, watching, Closers::default()).unwrap();
     db.run(FILLER);
     assert_slot_goes(&mut db, "the slot outlived the limit");
     assert!(matches!(
@@ -156,7 +164,8 @@ fn leaves_the_session_that_owns_a_slot_within_the_limit() {
         max_retained_wal: MAX_RETAINED_WAL_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog = Watchdog::start(&dsn, "straum_kept", ALL_WAL, watching, Vec::new()).unwrap();
+    let watchdog =
+        Watchdog::start(&dsn, "straum_kept", ALL_WAL, watching, Closers::default()).unwrap();
     db.run(FILLER);
     thread::sleep(ROUNDS);
     assert_eq!(watchdog.verdict(), None);
@@ -181,8 +190,14 @@ fn ends_a_walsender_whose_client_reads_nothing() {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog =
-        Watchdog::start(&dsn, "straum_endedagain", ALL_WAL, watching, Vec::new()).unwrap();
+    let watchdog = Watchdog::start(
+        &dsn,
+        "straum_endedagain",
+        ALL_WAL,
+        watching,
+        Closers::default(),
+    )
+    .unwrap();
     assert_slot_goes(&mut db, "the walsender outlived the watchdog");
     assert!(matches!(watchdog.verdict(), Some(Verdict::Retained { .. })));
 }
@@ -208,7 +223,8 @@ fn counts_a_physical_slots_wal_from_where_it_was_made() {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog = Watchdog::start(&dsn, "straum_made", made, watching, Vec::new()).unwrap();
+    let watchdog =
+        Watchdog::start(&dsn, "straum_made", made, watching, Closers::default()).unwrap();
     thread::sleep(ROUNDS);
     assert_eq!(watchdog.verdict(), None, "older WAL counted");
     assert_eq!(straum_slots(&mut db), 1, "the slot ended for older WAL");
@@ -504,4 +520,148 @@ fn write_rows(timeline: &mut String, prefix: &str, rows: &[Vec<Option<String>>])
         }
         timeline.push('\n');
     }
+}
+
+/// A TCP forwarder to PostgreSQL that counts accepted connections and
+/// connections whose client side is still open. Half-closes only, so
+/// `open` drops only when the client closes every descriptor of its
+/// socket and sends FIN.
+pub(super) struct SocketTracker {
+    port: u16,
+    taken: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+}
+
+impl SocketTracker {
+    pub(super) fn to(target: u16) -> SocketTracker {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&taken);
+        let active = Arc::clone(&open);
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else {
+                    continue;
+                };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                active.fetch_add(1, Ordering::SeqCst);
+                let remaining = Arc::clone(&active);
+                thread::spawn(move || forward_socket(client, target, remaining));
+            }
+        });
+        SocketTracker { port, taken, open }
+    }
+
+    pub(super) fn dsn(&self) -> Dsn {
+        Dsn::parse(&format!(
+            "host=127.0.0.1 port={} user=postgres password={PASSWORD} dbname=postgres \
+             sslmode=disable",
+            self.port
+        ))
+        .unwrap()
+    }
+
+    pub(super) fn taken(&self) -> usize {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+}
+
+/// Forwards `client` to `target` with TCP half-close, decrementing `open`
+/// only after the client's write half reaches EOF.
+fn forward_socket(mut client: TcpStream, target: u16, open: Arc<AtomicUsize>) {
+    let Ok(mut server) = TcpStream::connect(("127.0.0.1", target)) else {
+        open.fetch_sub(1, Ordering::SeqCst);
+        return;
+    };
+    let (Ok(mut from_client), Ok(mut to_server)) = (client.try_clone(), server.try_clone()) else {
+        open.fetch_sub(1, Ordering::SeqCst);
+        return;
+    };
+    thread::spawn(move || {
+        let _ = io::copy(&mut from_client, &mut to_server);
+        let _ = to_server.shutdown(Shutdown::Write);
+        open.fetch_sub(1, Ordering::SeqCst);
+    });
+    let _ = io::copy(&mut server, &mut client);
+    let _ = client.shutdown(Shutdown::Write);
+}
+
+/// Once loading ends and streaming begins, the load connection's socket
+/// closes completely: the watchdog does not keep its cloned descriptor
+/// open for the life of the stream, on either logical or physical streams.
+#[test]
+fn the_watchdog_releases_the_load_socket_when_streaming_starts() {
+    for (name, replication, during_load) in [
+        ("loadclose_logical", Replication::Logical, 3usize),
+        ("loadclose_physical", PHYSICAL, 4usize),
+    ] {
+        let pg = match replication {
+            Replication::Logical => postgres(),
+            Replication::Physical { .. } => postgres_at_replica(&tag()),
+        };
+        let db = Db::new(&pg, name, TABLES);
+        let tracker = SocketTracker::to(pg.container.port);
+        let spec = db.spec(SPEC);
+        let mut source = source_over(tracker.dsn(), name, replication);
+        source.open(&spec).unwrap();
+        let wait = Wait::new(&format!("{name}: watchdog connection to open"));
+        while tracker.taken() < during_load {
+            wait.poll();
+        }
+        assert_eq!(tracker.open(), during_load, "{name}");
+
+        load_all(&mut source, &spec).unwrap();
+        source.next_commit(Duration::ZERO).unwrap();
+
+        let wait = Wait::within(
+            Duration::from_secs(2),
+            &format!("{name}: load socket to close"),
+        );
+        while tracker.open() != during_load - 1 {
+            wait.poll();
+        }
+        assert_eq!(tracker.open(), during_load - 1, "{name}");
+    }
+}
+
+/// When a WAL reading fails before the stream thread reports an error,
+/// `wal()` still reports the watchdog's verdict.
+#[test]
+fn wal_reading_reports_watchdog_verdict_before_stream_error_arrives() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "walblame", TABLES);
+    let spec = db.spec(SPEC);
+    let mut source = db.pg();
+    source.open(&spec).unwrap();
+    load_all(&mut source, &spec).unwrap();
+    source.next_commit(Duration::ZERO).unwrap();
+
+    // Watch a silent server with no closers, so the watchdog records a
+    // verdict while the stream thread stays alive and reports no error.
+    let stalled = silent(SILENCE);
+    source.guard.watching.unwatched = Duration::from_millis(100);
+    source
+        .guard
+        .watch(&stalled.dsn, "straum_blamed", ALL_WAL, Closers::default())
+        .unwrap();
+    let wait = Wait::new("watchdog to time out");
+    while !matches!(
+        source.guard.blame(Error::Stopped),
+        Error::Watchdog(Verdict::Unwatched { .. })
+    ) {
+        wait.poll();
+    }
+
+    db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
+    let error = source.wal().unwrap_err().to_string();
+    assert!(
+        error.contains("couldn't read Straum's slot"),
+        "expected watchdog blame, got: {error}"
+    );
 }
