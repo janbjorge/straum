@@ -94,6 +94,36 @@ fn a_database_not_in_utf8_is_refused() {
     );
 }
 
+/// A writer's `wal_compression` can come from its role or its database,
+/// which Straum's own session does not see. The check refuses zstd set
+/// there too, and takes the server again after a reset.
+#[test]
+fn zstd_set_for_a_role_or_a_database_is_refused() {
+    let pg = postgres_at_replica(&tag());
+    let mut db = Db::new(&pg, "set_zstd", &tables("kind text"));
+    let spec = db.spec(SPEC);
+    let refused = Some(vec![
+        "wal_compression is zstd; --wal physical reads off, pglz and lz4".to_owned(),
+    ]);
+    db.run("CREATE ROLE writer");
+    for (set, reset) in [
+        (
+            "ALTER ROLE writer SET wal_compression = zstd",
+            "ALTER ROLE writer RESET wal_compression",
+        ),
+        (
+            "ALTER DATABASE postgres SET wal_compression = 'ZSTD'",
+            "ALTER DATABASE postgres RESET wal_compression",
+        ),
+    ] {
+        assert_eq!(physical_problems(&mut db, &spec), None);
+        db.run(set);
+        assert_eq!(physical_problems(&mut db, &spec), refused, "{set}");
+        db.run(reset);
+    }
+    assert_eq!(physical_problems(&mut db, &spec), None);
+}
+
 /// `--wal physical` needs neither the publication nor `REPLICA IDENTITY
 /// FULL`, takes `wal_level` replica, and needs PostgreSQL 17 or newer,
 /// full-page writes and a `wal_compression` it reads.

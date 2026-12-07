@@ -101,6 +101,11 @@ Straum reads the WAL of PostgreSQL 17 to 19. The server needs
 `UNLOGGED`, and a column the spec reads must not be a virtual
 generated column (the default from 18): the WAL holds neither.
 
+Straum also refuses `wal_compression = zstd` that `ALTER ROLE` or
+`ALTER DATABASE` sets, because a writer with that role or database
+writes zstd page images. The check does not see a `SET` in a writer's
+session: do not set zstd in a session.
+
 Straum stops on a row inserted, updated or deleted whose value in a
 column the spec reads is stored out of line in the table's TOAST (The
 Oversized-Attribute Storage Technique) table, since the page holds

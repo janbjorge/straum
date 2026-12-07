@@ -91,7 +91,11 @@ fn table_list(spec: &Spec) -> String {
 fn settings(connection: &mut Connection, publication: &str) -> Result<Catalog, Error> {
     let settings = connection.rows(&format!(
         "SELECT current_setting('server_version_num'), current_user, current_setting('wal_level'),
-                current_setting('full_page_writes'), current_setting('wal_compression'),
+                current_setting('full_page_writes'),
+                -- A writer's role or database can set what this session doesn't see.
+                CASE WHEN EXISTS (SELECT FROM pg_db_role_setting, unnest(setconfig) AS setting
+                                   WHERE lower(setting) = 'wal_compression=zstd')
+                     THEN 'zstd' ELSE current_setting('wal_compression') END,
                 current_setting('server_encoding'), pg_is_in_recovery(),
                 current_setting('synchronous_standby_names'),
                 (SELECT pubinsert AND pubupdate AND pubdelete AND pubtruncate
