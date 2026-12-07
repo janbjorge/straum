@@ -543,6 +543,8 @@ impl Connection {
 
     /// Whether OpenSSL holds bytes of a record that libpq has not taken:
     /// a poll of the socket can't see them. libpq's own waits ask the same.
+    /// This is a guard only. In libpq 19.0, each `pqReadData` that returns
+    /// bytes moves all of them into libpq's buffer (fe-misc.c:634, 916).
     fn tls_pending(&self) -> bool {
         // SAFETY: a live PGconn, and a name that ends in NUL.
         let tls = unsafe { pq::PQsslStruct(self.raw.as_ptr(), c"OpenSSL".as_ptr()) };
