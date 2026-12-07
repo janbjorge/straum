@@ -13,7 +13,8 @@ much WAL. Each orchestrator already restarts a process that exits.
 A failure of the writer or the server ends Straum with exit 1. The next
 start loads from a new slot. Straum also stops past
 `--max-transaction-rows`, `--max-stream-memory`, `--max-retained-wal`
-and `--max-memory` (ADR-0010).
+and `--max-memory` (ADR-0010). Azure fixes `max_slot_wal_keep_size` at
+`-1`, so there `--max-retained-wal` is the only WAL limit.
 
 The stream reports the WAL that it has read, not the WAL that the
 writer has applied. A temporary slot never streams twice, so the server
