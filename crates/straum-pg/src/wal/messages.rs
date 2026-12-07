@@ -504,15 +504,11 @@ mod tests {
             end: 0x140,
             time: 1_000_000,
             changes,
-            invalidated: Vec::new(),
         }
     }
 
-    fn invalidating(database: u32, relation: u32) -> Committed {
-        Committed {
-            invalidated: vec![Invalidated { database, relation }],
-            ..committed(Vec::new())
-        }
+    fn invalidating(database: u32, relation: u32) -> Vec<Invalidated> {
+        vec![Invalidated { database, relation }]
     }
 
     fn layouts(tables: Vec<Layout>) -> Layouts {
@@ -837,20 +833,11 @@ mod tests {
     #[test]
     fn finds_the_tables_a_commit_invalidates() {
         let publisher = Publisher::new(layouts(vec![table()]));
-        assert_eq!(publisher.stale(&invalidating(5, 77).invalidated), [77]);
-        assert_eq!(publisher.stale(&invalidating(5, 0).invalidated), [77]);
-        assert_eq!(
-            publisher.stale(&invalidating(5, 78).invalidated),
-            Vec::<u32>::new()
-        );
-        assert_eq!(
-            publisher.stale(&invalidating(6, 77).invalidated),
-            Vec::<u32>::new()
-        );
-        assert_eq!(
-            publisher.stale(&committed(Vec::new()).invalidated),
-            Vec::<u32>::new()
-        );
+        assert_eq!(publisher.stale(&invalidating(5, 77)), [77]);
+        assert_eq!(publisher.stale(&invalidating(5, 0)), [77]);
+        assert_eq!(publisher.stale(&invalidating(5, 78)), Vec::<u32>::new());
+        assert_eq!(publisher.stale(&invalidating(6, 77)), Vec::<u32>::new());
+        assert_eq!(publisher.stale(&[]), Vec::<u32>::new());
     }
 
     #[test]
@@ -919,7 +906,7 @@ mod tests {
             let mut decoder = decoder();
             publisher.relayout(&[77], layouts(fresh));
             // Said even by a commit that changed no row.
-            let commit = publisher.publish(&invalidating(5, 77), &mut decoder);
+            let commit = publisher.publish(&committed(Vec::new()), &mut decoder);
             let commit = commit.unwrap().unwrap();
             assert_eq!(
                 commit.changes,
@@ -931,7 +918,7 @@ mod tests {
             // Said once.
             assert_eq!(
                 publisher
-                    .publish(&invalidating(5, 77), &mut decoder)
+                    .publish(&committed(Vec::new()), &mut decoder)
                     .unwrap(),
                 None
             );

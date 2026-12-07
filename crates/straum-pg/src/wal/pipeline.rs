@@ -159,7 +159,6 @@ impl Pipeline {
                 end: record.next(),
                 time: ending.time,
                 changes: Vec::new(),
-                invalidated: Vec::new(),
             });
         }
         // Once every transaction running began after the load's snapshot,

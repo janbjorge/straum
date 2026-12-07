@@ -13,7 +13,7 @@ use straum_domain::FastMap;
 
 use super::TransactionId;
 use super::heap::HeapChange;
-use super::xact::{Ending, Event, Invalidated, Running};
+use super::xact::{Ending, Event, Running};
 
 /// The bits of a 64-bit xid that a 32-bit one keeps; the bits above count
 /// how often the 32-bit xids wrapped, the epoch.
@@ -30,8 +30,6 @@ pub(crate) struct Committed {
     /// Microseconds since 2000-01-01 UTC.
     pub(crate) time: i64,
     pub(crate) changes: Vec<HeapChange>,
-    /// Tables whose layout may have changed with the commit.
-    pub(crate) invalidated: Vec<Invalidated>,
 }
 
 /// How far the stream is from where every later commit is whole.
@@ -184,19 +182,19 @@ impl Transactions {
                 self.ended(&ending);
                 Ok(None)
             }
-            Event::Commit(ending) => self.commit(ending, lsn, end),
+            Event::Commit(ending) => self.commit(&ending, lsn, end),
         }
     }
 
     /// Ends `ending`'s transaction as committed: what it changed, if the
     /// commit is whole and changed or invalidated a table.
-    fn commit(&mut self, ending: Ending, lsn: u64, end: u64) -> Result<Option<Committed>, TooBig> {
+    fn commit(&mut self, ending: &Ending, lsn: u64, end: u64) -> Result<Option<Committed>, TooBig> {
         let whole = match &self.start {
             Start::From { next_xid, .. } => follows(ending.xid, *next_xid),
             Start::Whole => true,
             Start::Unknown { .. } => false,
         };
-        let held = self.ended(&ending);
+        let held = self.ended(ending);
         if !whole {
             if let Some(dropped) = &mut self.dropped {
                 dropped.insert(ending.xid);
@@ -227,7 +225,6 @@ impl Transactions {
             end,
             time: ending.time,
             changes: merge_by_lsn(held),
-            invalidated: ending.invalidated,
         }))
     }
 
@@ -450,6 +447,7 @@ mod tests {
     use super::*;
     use crate::wal::heap::HeapTuple;
     use crate::wal::test_support::{FILE, ROW_HEADER, Rng};
+    use crate::wal::xact::Invalidated;
 
     fn change(number: u64) -> HeapChange {
         HeapChange::Insert {
@@ -867,19 +865,18 @@ mod tests {
     fn brings_commits_that_only_invalidate() {
         let mut transactions = Transactions::new(10);
         assert_eq!(transactions.event(running(5, 5, vec![]), 8, 12), Ok(None));
-        let invalidated = vec![Invalidated {
-            database: 5,
-            relation: 16_384,
-        }];
         let ddl = Ending {
-            invalidated: invalidated.clone(),
+            invalidated: vec![Invalidated {
+                database: 5,
+                relation: 16_384,
+            }],
             ..ending(5, vec![])
         };
         let got = transactions
             .event(Event::Commit(ddl), 16, 24)
             .unwrap()
             .unwrap();
-        assert_eq!((got.changes, got.invalidated), (Vec::new(), invalidated));
+        assert_eq!((got.xid, got.changes), (5, Vec::new()));
         let plain = Event::Commit(ending(6, vec![]));
         assert_eq!(transactions.event(plain, 32, 40), Ok(None));
     }
