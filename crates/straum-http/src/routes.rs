@@ -860,7 +860,7 @@ fn invalid_ask(invalid: &[AskError], describe: DescribeAskError) -> Refusal {
     }
     let more = invalid.len() - kept;
     if more > 0 {
-        lines.push(format!("and {more} more errors"));
+        lines.push(ask::BodyError::More(more).to_string());
     }
     Refusal {
         status: StatusCode::BAD_REQUEST,
