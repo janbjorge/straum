@@ -1,6 +1,6 @@
 # ADR-0002: Crates depend inward around a synchronous core
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-07
 
 ## Context
 
@@ -19,8 +19,10 @@ dependencies and no I/O, and `straum-app` holds the use cases and the
 ports. The adapters are `straum-notation`, `straum-pg` and
 `straum-http`, and the `straum` binary is the composition root.
 `straum-libpq` is a driver under `straum-pg`. It holds libpq,
-PostgreSQL's own C client, with no rule of Straum's and no port. Crates
-depend inward only,
+PostgreSQL's own C client, with no rule of Straum's and no port.
+`straum-disk` is a driver under the binary. It holds the save file and
+the durable save, with no rule of Straum's (ADR-0026). Crates depend
+inward only,
 enforced by `scripts/check-layers.py` over Cargo's whole resolved graph
 and the files a crate pulls in by path: the domain and the use cases
 reach no outside crate and name no `std` I/O, and only `straum-http`

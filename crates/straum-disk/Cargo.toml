@@ -1,0 +1,11 @@
+[package]
+name = "straum-disk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No dependency: the CRC-32C is our own safe code (ADR-0026).
+
+[lints]
+workspace = true

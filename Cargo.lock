@@ -655,6 +655,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "straum-disk"
+version = "0.0.0"
+
+[[package]]
 name = "straum-domain"
 version = "0.0.0"
 

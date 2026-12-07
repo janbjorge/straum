@@ -27,7 +27,10 @@ it.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
    `lib.rs` is all of it but its tests, and holds every `unsafe` block
    of the client.
-5. `straum-pg`: talks to PostgreSQL. `wire.rs` connects through
+5. `straum-disk`: the save file, with no rule of Straum's (ADR-0026).
+   `format.rs` holds the fixed parts and the CRC seeds. Then read
+   `write.rs` and `read.rs`, and `save.rs` for the durable save.
+6. `straum-pg`: talks to PostgreSQL. `wire.rs` connects through
    `straum-libpq` with Straum's rules. `source.rs` is where it meets
    `straum-app`: it checks the setup (`catalog/`), loads each table
    (`load.rs`), then hands a thread the stream (`stream.rs`), which
@@ -38,13 +41,13 @@ it.
    changes), `xact.rs` and `transactions.rs` (commits), `messages.rs`
    and `tuple.rs` (messages and values), `pipeline.rs` (all of it in a
    row).
-6. `straum-http`: serves asks, subscriptions and status over HTTP.
+7. `straum-http`: serves asks, subscriptions and status over HTTP.
    `lib.rs` is the server loop; `routes.rs` picks the handler for each
    request, once `host.rs` has checked its `Host` header.
    `routes/subscribe.rs` keeps a subscription open,
    `routes/subscribe/patch.rs` keeps its state and writes its events,
    and the feed of its ask sends them through `events.rs`.
-7. `straum`: the binary. `main.rs` starts it all.
+8. `straum`: the binary. `main.rs` starts it all.
 
 Every file opens with a few lines saying what it holds; they tell you
 whether you need the rest.

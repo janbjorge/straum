@@ -27,9 +27,10 @@ open.
 - **Client**: a program outside Straum that sends asks over HTTP, such
   as a dashboard plugin. It reads `/views` and the frame, and is not a
   crate (ADR-0025).
-- **Driver**: a crate under an adapter that wraps an outside library and
-  holds no rule of Straum's: `straum-libpq`, around libpq, PostgreSQL's
-  own client ([Architecture](design.md#architecture)).
+- **Driver**: a crate that holds no rule of Straum's: `straum-libpq`,
+  under `straum-pg`, around libpq, PostgreSQL's own client; and
+  `straum-disk`, under the binary, the save file
+  ([Architecture](design.md#architecture)).
 
 ## Spec
 
@@ -380,6 +381,25 @@ open.
 - **Poison value** (`ValueError::at`): a value Straum can't read, such
   as `NaN`; it stops the load or the stream.
 
+## Saved state
+
+- **Save file**: the file that Straum saves its state in: a magic, a
+  version, a file id, sections and END
+  ([The save file](design.md#the-save-file), ADR-0026).
+- **File id**: 16 random bytes, new for each save. Each CRC of the save
+  file starts with it, so a part from another file fails (ADR-0026).
+- **Section**: a part of a save file, with a tag, flags and a length,
+  in save frames. The container does not read its payload (ADR-0026).
+- **HEADER**: section 0: the LSN, the timeline, the system identifier,
+  the spec hash, the witness and the format fingerprint (ADR-0026).
+- **Critical section**: a section that a reader must know. An unknown
+  one makes the file unsupported, and Straum loads in full (ADR-0026).
+- **Save frame** (`frame` in `straum-disk`): 1 byte to 4 MiB of a
+  section, with its own CRC. It is not the frame of an answer
+  (ADR-0026).
+- **END**: the last part of a save file. It lists each section, and no
+  byte follows it (ADR-0026).
+
 ## Testing
 
 - **Reference** (`Reference`): what a test compares an answer with; a
@@ -402,4 +422,5 @@ open.
 | retained | a width kept for a time (`Retention`); WAL retained (`Wal::retained`) | retention is a width's; the slot's bytes are always "WAL retained" |
 | state | `app::State`; `source::State`; cell state (`State`); running states | qualify in prose |
 | the crate for Straum SQL | `straum-notation` | `straum-sql` needs an `ALLOWED` change in `scripts/check-layers.py`; not done |
+| frame | the frame of an answer (ADR-0025); a save frame of a save file (`frame` in `straum-disk`, ADR-0026) | bare frame is an answer's; write "save frame" for the other |
 | slot | replication slot; a row's slot on a heap page (`SlotNumber`) | qualify: "replication slot", "slot on a page" |
