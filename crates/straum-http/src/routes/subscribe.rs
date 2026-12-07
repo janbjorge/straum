@@ -541,19 +541,30 @@ impl Subscriber {
 }
 
 /// The patch from one state that clients have, written once for all of
-/// them.
+/// them. A patch past the most bytes of one event is the data of an
+/// `error` event instead.
 struct Sent {
     from: Arc<State>,
-    event: Bytes,
+    event: Result<Bytes, String>,
+}
+
+/// Keeps a patch that is too big as the data of its `error` event. The
+/// patches of the other clients can fit, so only its clients leave.
+fn alone(event: Result<Bytes, Unwritten>) -> Result<Result<Bytes, String>, Unwritten> {
+    match event {
+        Err(error @ Unwritten::TooBig(_)) => Ok(Err(quoted(&error.to_string()))),
+        event => event.map(Ok),
+    }
 }
 
 /// Sends the `patch` to `answered` to each client that has room and lacks
 /// these rows. Clients with one state receive clones of the same bytes. A
 /// client that has not read the last event keeps its rows, and its next
-/// patch starts from them. Gives the new state.
+/// patch starts from them. A client whose patch is too big receives
+/// `error` and leaves. Gives the new state.
 fn send_patches(
     answered: &Answered,
-    subscribers: &mut [Subscriber],
+    subscribers: &mut Vec<Subscriber>,
     budget: &Budget,
     max_bytes: usize,
 ) -> Result<Arc<State>, Unwritten> {
@@ -561,13 +572,13 @@ fn send_patches(
     let mut sent = Vec::new();
     for subscriber in subscribers.iter() {
         if lacks(subscriber, &new, &sent) {
-            let event = patch(
+            let event = alone(patch(
                 &subscriber.has.rows,
                 &new,
                 answered,
                 max_bytes,
                 budget.empty(),
-            )?;
+            ))?;
             sent.push(Sent {
                 from: Arc::clone(&subscriber.has),
                 event,
@@ -586,7 +597,7 @@ fn send_patches(
 fn send_part(
     part: &Answered,
     spans: &[Range<i64>],
-    subscribers: &mut [Subscriber],
+    subscribers: &mut Vec<Subscriber>,
     budget: &Budget,
     max_bytes: usize,
     max_rows: usize,
@@ -629,11 +640,11 @@ fn send_part(
                 spans,
             );
             out.push_str("]}\n\n");
-            let mut event = budget.empty();
-            fits(out.len(), max_bytes, &mut event)?;
+            let mut bytes = budget.empty();
+            let fit = fits(out.len(), max_bytes, &mut bytes);
             sent.push(Sent {
                 from: Arc::clone(&subscriber.has),
-                event: written(out, event),
+                event: alone(fit.map(|()| written(out, bytes)))?,
             });
         }
     }
@@ -729,12 +740,21 @@ fn lacks(subscriber: &Subscriber, new: &State, sent: &[Sent]) -> bool {
 }
 
 /// Sends each client the patch in `sent` from its state, and gives the
-/// new state. Clients at the id of `new` share it.
+/// new state. Clients at the id of `new` share it. A client whose patch
+/// is too big receives `error` and leaves.
 fn send(
     mut new: State,
     sent: &[Sent],
-    subscribers: &mut [Subscriber],
+    subscribers: &mut Vec<Subscriber>,
 ) -> Result<Arc<State>, Unwritten> {
+    // A client whose patch is too big leaves before the new rows take
+    // their bytes. So it receives the too-big error, and not `busy`.
+    for subscriber in mem::take(subscribers) {
+        match sent_from(sent, &subscriber.has) {
+            Some(Err(data)) => subscriber.finish("error", data),
+            _ => subscribers.push(subscriber),
+        }
+    }
     // The new rows take their bytes after the events, as the rows of an
     // answer do. So an event past the most bytes is refused as too big.
     new.hold()?;
@@ -746,11 +766,11 @@ fn send(
             continue;
         }
         // A client with no room at the first pass has no patch.
-        let Some(event) = sent_from(sent, &subscriber.has) else {
+        let Some(Ok(event)) = sent_from(sent, &subscriber.has) else {
             continue;
         };
         // The rows that the client has change only when the event is sent.
-        if subscriber.sender.try_send(event).is_ok() {
+        if subscriber.sender.try_send(event.clone()).is_ok() {
             subscriber.has = Arc::clone(&new);
         }
     }
@@ -796,10 +816,10 @@ fn oldest(subscribers: &[Subscriber]) -> &Arc<State> {
 }
 
 /// The patch that `sent` holds from `has`, if any.
-fn sent_from(sent: &[Sent], has: &Arc<State>) -> Option<Bytes> {
+fn sent_from<'a>(sent: &'a [Sent], has: &Arc<State>) -> Option<&'a Result<Bytes, String>> {
     for each in sent {
         if Arc::ptr_eq(&each.from, has) {
-            return Some(each.event.clone());
+            return Some(&each.event);
         }
     }
     None
@@ -825,7 +845,7 @@ fn run(
     served: &Served,
     ask: &Ask,
     max_rows: usize,
-    subscribers: &mut [Subscriber],
+    subscribers: &mut Vec<Subscriber>,
 ) -> Result<Arc<State>, Unwritten> {
     let since = oldest(subscribers).id;
     let shares = &served.subscriptions;

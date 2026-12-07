@@ -1,6 +1,6 @@
 # ADR-0022: A subscription pushes the changes of an answer
 
-Status: Accepted 2026-11-30; revised 2026-12-02
+Status: Accepted 2026-11-30; revised 2026-12-07
 
 ## Context
 
@@ -94,7 +94,9 @@ Each state holds a reservation of the answer byte budget while a client has
 it. So the bytes of equal asks count once. Subscriptions share at most half
 of the ask turns and half of that budget. A request past a limit receives
 503 `busy`. One event holds at most that half of the budget, so a first
-answer past it receives 400.
+answer past it receives 400. A later patch past it ends only the clients
+of that patch, with an `error` event. Each client has its own patch, so
+the other clients receive their patches.
 
 A bench on 2026-12-01 kept the gap of 250 ms: with 100 subscriptions and 10
 commits a second, the median time from a commit to its event was 173.3 ms.

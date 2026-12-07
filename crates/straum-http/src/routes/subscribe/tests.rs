@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use http_body_util::BodyExt;
 use hyper::body::Body;
 use serde_json::Value as Json;
 use straum_domain::{Answer, AnswerColumn, BoundZone, Cut, Identifier, Value};
@@ -115,7 +116,7 @@ fn subscriber(first: &Answered) -> (Subscriber, Events) {
 }
 
 /// Sends the patches to `answered` with a budget that has room for all.
-fn send(answered: &Answered, subscribers: &mut [Subscriber]) -> Arc<State> {
+fn send(answered: &Answered, subscribers: &mut Vec<Subscriber>) -> Arc<State> {
     send_patches(answered, subscribers, &budget(), usize::MAX).unwrap()
 }
 
@@ -151,7 +152,7 @@ fn a_slow_client_receives_one_patch_for_many_commits() {
     let (mut fast, mut fast_events) = subscriber(&first);
     fast.has = Arc::clone(&slow.has);
     next_chunk(&mut fast_events).unwrap();
-    let mut subscribers = [slow, fast];
+    let mut subscribers = vec![slow, fast];
     let changed = answered(
         2,
         vec![row(0, one.clone(), 2, 100, 1), row(0, two, 1, 100, 1)],
@@ -213,7 +214,7 @@ fn clients_with_one_state_receive_the_same_bytes() {
     let shared = Arc::clone(&subscribers[0].has);
     subscribers[1].has = Arc::clone(&shared);
     let next = answered(2, vec![row(0, Datum::Int(1), 2, 100, 1)]);
-    let (mut current, mut current_events) = subscriber(&next);
+    let (current, mut current_events) = subscriber(&next);
     next_chunk(&mut current_events).unwrap();
     let new = send(&next, &mut subscribers);
     let mut chunks = Vec::new();
@@ -228,10 +229,11 @@ fn clients_with_one_state_receive_the_same_bytes() {
     assert_ne!(chunks[0].as_ptr(), chunks[2].as_ptr(), "a state of its own");
     assert_eq!(chunks[0], chunks[2]);
     assert_eq!(new.id, Lsn(2));
-    let again = send(&next, std::slice::from_mut(&mut current));
+    let mut current = vec![current];
+    let again = send(&next, &mut current);
     assert_eq!(next_chunk(&mut current_events), None);
     assert!(
-        Arc::ptr_eq(&current.has, &again),
+        Arc::ptr_eq(&current[0].has, &again),
         "it shares the equal rows"
     );
 }
@@ -285,7 +287,7 @@ fn a_part_upserts_its_rows_and_deletes_the_rows_of_its_spans_that_it_lacks() {
     ];
     let (subscriber, mut events) = subscriber(&answered(1, rows));
     next_chunk(&mut events).unwrap();
-    let mut subscribers = [subscriber];
+    let mut subscribers = vec![subscriber];
     let part = answered(2, vec![row_at(3_600, 1), row_at(5_400, 2)]);
     let spans = [Range {
         start: 3_600,
@@ -324,7 +326,7 @@ fn a_row_whose_json_is_the_same_is_not_sent() {
     let (subscriber, mut events) = subscriber(&first);
     next_chunk(&mut events).unwrap();
     let same = answered(2, vec![row(0, Datum::Int(1), 1, 150, 2)]);
-    send(&same, &mut [subscriber]);
+    send(&same, &mut vec![subscriber]);
     assert_eq!(
         next_chunk(&mut events).unwrap(),
         "id: 0/2\nevent: patch\ndata: {\"upsert\":[],\"delete\":[]}\n\n"
@@ -437,7 +439,7 @@ fn a_state_holds_its_bytes_of_the_share_and_of_the_budget() {
     drop(next_chunk(&mut events));
     assert_eq!(share.available_permits(), 10_000 - held);
 
-    let mut subscribers = [Subscriber {
+    let mut subscribers = vec![Subscriber {
         sender,
         has: Arc::new(state),
         deadline: Instant::now(),
@@ -462,6 +464,80 @@ fn an_event_past_the_most_bytes_of_one_event_is_too_big() {
     let first = answered(1, vec![row(0, Datum::Int(1), 1, 1, 1)]);
     let refused = super::first(ask(), &first, budget(), 100);
     assert!(matches!(refused, Err(Unwritten::TooBig(_))));
+}
+
+/// A patch past the most bytes of one event ends only its client, with
+/// an `error` event. The other client receives its patch and stays.
+#[test]
+fn a_patch_too_big_for_one_client_ends_only_that_client() {
+    let hour_rows = |hour: i64, trips: i128| -> Vec<AnswerRow> {
+        (0..20)
+            .map(|kind| row(hour, Datum::Int(kind), trips, 100, 1))
+            .collect()
+    };
+    let first = answered(1, hour_rows(0, 1));
+    let (slow, mut slow_events) = subscriber(&first);
+    let (mut fast, mut fast_events) = subscriber(&first);
+    fast.has = Arc::clone(&slow.has);
+    next_chunk(&mut fast_events).unwrap();
+    let mut subscribers = vec![slow, fast];
+    // The slow client does not read: it keeps the rows of LSN 1.
+    send(&answered(2, hour_rows(1, 1)), &mut subscribers);
+    assert_eq!(subscribers[0].has.id, Lsn(1));
+    next_chunk(&mut slow_events).unwrap();
+    next_chunk(&mut fast_events).unwrap();
+    // One row changes: the fast patch is one upsert. The slow patch
+    // upserts 20 rows and deletes 20 rows.
+    let mut last_rows = hour_rows(1, 1);
+    last_rows[0] = row(1, Datum::Int(0), 2, 100, 1);
+    let runtime = crate::runtime().unwrap();
+    let _entered = runtime.enter();
+    let new = send_patches(&answered(3, last_rows), &mut subscribers, &budget(), 1_000).unwrap();
+    assert_eq!(subscribers.len(), 1);
+    assert!(Arc::ptr_eq(&subscribers[0].has, &new));
+    let fast_patch = next_chunk(&mut fast_events).unwrap();
+    assert!(
+        fast_patch.starts_with("id: 0/3\nevent: patch\n"),
+        "{fast_patch}"
+    );
+    let error = runtime.block_on(slow_events.collect()).unwrap().to_bytes();
+    let error = String::from_utf8(error.to_vec()).unwrap();
+    let refused = "id: 0/1\nevent: error\ndata: \"the answer has at least ";
+    assert!(error.starts_with(refused), "{error}");
+}
+
+/// A part whose patch is too big for one client ends only that client,
+/// as [`send_patches`] does.
+#[test]
+fn a_part_too_big_for_one_client_ends_only_that_client() {
+    let many = (0..20)
+        .map(|minute| row_at(3_600 + 60 * minute, 1))
+        .collect();
+    let (slow, mut slow_events) = subscriber(&answered(1, many));
+    let (fast, mut fast_events) = subscriber(&answered(2, vec![row_at(3_600, 1)]));
+    next_chunk(&mut slow_events).unwrap();
+    next_chunk(&mut fast_events).unwrap();
+    let mut subscribers = vec![slow, fast];
+    // The slow patch deletes 19 rows, and the fast patch deletes none.
+    let part = answered(3, vec![row_at(3_600, 2)]);
+    let spans = [Range {
+        start: 3_600,
+        end: 7_200,
+    }];
+    let runtime = crate::runtime().unwrap();
+    let _entered = runtime.enter();
+    let new = send_part(&part, &spans, &mut subscribers, &budget(), 500, 100).unwrap();
+    assert_eq!(subscribers.len(), 1);
+    assert!(Arc::ptr_eq(&subscribers[0].has, &new));
+    let fast_patch = next_chunk(&mut fast_events).unwrap();
+    assert!(
+        fast_patch.starts_with("id: 0/3\nevent: patch\n"),
+        "{fast_patch}"
+    );
+    let error = runtime.block_on(slow_events.collect()).unwrap().to_bytes();
+    let error = String::from_utf8(error.to_vec()).unwrap();
+    let refused = "id: 0/1\nevent: error\ndata: \"the answer has at least ";
+    assert!(error.starts_with(refused), "{error}");
 }
 
 #[test]

@@ -429,8 +429,9 @@ new subscription.
 One event may hold at most half of these bytes, and less than 4 GiB. A
 first answer past that limit gets 400 with the error
 `the answer has at least N bytes, past the M that one answer may hold`.
-Here M is that limit. A later event past the limit ends the
-subscription with an `error` event with the same text.
+Here M is that limit. A later event past the limit ends only the
+subscription of that event, with an `error` event with the same text.
+The other subscriptions to the ask receive their patches.
 
 ### What a run reads
 
