@@ -38,7 +38,7 @@ rules apply:
   variable then.
 - An empty variable is unset.
 - A bad value is a command line error that names the variable, as
-  `STRAUM_MAX_LAG takes whole seconds above 0, not "30s"`.
+  `STRAUM_MAX_LAG takes whole seconds of 2 or more, not "30s"`.
 - With `--wal logical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY`. Thus
   one set of variables can serve `--wal logical` and `--wal physical`.
 - Straum ignores each other `STRAUM_` name, such as `STRAUM_PORT`, which
@@ -103,7 +103,7 @@ changes and answers [asks](asks.md) over HTTP.
 | `--wal logical\|physical` | Required | Logical decoding through the publication, or the [physical write-ahead log (WAL)](postgresql.md#physical-wal) that `wal_level = replica` writes. |
 | `--publication NAME` | `straum` | The publication `straum plan` made. |
 | `--dsn-file FILE` | `STRAUM_DSN_FILE`, else `STRAUM_DSN`, else none: libpq's variables, service file and defaults, as for psql | A file holding the [data source name (DSN)](postgresql.md#2-connect), a libpq connection string. An empty file fails. |
-| `--max-lag SECONDS` | `30` | How far behind PostgreSQL before `/readyz` turns off. |
+| `--max-lag SECONDS` | `30` | How far behind PostgreSQL before `/readyz` turns off. The minimum is 2: Straum reads the WAL a second after the last reading ends. |
 | `--max-retained-wal BYTES` | `4Gi` | WAL retained for the slot before Straum stops. The [watchdog](postgresql.md#what-straum-costs-the-server) checks it every second, during loads too. |
 | `--max-transaction-rows ROWS` | `100000` | Rows one transaction may change in the spec's tables before Straum [stops](how-it-works.md#following) instead of applying it. A row counts once, however many views and dims read its table ([Large transactions](deploy.md#large-transactions)). |
 | `--max-answer-rows ROWS` | `100000` | Rows an ask may get. An answer is written whole in memory, so an ask whose answer has more is [refused with 400](asks.md#errors). |

@@ -43,7 +43,7 @@ tests:
   - it: takes the values straum takes
     template: deployment.yaml
     set:
-      maxLag: 1
+      maxLag: 2
       maxRetainedWal: "1"
       maxTransactionRows: 1
       maxAnswerRows: 1
@@ -52,9 +52,9 @@ tests:
       - isKind:
           of: Deployment
 
-  - it: refuses a lag bound below a second
+  - it: refuses a lag bound below 2 seconds
     set:
-      maxLag: 0
+      maxLag: 1
     asserts:
       - failedTemplate:
           errorPattern: "maxLag"

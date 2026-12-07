@@ -24,8 +24,9 @@ the image's bundle, the DSN gives `sslrootcert=system`.
 
 Needs Kubernetes 1.30 or newer. The pod's pause before SIGTERM is a
 sleep action, on by default from then. The pod is ready once every
-table is loaded and straum is within `maxLag` of PostgreSQL. A new
-spec rolls the pod, and the new one loads before the old one stops.
+table is loaded and straum is within `maxLag` of PostgreSQL. `maxLag`
+is 2 seconds or more. A new spec rolls the pod, and the new one loads
+before the old one stops.
 `progressDeadlineSeconds`, an hour, is how long that load may take
 before the rollout is called failed.
 

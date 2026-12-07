@@ -60,8 +60,9 @@ impl Lag {
     }
 
     /// The time since Straum was last known to have applied all the
-    /// WAL there was, at the reading that said so. Readings a second apart
-    /// make it up to a second longer than it is, never shorter; when they
+    /// WAL there was, at the reading that said so. A reading starts a second
+    /// after the last one ends. So the lag can be too long by a second plus
+    /// the time of the readings, never too short. When the readings
     /// stop, as on a silent server, it grows, since nothing is known since.
     pub(crate) fn behind(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.caught_up)

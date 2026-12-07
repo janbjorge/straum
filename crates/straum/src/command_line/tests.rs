@@ -143,7 +143,7 @@ fn a_bad_variable_is_a_usage_error_that_names_it() {
         (
             "STRAUM_MAX_LAG",
             "30s",
-            "STRAUM_MAX_LAG takes whole seconds above 0, not \"30s\"",
+            "STRAUM_MAX_LAG takes whole seconds of 2 or more, not \"30s\"",
         ),
         (
             "STRAUM_MAX_TRANSACTION_ROWS",
@@ -1060,14 +1060,27 @@ fn the_timeout_has_a_maximum() {
     }
 }
 
+/// Readings come a second apart, so an idle Straum can lag past 1 second.
+#[test]
+fn max_lag_is_at_least_two_seconds() {
+    let Ok(Command::Run(run)) = command_of(&args("run s --wal logical --max-lag 2")) else {
+        panic!("--max-lag 2");
+    };
+    assert_eq!(run.limits.max_lag, Duration::from_secs(2));
+    assert_eq!(
+        usage("run s --wal logical --max-lag 1"),
+        "--max-lag takes whole seconds of 2 or more, not \"1\""
+    );
+}
+
 #[test]
 fn number_flags_say_what_they_take() {
-    for lag in ["0", "-1", "1.5", "30s", ""] {
+    for lag in ["0", "1", "-1", "1.5", "30s", ""] {
         let line = format!("run s --wal logical --max-lag {lag}");
         let error = if lag.is_empty() {
             "--max-lag needs a value".to_owned()
         } else {
-            format!("--max-lag takes whole seconds above 0, not {lag:?}")
+            format!("--max-lag takes whole seconds of 2 or more, not {lag:?}")
         };
         assert_eq!(usage(&line), error, "{lag}");
     }

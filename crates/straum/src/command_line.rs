@@ -103,6 +103,11 @@ const MEMORY_LIMIT_TAKES: &str = "bytes above 0, as 1073741824 or 1Gi";
 /// The longest `--timeout`: a day. A timeout is added to the clock, and
 /// one near `u64::MAX` seconds would overflow it.
 const MAX_TIMEOUT: Duration = Duration::from_hours(24);
+/// The shortest `--max-lag`. Straum reads the WAL a second after the last
+/// reading ends, so an idle Straum lags a second plus the reading.
+const MIN_LAG: Duration = Duration::from_secs(2);
+/// What `--max-lag` takes, as its error says.
+const MAX_LAG_TAKES: &str = "whole seconds of 2 or more";
 /// What `--timeout` takes, as its error says.
 const TIMEOUT_TAKES: &str = "whole seconds from 1 to 86400";
 /// What `--max-retained-wal` and `--max-memory` take, as their errors
@@ -646,12 +651,7 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     if on_line && !is_physical {
         return Err(UsageError::PageMemoryNeedsPhysical);
     }
-    let max_lag = flags.parsed(
-        MAX_LAG_FLAG,
-        LIMITS.max_lag,
-        seconds,
-        "whole seconds above 0",
-    )?;
+    let max_lag = flags.parsed(MAX_LAG_FLAG, LIMITS.max_lag, lag, MAX_LAG_TAKES)?;
     let max_retained_wal = flags.parsed(
         MAX_RETAINED_WAL_FLAG,
         LIMITS.max_retained_wal,
@@ -944,6 +944,10 @@ fn positive(text: &str) -> Option<u64> {
 
 fn seconds(text: &str) -> Option<Duration> {
     positive(text).map(Duration::from_secs)
+}
+
+fn lag(text: &str) -> Option<Duration> {
+    seconds(text).filter(|lag| *lag >= MIN_LAG)
 }
 
 fn timeout(text: &str) -> Option<Duration> {

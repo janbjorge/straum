@@ -103,7 +103,7 @@ healthPort: 8081
 publication: "straum"
 
 # maxLag is how many seconds straum may fall behind PostgreSQL before
-# /readyz turns off. Asks still answer meanwhile.
+# /readyz turns off. Asks still answer meanwhile. The minimum is 2.
 maxLag: 30
 
 # maxRetainedWal is how much WAL PostgreSQL may hold for straum's slot
