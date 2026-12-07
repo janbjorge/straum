@@ -1,6 +1,6 @@
 # ADR-0011: Operators read plain text through the binary
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-07
 
 ## Context
 
@@ -48,7 +48,7 @@ No metrics and no OTLP. Straum writes what people read, as plain text:
 cap, resident memory against `--max-memory`, LSN, `as_of`, version);
 `GET /views` (each view's widths with their cells, horizons, bucket
 range, typed keys and measures, each dim's rows and the view keys that
-read it); `GET /views/NAME` (up to 1000 rows of `App::rows_ask`, from a
+read it); `GET /views/NAME` (up to 1000 rows of `App::rows`, from a
 row `start` that a negative value counts from the end);
 `GET /views/NAME/spec` (the view's `CREATE VIEW` as the spec file wrote
 it, kept from the start); and `POST /ask` with `Accept: text/plain`.

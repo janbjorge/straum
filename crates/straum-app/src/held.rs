@@ -2,9 +2,9 @@
 //! view and dim under the store's lock into one `Held`: per view its
 //! widths, keys, measures, how many cells it keeps at each width and
 //! each width kept only for a time with its horizon, per dim its rows
-//! and the view keys that read it. `App::rows_ask` builds, from the spec
-//! and the horizon of the view's width, the ask for every row a view holds.
-//! `App::rows` builds that ask and answers it under one read guard.
+//! and the view keys that read it. `App::rows` builds, from the spec and
+//! the horizon of the view's width, the ask for every row a view holds,
+//! and answers it under one read guard.
 
 use std::ops::Range;
 
@@ -104,18 +104,10 @@ impl App {
         self.spec.fact(view).is_some()
     }
 
-    /// The ask for every row the view holds: each measure by the time and
-    /// every key, from the horizon of the view's width, else open, to an
-    /// open end.
-    /// `None` for a name no view has.
-    pub fn rows_ask(&self, view: &str) -> Option<Ask> {
-        let fact = self.spec.fact(view)?;
-        Some(rows_ask(&self.read().store, fact))
-    }
-
-    /// The rows of [`App::rows_ask`] that `window` shows. One read guard
-    /// reads the horizon and answers, so no commit moves the horizon past
-    /// the start of the ask.
+    /// The rows that `window` shows of every row the view holds: each
+    /// measure by the time and every key, from the horizon of the view's
+    /// width. One read guard reads the horizon and answers, so no commit
+    /// moves the horizon past the start of the ask.
     /// `None` for a name no view has.
     pub fn rows(&self, view: &str, window: Window) -> Option<Result<Answered, AnswerError>> {
         let fact = self.spec.fact(view)?;
@@ -125,7 +117,9 @@ impl App {
     }
 }
 
-/// The ask of [`App::rows_ask`], from the horizon that `store` holds.
+/// The ask for every row the view holds: each measure by the time and
+/// every key, from the horizon of the view's width that `store` holds,
+/// else open, to an open end.
 fn rows_ask(store: &Store, fact: &Fact) -> Ask {
     // An open start reads the buckets that the horizon dropped, and the
     // store refuses it.

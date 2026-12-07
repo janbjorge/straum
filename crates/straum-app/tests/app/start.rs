@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use straum_app::{AnswerError, App, Held, HeldDim, HeldKey, HeldView, Lsn, Step, ViewKey, Writer};
 use straum_domain::{
-    AnswerRow, Ask, AskError, ColumnType, Condition, Instead, Literal, Table, Value, Width,
+    AnswerRow, Ask, AskError, ColumnType, Condition, Cut, Instead, Literal, Start, Table, Value,
+    Width, Window,
 };
 
 use crate::common::{
@@ -177,39 +178,46 @@ fn one_trip(kind: i64, fare: i128) -> AnswerRow {
 }
 
 #[test]
-fn the_rows_ask_reads_the_whole_view() {
+fn the_rows_read_the_whole_view() {
     let Harness {
         database,
         mut writer,
     } = setup();
     let app = writer.app().clone();
-    assert_eq!(app.rows_ask("zones"), None);
-    assert_eq!(app.rows_ask("nope"), None);
-    // Both ends are open, so the ask reads whatever buckets are held.
-    let empty = app.rows_ask("logins").unwrap();
-    assert_eq!((empty.from, empty.to), (None, None));
-    assert_eq!(app.ask(&empty), Err(AnswerError::NotReady));
+    let all = Window {
+        start: Start::FromFirst(0),
+        count: usize::MAX,
+    };
+    assert_eq!(app.rows("zones", all), None);
+    assert_eq!(app.rows("nope", all), None);
+    assert_eq!(app.rows("logins", all), Some(Err(AnswerError::NotReady)));
 
     (database.borrow_mut()).commit(vec![zone(1, "Bronx"), trip(1, 1, 1, 10), trip(2, 2, 1, 5)]);
     writer.step().unwrap();
-    let rows = app.rows_ask("trips").unwrap();
+    // Both ends are open, so the rows are those of every bucket held.
+    let rows = app.rows("trips", all).unwrap().unwrap();
+    let every = ask(
+        "trips",
+        &["trips", "fare", "fare_max", "riders"],
+        &["bucket", "kind", "zone_id", "borough"],
+    );
+    assert_eq!(rows.answer, app.ask(&every).unwrap().answer);
+    assert_eq!(rows.answer.rows, [one_trip(1, 10), one_trip(2, 5)]);
+    let last = Window {
+        start: Start::FromLast(1),
+        count: 1,
+    };
+    let window = app.rows("trips", last).unwrap().unwrap();
+    assert_eq!(window.answer.rows, [one_trip(2, 5)]);
     assert_eq!(
-        rows,
-        Ask {
-            from: None,
-            to: None,
-            ..ask(
-                "trips",
-                &["trips", "fare", "fare_max", "riders"],
-                &["bucket", "kind", "zone_id", "borough"]
-            )
+        window.cut,
+        Cut {
+            first: 1,
+            count: 1,
+            total: 2
         }
     );
-    assert_eq!(
-        app.ask(&rows).unwrap().answer.rows,
-        [one_trip(1, 10), one_trip(2, 5)]
-    );
-    assert_eq!(app.ask(&empty).unwrap().answer.rows, []);
+    assert_eq!(app.rows("logins", all).unwrap().unwrap().answer.rows, []);
 }
 
 /// A start that fails leaves Straum not ready; a new writer, as Straum
