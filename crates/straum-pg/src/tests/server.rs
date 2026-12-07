@@ -201,6 +201,42 @@ fn the_session_settings_win_over_the_role_and_the_options() {
     );
 }
 
+/// What the server's socket of a session uses, as one row. The server
+/// reads each value from the socket, in seconds or milliseconds.
+const TCP: &str = "SELECT current_setting('tcp_keepalives_idle'),
+    current_setting('tcp_keepalives_interval'), current_setting('tcp_keepalives_count'),
+    current_setting('tcp_user_timeout')";
+
+/// Each session of Straum's, on both kinds of connection, gets Straum's
+/// TCP times. A time that the DSN's options set wins over Straum's.
+#[test]
+fn the_tcp_times_are_straums_unless_the_dsn_sets_them() {
+    let pg = postgres();
+    let changed = format!(
+        "{} options='-c tcp_user_timeout=5000 -c tcp_keepalives_idle=30'",
+        pg.dsn_text("postgres", PASSWORD)
+    );
+    let changed = Dsn::parse(&changed).unwrap();
+    for kind in [ConnectionKind::Sql, ConnectionKind::Replication] {
+        let mut connection = Connection::connect(&pg.dsn, kind).unwrap();
+        let expected = ["60", "10", "6", "60000"];
+        let shown = connection.rows(TCP).unwrap();
+        assert_eq!(
+            shown[0],
+            expected.map(|value| Some(value.to_owned())),
+            "{kind:?}"
+        );
+        let mut connection = Connection::connect(&changed, kind).unwrap();
+        let expected = ["30", "10", "6", "5000"];
+        let shown = connection.rows(TCP).unwrap();
+        assert_eq!(
+            shown[0],
+            expected.map(|value| Some(value.to_owned())),
+            "{kind:?}"
+        );
+    }
+}
+
 /// The service that `PGSERVICE` names gives the server and the role, and
 /// startup options that Straum's settings win over. An option that
 /// Straum doesn't set stays. A test runs this one alone, with the service

@@ -3,7 +3,8 @@
 //! and the password file give the server, the role and TLS, as for psql.
 //! Straum then fixes its `application_name`, UTF-8 and the replication
 //! mode, and turns off each timeout of the session that could cancel a
-//! load. Every other module talks to PostgreSQL through `Connection`.
+//! load. It gives the server short TCP times, which the DSN may change.
+//! Every other module talks to PostgreSQL through `Connection`.
 
 use std::io;
 use std::net::Ipv6Addr;
@@ -37,6 +38,14 @@ pub(crate) const APPLICATION_NAME: &str = "straum";
 const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c lock_timeout=0 \
                                -c idle_in_transaction_session_timeout=0 \
                                -c idle_session_timeout=0";
+
+/// The TCP times of each session on the server, as startup options before
+/// the user's own, so that the user's win. After a network cut, the server
+/// ends an idle session after about 120 s. On Linux, it ends a session
+/// after 60 s of data that Straum did not acknowledge. Its defaults can
+/// keep a session that holds back vacuum for hours.
+pub(crate) const TCP_TIMES: &str = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 \
+                                   -c tcp_keepalives_count=6 -c tcp_user_timeout=60000";
 
 /// `transaction_timeout` off, as one more startup option.
 const TRANSACTION_TIMEOUT_OFF: &str = "-c transaction_timeout=0";
@@ -237,10 +246,10 @@ fn link_local(address: &str) -> bool {
     address.is_unicast_link_local()
 }
 
-/// The startup options: the user's own, then Straum's, which win as the
-/// later ones.
+/// The startup options: Straum's TCP times, the user's own, then Straum's
+/// session settings. A later option wins.
 fn startup_options(user: Option<&str>, transaction_timeout: TransactionTimeout) -> String {
-    let mut options = String::new();
+    let mut options = format!("{TCP_TIMES} ");
     if let Some(user) = user {
         options.push_str(user);
         options.push(' ');
@@ -294,15 +303,16 @@ pub(crate) fn first_row_value(rows: &[Row], column: usize) -> Option<&str> {
 mod tests {
     use super::*;
 
-    /// The user's own options stay, before Straum's: a later option wins.
+    /// The user's own options come after Straum's TCP times and before
+    /// Straum's session settings: a later option wins.
     #[test]
-    fn straums_options_come_after_the_users() {
+    fn the_users_options_come_between_straums() {
         let options = startup_options(Some("endpoint=ep-1"), TransactionTimeout::TurnedOff);
         assert_eq!(
             options,
-            format!("endpoint=ep-1 {SESSION_OPTIONS} -c transaction_timeout=0")
+            format!("{TCP_TIMES} endpoint=ep-1 {SESSION_OPTIONS} -c transaction_timeout=0")
         );
-        assert!(options.starts_with("endpoint=ep-1 -c row_security=off "));
+        assert!(options.contains("tcp_user_timeout=60000 endpoint=ep-1 -c row_security=off "));
     }
 
     /// A place names a host and its port, an IPv6 address in brackets, or
@@ -357,7 +367,7 @@ mod tests {
     fn without_the_users_options_only_straums_go() {
         assert_eq!(
             startup_options(None, TransactionTimeout::LeftOut),
-            SESSION_OPTIONS
+            format!("{TCP_TIMES} {SESSION_OPTIONS}")
         );
         assert!(!SESSION_OPTIONS.contains("transaction_timeout"));
     }

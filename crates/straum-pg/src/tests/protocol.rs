@@ -20,7 +20,7 @@ use crate::Dsn;
 use crate::decode::Decoder;
 use crate::source::{Replication, WAL_READ_TIMEOUT, plain, read_wal};
 use crate::stream::{Reader, Stream};
-use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
+use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind, TCP_TIMES};
 
 #[test]
 fn connection_errors() {
@@ -264,7 +264,8 @@ fn a_server_silent_after_the_sign_in_fails_the_start() {
     assert!(Connection::connect(&server.dsn, ConnectionKind::Sql).is_ok());
 }
 
-/// The start takes `PGOPTIONS` before Straum's options, so Straum's win,
+/// The start takes `PGOPTIONS` after Straum's TCP times and before
+/// Straum's session settings, so Straum's settings win,
 /// and `PGCONNECT_TIMEOUT` instead of Straum's 10 s. A test starts this one
 /// with the variables set and unset. Run alone, it reads the tester's
 /// environment, which `environment_is_overridden` keeps free of them.
@@ -275,8 +276,8 @@ fn the_start_takes_the_environment() {
     let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
     let straums = "-c row_security=off";
     let options = match env::var("PGOPTIONS") {
-        Ok(user) if !user.is_empty() => format!("options\0{user} {straums}"),
-        _ => format!("options\0{straums}"),
+        Ok(user) if !user.is_empty() => format!("options\0{TCP_TIMES} {user} {straums}"),
+        _ => format!("options\0{TCP_TIMES} {straums}"),
     };
     assert!(received.contains(&options), "{received:?}");
     let Ok(seconds) = env::var("PGCONNECT_TIMEOUT") else {
@@ -358,8 +359,8 @@ fn a_service_file_reaches_the_start() {
     let test = "tests::protocol::a_service_gives_its_keys";
     passes_alone(test, &[("PGSERVICEFILE", file)]);
     let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
-    let options = "options\0-c work_mem=7MB -c row_security=off";
-    assert!(received.contains(options), "{received:?}");
+    let options = format!("options\0{TCP_TIMES} -c work_mem=7MB -c row_security=off");
+    assert!(received.contains(&options), "{received:?}");
 }
 
 /// A DSN may list several hosts. libpq tries each in turn, and the

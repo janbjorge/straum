@@ -40,8 +40,7 @@ Rejected:
 ## Consequences
 
 - Straum has one recovery path: a new start.
-- A network cut stops Straum after 10 seconds. The server keeps the
-  other sessions until its TCP gives up, unless the DSN sets the
-  `tcp_` settings.
+- A network cut stops Straum after 10 seconds. Straum's TCP times make
+  the server end the other sessions after about 2 minutes.
 - No reply comes between a failure and the next start. The last log
   lines say why Straum stopped.

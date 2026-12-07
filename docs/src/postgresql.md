@@ -167,9 +167,12 @@ be a password.
 
 Straum sets four keys after the DSN, so that they win. The
 `application_name` is `straum`, the `client_encoding` is `UTF8`, and
-`replication` is what each connection needs. `options` holds the
-options of the DSN, the service file or `PGOPTIONS`, then the session
-settings of Straum, which win over them.
+`replication` is what each connection needs. `options` holds Straum's
+TCP times, then the options of the DSN, the service file or
+`PGOPTIONS`, then the session settings of Straum. A later option wins.
+Thus the user's options win over the TCP times ([What Straum costs the
+server](#what-straum-costs-the-server)), and Straum's session settings
+win over the user's options.
 
 A list of hosts, a host name with several addresses and
 `load_balance_hosts=random` let libpq pick a server for each
@@ -419,18 +422,17 @@ standby, so after a failover the next start loads from the new primary.
 A network cut stops Straum after 10 seconds, since the watchdog cannot
 read the slot. The orchestrator then starts Straum again. The server
 does not see the cut. `wal_sender_timeout`, 60 s by default, ends the
-slot's session, which drops the slot. The other sessions stay until the
-server's TCP gives up, which can take hours. Until then, a load's
-session holds back vacuum. Each role may set the TCP times of its
-sessions, so the DSN can make them shorter:
+slot's session, which drops the slot. With the defaults of the server,
+the other sessions can stay for hours, and a load's session holds back
+vacuum. Thus Straum gives each of its sessions these TCP times:
 
 ```text
-options='-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c tcp_user_timeout=60000'
+-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c tcp_user_timeout=60000
 ```
 
-With these values, the server ends an idle session after about 120 s
-without an answer. On Linux, it ends a session after 60 s of data that
-Straum did not acknowledge. A DSN has one `options` key: put each
-setting of this page in it, with a space between them.
+The server then ends an idle session after about 120 s without an
+answer. On Linux, it ends a session after 60 s of data that Straum did
+not acknowledge. The DSN's `options` can give other values, which win.
+A value that the role or the database sets does not win.
 
 Next: [Deploying Straum](deploy.md), to run it next to your apps.
