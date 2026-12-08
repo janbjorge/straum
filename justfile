@@ -137,6 +137,11 @@ tcp-cut *args:
 subscribe *args:
     bench/subscribe.py "$@"
 
+# Build the release binary at target/release/straum with a local version; --help lists the flags
+[group('try')]
+build *args:
+    scripts/build.py "$@"
+
 # Run Straum on a copy from straum plan --copy: just try SPEC --data DIR
 [group('try')]
 [no-cd]
