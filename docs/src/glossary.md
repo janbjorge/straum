@@ -405,6 +405,13 @@ open.
 - **Unsupported file**: a save file of another version, or with an
   unknown critical tag or flag. It is not damage. `straum inspect` exits
   with 5 ([straum inspect](cli.md#straum-inspect)).
+- **Origin** (`Origin`): what the cells come from: the system
+  identifier, the timeline, the spec hash, the format fingerprint and a
+  hash of each spec table, column and type (ADR-0027).
+- **Resume** (`Start::Resume`, `decide`): a start that takes the cells
+  from the save file and streams from the saved redo point. It skips
+  each commit at or below the saved LSN. Only the physical stream
+  resumes (ADR-0027).
 
 ## Testing
 

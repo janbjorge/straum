@@ -23,7 +23,9 @@ it.
    asks; `writer.rs` holds `Writer`, the loop that loads the tables and
    applies the stream; `held.rs` reports what the store holds.
    `source.rs` is the one trait PostgreSQL sits behind; `lag.rs` keeps
-   the write-ahead log (WAL) readings `as_of` comes from.
+   the write-ahead log (WAL) readings `as_of` comes from. `resume.rs`
+   holds `decide`, which chooses at a start if Straum resumes from the
+   save file or loads in full.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
    `lib.rs` is all of it but its tests, and holds every `unsafe` block
    of the client.

@@ -551,6 +551,13 @@ answer can, for at most the 10 s of the drain.
 back with a check of each part (ADR-0026). [The save file](save-file.md)
 tells why Straum has its own format and gives the layout to the byte.
 
+`decide` in `straum-app` (`resume.rs`) chooses at a start if Straum
+resumes from the save file or loads each table in full (ADR-0027). It
+compares the origin of the save with the origin of this build, the spec
+and the server. Only the physical stream resumes, and each doubt gives
+a full load. `refused` chooses when the server refuses the WAL of a
+resume. No code calls them yet.
+
 
 ## Model
 

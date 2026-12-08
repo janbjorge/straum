@@ -12,6 +12,7 @@ mod lag;
 mod loading;
 mod memory;
 mod rate;
+mod resume;
 mod source;
 mod writer;
 
@@ -20,6 +21,7 @@ pub use held::{Held, HeldDim, HeldKept, HeldKey, HeldView, ViewKey};
 pub use loading::Loading;
 pub use memory::{Memory, MemoryReadings};
 pub use rate::Rate;
+pub use resume::{Origin, Reason, Save, Start, decide, refused};
 pub use source::{
     Change, Commit, Drift, Estimate, LoadCounts, Lsn, Opened, Source, SourceError, Wal,
 };
