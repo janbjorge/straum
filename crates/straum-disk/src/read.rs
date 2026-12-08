@@ -14,7 +14,7 @@ use std::io::{self, BufReader, Read};
 use crate::crc::Crc32c;
 use crate::format::{
     CRITICAL, END, END_ENTRY_LENGTH, FRAME_MAX, FileId, HEADER, HEADER_LENGTH, Header, MAGIC,
-    VERSION, end_seed, frame_seed, section_seed,
+    VERSION, end_seed, frame_seed, section_seed, take,
 };
 use crate::inspect::{EndReport, FrameReport, Report, SectionReport};
 use crate::write::EndEntry;
@@ -550,7 +550,9 @@ impl<R: Read> FileReader<R> {
         for _ in 0..count {
             let bytes: [u8; 20] = self.read_array()?;
             crc.update(&bytes);
-            listed.push(end_entry(bytes));
+            // The entry has 20 bytes, so end_entry does not fail.
+            let entry = end_entry(&bytes).ok_or(self.corrupt(Problem::EndEntry, offset))?;
+            listed.push(entry);
         }
         let stored = u32::from_le_bytes(self.read_array()?);
         if crc.finish() != stored {
@@ -625,33 +627,13 @@ fn check_flags(info: &SectionInfo) -> Result<(), ReadError> {
     Err(ReadError::Unsupported(unsupported))
 }
 
-fn end_entry(bytes: [u8; 20]) -> EndEntry {
-    let [
-        t0,
-        t1,
-        t2,
-        t3,
-        f0,
-        f1,
-        f2,
-        f3,
-        l0,
-        l1,
-        l2,
-        l3,
-        l4,
-        l5,
-        l6,
-        l7,
-        c0,
-        c1,
-        c2,
-        c3,
-    ] = bytes;
-    EndEntry {
-        tag: u32::from_le_bytes([t0, t1, t2, t3]),
-        flags: u32::from_le_bytes([f0, f1, f2, f3]),
-        length: u64::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7]),
-        crc: u32::from_le_bytes([c0, c1, c2, c3]),
-    }
+/// The entry in `bytes`: tag, flags, length and CRC, little-endian.
+fn end_entry(bytes: &[u8]) -> Option<EndEntry> {
+    let mut rest = bytes;
+    Some(EndEntry {
+        tag: u32::from_le_bytes(take(&mut rest)?),
+        flags: u32::from_le_bytes(take(&mut rest)?),
+        length: u64::from_le_bytes(take(&mut rest)?),
+        crc: u32::from_le_bytes(take(&mut rest)?),
+    })
 }

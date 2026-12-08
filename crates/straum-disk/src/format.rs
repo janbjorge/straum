@@ -98,7 +98,7 @@ impl Header {
 }
 
 /// Splits `N` bytes off the front of `rest`; `None` if fewer are left.
-fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
+pub(crate) fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
     let (head, tail) = rest.split_first_chunk::<N>()?;
     *rest = tail;
     Some(*head)
