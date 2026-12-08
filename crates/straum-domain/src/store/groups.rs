@@ -7,7 +7,7 @@
 //! before it counts as none. Each group keeps its key numbers, from which
 //! the answer reads its key values, in their order.
 
-use crate::hash::FastMap;
+use crate::hash::{FastMap, FastSet};
 use crate::rollup::{Cells, Rollup};
 use crate::value::{ColumnType, Datum};
 use crate::width::Width;
@@ -22,6 +22,9 @@ const NEW: u32 = u32::MAX;
 /// Most entries a dense group table may have: 4 MiB of `u32`, of which an
 /// ask touches only the pages its groups fall on.
 const DENSE: usize = 1 << 20;
+
+/// At most two dense slots per encountered group or distinct code.
+const SORT_DENSITY: usize = 2;
 
 /// A by key of an ask, its values numbered without hashing any: a key's by
 /// its codes, a time key's in time order.
@@ -131,11 +134,10 @@ impl<'s> Grouping<'s> {
             Grouping::Lookup { lookup, .. } => lookup,
             Grouping::Time { bucket_starts, .. } => {
                 let count = u32::try_from(bucket_starts.len()).expect("codes are u32");
-                let mut by_number = Vec::with_capacity(bucket_starts.len());
-                for number in 0..count {
-                    by_number.push(number);
-                }
-                return Ranks { by_number, count };
+                return Ranks {
+                    by_number: RankIndex::Time,
+                    count,
+                };
             }
         };
         let mut sorted = met.to_vec();
@@ -144,33 +146,57 @@ impl<'s> Grouping<'s> {
                 .value(rollup, *left)
                 .cmp(lookup.value(rollup, *right))
         });
-        // Sized by the codes met, not by every code the key has: an ask
-        // may meet a few of millions.
-        let mut most = 0;
-        for &number in met {
-            most = most.max(number as usize);
-        }
-        let mut by_number = vec![0; most + 1];
-        // Codes of equal values each take a place: their groups end up
-        // side by side all the same.
-        let mut place = 0;
-        for &number in &sorted {
-            by_number[number as usize] = place;
-            place += 1;
-        }
-        Ranks {
-            by_number,
-            count: place,
-        }
+        Ranks::sorted(&sorted)
     }
 }
 
 /// One by key's numbers ranked by their values.
 struct Ranks {
-    /// Per number, the place of its value; numbers no group has are 0.
-    by_number: Vec<u32>,
+    by_number: RankIndex,
     /// Places in all.
     count: u32,
+}
+
+/// A dense table only when its size follows the encountered codes.
+enum RankIndex {
+    Dense(Vec<u32>),
+    Sparse(FastMap<u32, u32>),
+    /// Time-key numbers already follow their values.
+    Time,
+}
+
+impl Ranks {
+    fn sorted(numbers: &[u32]) -> Ranks {
+        let count = u32::try_from(numbers.len()).expect("codes are u32");
+        let mut most = 0;
+        for &number in numbers {
+            most = most.max(number as usize);
+        }
+        // Codes of equal values each take a place: their groups end up
+        // side by side all the same.
+        let by_number = if most < numbers.len().saturating_mul(SORT_DENSITY) {
+            let mut dense = vec![0; most + 1];
+            for (&number, place) in numbers.iter().zip(0..count) {
+                dense[number as usize] = place;
+            }
+            RankIndex::Dense(dense)
+        } else {
+            let mut sparse = FastMap::default();
+            for (&number, place) in numbers.iter().zip(0..count) {
+                sparse.insert(number, place);
+            }
+            RankIndex::Sparse(sparse)
+        };
+        Ranks { by_number, count }
+    }
+
+    fn place(&self, number: u32) -> u32 {
+        match &self.by_number {
+            RankIndex::Dense(dense) => dense[number as usize],
+            RankIndex::Sparse(sparse) => sparse[&number],
+            RankIndex::Time => number,
+        }
+    }
 }
 
 /// Bits a group number takes in a packed sort key.
@@ -390,8 +416,8 @@ impl Groups {
     // values took 118.
     pub(super) fn in_key_order(&self, by: &[Grouping<'_>], rollup: &Rollup) -> Vec<u32> {
         let made = u32::try_from(self.made).expect("fewer groups than cells");
-        if by.is_empty() {
-            // The one group of an ask without GROUP BY.
+        if self.made <= 1 || by.is_empty() {
+            // Zero or one group needs no rank table.
             return (1..=made).collect();
         }
         let mut ranks = Vec::with_capacity(by.len());
@@ -405,8 +431,17 @@ impl Groups {
     fn met(&self, key_count: usize, position: usize) -> Vec<u32> {
         let mut met = Vec::new();
         let mut seen = Vec::new();
+        let mut sparse = FastSet::default();
+        let dense_bound = self.made.saturating_mul(SORT_DENSITY);
         for numbers in self.made_numbers.chunks_exact(key_count) {
             let number = numbers[position] as usize;
+            // Large codes cost one set entry, not every code below them.
+            if number >= dense_bound {
+                if sparse.insert(numbers[position]) {
+                    met.push(numbers[position]);
+                }
+                continue;
+            }
             if number >= seen.len() {
                 seen.resize(number + 1, false);
             }
@@ -439,7 +474,7 @@ fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
     let mut places = Vec::with_capacity(made_numbers.len());
     for group_numbers in made_numbers.chunks_exact(ranks.len()) {
         for (&number, key_ranks) in group_numbers.iter().zip(ranks) {
-            places.push(key_ranks.by_number[number as usize]);
+            places.push(key_ranks.place(number));
         }
     }
     in_place_order(&places, ranks.len(), made)
@@ -451,7 +486,7 @@ fn packed_order_u64(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made:
     for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
         let mut key: u64 = 0;
         for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
-            let place = key_ranks.by_number[number as usize];
+            let place = key_ranks.place(number);
             key = (key << width) | u64::from(place);
         }
         let group = u32::try_from(index + 1).expect("fewer groups than cells");
@@ -471,7 +506,7 @@ fn packed_order_u128(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made
     for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
         let mut key: u128 = 0;
         for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
-            let place = key_ranks.by_number[number as usize];
+            let place = key_ranks.place(number);
             key = (key << width) | u128::from(place);
         }
         let group = u32::try_from(index + 1).expect("fewer groups than cells");
@@ -552,8 +587,10 @@ fn assign_known(
 #[cfg(test)]
 mod tests {
     use super::{
-        Ranks, bits_for, in_place_order, order_groups, packed_order_u64, packed_order_u128,
+        GroupIndex, Groups, RankIndex, Ranks, bits_for, in_place_order, order_groups,
+        packed_order_u64, packed_order_u128,
     };
+    use crate::hash::FastMap;
     use crate::test_rng::Rng;
 
     /// Returns a key count whose bit width equals `width`.
@@ -573,7 +610,7 @@ mod tests {
             let start = (group as usize - 1) * key_count;
             let mut places = Vec::with_capacity(key_count);
             for (&number, key_ranks) in made_numbers[start..start + key_count].iter().zip(ranks) {
-                places.push(key_ranks.by_number[number as usize]);
+                places.push(key_ranks.place(number));
             }
             keyed.push((places, group));
         }
@@ -599,7 +636,10 @@ mod tests {
             }
             let count = count_for_width(width);
             assert_eq!(bits_for(count), width);
-            ranks.push(Ranks { by_number, count });
+            ranks.push(Ranks {
+                by_number: RankIndex::Dense(by_number),
+                count,
+            });
             domain_sizes.push(u64::from(domain));
         }
         let mut made_numbers = Vec::with_capacity(made as usize * widths.len());
@@ -610,6 +650,95 @@ mod tests {
             }
         }
         (made_numbers, ranks)
+    }
+
+    /// Codes from both ends of `u32` keep the same value ranks.
+    fn spread_code(number: u32, spread: u32) -> u32 {
+        if number.is_multiple_of(2) {
+            number
+        } else {
+            number ^ spread
+        }
+    }
+
+    fn spread_ranks(widths: &[u32], spread: u32) -> Vec<Ranks> {
+        let mut ranks = Vec::new();
+        for &width in widths {
+            let domain = 1_u32 << width.min(3);
+            let mut sorted = Vec::new();
+            for number in (0..domain).rev() {
+                sorted.push(spread_code(number, spread));
+            }
+            let mut ranked = Ranks::sorted(&sorted);
+            for (&number, place) in sorted.iter().zip(0_u32..) {
+                assert_eq!(ranked.place(number), place);
+            }
+            if spread == 0 || domain == 1 {
+                assert!(matches!(ranked.by_number, RankIndex::Dense(_)));
+            } else {
+                assert!(matches!(ranked.by_number, RankIndex::Sparse(_)));
+            }
+            // The widths also exercise packed keys and the fallback.
+            ranked.count = count_for_width(width);
+            ranks.push(ranked);
+        }
+        ranks
+    }
+
+    fn check_met(numbers: Vec<u32>, key_count: usize) {
+        let groups = Groups {
+            made: numbers.len() / key_count,
+            made_numbers: numbers,
+            index: GroupIndex::Sparse(FastMap::default()),
+            strides: Vec::new(),
+            before: 0,
+            numbers: Vec::new(),
+            at: Vec::new(),
+        };
+        for position in 0..key_count {
+            let mut expected = Vec::new();
+            for group in groups.made_numbers.chunks_exact(key_count) {
+                if !expected.contains(&group[position]) {
+                    expected.push(group[position]);
+                }
+            }
+            assert_eq!(groups.met(key_count, position), expected);
+        }
+    }
+
+    #[test]
+    fn dense_and_sparse_codes_match_the_reference() {
+        for seed in 0..32 {
+            let mut rng = Rng::new(seed);
+            for widths in [
+                vec![0],
+                vec![3],
+                vec![3, 2, 1],
+                vec![16, 16],
+                vec![32],
+                vec![17, 16],
+                vec![32, 32, 32],
+                vec![32, 32, 32, 1],
+            ] {
+                for made in [0, 1, 2, 200] {
+                    let (numbers, ranks) = random_case(&mut rng, &widths, made);
+                    let expected = reference(&numbers, &ranks, made);
+                    for spread in [0, u32::MAX] {
+                        let spread_ranks = spread_ranks(&widths, spread);
+                        let mut spread_numbers = Vec::new();
+                        for &number in &numbers {
+                            spread_numbers.push(spread_code(number, spread));
+                        }
+                        assert_eq!(
+                            order_groups(&spread_numbers, &spread_ranks, made),
+                            expected,
+                            "seed {seed}, widths {widths:?}, made {made}, spread {spread}"
+                        );
+                        check_met(spread_numbers, widths.len());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -660,7 +789,7 @@ mod tests {
         let mut places = Vec::with_capacity(made_numbers.len());
         for group_numbers in made_numbers.chunks_exact(ranks.len()) {
             for (&number, key_ranks) in group_numbers.iter().zip(&ranks) {
-                places.push(key_ranks.by_number[number as usize]);
+                places.push(key_ranks.place(number));
             }
         }
         assert_eq!(in_place_order(&places, ranks.len(), made), wanted);
@@ -671,11 +800,11 @@ mod tests {
         // 64 bits exact: [16, 16] with full 16-bit places and equal-value ties.
         let ranks_64 = vec![
             Ranks {
-                by_number: vec![0xFFFF, 0],
+                by_number: RankIndex::Dense(vec![0xFFFF, 0]),
                 count: count_for_width(16),
             },
             Ranks {
-                by_number: vec![0xFFFF, 0],
+                by_number: RankIndex::Dense(vec![0xFFFF, 0]),
                 count: count_for_width(16),
             },
         ];
@@ -686,15 +815,15 @@ mod tests {
         // 128 bits exact: [32, 32, 32] with full 32-bit places and equal-value ties.
         let ranks_128 = vec![
             Ranks {
-                by_number: vec![u32::MAX, 0],
+                by_number: RankIndex::Dense(vec![u32::MAX, 0]),
                 count: count_for_width(32),
             },
             Ranks {
-                by_number: vec![u32::MAX, 0],
+                by_number: RankIndex::Dense(vec![u32::MAX, 0]),
                 count: count_for_width(32),
             },
             Ranks {
-                by_number: vec![u32::MAX, 0],
+                by_number: RankIndex::Dense(vec![u32::MAX, 0]),
                 count: count_for_width(32),
             },
         ];

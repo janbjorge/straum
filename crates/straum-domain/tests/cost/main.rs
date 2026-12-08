@@ -26,6 +26,7 @@ use straum_domain::{
 mod common;
 
 mod churn;
+mod groups;
 mod save;
 
 use common::{dim, id, measure, percentile, table};

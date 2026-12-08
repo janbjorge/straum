@@ -407,6 +407,12 @@ joins through another dim, walks each cell once per row its joins
 find. The cells are then added up, filtered and sorted as [Answering an
 ask](how-it-works.md#answering-an-ask) says.
 
+`Groups::in_key_order` sorts the groups by their key values. It stores
+the sort positions in a dense table or a map, according to the number
+and range of codes met. The pass that finds distinct codes also bounds
+its dense table by the number of groups. Thus a large code cannot force
+a large sort table for a small answer. Zero or one group needs no sort.
+
 An ask builds at most `--max-answer-rows` rows, 100,000 by default, and
 an answer with more is 400: it is written whole in memory, so an ask over
 every key of a large view could take more than the process may hold.
