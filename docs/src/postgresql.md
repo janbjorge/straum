@@ -29,11 +29,28 @@ What else each stream needs:
 | | `--wal logical` | `--wal physical` |
 | --- | --- | --- |
 | Setup SQL | A role, `SELECT`, a publication and `REPLICA IDENTITY FULL` | A role, `SELECT` and one `GRANT EXECUTE` |
-| Where | Any server, managed ones included | Not RDS, Aurora or Cloud SQL, which don't hand out the physical stream |
+| Where | Any server, managed ones included | Not RDS, Aurora or Cloud SQL, which don't hand out the physical stream. Not tested on Azure ([below](#physical-wal-on-azure)) |
 | Generated columns | Stored ones from 18, once the publication sets `publish_generated_columns = stored`; none on 17 | Stored ones |
 
 Both give the same commits; the tests check that on a server running
 both.
+
+### Physical WAL on Azure
+
+Straum has not run with `--wal physical` on Azure Database for
+PostgreSQL flexible server. No Microsoft Learn page says that a client
+outside Azure can open a physical replication connection. On
+2026-07-08, an Azure test server on PostgreSQL 17 refused one with
+"28000: no pg_hba.conf entry for replication connection". This test
+does not show that all Azure servers refuse the connection. Before you
+use `--wal physical` on Azure, run the check on your server:
+
+```sh
+straum check usage.sql --wal physical
+```
+
+The check opens a replication connection, so it shows the same
+refusal ([straum check](cli.md#straum-check)).
 
 ## 1. Run the setup SQL
 
