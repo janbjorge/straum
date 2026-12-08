@@ -445,7 +445,8 @@ impl<R: Read> FileReader<R> {
                 length,
                 crc_matches: matches,
             };
-            section.frames.push(frame);
+            section.frames += 1;
+            section.last_frame = Some(frame);
         }
         if !matches {
             return Err(self.corrupt(Problem::FrameCrc, offset));

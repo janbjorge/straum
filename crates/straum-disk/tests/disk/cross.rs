@@ -40,9 +40,13 @@ fn ranges(bytes: &[u8]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
             .get(index + 1)
             .map_or(end, |next| next.offset);
         sections.push(to_usize(section.offset)..to_usize(next));
-        for frame in &section.frames {
-            let start = to_usize(frame.offset);
-            frames.push(start..start + 8 + frame.length as usize);
+        // Each frame is its length, its payload and its CRC, after a
+        // section head of 20 bytes.
+        let mut start = to_usize(section.offset) + 20;
+        while start < to_usize(next) {
+            let length = u32::from_le_bytes(bytes[start..start + 4].try_into().expect("4 bytes"));
+            frames.push(start..start + 8 + length as usize);
+            start += 8 + length as usize;
         }
     }
     (sections, frames)

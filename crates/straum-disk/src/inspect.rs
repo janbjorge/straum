@@ -34,7 +34,11 @@ pub struct SectionReport {
     /// Whether HEADER or the caller knows the tag.
     pub known: bool,
     pub length: u64,
-    pub frames: Vec<FrameReport>,
+    /// The count of frames read, with the frame whose CRC does not match.
+    pub frames: u64,
+    /// The last frame read. The reader stops at the first frame whose CRC
+    /// does not match, so only this frame can fail.
+    pub last_frame: Option<FrameReport>,
     /// The CRC of the payload, once each frame was read.
     pub crc: Option<u32>,
 }
@@ -49,7 +53,8 @@ impl SectionReport {
             critical: info.flags & CRITICAL != 0,
             known: info.index == 0 || known.contains(&info.tag),
             length: info.length,
-            frames: Vec::new(),
+            frames: 0,
+            last_frame: None,
             crc: None,
         }
     }

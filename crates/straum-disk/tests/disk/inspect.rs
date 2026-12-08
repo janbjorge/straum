@@ -1,10 +1,12 @@
 //! The report for `straum inspect FILE`: each part of a file up to the
 //! first problem, and the problem with its byte.
 
-use straum_disk::{CRITICAL, FrameReport, HEADER, Problem, ReadError, Unsupported, inspect};
+use straum_disk::{
+    CRITICAL, Criticality, FrameReport, HEADER, Problem, ReadError, Unsupported, inspect,
+};
 
 use crate::reference::RawFile;
-use crate::{ID, SAMPLE_KNOWN, corrupt, header, sample};
+use crate::{ID, SAMPLE_KNOWN, Section, corrupt, cut, header, sample, write};
 
 /// A whole file gives each part and no problem: the version, the file id,
 /// the header, each section with its frames and CRC, and END.
@@ -30,18 +32,20 @@ fn reports_each_part_of_a_whole_file() {
         (skipped.index, skipped.offset, skipped.flags, skipped.length),
         (1, 156, 0, 40)
     );
-    assert_eq!(skipped.frames.len(), 6);
+    assert_eq!(skipped.frames, 6);
     assert_eq!(
-        skipped.frames[0],
-        FrameReport {
-            index: 0,
-            offset: 176,
-            length: 7,
+        skipped.last_frame,
+        Some(FrameReport {
+            index: 5,
+            offset: 176 + 5 * 15,
+            length: 5,
             crc_matches: true
-        }
+        })
     );
-    assert_eq!(skipped.frames[5].length, 5);
-    assert_eq!(report.sections[2].frames, Vec::new());
+    assert_eq!(
+        (report.sections[2].frames, report.sections[2].last_frame),
+        (0, None)
+    );
     assert!(report.sections.iter().all(|section| section.crc.is_some()));
     let end = report.end.expect("END");
     assert_eq!((end.count, end.matches), (3, true));
@@ -66,13 +70,44 @@ fn reports_the_first_problem_and_where() {
         (Problem::FrameCrc, 191, Some(1), Some(1))
     );
     let section = report.sections.last().expect("a section");
+    assert_eq!(section.frames, 2);
     assert_eq!(
-        section.frames.last().map(|frame| frame.crc_matches),
-        Some(false)
+        section
+            .last_frame
+            .map(|frame| (frame.index, frame.offset, frame.crc_matches)),
+        Some((1, 191, false))
     );
     assert_eq!(section.crc, None);
     assert_eq!(report.sections.len(), 2);
     assert!(report.end.is_none());
+}
+
+/// A section of many frames gives the count and the last frame, and no
+/// list of each frame. A list took 24 bytes for each frame of the file.
+#[test]
+fn reports_a_count_of_many_frames() {
+    let count = 100_000;
+    let section = Section {
+        tag: 5,
+        criticality: Criticality::Critical,
+        frames: cut(&vec![0x5a; count], 1),
+    };
+    let bytes = write(ID, &header(), &[section]);
+    let report = inspect(bytes.as_slice(), bytes.len() as u64, &[5]);
+    assert!(report.problem.is_none(), "{:?}", report.problem);
+    let section = &report.sections[1];
+    assert_eq!(section.frames, count as u64);
+    // Each frame of 1 byte takes 9 bytes: length, payload and CRC.
+    let last = count as u64 - 1;
+    assert_eq!(
+        section.last_frame,
+        Some(FrameReport {
+            index: last,
+            offset: 176 + last * 9,
+            length: 1,
+            crc_matches: true
+        })
+    );
 }
 
 /// A file of another version gives the version, and nothing after it.

@@ -92,14 +92,12 @@ fn section_line(section: &SectionReport) -> String {
 /// The frames read and the CRC result of each. The reader stops at the
 /// first frame whose CRC does not match, so only the last can fail.
 fn frames(section: &SectionReport) -> String {
-    let count = section.frames.len();
-    for frame in &section.frames {
-        if !frame.crc_matches {
-            return format!(
-                "{count} read, the CRC of frame {} at byte {} does not match",
-                frame.index, frame.offset
-            );
-        }
+    let count = section.frames;
+    if let Some(frame) = section.last_frame.filter(|frame| !frame.crc_matches) {
+        return format!(
+            "{count} read, the CRC of frame {} at byte {} does not match",
+            frame.index, frame.offset
+        );
     }
     if section.crc.is_none() {
         return format!("{count} read, each CRC matches, the section is not whole");
