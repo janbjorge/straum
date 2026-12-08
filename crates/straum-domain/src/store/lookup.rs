@@ -94,34 +94,50 @@ fn read_rows(read: JoinRead, rows: &[Box<[u32]>]) -> u32 {
     }
 }
 
+fn resolve_rows(
+    via: &[PartIndex],
+    projection: &Projection,
+    values: &mut Vec<Datum>,
+    rollup: &Rollup,
+    key: &[u32],
+    read: JoinRead,
+) -> u32 {
+    values.clear();
+    for &part in via {
+        values.push(rollup.value(part, key[part.0]).clone());
+    }
+    read_rows(read, projection.matches(values))
+}
+
 impl Joined<'_> {
     /// What `read` makes of the rows under the key of the cell with
     /// `key`, below [`UNKNOWN`].
     // Benchmark: see `Lookup::code`.
     #[inline]
     fn read(&mut self, rollup: &Rollup, key: &[u32], read: JoinRead) -> u32 {
-        let known = match &mut self.memo {
-            Memo::Dense(codes) => &mut codes[key[self.via[0].0] as usize],
+        match &mut self.memo {
+            Memo::Dense(codes) => {
+                let known = &mut codes[key[self.via[0].0] as usize];
+                if *known == UNKNOWN {
+                    *known =
+                        resolve_rows(&self.via, self.projection, &mut self.key, rollup, key, read);
+                }
+                *known
+            }
             Memo::Sparse(map) => {
                 self.tuple.clear();
                 for part in &self.via {
                     self.tuple.push(key[part.0]);
                 }
-                // Looked up before inserting, so only a new tuple allocates.
-                if !map.contains_key(self.tuple.as_slice()) {
-                    map.insert(self.tuple.as_slice().into(), UNKNOWN);
+                if let Some(&known) = map.get(self.tuple.as_slice()) {
+                    return known;
                 }
-                map.get_mut(self.tuple.as_slice()).expect("inserted above")
+                let value =
+                    resolve_rows(&self.via, self.projection, &mut self.key, rollup, key, read);
+                map.insert(self.tuple.as_slice().into(), value);
+                value
             }
-        };
-        if *known == UNKNOWN {
-            self.key.clear();
-            for &part in &self.via {
-                self.key.push(rollup.value(part, key[part.0]).clone());
-            }
-            *known = read_rows(read, self.projection.matches(&self.key));
         }
-        *known
     }
 }
 

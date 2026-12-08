@@ -387,7 +387,9 @@ pub(super) struct Expander<'s> {
     /// The codes of `parts` of the cell at hand, kept to spare an
     /// allocation per cell.
     tuple: Vec<u32>,
-    memo: FastMap<Box<[u32]>, Vec<JoinRow<'s>>>,
+    /// Each tuple's place in `resolved`.
+    memo: FastMap<Box<[u32]>, usize>,
+    resolved: Vec<Vec<JoinRow<'s>>>,
 }
 
 /// One ref, as the expander resolves it.
@@ -453,6 +455,7 @@ impl<'s> Expander<'s> {
             parts,
             tuple: Vec::new(),
             memo: FastMap::default(),
+            resolved: Vec::new(),
         })
     }
 
@@ -461,11 +464,16 @@ impl<'s> Expander<'s> {
         for part in &self.parts {
             self.tuple.push(key[part.0]);
         }
-        if !self.memo.contains_key(self.tuple.as_slice()) {
+        let index = if let Some(&index) = self.memo.get(self.tuple.as_slice()) {
+            index
+        } else {
             let rows = self.resolve(rollup, key);
-            self.memo.insert(self.tuple.as_slice().into(), rows);
-        }
-        &self.memo[self.tuple.as_slice()]
+            let index = self.resolved.len();
+            self.resolved.push(rows);
+            self.memo.insert(self.tuple.as_slice().into(), index);
+            index
+        };
+        &self.resolved[index]
     }
 
     /// Every join row the refs resolve a cell to, in ref order: a ref's key

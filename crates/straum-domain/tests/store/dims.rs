@@ -461,3 +461,114 @@ fn a_key_of_two_columns_read_through_the_projection_matches_on_both() {
         [(text("a"), Value::Int(1)), (text("b"), Value::Int(2))]
     );
 }
+
+/// A sparse join memo reuses both matched and unmatched composite keys
+/// across cells.
+#[test]
+fn a_sparse_memo_reuses_composite_join_keys_across_cells() {
+    let spec = combos_on_by_keys_spec();
+    let mut store = Store::new(spec.clone());
+    store
+        .set_types(
+            "combos",
+            &[ColumnType::Int, ColumnType::Int, ColumnType::Text],
+        )
+        .unwrap();
+    for (vendor, label) in [(1, "a"), (2, "b")] {
+        let combo = [Datum::Int(7), Datum::Int(vendor), text(label)];
+        store.add_row("combos", &combo).unwrap();
+    }
+    let columns = spec.fact("trips").unwrap().columns().clone();
+    // Different pay values put the same `(pu, vendor)` tuple in several
+    // cells, so the first misses the sparse memo and the rest hit it.
+    for pay in [1, 2, 3] {
+        for vendor in [1, 2, 3] {
+            let mut row = Vec::new();
+            for column in &columns {
+                row.push(match column.as_str() {
+                    "at" => Datum::Int(START),
+                    "pay" => Datum::Int(pay),
+                    "pu" => Datum::Int(7),
+                    "vendor" => Datum::Int(vendor),
+                    _ => Datum::Int(1),
+                });
+            }
+            store.add_row("trips", &row).unwrap();
+        }
+    }
+    let ask = trips_ask(&["trips"], vec![AskKey::Key(id("combo_label"))]);
+    let mut counted = Vec::new();
+    for row in store.ask(&ask).unwrap().rows {
+        counted.push((row.keys[0].clone(), row.values[0].clone()));
+    }
+    assert_eq!(
+        counted,
+        [
+            (Datum::Null, Value::Int(3)),
+            (text("a"), Value::Int(3)),
+            (text("b"), Value::Int(3)),
+        ]
+    );
+}
+
+/// A single-column join picks a sparse memo when the column has more
+/// codes than the ask reads cells, and reuses matched and unmatched keys.
+#[test]
+fn a_sparse_memo_reuses_single_column_join_keys_across_cells() {
+    let vendors = dim("vendors", &["id"], &["label"]);
+    let mut trips = trips_by_pay(vec![measure("trips", Aggregate::Count)]);
+    trips.refs = vec![Ref {
+        alias: id("vend"),
+        dim: id("vendors"),
+        via: vec![Via::Fact(id("vendor"))],
+        kind: RefKind::Left,
+        reads: vec![attribute("vend_label", "label")],
+    }];
+    trips.by_keys = vec![by_key("pay"), by_key("vendor")];
+    let spec = Spec::new(vec![vendors], vec![trips]).unwrap();
+    let mut store = Store::new(spec.clone());
+    store
+        .set_types("vendors", &[ColumnType::Int, ColumnType::Text])
+        .unwrap();
+    store
+        .add_row("vendors", &[Datum::Int(1), text("v1")])
+        .unwrap();
+    let columns = spec.fact("trips").unwrap().columns().clone();
+    for vendor in 1..=10 {
+        let mut row = Vec::new();
+        for column in &columns {
+            row.push(match column.as_str() {
+                "at" => Datum::Int(START),
+                "vendor" => Datum::Int(vendor),
+                _ => Datum::Int(1),
+            });
+        }
+        store.add_row("trips", &row).unwrap();
+    }
+    let next_bucket = START + i64::from(WIDTH);
+    for pay in [1, 2] {
+        for vendor in [1, 99] {
+            let mut row = Vec::new();
+            for column in &columns {
+                row.push(match column.as_str() {
+                    "at" => Datum::Int(next_bucket),
+                    "pay" => Datum::Int(pay),
+                    "vendor" => Datum::Int(vendor),
+                    _ => Datum::Int(1),
+                });
+            }
+            store.add_row("trips", &row).unwrap();
+        }
+    }
+    let mut narrow = trips_ask(&["trips"], vec![AskKey::Key(id("vend_label"))]);
+    narrow.from = Some(next_bucket);
+    narrow.to = Some(next_bucket + i64::from(WIDTH));
+    let mut counted = Vec::new();
+    for row in store.ask(&narrow).unwrap().rows {
+        counted.push((row.keys[0].clone(), row.values[0].clone()));
+    }
+    assert_eq!(
+        counted,
+        [(Datum::Null, Value::Int(2)), (text("v1"), Value::Int(2))]
+    );
+}

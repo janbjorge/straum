@@ -438,3 +438,54 @@ fn a_join_off_the_by_keys_keeps_fewer_bound_cells() {
     );
     check(&loaded, &orders, &by_tag);
 }
+
+/// The expander reuses its resolved join rows when later cells repeat
+/// the same join codes, for matched keys and unmatched keys alike.
+#[test]
+fn an_expander_reuses_matched_and_unmatched_join_codes_across_cells() {
+    // Separate hour buckets put each `(customer, product)` pair in
+    // distinct cells, so later buckets hit the expander memo.
+    let orders = [
+        order(START, Datum::Int(1), Datum::Int(1), Datum::Int(2)),
+        order(START + HOUR, Datum::Int(1), Datum::Int(1), Datum::Int(3)),
+        order(
+            START + 2 * HOUR,
+            Datum::Int(1),
+            Datum::Int(1),
+            Datum::Int(4),
+        ),
+        order(START, Datum::Int(2), Datum::Int(2), Datum::Int(5)),
+        order(START + HOUR, Datum::Int(2), Datum::Int(2), Datum::Int(6)),
+        order(START, Datum::Int(99), Datum::Int(99), Datum::Int(7)),
+        order(START + HOUR, Datum::Int(99), Datum::Int(99), Datum::Int(8)),
+    ];
+    let left = small([RefKind::Left; 5], vec![], &orders);
+    let by_tag = ask(&["n", "q"], &["tag"], vec![]);
+    assert_eq!(
+        left.store.ask(&by_tag).unwrap().rows,
+        [
+            AnswerRow {
+                keys: vec![Datum::Null],
+                values: vec![Value::Int(4), Value::Int(26)],
+            },
+            text_row("big", 3, 9),
+            text_row("red", 3, 9),
+        ]
+    );
+    check(&left, &orders, &by_tag);
+    let by_tier = ask(&["n"], &["label"], vec![]);
+    assert_eq!(
+        left.store.ask(&by_tier).unwrap().rows,
+        [key_row(Datum::Null, 4), key_row(text("gold"), 6)]
+    );
+    check(&left, &orders, &by_tier);
+
+    let mut inner_kinds = [RefKind::Left; 5];
+    inner_kinds[TAGS] = RefKind::Inner;
+    let inner = small(inner_kinds, vec![], &orders);
+    assert_eq!(
+        inner.store.ask(&by_tag).unwrap().rows,
+        [text_row("big", 3, 9), text_row("red", 3, 9)]
+    );
+    check(&inner, &orders, &by_tag);
+}
