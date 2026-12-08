@@ -75,10 +75,11 @@ pub(crate) struct RawFile {
 pub(crate) fn header_bytes(header: &Header) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&header.lsn.to_le_bytes());
+    bytes.extend_from_slice(&header.redo.to_le_bytes());
     bytes.extend_from_slice(&header.timeline.to_le_bytes());
     bytes.extend_from_slice(&header.system_identifier.to_le_bytes());
     bytes.extend_from_slice(&header.spec_hash);
-    bytes.extend_from_slice(&header.witness);
+    bytes.extend_from_slice(&header.schema_hash);
     bytes.extend_from_slice(&header.format_fingerprint.to_le_bytes());
     bytes
 }

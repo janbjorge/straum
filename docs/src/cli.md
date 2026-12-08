@@ -497,20 +497,21 @@ variable and opens no connection. In a pod, run
 
 ```text
 $ straum inspect /data/straum.save
-file:               /data/straum.save, 238 bytes
+file:               /data/straum.save, 262 bytes
 version:            1
 file id:            11111111111111111111111111111111
 LSN:                1/6B374800
+redo point:         1/6B371000
 timeline:           3
 system identifier:  7312345678901234567
 spec hash:          abababababababababababababababababababababababababababababababab
-witness:            cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+schema hash:        cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
 format fingerprint: 0123456789abcdef
-section 0:          HEADER, critical, flags 0x1, 76 bytes at byte 28
+section 0:          HEADER, critical, flags 0x1, 100 bytes at byte 28
   frames:           1 read, each CRC matches
-section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 132
+section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 156
   frames:           3 read, each CRC matches
-END:                at byte 186, 2 sections, matches
+END:                at byte 210, 2 sections, matches
 problem:            none, the file is whole
 ```
 
@@ -518,7 +519,7 @@ problem:            none, the file is whole
 | --- | --- |
 | `file` | The path and the length of the file in bytes. |
 | `version`, `file id` | The layout version and the 16 random bytes of this save, in hex. |
-| `LSN` to `format fingerprint` | The fields of HEADER. The spec hash, the witness and the fingerprint are in hex. |
+| `LSN` to `format fingerprint` | The fields of HEADER. The spec hash, the schema hash and the fingerprint are in hex. |
 | `section N` | The tag, `unknown` for a tag that this build does not know, critical or optional, the flags, the length and the byte where the section starts. This build knows only HEADER. |
 | `frames` | The save frames read and the CRC result of each. `not whole` shows that the reader stopped in the section. |
 | `END` | Where END starts, the sections that it counts, and whether it matches the sections. |
@@ -527,10 +528,10 @@ problem:            none, the file is whole
 A damaged file shows the save frame that failed:
 
 ```text
-section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 132
-  frames:           1 read, the CRC of frame 0 at byte 152 does not match
+section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 156
+  frames:           1 read, the CRC of frame 0 at byte 176 does not match
 END:                not read
-problem:            damaged file: the CRC of the frame does not match at byte 152, section 1, frame 0
+problem:            damaged file: the CRC of the frame does not match at byte 176, section 1, frame 0
 ```
 
 The problem also goes to stderr, after the path. The exit code tells

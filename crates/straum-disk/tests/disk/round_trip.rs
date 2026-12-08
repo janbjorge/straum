@@ -1,7 +1,7 @@
 //! A file that the writer writes reads back as written, and the writer
 //! writes the same bytes as the reference encoder.
 
-use straum_disk::{CRITICAL, FileReader, ReadError, Unsupported};
+use straum_disk::{CRITICAL, FileReader, Header, ReadError, Unsupported};
 
 use crate::reference::RawFile;
 use crate::{ID, ReadSection, Rng, header, random_header, random_sections, read, sample, write};
@@ -17,6 +17,24 @@ fn a_file_with_only_header_reads_back() {
     assert!(reader.next_section().expect("END matches").is_none());
     assert!(reader.next_section().expect("still at END").is_none());
     assert!(reader.next_frame().expect("no section").is_none());
+}
+
+/// The redo point and the schema hash read back from their bytes. A redo
+/// point after the LSN is not damage: the start check refuses it, not the
+/// reader.
+#[test]
+fn the_redo_point_and_the_schema_hash_read_back() {
+    let after = Header {
+        redo: header().lsn + 1,
+        ..header()
+    };
+    for header in [header(), after] {
+        let bytes = write(ID, &header, &[]);
+        assert_eq!(&bytes[60..68], &header.redo.to_le_bytes());
+        assert_eq!(&bytes[112..144], &header.schema_hash);
+        let reader = FileReader::open(bytes.as_slice(), bytes.len() as u64, &[]).expect("reads");
+        assert_eq!(reader.header(), &header);
+    }
 }
 
 /// The sample gives back its empty known section, and skips the optional

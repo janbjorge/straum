@@ -68,12 +68,17 @@ pub(crate) fn header() -> Header {
     for (index, byte) in spec_hash.iter_mut().enumerate() {
         *byte = u8::try_from(index).expect("below 256") + 0x40;
     }
+    let mut schema_hash = [0; 32];
+    for (index, byte) in schema_hash.iter_mut().enumerate() {
+        *byte = u8::try_from(index).expect("below 256") + 0x80;
+    }
     Header {
         lsn: 0x0000_0001_6b37_4d48,
+        redo: 0x0000_0001_6b37_1c20,
         timeline: 3,
         system_identifier: 0x7300_1234_5678_9abc,
         spec_hash,
-        witness: [0xee; 16],
+        schema_hash,
         format_fingerprint: 0x0102_0304_0506_0708,
     }
 }
@@ -193,10 +198,11 @@ pub(crate) fn random_sections(random: &mut Rng) -> Vec<Section> {
 pub(crate) fn random_header(random: &mut Rng) -> Header {
     Header {
         lsn: random.next(),
+        redo: random.next(),
         timeline: u32::try_from(random.next() >> 32).expect("32 bits"),
         system_identifier: random.next(),
         spec_hash: random.bytes(32).try_into().expect("32 bytes"),
-        witness: random.bytes(16).try_into().expect("16 bytes"),
+        schema_hash: random.bytes(32).try_into().expect("32 bytes"),
         format_fingerprint: random.next(),
     }
 }

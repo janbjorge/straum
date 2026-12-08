@@ -21,7 +21,7 @@ pub const CRITICAL: u32 = 1;
 /// asks for less than 256 MiB under one CRC-32C.
 pub const FRAME_MAX: u32 = 4 * 1024 * 1024;
 /// The bytes of the HEADER payload.
-pub const HEADER_LENGTH: u64 = 76;
+pub const HEADER_LENGTH: u64 = 100;
 /// The bytes of one entry of END: tag, flags, length and section CRC.
 pub(crate) const END_ENTRY_LENGTH: u64 = 20;
 
@@ -51,14 +51,18 @@ pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 pub struct Header {
     /// The LSN that the saved state is complete up to.
     pub lsn: u64,
+    /// A checkpoint redo point that a resume streams from. The reader
+    /// does not compare it with `lsn`: the start check does.
+    pub redo: u64,
     /// The timeline of that LSN.
     pub timeline: u32,
     /// The system identifier of the PostgreSQL cluster.
     pub system_identifier: u64,
     /// The hash of the spec, as the caller computes it.
     pub spec_hash: [u8; 32],
-    /// The value of the witness row at the LSN.
-    pub witness: [u8; 16],
+    /// The hash of each spec table, column and type, as the caller
+    /// computes it.
+    pub schema_hash: [u8; 32],
     /// The fingerprint of the store encoding, as the caller computes it.
     pub format_fingerprint: u64,
 }
@@ -66,25 +70,27 @@ pub struct Header {
 impl Header {
     /// The payload: each field in order, little-endian.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(76);
+        let mut bytes = Vec::with_capacity(100);
         bytes.extend_from_slice(&self.lsn.to_le_bytes());
+        bytes.extend_from_slice(&self.redo.to_le_bytes());
         bytes.extend_from_slice(&self.timeline.to_le_bytes());
         bytes.extend_from_slice(&self.system_identifier.to_le_bytes());
         bytes.extend_from_slice(&self.spec_hash);
-        bytes.extend_from_slice(&self.witness);
+        bytes.extend_from_slice(&self.schema_hash);
         bytes.extend_from_slice(&self.format_fingerprint.to_le_bytes());
         bytes
     }
 
-    /// The header in `bytes`, or `None` if they are not exactly 76.
+    /// The header in `bytes`, or `None` if they are not exactly 100.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Header> {
         let mut rest = bytes;
         let header = Header {
             lsn: u64::from_le_bytes(take(&mut rest)?),
+            redo: u64::from_le_bytes(take(&mut rest)?),
             timeline: u32::from_le_bytes(take(&mut rest)?),
             system_identifier: u64::from_le_bytes(take(&mut rest)?),
             spec_hash: take(&mut rest)?,
-            witness: take(&mut rest)?,
+            schema_hash: take(&mut rest)?,
             format_fingerprint: u64::from_le_bytes(take(&mut rest)?),
         };
         rest.is_empty().then_some(header)

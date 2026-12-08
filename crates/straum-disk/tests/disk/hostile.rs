@@ -5,14 +5,15 @@
 use std::time::{Duration, Instant};
 
 use straum_disk::{
-    Corrupt, EndEntry, FRAME_MAX, FileReader, HEADER, Problem, ReadError, Unsupported,
+    Corrupt, EndEntry, FRAME_MAX, FileReader, HEADER, HEADER_LENGTH, Problem, ReadError,
+    Unsupported,
 };
 
 use crate::reference::{RawFile, RawFrame, bitwise_crc, header_bytes};
 use crate::{ID, corrupt, header, read};
 
 /// The byte where the section after HEADER starts.
-const SECOND_SECTION: u64 = 28 + 20 + 4 + 76 + 4;
+const SECOND_SECTION: u64 = 28 + 20 + 4 + HEADER_LENGTH + 4;
 /// The byte where the first frame of that section starts.
 const SECOND_FRAME: u64 = SECOND_SECTION + 20;
 
@@ -146,13 +147,14 @@ fn a_file_without_header_first_is_damage() {
     assert_eq!(quick(&raw, &[]).problem, Problem::HeaderMissing);
 }
 
-/// HEADER must be critical and exactly 76 bytes long.
+/// HEADER must be critical and exactly 100 bytes long. The 76 bytes of
+/// the HEADER before the redo point and the schema hash are damage too.
 #[test]
 fn a_header_of_the_wrong_form_is_damage() {
     let mut raw = raw();
     raw.sections[0].flags = 0;
     assert_eq!(quick(&raw, &[]).problem, Problem::HeaderNotCritical);
-    for length in [75, 77] {
+    for length in [76, 99, 101] {
         let mut raw = self::raw();
         let mut payload = header_bytes(&header());
         payload.resize(length, 0);
@@ -332,7 +334,7 @@ fn each_problem_has_its_own_words() {
         (Problem::DuplicateTag(5), "tag 5 occurs two times"),
         (Problem::HeaderMissing, "the first section is not HEADER"),
         (Problem::HeaderNotCritical, "HEADER is not critical"),
-        (Problem::HeaderLength(75), "HEADER has 75 bytes, not 76"),
+        (Problem::HeaderLength(75), "HEADER has 75 bytes, not 100"),
         (
             Problem::EndCount {
                 found: 1,

@@ -28,11 +28,12 @@ pub(crate) fn text(path: &str, report: &Report) -> String {
     match &report.header {
         Some(header) => {
             lines.push(format!("LSN:                {}", Lsn(header.lsn)));
+            lines.push(format!("redo point:         {}", Lsn(header.redo)));
             lines.push(format!("timeline:           {}", header.timeline));
             let system = header.system_identifier;
             lines.push(format!("system identifier:  {system}"));
             lines.push(format!("spec hash:          {}", hex(&header.spec_hash)));
-            lines.push(format!("witness:            {}", hex(&header.witness)));
+            lines.push(format!("schema hash:        {}", hex(&header.schema_hash)));
             let fingerprint = header.format_fingerprint;
             lines.push(format!("format fingerprint: {fingerprint:016x}"));
         }
@@ -63,7 +64,7 @@ pub(crate) fn text(path: &str, report: &Report) -> String {
     text
 }
 
-/// `section 1:  tag 7, unknown, optional, flags 0x0, 10 bytes at byte 152`.
+/// `section 1:  tag 7, unknown, optional, flags 0x0, 10 bytes at byte 156`.
 fn section_line(section: &SectionReport) -> String {
     let name = if section.tag == HEADER {
         "HEADER".to_owned()

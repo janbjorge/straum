@@ -316,7 +316,7 @@ fn the_reader_stops_at_its_first_error() {
     repeats(&mut reader, &first);
     // Corrupt: a bit flip in the first frame of section 1.
     let mut flipped = bytes.clone();
-    let frame = 12 + 16 + 20 + 4 + 76 + 4 + 20 + 4;
+    let frame = 12 + 16 + 20 + 4 + 100 + 4 + 20 + 4;
     flipped[frame] ^= 1;
     let mut reader =
         FileReader::open(flipped.as_slice(), bytes.len() as u64, &[77, 5]).expect("opens");

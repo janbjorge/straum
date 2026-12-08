@@ -390,8 +390,11 @@ open.
   file starts with it, so a part from another file fails (ADR-0026).
 - **Section**: a part of a save file, with a tag, flags and a length,
   in save frames. The container does not read its payload (ADR-0026).
-- **HEADER**: section 0: the LSN, the timeline, the system identifier,
-  the spec hash, the witness and the format fingerprint (ADR-0026).
+- **HEADER**: section 0: the LSN, the redo point, the timeline, the
+  system identifier, the spec hash, the schema hash and the format
+  fingerprint (ADR-0026).
+- **Schema hash**: a hash of each spec table, column and type. HEADER
+  holds it, and a start compares it with the server (ADR-0027).
 - **Critical section**: a section that a reader must know. An unknown
   one makes the file unsupported, and Straum loads in full (ADR-0026).
 - **Save frame** (`frame` in `straum-disk`): 1 byte to 4 MiB of a

@@ -28,14 +28,14 @@ fn reports_each_part_of_a_whole_file() {
     let skipped = &report.sections[1];
     assert_eq!(
         (skipped.index, skipped.offset, skipped.flags, skipped.length),
-        (1, 132, 0, 40)
+        (1, 156, 0, 40)
     );
     assert_eq!(skipped.frames.len(), 6);
     assert_eq!(
         skipped.frames[0],
         FrameReport {
             index: 0,
-            offset: 152,
+            offset: 176,
             length: 7,
             crc_matches: true
         }
@@ -53,8 +53,8 @@ fn reports_each_part_of_a_whole_file() {
 #[test]
 fn reports_the_first_problem_and_where() {
     let mut bytes = sample();
-    // A payload byte of frame 1 of section 1, which starts at byte 167.
-    bytes[172] ^= 0x01;
+    // A payload byte of frame 1 of section 1, which starts at byte 191.
+    bytes[196] ^= 0x01;
     let expected = corrupt(&bytes, SAMPLE_KNOWN);
     let report = inspect(bytes.as_slice(), bytes.len() as u64, SAMPLE_KNOWN);
     let Some(ReadError::Corrupt(found)) = report.problem else {
@@ -63,7 +63,7 @@ fn reports_the_first_problem_and_where() {
     assert_eq!(found, expected);
     assert_eq!(
         (found.problem, found.offset, found.section, found.frame),
-        (Problem::FrameCrc, 167, Some(1), Some(1))
+        (Problem::FrameCrc, 191, Some(1), Some(1))
     );
     let section = report.sections.last().expect("a section");
     assert_eq!(

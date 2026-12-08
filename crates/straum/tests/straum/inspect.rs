@@ -9,7 +9,7 @@ use straum_disk::{Criticality, FileId, FileWriter, Header};
 use crate::{Scratch, output, straum};
 
 /// The byte where the first save frame of section 1 starts.
-const FRAME_0: usize = 152;
+const FRAME_0: usize = 176;
 
 /// A whole file: HEADER, then an optional section of tag 7 in three save
 /// frames.
@@ -43,14 +43,14 @@ fn a_whole_file_exits_with_0() {
     let (code, stdout, stderr, path) = inspect(&whole());
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stderr, "");
-    assert!(stdout.starts_with(&format!("file:               {path}, 238 bytes\n")));
+    assert!(stdout.starts_with(&format!("file:               {path}, 262 bytes\n")));
     for line in [
         "version:            1",
         "file id:            22222222222222222222222222222222",
         "LSN:                1/6B374800",
-        "section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 132",
+        "section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 156",
         "  frames:           3 read, each CRC matches",
-        "END:                at byte 186, 2 sections, matches",
+        "END:                at byte 210, 2 sections, matches",
     ] {
         assert!(stdout.contains(&format!("{line}\n")), "{line}\n{stdout}");
     }
@@ -76,13 +76,13 @@ fn a_flipped_bit_exits_with_4_and_names_the_frame() {
     bytes[FRAME_0 + 5] ^= 1;
     let (code, stdout, stderr, path) = inspect(&bytes);
     assert_eq!(code, Some(4), "{stderr}");
-    let said = "damaged file: the CRC of the frame does not match at byte 152, section 1, frame 0";
+    let said = "damaged file: the CRC of the frame does not match at byte 176, section 1, frame 0";
     assert_eq!(stderr, format!("straum: {path}: {said}\n"));
     assert!(
         stdout.ends_with(&format!("problem:            {said}\n")),
         "{stdout}"
     );
-    let frames = "  frames:           1 read, the CRC of frame 0 at byte 152 does not match\n";
+    let frames = "  frames:           1 read, the CRC of frame 0 at byte 176 does not match\n";
     assert!(stdout.contains(frames), "{stdout}");
 }
 

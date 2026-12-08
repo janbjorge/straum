@@ -98,7 +98,7 @@ section:
 ## The bytes of HEADER and END
 
 HEADER is section 0, with tag 1 and flags `0x1` (critical). Its
-payload is `HEADER_LENGTH`, 76 bytes, in one save frame. The caller
+payload is `HEADER_LENGTH`, 100 bytes, in one save frame. The caller
 computes each field. The start check will compare them with PostgreSQL
 and with this build. This map gives the offsets in a file with only
 HEADER:
@@ -110,35 +110,40 @@ offset  size  part
     12    16  file id
     28     4  section head: tag, 1 (HEADER)
     32     4  section head: flags, 0x1 (critical)
-    36     8  section head: length, 76
+    36     8  section head: length, 100
     44     4  section head: head CRC
-    48     4  save frame 0: length, 76
+    48     4  save frame 0: length, 100
     52     8    log sequence number (LSN), u64
-    60     4    timeline, u32
-    64     8    system identifier, u64
-    72    32    spec hash
-   104    16    witness
-   120     8    format fingerprint, u64
-   128     4  save frame 0: frame CRC
+    60     8    redo point, u64
+    68     4    timeline, u32
+    72     8    system identifier, u64
+    80    32    spec hash
+   112    32    schema hash
+   144     8    format fingerprint, u64
+   152     4  save frame 0: frame CRC
 ```
 
 The LSN is the write-ahead log (WAL) position that the saved state is
-complete up to. The timeline is the timeline of that LSN. The witness
-is the value of the witness row at the LSN. The format fingerprint
-changes when the encoding of the store changes.
+complete up to. The redo point is a checkpoint redo point that a resume
+streams from. The timeline is the timeline of that LSN. The schema
+hash is a hash of each spec table, column and type. The format
+fingerprint changes when the encoding of the store changes.
 
-END follows the last section. In the same file it starts at byte 132:
+The reader does not compare the fields. A redo point after the LSN
+reads whole, and the start check refuses it (ADR-0027).
+
+END follows the last section. In the same file it starts at byte 156:
 
 ```text
 offset  size  part
-   132     4  tag, 0 (END)
-   136     4  count of sections, 1
-   140     4  entry 0: tag, 1
-   144     4  entry 0: flags, 0x1
-   148     8  entry 0: length, 76
-   156     4  entry 0: section CRC
-   160     4  END CRC
-   164        the end of the file
+   156     4  tag, 0 (END)
+   160     4  count of sections, 1
+   164     4  entry 0: tag, 1
+   168     4  entry 0: flags, 0x1
+   172     8  entry 0: length, 100
+   180     4  entry 0: section CRC
+   184     4  END CRC
+   188        the end of the file
 ```
 
 Each END entry has `END_ENTRY_LENGTH`, 20 bytes. So END has 12 bytes
@@ -184,37 +189,39 @@ each part as the reader checks it. `straum inspect` prints that
 
 ## An example: a file with only HEADER
 
-The golden file `header-only.straum` has the 164 bytes of the maps
+The golden file `header-only.straum` has the 188 bytes of the maps
 above. `straum inspect` prints each part of it:
 
 ```text
 $ straum inspect crates/straum-disk/tests/golden/header-only.straum
-file:               crates/straum-disk/tests/golden/header-only.straum, 164 bytes
+file:               crates/straum-disk/tests/golden/header-only.straum, 188 bytes
 version:            1
 file id:            000102030405060708090a0b0c0d0e0f
 LSN:                1/6B374D48
+redo point:         1/6B371C20
 timeline:           3
 system identifier:  8286643330360056508
 spec hash:          404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
-witness:            eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+schema hash:        808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
 format fingerprint: 0102030405060708
-section 0:          HEADER, critical, flags 0x1, 76 bytes at byte 28
+section 0:          HEADER, critical, flags 0x1, 100 bytes at byte 28
   frames:           1 read, each CRC matches
-END:                at byte 132, 1 sections, matches
+END:                at byte 156, 1 sections, matches
 problem:            none, the file is whole
 ```
 
 The lines tell this:
 
-- `file`: the path and the length of the file, 164 bytes.
+- `file`: the path and the length of the file, 188 bytes.
 - `version` and `file id`: bytes 8 to 27. The test writes the file id
   `00` to `0f` so that the bytes never change.
-- `LSN` to `format fingerprint`: the six fields of HEADER, from the
-  payload at byte 52. The LSN shows in the form that PostgreSQL uses.
+- `LSN` to `format fingerprint`: the seven fields of HEADER, from the
+  payload at byte 52. The LSN and the redo point show in the form that
+  PostgreSQL uses.
 - `section 0`: the head at byte 28, with tag 1, flags `0x1` and the
-  length 76.
+  length 100.
 - `frames`: the reader read one save frame, and its frame CRC matches.
-- `END`: END starts at byte 132, counts one section and matches it.
+- `END`: END starts at byte 156, counts one section and matches it.
 - `problem`: the reader found no problem, so the file is whole.
 
 [Command line](cli.md#straum-inspect) gives each line of a damaged
@@ -257,9 +264,10 @@ them (`WriteError::ReservedTag`).
 Flag bit 1 is for compressed save frames later. Version 1 does not set
 it. A version 1 reader finds the file unsupported if a section sets it.
 A change to the layout of the container changes `VERSION`. Straum has
-no reader for an older or a newer version. A change to the encoding in
-a section changes the format fingerprint in HEADER, which the caller
-computes.
+no reader for an older or a newer version. Version 1 changed its HEADER
+one time, before any program wrote a save file (ADR-0026). A change to
+the encoding in a section changes the format fingerprint in HEADER,
+which the caller computes.
 
 ## The encoding of the store
 

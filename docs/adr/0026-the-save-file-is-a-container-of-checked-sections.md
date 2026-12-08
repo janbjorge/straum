@@ -1,6 +1,6 @@
 # ADR-0026: The save file is a container of checked sections
 
-Status: Accepted 2026-12-07; revised 2026-12-07
+Status: Accepted 2026-12-07; revised 2026-12-08
 
 ## Context
 
@@ -46,16 +46,18 @@ frame length and the payload. The section CRC covers the payload, and
 only END holds it. The END CRC covers END. No CRC value turns off the
 check.
 
-HEADER is section 0, with tag 1. It is critical and has exactly 76
-bytes, in this order. The caller computes each field.
+HEADER is section 0, with tag 1. It is critical and has exactly 100
+bytes, in this order. The caller computes each field. The reader does
+not compare the fields: the start check of ADR-0027 does.
 
 | Field | Bytes |
 | --- | --- |
 | LSN | 8 (u64) |
+| Redo point | 8 (u64) |
 | Timeline | 4 (u32) |
 | System identifier | 8 (u64) |
 | Spec hash | 32 |
-| Witness | 16 |
+| Schema hash | 32 |
 | Format fingerprint | 8 (u64) |
 
 The reader checks the magic, then the version, before any CRC. Flag
@@ -145,6 +147,9 @@ Straum does not take these alternatives:
   error, and never a wrong file.
 - A change of the layout must change the version. The golden files in
   `crates/straum-disk/tests/golden` fail until it does.
+- On 2026-12-08, HEADER of version 1 got the redo point and the schema
+  hash of ADR-0027, and lost the witness. No program wrote a save file
+  before that change, so the version stayed at 1.
 - A CRC does not stop an attacker. Only Straum may write the directory
   (pitfall 20).
 - A whole file can be old. The start check compares HEADER with

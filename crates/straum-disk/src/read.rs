@@ -321,7 +321,7 @@ impl<R: Read> FileReader<R> {
         while self.step_frame()? {
             payload.extend_from_slice(&self.frame);
         }
-        // The length is 76, so decode does not fail.
+        // The length is HEADER_LENGTH, so decode does not fail.
         let header =
             Header::decode(&payload).ok_or(self.corrupt(Problem::HeaderMissing, offset))?;
         if let Some(log) = self.log.as_mut() {
