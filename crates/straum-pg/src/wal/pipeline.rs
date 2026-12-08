@@ -6,18 +6,20 @@
 //! layout, read again after DDL, comes from the caller, as of a snapshot
 //! that sees the DDL's transaction. Commits wait until
 //! the load's snapshot is known, and only those it doesn't see go on: the
-//! load has the rest.
+//! load has the rest. A resume has no load: each commit after the saved
+//! LSN goes on, and `redo.rs` finds the redo point of the next save.
 
 use std::mem;
 
 use straum_app::{Commit, Lsn};
 use straum_domain::FastSet;
 
-use super::heap::Heap;
+use super::heap::{self, Heap};
 use super::messages::{Layouts, Publisher};
+use super::redo::{RedoPoints, Safe};
 use super::transactions::{Committed, Consistency, TooBig, TransactionSnapshot, Transactions};
 use super::xact;
-use super::{Record, RelationFile, TransactionId};
+use super::{Problem, Record, RelationFile, TransactionId, at};
 use crate::catalog::Checked;
 use crate::decode::Decoder;
 use crate::error::Error;
@@ -54,6 +56,10 @@ pub(crate) struct Pipeline {
     /// not, without its changes: it carries a table made unfit by then.
     last_before_snapshot: Option<Committed>,
     snapshot: Option<TransactionSnapshot>,
+    /// For a resume: the saved cells hold each commit that ends at or
+    /// below this LSN.
+    skip_through: Option<u64>,
+    redo: RedoPoints,
     /// Where the next record starts: every commit before it is read.
     read_to: u64,
 }
@@ -82,8 +88,29 @@ impl Pipeline {
             too_big: Vec::new(),
             last_before_snapshot: None,
             snapshot: None,
+            skip_through: None,
+            redo: RedoPoints::default(),
             read_to: 0,
         }
+    }
+
+    /// Makes this the pipeline of a resume: the saved cells hold each
+    /// commit that ends at or below `skip_through`, and no load comes.
+    pub(crate) fn resume(&mut self, skip_through: Lsn) {
+        self.snapshot = Some(TransactionSnapshot::seeing_nothing());
+        self.transactions.loaded();
+        self.skip_through = Some(skip_through.0);
+    }
+
+    /// The safe redo points found since the last call (`redo.rs`).
+    pub(crate) fn take_safe(&mut self) -> Vec<Safe> {
+        self.redo.take()
+    }
+
+    /// The commit that ends at `end` is in the saved cells of a resume.
+    fn skips(&self, end: u64) -> bool {
+        self.skip_through
+            .is_some_and(|skip_through| end <= skip_through)
     }
 
     /// The relation files of the tables it reads.
@@ -132,8 +159,12 @@ impl Pipeline {
         record: &Record,
         mut layouts: impl FnMut(TransactionId) -> Result<Layouts, Error>,
     ) -> Result<Vec<Commit>, Error> {
+        self.redo.read(record.lsn);
         self.read_to = record.next();
         let mut changes = self.heap.apply(record)?;
+        if let Some(redo) = heap::checkpoint_redo(record)? {
+            self.redo.checkpoint(redo);
+        }
         self.transactions.hold(record.xid, record.lsn, &mut changes);
         self.heap.reuse(changes);
         let Some(event) = xact::event(record, self.major)? else {
@@ -161,6 +192,9 @@ impl Pipeline {
                 changes: Vec::new(),
             });
         }
+        if let xact::Event::Running(running) = &event {
+            self.redo.running(running, record.next());
+        }
         // Once every transaction running began after the load's snapshot,
         // it sees none to come; asking it 2^31 xids on would wrap.
         if let xact::Event::Running(running) = &event
@@ -180,7 +214,7 @@ impl Pipeline {
         // A table made unfit by a commit that doesn't go on, as one the
         // load saw, must still stop the stream now: changes to its new
         // file pass by unread, and may never bring a commit of their own.
-        if commits.is_empty() && self.publisher.unfit_pending() {
+        if commits.is_empty() && self.publisher.unfit_pending() && !self.skips(carrier.end) {
             commits.extend(self.publisher.publish(&carrier, &mut self.decoder)?);
         }
         Ok(commits)
@@ -189,11 +223,22 @@ impl Pipeline {
     /// The commits `event` makes: none until the load's snapshot is
     /// known, then those it doesn't see.
     fn commits(&mut self, event: xact::Event, record: &Record) -> Result<Vec<Commit>, Error> {
+        let skipped = self.skips(record.next());
+        // A resume that reads a commit after the saved LSN that is not
+        // whole in its WAL stops: the save was not correct for it.
+        if let xact::Event::Commit(ending) = &event
+            && self.skip_through.is_some()
+            && !skipped
+            && !self.transactions.whole(ending.xid)
+        {
+            return Err(at(record.lsn, Problem::NotWhole).into());
+        }
         let committed = match self.transactions.event(event, record.lsn, record.next()) {
             Ok(Some(committed)) => committed,
             Ok(None) => return Ok(Vec::new()),
             Err(too_big) => {
                 return match &self.snapshot {
+                    _ if skipped => Ok(Vec::new()),
                     None => {
                         self.too_big.push(too_big);
                         Ok(Vec::new())
@@ -204,6 +249,7 @@ impl Pipeline {
             }
         };
         match &self.snapshot {
+            _ if skipped => Ok(Vec::new()),
             None => {
                 for change in &committed.changes {
                     self.held_bytes += change.footprint();

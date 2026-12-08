@@ -42,7 +42,7 @@ it.
    records), `record.rs` (one record), `heap.rs` and `heap/` (row
    changes), `xact.rs` and `transactions.rs` (commits), `messages.rs`
    and `tuple.rs` (messages and values), `pipeline.rs` (all of it in a
-   row).
+   row), `redo.rs` (the redo point that a save resumes from).
 7. `straum-http`: serves asks, subscriptions and status over HTTP.
    `lib.rs` is the server loop; `routes.rs` picks the handler for each
    request, once `host.rs` has checked its `Host` header.

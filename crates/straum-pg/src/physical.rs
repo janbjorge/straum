@@ -22,7 +22,7 @@ use crate::error::Error;
 use crate::pgoutput::{Relation, RelationColumn};
 use crate::problem::WaitProblem;
 use crate::source::{parse_lsn, slot_name, waited_for};
-use crate::stream::POLL;
+use crate::stream::{POLL, status_update};
 use crate::unexpected::Unexpected;
 use crate::value::{Oid, read, type_of};
 use crate::wal::messages::{Layout, Layouts};
@@ -63,18 +63,36 @@ impl Physical {
     /// record, the redo point: every page changed since then comes with a
     /// full image the first time.
     pub(crate) fn start(dsn: &Dsn) -> Result<(Physical, Lsn), Error> {
+        Physical::start_at(dsn, None)
+    }
+
+    /// As [`Physical::start`], from `from`, a redo point of a save, for a
+    /// resume.
+    pub(crate) fn resume(dsn: &Dsn, from: Lsn) -> Result<Physical, Error> {
+        Ok(Physical::start_at(dsn, Some(from))?.0)
+    }
+
+    /// Streams from `from`, or from the slot's redo point when `None`.
+    fn start_at(dsn: &Dsn, from: Option<Lsn>) -> Result<(Physical, Lsn), Error> {
         let mut connection = Connection::connect(dsn, ConnectionKind::Replication)?;
         let slot = slot_name();
         connection.execute(&format!(
             "CREATE_REPLICATION_SLOT {slot} TEMPORARY PHYSICAL (RESERVE_WAL)"
         ))?;
         let reserved = reserved(&mut connection, &slot)?;
-        let records = Records::new(reserved.start.0, reserved.segment_size, reserved.major);
-        wait_for_flush(&mut connection, reserved.start)?;
-        connection.copy_both(&format!(
-            "START_REPLICATION SLOT {slot} PHYSICAL {}",
-            Lsn(records.wanted())
-        ))?;
+        let start = from.unwrap_or(reserved.start);
+        let records = Records::new(start.0, reserved.segment_size, reserved.major);
+        wait_for_flush(&mut connection, start)?;
+        let wanted = Lsn(records.wanted());
+        connection
+            .copy_both(&format!("START_REPLICATION SLOT {slot} PHYSICAL {wanted}"))
+            .map_err(|error| error.removed_after(start))?;
+        // The slot then holds the WAL from `wanted`, also WAL older than
+        // its redo point: `PhysicalConfirmReceivedLocation` in
+        // `walsender.c` takes each position that a status update names.
+        connection
+            .send_copy_data(&status_update(wanted.0))
+            .map_err(|error| error.removed_after(start))?;
         connection.set_read_timeout(POLL);
         let physical = Physical {
             connection,
@@ -83,7 +101,7 @@ impl Physical {
             major: reserved.major,
             made: reserved.made,
         };
-        Ok((physical, reserved.start))
+        Ok((physical, start))
     }
 
     /// The next record, or `None` if none came within the read timeout,

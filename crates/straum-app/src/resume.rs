@@ -3,6 +3,7 @@
 //! doubt gives a full load. Only the physical stream can resume: a new
 //! logical slot cannot decode older WAL.
 
+use std::error;
 use std::fmt;
 
 use crate::source::Lsn;
@@ -87,6 +88,26 @@ pub fn decide(saved: Option<&Save>, now: &Origin, physical: bool) -> Start {
     };
     Start::Load { reason }
 }
+
+/// The server no longer holds WAL that a physical stream asks for. The
+/// source gives this error, and [`refused`] chooses what follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalRemoved {
+    /// The stream read each record before this LSN.
+    pub reached: Lsn,
+}
+
+impl fmt::Display for WalRemoved {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "PostgreSQL removed WAL that the stream needs after {}",
+            self.reached
+        )
+    }
+}
+
+impl error::Error for WalRemoved {}
 
 /// The choice when the server refuses the WAL of a resume, after the
 /// stream has read up to `reached`. Before the saved LSN the cells
@@ -234,6 +255,15 @@ mod tests {
     fn a_refusal_at_or_after_the_saved_lsn_stops() {
         assert_eq!(refused(Lsn(200), Lsn(200)), None);
         assert_eq!(refused(Lsn(200), Lsn(300)), None);
+    }
+
+    #[test]
+    fn a_removal_names_the_lsn_it_reached() {
+        let removed = WalRemoved {
+            reached: Lsn(0x1_6B37_4D48),
+        };
+        let text = "PostgreSQL removed WAL that the stream needs after 1/6B374D48";
+        assert_eq!(removed.to_string(), text);
     }
 
     #[test]

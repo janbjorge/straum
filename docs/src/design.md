@@ -556,7 +556,27 @@ resumes from the save file or loads each table in full (ADR-0027). It
 compares the origin of the save with the origin of this build, the spec
 and the server. Only the physical stream resumes, and each doubt gives
 a full load. `refused` chooses when the server refuses the WAL of a
-resume. No code calls them yet.
+resume.
+
+`Postgres::resume` in `straum-pg` starts a resume. It makes a new
+temporary physical slot and streams from the saved redo point. A status
+update with that redo point goes to the server at once, so the slot
+holds the WAL of the catch-up. The pipeline skips each commit that ends
+at or below the saved LSN, and applies the commits after it as usual.
+No table loads.
+
+The stream finds the redo point of the next save (`wal/redo.rs`). The
+first `RUNNING_XACTS` after a checkpoint record gives `next_xid`. A
+later one with an oldest running xid at or past it makes the redo point
+safe from that record on. Each transaction that runs then got its xid
+after the redo point, so a resume reads it whole. `Postgres::redo`
+gives the newest safe redo point for an applied LSN, or `None`.
+
+A resume can fail in two ways, and a full load then follows. A server
+that no longer holds the WAL sends `58P01`, and the source gives a
+`WalRemoved` error with the LSN that the stream reached. A commit after
+the saved LSN that is not whole in the WAL read stops the stream. The
+binary does not call these parts yet.
 
 
 ## Model

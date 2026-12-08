@@ -189,11 +189,7 @@ impl Transactions {
     /// Ends `ending`'s transaction as committed: what it changed, if the
     /// commit is whole and changed or invalidated a table.
     fn commit(&mut self, ending: &Ending, lsn: u64, end: u64) -> Result<Option<Committed>, TooBig> {
-        let whole = match &self.start {
-            Start::From { next_xid, .. } => follows(ending.xid, *next_xid),
-            Start::Whole => true,
-            Start::Unknown { .. } => false,
-        };
+        let whole = self.whole(ending.xid);
         let held = self.ended(ending);
         if !whole {
             if let Some(dropped) = &mut self.dropped {
@@ -226,6 +222,15 @@ impl Transactions {
             time: ending.time,
             changes: merge_by_lsn(held),
         }))
+    }
+
+    /// A commit of `xid` now would be whole in the WAL read.
+    pub(crate) fn whole(&self, xid: TransactionId) -> bool {
+        match &self.start {
+            Start::From { next_xid, .. } => follows(xid, *next_xid),
+            Start::Whole => true,
+            Start::Unknown { .. } => false,
+        }
     }
 
     /// Reads a `RUNNING_XACTS`: the first sets the start, every one lets

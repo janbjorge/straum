@@ -196,12 +196,8 @@ impl Heap {
         self.take_images(record, &mut edit)?;
         self.redo(record, &mut edit)?;
         self.count_changed_pages(record);
-        if is_checkpoint(record) {
-            // `CheckPoint` opens with `redo`.
-            let Some(redo) = record.main_data().first_chunk() else {
-                return Err(at(record.lsn, Problem::CheckpointWithoutRedo));
-            };
-            self.evict(u64::from_le_bytes(*redo));
+        if let Some(redo) = checkpoint_redo(record)? {
+            self.evict(redo);
         }
         Ok(edit.changes)
     }
@@ -314,6 +310,19 @@ impl Heap {
     fn is_tracked(&self, block: &Block) -> bool {
         block.fork == MAIN_FORK && self.tracked.contains(&block.file)
     }
+}
+
+/// The redo point that a checkpoint record names, or `None` for another
+/// record.
+pub(super) fn checkpoint_redo(record: &Record) -> Result<Option<u64>, WalError> {
+    if !is_checkpoint(record) {
+        return Ok(None);
+    }
+    // `CheckPoint` opens with `redo`.
+    let Some(redo) = record.main_data().first_chunk() else {
+        return Err(at(record.lsn, Problem::CheckpointWithoutRedo));
+    };
+    Ok(Some(u64::from_le_bytes(*redo)))
 }
 
 fn is_checkpoint(record: &Record) -> bool {

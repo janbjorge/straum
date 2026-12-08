@@ -27,6 +27,7 @@ use crate::report::{Progress, Reported, next_report};
 use crate::unexpected::Unexpected;
 use crate::value;
 use crate::wal::pipeline::Sight;
+use crate::wal::redo::SafePoints;
 use crate::wal::transactions::{Consistency, TransactionSnapshot};
 use crate::wire::{Closer, Connection};
 
@@ -109,6 +110,8 @@ struct Shared {
     consistency: Mutex<Consistency>,
     snapshot: Mutex<Option<(TransactionSnapshot, Lsn)>>,
     sight: Mutex<Option<Sight>>,
+    /// The redo points of a physical stream that a save can resume from.
+    safe: Mutex<SafePoints>,
 }
 
 impl Shared {
@@ -127,6 +130,7 @@ impl Shared {
             consistency: Mutex::new(Consistency::Unknown),
             snapshot: Mutex::new(None),
             sight: Mutex::new(None),
+            safe: Mutex::new(SafePoints::default()),
         }
     }
 }
@@ -141,18 +145,48 @@ impl Stream {
         start: Lsn,
         max_stream_memory: usize,
     ) -> Result<Stream, Error> {
+        let shared = Shared::new(start);
+        Stream::spawn(connection, reader, start, shared, max_stream_memory)
+    }
+
+    /// As [`Stream::start`], for a resume that streams from `from` and
+    /// has every commit up to `skip_through` applied. No table loads.
+    pub(crate) fn resume(
+        connection: Connection,
+        reader: Reader,
+        from: Lsn,
+        skip_through: Lsn,
+        max_stream_memory: usize,
+    ) -> Result<Stream, Error> {
+        let shared = Shared::new(skip_through);
+        shared.loading.store(false, Ordering::Release);
+        Stream::spawn(connection, reader, from, shared, max_stream_memory)
+    }
+
+    /// Starts the thread, which reports `from` until it reads past it.
+    fn spawn(
+        connection: Connection,
+        reader: Reader,
+        from: Lsn,
+        shared: Shared,
+        max_stream_memory: usize,
+    ) -> Result<Stream, Error> {
         connection.set_read_timeout(POLL);
         let closer = connection.closer()?;
         let (commits, receiver) = mpsc::channel();
-        let shared = Arc::new(Shared::new(start));
+        let applied = Lsn(shared.applied.load(Ordering::Acquire));
+        let shared = Arc::new(shared);
         let thread = StreamThread {
             connection,
             reader,
             commits,
             shared: Arc::clone(&shared),
-            sent: start,
-            idle: start,
-            reported: Reported::at(start),
+            sent: from,
+            idle: from,
+            reported: Reported {
+                applied,
+                ..Reported::at(from)
+            },
             last_report: Instant::now(),
             max_stream_memory,
         };
@@ -165,8 +199,14 @@ impl Stream {
             closer,
             others: Vec::new(),
             thread: Some(thread),
-            applied: start,
+            applied,
         })
+    }
+
+    /// The newest redo point that a save at `applied` can resume from, if
+    /// the stream knows one (`wal/redo.rs`).
+    pub(crate) fn redo(&self, applied: Lsn) -> Option<Lsn> {
+        self.shared.safe.lock().ok()?.redo(applied)
     }
 
     /// Closes `other` too when the stream stops: a connection its thread
@@ -317,6 +357,10 @@ struct StreamThread {
 impl StreamThread {
     fn run(mut self) {
         if let Err(error) = self.serve() {
+            let error = match &self.reader {
+                Reader::Physical(replay) => error.removed_after(Lsn(replay.read())),
+                Reader::Logical(_) => error,
+            };
             self.fail(error);
         }
     }
@@ -393,6 +437,13 @@ impl StreamThread {
                         Ok(())
                     })?,
                 };
+                if let Reader::Physical(replay) = &mut self.reader {
+                    let found = replay.pipeline.take_safe();
+                    if !found.is_empty() {
+                        let mut safe = self.shared.safe.lock().map_err(|_| Error::Stopped)?;
+                        safe.extend(found);
+                    }
+                }
                 return self.deliver_commits(commits);
             }
             CopyMessage::Keepalive { end, reply } => {

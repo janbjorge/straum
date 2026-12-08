@@ -393,6 +393,10 @@ open.
 - **HEADER**: section 0: the LSN, the redo point, the timeline, the
   system identifier, the spec hash, the schema hash and the format
   fingerprint (ADR-0026).
+- **Safe redo point** (`wal::redo`, `Postgres::redo`): a checkpoint
+  redo point that a resume can stream from for a save at an applied
+  LSN. Each transaction open at that LSN got its xid after it
+  ([The save file](design.md#the-save-file), ADR-0027).
 - **Schema hash**: a hash of each spec table, column and type. HEADER
   holds it, and a start compares it with the server (ADR-0027).
 - **Critical section**: a section that a reader must know. An unknown

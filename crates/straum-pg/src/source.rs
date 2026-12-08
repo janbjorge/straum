@@ -6,7 +6,9 @@
 //! streams from the last redo point while the loads run in a snapshot
 //! taken once every later commit is whole in what it read. Either way the
 //! stream's thread reads beside the loads, and each load checks it has not
-//! failed. A plain connection on the side reads the server's WAL position.
+//! failed. A resume of the physical stream streams from a saved redo
+//! point and loads nothing (ADR-0027). A plain connection on the side
+//! reads the server's WAL position.
 //! The first connection of a start picks the server from the DSN, and each
 //! later connection of that start reaches that server.
 
@@ -17,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Source, SourceError, Wal};
+use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Reason, Source, SourceError, Wal};
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
@@ -322,7 +324,15 @@ fn physical_snapshot(
     let server = connection.same_server(&settings.dsn);
     let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
     let checked = checked(&tables);
-    let started = start_physical_stream(&server, settings, &mut connection, checked, pages, guard)?;
+    let started = start_physical_stream(
+        &server,
+        settings,
+        &mut connection,
+        checked,
+        pages,
+        None,
+        guard,
+    )?;
     let PhysicalStream {
         mut stream,
         slot,
@@ -352,12 +362,45 @@ fn physical_snapshot(
     })
 }
 
+/// A physical stream that resumes from a save: no load, so no snapshot.
+/// Returns the stream, the DSN kept on its server and the spec's tables.
+fn resumed(
+    settings: &Settings,
+    spec: &Spec,
+    pages: PageLimits,
+    resume: Resume,
+    guard: &mut SlotGuard,
+) -> Result<(PhysicalStream, Dsn, Tables), Error> {
+    let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
+    let server = connection.same_server(&settings.dsn);
+    let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
+    let checked = checked(&tables);
+    let started = start_physical_stream(
+        &server,
+        settings,
+        &mut connection,
+        checked,
+        pages,
+        Some(resume),
+        guard,
+    )?;
+    Ok((started, server, tables))
+}
+
 /// What bounds a physical stream's rows: the row limit of a commit, and
 /// the bytes of rows its pages may hold.
 #[derive(Debug, Clone, Copy)]
 struct PageLimits {
     limit: usize,
     max_page_memory: usize,
+}
+
+/// Where a resume streams from, and the last commit that its saved cells
+/// hold (ADR-0027).
+#[derive(Debug, Clone, Copy)]
+struct Resume {
+    from: Lsn,
+    skip_through: Lsn,
 }
 
 /// A physical stream started, the name of its slot, and where the slot's
@@ -378,11 +421,15 @@ fn start_physical_stream(
     connection: &mut Connection,
     checked: Vec<Checked>,
     pages: PageLimits,
+    resume: Option<Resume>,
     guard: &mut SlotGuard,
 ) -> Result<PhysicalStream, Error> {
     // After the slot: a rewrite between the two would be in neither the
     // layouts nor the WAL read.
-    let (stream, start) = Physical::start(dsn)?;
+    let (stream, start) = match resume {
+        Some(resume) => (Physical::resume(dsn, resume.from)?, resume.from),
+        None => Physical::start(dsn)?,
+    };
     let from = stream.made();
     // The stream thread reads layouts on this one after DDL: a server
     // that falls silent there must not hold it, nor a stop that joins it.
@@ -396,7 +443,7 @@ fn start_physical_stream(
     guard.watch(dsn, stream.slot(), from, closers)?;
     let layouts = physical::read_layouts(connection, &checked)?;
     let slot = stream.slot().to_owned();
-    let pipeline = Pipeline::new(
+    let mut pipeline = Pipeline::new(
         checked.clone(),
         layouts,
         stream.major(),
@@ -404,9 +451,16 @@ fn start_physical_stream(
         pages.max_page_memory,
         settings.max_stream_memory,
     );
+    if let Some(resume) = resume {
+        pipeline.resume(resume.skip_through);
+    }
     let (replication, replay) = stream.into_replay(pipeline, layouts_connection, checked);
     let reader = Reader::Physical(Box::new(replay));
-    let mut stream = Stream::start(replication, reader, start, settings.max_stream_memory)?;
+    let memory = settings.max_stream_memory;
+    let mut stream = match resume {
+        Some(resume) => Stream::resume(replication, reader, start, resume.skip_through, memory)?,
+        None => Stream::start(replication, reader, start, memory)?,
+    };
     stream.close_too(layouts_closer);
     Ok(PhysicalStream { stream, slot, from })
 }
@@ -748,14 +802,70 @@ impl Source for Postgres {
 }
 
 impl Postgres {
+    /// Starts a physical stream from `from`, a redo point of a save, that
+    /// skips each commit at or below `skip_through`, the saved LSN. No
+    /// table loads: the save holds the cells. Drops any stream before it.
+    /// A [`straum_app::WalRemoved`] error says that the server no longer
+    /// holds the WAL, and [`straum_app::refused`] chooses what follows.
+    ///
+    /// # Errors
+    ///
+    /// The setup does not fit the spec, the stream is logical, or the
+    /// server refuses the slot or the stream.
+    pub fn resume(&mut self, spec: &Spec, from: Lsn, skip_through: Lsn) -> Result<(), SourceError> {
+        self.guard.stop();
+        self.state = State::Closed;
+        self.plain = None;
+        let Replication::Physical { max_page_memory } = self.settings.replication else {
+            return Err(Reason::Logical.to_string().into());
+        };
+        let pages = PageLimits {
+            limit: self.settings.max_transaction_rows,
+            max_page_memory,
+        };
+        let resume = Resume { from, skip_through };
+        let resumed = resumed(&self.settings, spec, pages, resume, &mut self.guard);
+        let (started, server, tables) = match resumed {
+            Ok(resumed) => resumed,
+            Err(error) => return Err(self.failed(error)),
+        };
+        self.guard.loaded();
+        self.server = server;
+        self.slot = started.slot;
+        self.from = started.from;
+        self.followed = Followed {
+            tables: checked(&tables),
+            labels: tables.labels.clone(),
+            versions: Vec::new(),
+            publication: None,
+        };
+        self.state = State::Streaming(started.stream);
+        Ok(())
+    }
+
+    /// The newest checkpoint redo point that a save at `applied` can
+    /// resume from (ADR-0027), if the physical stream knows one. `applied`
+    /// is a commit that the writer applied, and never falls.
+    pub fn redo(&self, applied: Lsn) -> Option<Lsn> {
+        match &self.state {
+            State::Loading(snapshot) => snapshot.stream.redo(applied),
+            State::Streaming(stream) => stream.redo(applied),
+            State::Closed => None,
+        }
+    }
+
     /// Ends the snapshot or the stream after `error`, which starts Straum
     /// over: kept through the backoff, a snapshot would hold its tables'
     /// locks and the vacuum horizon, and the slot its WAL, up to a minute.
+    /// The caller can find a [`straum_app::WalRemoved`] in what it gets.
     fn failed(&mut self, error: Error) -> SourceError {
         let error = self.guard.blame(error);
         self.guard.stop();
         self.state = State::Closed;
-        error.into()
+        match error {
+            Error::Removed(removed) => Box::new(removed),
+            error => error.into(),
+        }
     }
 
     /// One reading of the WAL, and a check that the spec's tables are

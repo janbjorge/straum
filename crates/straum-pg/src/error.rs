@@ -6,7 +6,7 @@
 use std::fmt;
 use std::io;
 
-use straum_app::{Lsn, format_mebibytes};
+use straum_app::{Lsn, WalRemoved, format_mebibytes};
 use straum_domain::RowError;
 
 use crate::pgoutput::DecodeError;
@@ -77,6 +77,32 @@ pub(crate) enum Error {
     SlotGone(String),
     /// The thread reading the stream has stopped.
     Stopped,
+    /// The server no longer holds WAL that the physical stream asks for.
+    /// The source gives the caller the inner error, so that it can choose.
+    Removed(WalRemoved),
+}
+
+/// SQLSTATE `undefined_file`: a WAL file that a walsender cannot open
+/// (`WalSndSegmentOpen` in `walsender.c`).
+const UNDEFINED_FILE: &str = "58P01";
+/// The text of that error. `CheckXLogRemoved` in `xlog.c` gives it with
+/// another SQLSTATE when `errno` is not `ENOENT`.
+const REMOVED: &str = "has already been removed";
+
+impl Error {
+    /// `self`, or [`Error::Removed`] when the server says that it removed
+    /// the WAL that the physical stream asks for, which it read up to
+    /// `reached`.
+    pub(crate) fn removed_after(self, reached: Lsn) -> Error {
+        match self {
+            Error::Server { code, message }
+                if code == UNDEFINED_FILE || message.contains(REMOVED) =>
+            {
+                Error::Removed(WalRemoved { reached })
+            }
+            other => other,
+        }
+    }
 }
 
 impl From<io::Error> for Error {
@@ -182,6 +208,7 @@ impl fmt::Display for Error {
                 "slot {slot} is gone: PostgreSQL ended its session; the server log says why"
             ),
             Error::Stopped => formatter.write_str("the replication stream stopped"),
+            Error::Removed(removed) => removed.fmt(formatter),
         }
     }
 }
@@ -254,6 +281,42 @@ mod tests {
         for (error, message) in cases {
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    /// The server's error for WAL it removed is the caller's to choose
+    /// on, with the LSN the stream reached. Other errors stay as they are.
+    #[test]
+    fn a_removed_segment_is_its_own_error() {
+        let reached = Lsn(0x1_7A2A30);
+        let removed = |code: &str, message: &str| {
+            let error = Error::Server {
+                code: code.into(),
+                message: message.into(),
+            };
+            error.removed_after(reached)
+        };
+        let text = "requested WAL segment 000000010000000000000001 has already been removed";
+        for code in [UNDEFINED_FILE, "XX000"] {
+            let error = removed(code, text);
+            assert!(
+                matches!(error, Error::Removed(WalRemoved { reached: at }) if at == reached),
+                "{code}"
+            );
+        }
+        assert!(matches!(
+            removed(UNDEFINED_FILE, "could not open file"),
+            Error::Removed(_)
+        ));
+        for (code, message) in [("XX000", "internal error"), ("42P01", "no table")] {
+            assert!(
+                matches!(removed(code, message), Error::Server { .. }),
+                "{code}"
+            );
+        }
+        assert!(matches!(
+            Error::Stopped.removed_after(reached),
+            Error::Stopped
+        ));
     }
 
     #[test]

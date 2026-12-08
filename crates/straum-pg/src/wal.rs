@@ -5,7 +5,8 @@
 //! applies heap records to the pages Straum keeps and gives row changes,
 //! `xact.rs` and `transactions.rs` hold them until their transaction
 //! commits, `messages.rs` and `tuple.rs` turn a commit into the decoder's
-//! messages, and `pipeline.rs` runs the chain. This file holds what they share.
+//! messages, and `pipeline.rs` runs the chain. `redo.rs` finds the redo
+//! point that a save resumes from. This file holds what they share.
 
 use std::fmt;
 
@@ -17,6 +18,7 @@ pub(crate) mod messages;
 pub(crate) mod pipeline;
 mod reader;
 mod record;
+pub(crate) mod redo;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod transactions;
@@ -132,6 +134,9 @@ pub(crate) enum Problem {
     ImageInZstd,
     ImageNotDecompressing,
     CheckpointWithoutRedo,
+    /// A resume read a commit whose transaction wrote before the WAL
+    /// that the resume reads.
+    NotWhole,
     ShortHeapRecord,
     HeapRecordWithoutPage,
     PageWithoutImage,
@@ -170,6 +175,7 @@ impl fmt::Display for Problem {
             }
             Problem::ImageNotDecompressing => "a page image that doesn't decompress",
             Problem::CheckpointWithoutRedo => "a checkpoint without its redo point",
+            Problem::NotWhole => "a commit whose transaction started before the saved redo point",
             Problem::ShortHeapRecord => "a heap record shorter than its kind",
             Problem::HeapRecordWithoutPage => "a heap record without its page",
             Problem::PageWithoutImage => "a change to a page Straum has no image of",
@@ -254,7 +260,7 @@ mod tests {
     use super::*;
 
     /// Every problem, and the words it says.
-    const EVERY_PROBLEM: [(Problem, &str); 31] = [
+    const EVERY_PROBLEM: [(Problem, &str); 32] = [
         (
             Problem::PageAddress,
             "a page header that names another page",
@@ -284,6 +290,10 @@ mod tests {
         (
             Problem::CheckpointWithoutRedo,
             "a checkpoint without its redo point",
+        ),
+        (
+            Problem::NotWhole,
+            "a commit whose transaction started before the saved redo point",
         ),
         (
             Problem::ShortHeapRecord,
