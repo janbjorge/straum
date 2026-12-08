@@ -89,9 +89,16 @@ confirm the LSN of that save to the server.
 
 The CRC-32C is our own safe code: eight tables, eight bytes in each
 step. The `crc` crate gave 3.222 GB/s, and our code gave 0.696 GB/s on
-one thread (research/PERSISTENCE.md, section 11.4). Each speed is above
-the disk limit of 290 MBps of a Standard_D8s_v5. So the CRC does not
-limit a save, and the crate does not use a dependency.
+one thread (research/PERSISTENCE.md, section 11.4). Each payload byte
+goes through the CRC two times: one time for the frame CRC and one
+time for the section CRC. So our code limits a save to 0.348 GB/s. That
+is 1.2 times the disk limit of 290 MBps of a Standard_D8s_v5. So the
+CRC does not limit a save, and the crate does not use a dependency.
+
+On 2026-12-08, an Apple M2 Pro measured a release build. This machine
+is not the target. One CRC pass gave 1.396 GB/s. `FileWriter` wrote a
+section of 1 GiB in save frames of 4 MiB to `io::sink` at 0.698 GB/s,
+half the CRC speed. To a file, before `sync_all`, it wrote 0.522 GB/s.
 
 Straum has its own format. The research supports these gains
 (research/PERSISTENCE.md, sections 5 and 11.2):
