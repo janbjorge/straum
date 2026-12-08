@@ -124,7 +124,7 @@ impl<'s> Numbers<'s> {
                 }
                 tally
             }
-            Numbers::Cells(cells) => distinct_of_cells(cells),
+            Numbers::Cells(cells) => distinct_of_cells(cells, tallied),
         }
     }
 
@@ -176,7 +176,7 @@ const BITS_PER_ENTRY: u128 = 64;
 // Benchmark: the distinct fares of the six taxi months for one payment
 // type, 1.4 million entries in 6,398 cells, took 96 ms merged in order
 // through a heap.
-fn distinct_of_cells(cells: &[&ValueCounts]) -> Tally {
+fn distinct_of_cells(cells: &[&ValueCounts], tallied: Tallied) -> Tally {
     let mut entries = 0;
     let mut least = i64::MAX;
     let mut greatest = i64::MIN;
@@ -191,16 +191,16 @@ fn distinct_of_cells(cells: &[&ValueCounts]) -> Tally {
     }
     let span = u128::from(greatest.abs_diff(least)) + 1;
     if span <= entries as u128 * BITS_PER_ENTRY {
-        return distinct_by_bits(cells, least, span);
+        return distinct_by_bits(cells, least, span, tallied);
     }
-    distinct_by_sorting(cells, entries)
+    distinct_by_sorting(cells, entries, tallied)
 }
 
 /// Bits in one word of a value set.
 const WORD_BITS: usize = u64::BITS as usize;
 
 /// [`distinct_of_cells`] over values that lie within `span` of `least`.
-fn distinct_by_bits(cells: &[&ValueCounts], least: i64, span: u128) -> Tally {
+fn distinct_by_bits(cells: &[&ValueCounts], least: i64, span: u128, tallied: Tallied) -> Tally {
     let words = usize::try_from(span.div_ceil(WORD_BITS as u128)).expect("span is bounded");
     let mut bits = vec![0_u64; words];
     for counts in cells {
@@ -208,6 +208,13 @@ fn distinct_by_bits(cells: &[&ValueCounts], least: i64, span: u128) -> Tally {
             let offset = usize::try_from(entry.value.abs_diff(least)).expect("within the span");
             bits[offset / WORD_BITS] |= 1 << (offset % WORD_BITS);
         }
+    }
+    if let Tallied::Count = tallied {
+        let mut count = 0;
+        for &set in &bits {
+            count += set.count_ones() as usize;
+        }
+        return Tally { count, sum: 0 };
     }
     let mut tally = Tally::default();
     for (word, &set) in bits.iter().enumerate() {
@@ -223,7 +230,7 @@ fn distinct_by_bits(cells: &[&ValueCounts], least: i64, span: u128) -> Tally {
 }
 
 /// [`distinct_of_cells`] over values too far apart for a set of bits.
-fn distinct_by_sorting(cells: &[&ValueCounts], entries: usize) -> Tally {
+fn distinct_by_sorting(cells: &[&ValueCounts], entries: usize, tallied: Tallied) -> Tally {
     let mut values = Vec::with_capacity(entries);
     for counts in cells {
         for entry in counts.iter() {
@@ -236,8 +243,10 @@ fn distinct_by_sorting(cells: &[&ValueCounts], entries: usize) -> Tally {
         count: values.len(),
         sum: 0,
     };
-    for value in values {
-        tally.sum += i128::from(value);
+    if let Tallied::CountAndSum = tallied {
+        for value in values {
+            tally.sum += i128::from(value);
+        }
     }
     tally
 }
@@ -247,5 +256,114 @@ pub(crate) fn distinct_none<'s>() -> Distinct<'s> {
     Distinct {
         numbers: Numbers::None,
         values: Values::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::test_rng::Rng;
+    use crate::value_counts::ValueCounts;
+
+    use super::{Tallied, Tally, distinct_none};
+
+    fn cell_of(values: &[i64]) -> ValueCounts {
+        let mut counts = ValueCounts::from_ascending(&[]);
+        for &value in values {
+            counts.add(value, 1);
+        }
+        counts
+    }
+
+    fn tally_cells(cells: &[ValueCounts], tallied: Tallied) -> Tally {
+        let mut distinct = distinct_none();
+        for cell in cells {
+            distinct.meet_numbers(cell);
+        }
+        distinct.tally(tallied)
+    }
+
+    #[test]
+    fn distinct_by_bits_counts_and_sums_close_values() {
+        let cells = [
+            cell_of(&[]),
+            cell_of(&[-5, 0, 64, 65]),
+            cell_of(&[-5, 64, 130]),
+            cell_of(&[]),
+        ];
+        assert_eq!(
+            tally_cells(&cells, Tallied::Count),
+            Tally { count: 5, sum: 0 }
+        );
+        assert_eq!(
+            tally_cells(&cells, Tallied::CountAndSum),
+            Tally {
+                count: 5,
+                sum: -5 + 64 + 65 + 130,
+            }
+        );
+    }
+
+    #[test]
+    fn distinct_by_sorting_counts_and_sums_sparse_values() {
+        let cells = [
+            cell_of(&[i64::MIN, 0, i64::MAX]),
+            cell_of(&[i64::MIN, 42, i64::MAX]),
+        ];
+        assert_eq!(
+            tally_cells(&cells, Tallied::Count),
+            Tally { count: 4, sum: 0 }
+        );
+        assert_eq!(
+            tally_cells(&cells, Tallied::CountAndSum),
+            Tally {
+                count: 4,
+                sum: i128::from(i64::MIN) + i128::from(i64::MAX) + 42,
+            }
+        );
+    }
+
+    #[test]
+    fn distinct_cells_match_set_reference() {
+        let mut rng = Rng::new(0x5eed_cafe_1234);
+        for case in 0..80 {
+            let cell_count = 2 + rng.position_below(5);
+            let sparse = case % 2 == 1;
+            let mut cells = Vec::with_capacity(cell_count);
+            let mut expected = HashSet::new();
+            for _ in 0..cell_count {
+                let mut counts = ValueCounts::from_ascending(&[]);
+                let entries = rng.position_below(20);
+                for _ in 0..entries {
+                    let value = if sparse {
+                        rng.next().cast_signed()
+                    } else {
+                        rng.below(250).cast_signed() - 125
+                    };
+                    counts.add(value, 1);
+                    expected.insert(value);
+                }
+                cells.push(counts);
+            }
+            let mut expected_sum = 0_i128;
+            for &value in &expected {
+                expected_sum += i128::from(value);
+            }
+            assert_eq!(
+                tally_cells(&cells, Tallied::Count),
+                Tally {
+                    count: expected.len(),
+                    sum: 0,
+                }
+            );
+            assert_eq!(
+                tally_cells(&cells, Tallied::CountAndSum),
+                Tally {
+                    count: expected.len(),
+                    sum: expected_sum,
+                }
+            );
+        }
     }
 }
