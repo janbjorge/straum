@@ -12,6 +12,11 @@ use std::time::{Duration, SystemTime};
 
 use straum_domain::{Datum, Identifier, Spec, Store};
 
+use crate::resume::Origin;
+
+/// What a source that cannot resume gives for each call of a resume.
+const CANNOT_RESUME: &str = "this source cannot resume from a save file";
+
 /// Whatever the source can't work around: the connection dropped, the setup
 /// is missing, a table no longer fits the spec. Straum stops after one.
 pub type SourceError = Box<dyn error::Error + Send + Sync>;
@@ -52,6 +57,31 @@ pub trait Source {
     /// stream's slot holds, and how far Straum has applied, from
     /// [`Source::open`] on.
     fn wal(&mut self) -> Result<Wal, SourceError>;
+
+    /// What the cells of a start agree with: the server's system
+    /// identifier and timeline, and the hashes of the spec and of its
+    /// tables as the server has them now (ADR-0027). A start reads it
+    /// before it opens or resumes a stream.
+    fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
+        Err(CANNOT_RESUME.into())
+    }
+
+    /// Starts a new stream at the redo point `from` of a save, which
+    /// skips each commit at or below `skip_through`, the saved LSN. No
+    /// table loads: the save holds the cells. A [`WalRemoved`] error
+    /// says that the server no longer holds the WAL from `from`.
+    ///
+    /// [`WalRemoved`]: crate::WalRemoved
+    fn resume(&mut self, _spec: &Spec, _from: Lsn, _skip_through: Lsn) -> Result<(), SourceError> {
+        Err(CANNOT_RESUME.into())
+    }
+
+    /// The newest redo point that a save at `applied` can resume from,
+    /// if the stream knows one. `applied` is a commit that the writer
+    /// applied.
+    fn redo(&self, _applied: Lsn) -> Option<Lsn> {
+        None
+    }
 }
 
 /// Where a new stream starts, and when its snapshot was taken.

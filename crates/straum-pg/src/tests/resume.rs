@@ -157,6 +157,35 @@ fn a_resume_from_removed_wal_says_how_far_it_read() {
     assert_eq!(refused(saved, removed.reached), Some(Reason::Removed));
 }
 
+/// Two reads of one server, spec and tables give one origin, with the
+/// system identifier and the timeline of the server. A rewrite of a
+/// table, a new column and another spec each change it.
+#[test]
+fn the_origin_follows_the_spec_and_the_tables() {
+    let pg = postgres_at_replica(&tag());
+    let mut db = Db::new(&pg, "origin", TABLES);
+    let mut rng = Rng::new(59);
+    let spec = start_tables(&mut db, &mut rng);
+    let mut source = source_over(db.dsn.clone(), &db.name, PHYSICAL);
+    let first = source.origin(&spec).unwrap();
+    assert_eq!(source.origin(&spec).unwrap(), first);
+    let system = db.rows("SELECT system_identifier::text FROM pg_control_system()");
+    assert_eq!(Some(first.system.to_string()), system[0][0]);
+    assert_eq!(first.timeline, 1);
+    assert_eq!(first.format, Store::FORMAT_FINGERPRINT);
+    db.run("VACUUM FULL $S.trips");
+    let rewritten = source.origin(&spec).unwrap();
+    assert_ne!(rewritten.schema, first.schema);
+    assert_eq!(rewritten.spec_hash, first.spec_hash);
+    db.run("ALTER TABLE $S.zones ADD COLUMN note text");
+    let added = source.origin(&spec).unwrap();
+    assert_ne!(added.schema, rewritten.schema);
+    let other = db.spec(&SPEC.replace("'1 hour', '1 day'", "'1 hour'"));
+    let respecified = source.origin(&other).unwrap();
+    assert_ne!(respecified.spec_hash, added.spec_hash);
+    assert_eq!(respecified.system, first.system);
+}
+
 /// Zones and trips before the first stream, and the spec over them.
 fn start_tables(db: &mut Db, rng: &mut Rng) -> Spec {
     db.run(

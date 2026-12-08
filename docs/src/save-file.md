@@ -6,11 +6,12 @@ file it reads back is correct? The code is in `crates/straum-disk`.
 gives the rules and the reasons. The
 [glossary](glossary.md#saved-state) gives each term.
 
-Today, a start loads each table from PostgreSQL again. Later, a start
-will resume from a save file and skip that full load
-([research/PERSISTENCE.md](https://github.com/janbjorge/straum/blob/main/research/PERSISTENCE.md)).
-No code calls `straum-disk` yet. Only
-[`straum inspect`](cli.md#straum-inspect) reads a file.
+With `--save-dir`, `straum run --wal physical` saves its cells to a save
+file at an interval. A start resumes from that file when each check
+passes, and skips the full load
+([ADR-0027](https://github.com/janbjorge/straum/blob/main/docs/adr/0027-a-restart-resumes-from-the-save-file.md)).
+Without `--save-dir`, each start loads each table from PostgreSQL.
+[`straum inspect`](cli.md#straum-inspect) reads a file for a person.
 
 ## Why Straum has its own format
 
@@ -99,9 +100,10 @@ section:
 
 HEADER is section 0, with tag 1 and flags `0x1` (critical). Its
 payload is `HEADER_LENGTH`, 100 bytes, in one save frame. The caller
-computes each field. The start check will compare them with PostgreSQL
-and with this build. This map gives the offsets in a file with only
-HEADER:
+computes each field. The start check compares them with PostgreSQL and
+with this build
+([A start from the save file](#a-start-from-the-save-file)). This map
+gives the offsets in a file with only HEADER:
 
 ```text
 offset  size  part
@@ -125,9 +127,10 @@ offset  size  part
 
 The LSN is the write-ahead log (WAL) position that the saved state is
 complete up to. The redo point is a checkpoint redo point that a resume
-streams from. The timeline is the timeline of that LSN. The schema
-hash is a hash of each spec table, column and type. The format
-fingerprint changes when the encoding of the store changes.
+streams from. The timeline is the timeline of that LSN. The spec hash
+and the schema hash are SHA-256 hashes
+([The origin](#the-origin)). The format fingerprint changes when the
+encoding of the store changes.
 
 The reader does not compare the fields. A redo point after the LSN
 reads whole, and the start check refuses it (ADR-0027).
@@ -272,9 +275,10 @@ which the caller computes.
 ## The encoding of the store
 
 `straum-domain` gives the bytes of the store for a section, and reads
-them back. No code writes them to a file yet. `Store::encode` in
-`store/save.rs` writes the store, and `Store::decode` makes it again
-from the bytes and the spec.
+them back. `Store::encode` in `store/save.rs` writes the store, and
+`Store::decode` makes it again from the bytes and the spec. The binary
+puts them in the section with tag 2
+([The file of straum run](#the-file-of-straum-run)).
 
 The encoding holds the column types, the codes and the keyed cells of
 each fact, then the column types, the codes and the rows of each dim.
@@ -351,8 +355,8 @@ of each wider level, and decode stays fast without it.
 ### The format fingerprint
 
 `Store::FORMAT_FINGERPRINT` is the check of the encoding of the golden
-store in `crates/straum-domain/src/store/save/tests.rs`. The caller will
-write it in the format fingerprint of HEADER. A change of the encoding
+store in `crates/straum-domain/src/store/save/tests.rs`. The binary
+writes it in the format fingerprint of HEADER. A change of the encoding
 changes the check of the golden store, so the test
 `the_fingerprint_is_the_check_of_the_golden_store` fails.
 
@@ -370,6 +374,84 @@ To change the encoding, do these steps in one commit:
 
 `just cost-bench` gives the bytes of a store the size of the taxi month,
 the bytes for each row, and the time to encode and decode it.
+
+## The file of straum run
+
+`straum run --wal physical --save-dir DIRECTORY` keeps one file,
+`DIRECTORY/straum.save`. The binary makes the directory if it is not
+there, and holds its lock while it runs. A second Straum on the same
+directory stops at its start. `saved.rs` in `crates/straum` is the
+adapter of the `Saved` port of `straum-app`.
+
+The file holds HEADER and one critical section with tag 2, the encoding
+of the store. Each save frame holds one piece of `Store::encode`. The
+section head needs the length before the first save frame, so a save
+encodes the store two times. The first time counts the bytes, and the
+second time writes them. Thus no copy of the store is in memory.
+
+A save holds the lock of the store for reading. Asks go on during a
+save, but the writer applies no commit until the save ends. The encode
+of a store the size of the taxi month takes about 7 ms
+(`just cost-bench`), and a save encodes two times and syncs the file.
+
+### The origin
+
+The origin is what the cells agree with. A start reads it before it
+opens a stream, and each save of that run writes it:
+
+| Field | From |
+| --- | --- |
+| System identifier, timeline | `IDENTIFY_SYSTEM` on a replication connection |
+| Spec hash | SHA-256 of the spec as Straum parsed it, so a change of a comment or of white space keeps it |
+| Schema hash | SHA-256 of each spec table in the order of the spec: its OID, its file node, its replica identity, and each column with its number, name and type, dropped columns too |
+| Format fingerprint | `Store::FORMAT_FINGERPRINT` of this build |
+
+PostgreSQL computes both hashes, with `sha256()`, so the binary needs
+no hash code (`origin.rs` in `straum-pg`). A rewrite of a table, such
+as `VACUUM FULL`, `CLUSTER` or `TRUNCATE`, gives it a new file node.
+So a rewrite changes the schema hash, and the next start loads in full.
+
+### A start from the save file
+
+A start does these steps (`Writer` in `straum-app`):
+
+1. Read the origin from the server.
+2. Read the file. A damaged file, a file of another layout, a store
+   that does not decode for the spec and a missing file each count as
+   no file. The log says why.
+3. Delete the file. Thus a resume that fails is never tried again, and
+   the next start loads in full.
+4. Call `decide`. A full load says its reason in the log, for example
+   `loads each table in full: the server is on another timeline than
+   the save file`.
+5. For a resume, stream from the saved redo point and skip each commit
+   at or below the saved LSN. Apply the commits after it to the saved
+   store, until the stream reaches where the server stood when the
+   resume began. Then swap the store in.
+
+Until step 5 ends, Straum is in the loading state, as during a full
+load. `/readyz` says `not ready: loading`, and asks get 503
+([States](deploy.md#states)). If the server removed the WAL from the
+saved redo point before the stream reached the saved LSN, the same
+start loads in full. Each other failure stops Straum, and the next
+start loads in full because the file is gone.
+
+### Saves while Straum runs
+
+The writer saves each `--save-every` seconds, 300 by default. The
+interval counts from the end of the last save, or from the start. A
+save writes the store, the LSN of the last commit that the writer
+applied, and the newest safe redo point that the stream gives for that
+LSN (`Source::redo`). Without a safe redo point, the writer skips the
+save and tries again after the interval. A save that fails keeps the
+old file, and Straum goes on. The log says each outcome:
+
+```text
+straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
+straum: skipped a save at 0/17BE3F8: the stream knows no safe redo point yet
+```
+
+A stop with SIGTERM does not save. The file of the last save stays.
 
 ## Test the format
 

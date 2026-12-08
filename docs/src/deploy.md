@@ -261,6 +261,11 @@ a new slot. SIGTERM leads to Stopping.*
 
 Stopping ends with exit 0 ([straum run](cli.md#straum-run)).
 
+A start that [resumes from the save
+file](save-file.md#a-start-from-the-save-file) is in Loading too. It
+stays there until it has applied the commits up to where the server
+stood when the resume began. `/readyz` then says `not ready: loading`.
+
 While loading, `/readyz` names the table being read, its place among
 the tables, how much of PostgreSQL's estimate of its rows is read, and
 the commits the stream holds against `--max-stream-memory`. The percent
@@ -280,8 +285,9 @@ an accept that fails for a reason of Straum, such as no free file
 descriptor. An accept that fails for one client's connection does not
 stop Straum. The connections close with it, and PostgreSQL drops the
 temporary slot.
-Straum keeps no state across a failure and never retries inside the
-process; whatever runs it starts it again, with a wait of its own.
+Apart from a [save file](save-file.md), Straum keeps no state across a
+failure, and it never retries inside the process. Whatever runs it
+starts it again, with a wait of its own.
 
 ```text
 straum: PostgreSQL held 5120.0 MiB of WAL for Straum's slot, past the --max-retained-wal limit of 4096.0 MiB; the watchdog ended the slot's session
@@ -387,6 +393,12 @@ postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/e
 ```
 
 For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
+
+With `--wal physical`, `--save-dir` lets a restart resume from a save
+file instead of a full load ([straum run](cli.md#straum-run)). Give it
+a directory that survives a restart of the container, such as an
+`emptyDir` volume. An `emptyDir` goes with the pod, so a deploy still
+loads in full. The chart does not set `--save-dir` yet.
 
 To examine a save file in the pod, run
 `kubectl exec POD -- /straum inspect PATH`. The command only reads the

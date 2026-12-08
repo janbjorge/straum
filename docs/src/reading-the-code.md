@@ -22,10 +22,11 @@ it.
 3. `straum-app`: the use cases. `app.rs` holds `App`, which answers
    asks; `writer.rs` holds `Writer`, the loop that loads the tables and
    applies the stream; `held.rs` reports what the store holds.
-   `source.rs` is the one trait PostgreSQL sits behind; `lag.rs` keeps
-   the write-ahead log (WAL) readings `as_of` comes from. `resume.rs`
-   holds `decide`, which chooses at a start if Straum resumes from the
-   save file or loads in full.
+   `source.rs` is the trait PostgreSQL sits behind, and `saved.rs` the
+   trait the save file sits behind; `lag.rs` keeps the write-ahead log
+   (WAL) readings `as_of` comes from. `resume.rs` holds `decide`,
+   which chooses at a start if Straum resumes from the save file or
+   loads in full.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
    `lib.rs` is all of it but its tests, and holds every `unsafe` block
    of the client.
@@ -34,7 +35,8 @@ it.
    `write.rs` and `read.rs`, and `save.rs` for the durable save.
 6. `straum-pg`: talks to PostgreSQL. `wire.rs` connects through
    `straum-libpq` with Straum's rules. `source.rs` is where it meets
-   `straum-app`: it checks the setup (`catalog/`), loads each table
+   `straum-app`: it checks the setup (`catalog/`), reads the origin of a
+   start (`origin.rs`), loads each table
    (`load.rs`), then hands a thread the stream (`stream.rs`), which
    reads pgoutput (`pgoutput.rs`, `decode.rs`) or the physical WAL
    (`physical.rs`, `wal/`). For `wal/`, read `wal.rs` first, then the
@@ -49,7 +51,8 @@ it.
    `routes/subscribe.rs` keeps a subscription open,
    `routes/subscribe/patch.rs` keeps its state and writes its events,
    and the feed of its ask sends them through `events.rs`.
-8. `straum`: the binary. `main.rs` starts it all.
+8. `straum`: the binary. `main.rs` starts it all; `saved.rs` keeps the
+   save file in the save directory.
 
 Every file opens with a few lines saying what it holds; they tell you
 whether you need the rest.

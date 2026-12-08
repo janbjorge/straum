@@ -41,9 +41,10 @@ them. Its errors are data, and `straum-notation` words them
 Straum SQL word in a domain string.
 
 `straum-app` turns the domain into use cases: `App` answers asks, and
-`Writer` keeps the store in step with PostgreSQL. It declares the one
-port, `Source`, the trait PostgreSQL sits behind, so the tests run the
-same writer over an in-memory fake. Like the domain, it takes no
+`Writer` keeps the store in step with PostgreSQL. It declares the two
+ports: `Source`, the trait PostgreSQL sits behind, and `Saved`, the
+trait the save file sits behind. So the tests run the same writer over
+in-memory fakes. Like the domain, it takes no
 outside crate and does no I/O; it reads only the clock.
 
 No adapter depends on another. `straum-pg` implements `Source` on
@@ -58,7 +59,7 @@ notation.
 
 `straum-disk` is the second driver, under the binary. It writes the
 save file in checked sections, reads it back and makes each save
-durable (ADR-0026). No code calls it yet.
+durable (ADR-0026). The binary implements `Saved` on it (`saved.rs`).
 
 At run time data flows against the arrows. PostgreSQL feeds
 `straum-pg`, which hands commits to the writer, which applies them to
@@ -575,8 +576,19 @@ gives the newest safe redo point for an applied LSN, or `None`.
 A resume can fail in two ways, and a full load then follows. A server
 that no longer holds the WAL sends `58P01`, and the source gives a
 `WalRemoved` error with the LSN that the stream reached. A commit after
-the saved LSN that is not whole in the WAL read stops the stream. The
-binary does not call these parts yet.
+the saved LSN that is not whole in the WAL read stops the stream.
+
+The `Writer` puts these parts together when the binary gives it a
+`Saved` port, which `--save-dir` does. At a start it reads the origin
+from `Source::origin` (`origin.rs` in `straum-pg`), reads the save
+file and deletes it, then calls `decide`. For a resume it applies the
+commits after the saved LSN to the saved store outside the lock, until
+the stream reaches where the server stood. Then it swaps the store in,
+as after a load, and `Step::Resumed` says so. A `WalRemoved` before the
+saved LSN gives a full load in the same start. In the follow loop, the
+writer saves at each interval, with the redo point of `Source::redo`.
+[The save file](save-file.md#a-start-from-the-save-file) gives each
+step.
 
 
 ## Model

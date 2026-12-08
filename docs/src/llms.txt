@@ -72,8 +72,8 @@ quick start January 2024, performance January to June 2024.
   Examples use the usage view.
 - [The save file](https://janbjorge.github.io/straum/save-file.html):
   Why Straum has its own format, the layout from the file to the byte,
-  the CRCs, the reader's outcomes, the durable save, and how a later
-  version extends it.
+  the CRCs, the reader's outcomes, the durable save, how a start
+  resumes from it, and how a later version extends it.
 - [Reading the code](https://janbjorge.github.io/straum/reading-the-code.html):
   The order to read the crates in, and the patterns the code keeps and
   refuses.

@@ -15,8 +15,9 @@ exactly once. How the two meet depends on
 The load is one binary `COPY` per dim and one per fact table, grouped
 into cells as rows arrive, so Straum never holds a table's rows. A table
 two views read is copied once, with the columns of both. It installs
-nothing in PostgreSQL and writes nothing to disk. The slot is temporary,
-so every start loads again.
+nothing in PostgreSQL. The slot is temporary, so a start loads again.
+With `--save-dir`, a start of the physical stream can resume from a
+save file instead ([The physical stream](#the-physical-stream)).
 
 ## Cells
 
@@ -227,6 +228,15 @@ says so ([Physical WAL](postgresql.md#physical-wal)). After DDL on a
 spec table it reads the columns again in a snapshot that sees the
 change, and stops if none does within 10 s. The stream stays open
 during that wait.
+
+With `--save-dir`, Straum saves its cells at an interval, with the LSN
+of the last applied commit and a checkpoint redo point (ADR-0027). A
+start reads the save file, then deletes it. When the file agrees with
+the server, the spec and this build, Straum makes a new temporary slot
+and streams from the saved redo point. It skips each commit at or below
+the saved LSN. If the server no longer holds that WAL, Straum loads in
+full. [The save file](save-file.md#a-start-from-the-save-file) gives
+each check.
 
 ## Answering an ask
 

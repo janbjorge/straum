@@ -52,6 +52,8 @@ const MAX_ANSWER_ROWS_FLAG: &str = "--max-answer-rows";
 const MAX_PAGE_MEMORY_FLAG: &str = "--max-page-memory";
 const MAX_STREAM_MEMORY_FLAG: &str = "--max-stream-memory";
 const MAX_MEMORY_FLAG: &str = "--max-memory";
+const SAVE_DIR_FLAG: &str = "--save-dir";
+const SAVE_EVERY_FLAG: &str = "--save-every";
 const URL_FLAG: &str = "--url";
 const TIMEOUT_FLAG: &str = "--timeout";
 /// The environment variable that names the URL when `--url` doesn't.
@@ -59,7 +61,7 @@ pub(crate) const URL_VARIABLE: &str = "STRAUM_URL";
 /// Each flag of `straum run` and the variable that sets it when the line
 /// does not. Each name is `STRAUM_` and the flag in capitals, so that an
 /// orchestrator can set each flag in the environment.
-pub(crate) const RUN_VARIABLES: [(&str, &str); 13] = [
+pub(crate) const RUN_VARIABLES: [(&str, &str); 15] = [
     (LISTEN_FLAG, "STRAUM_LISTEN"),
     (HEALTH_LISTEN_FLAG, "STRAUM_HEALTH_LISTEN"),
     (ALLOW_HOSTS_FLAG, "STRAUM_ALLOW_HOSTS"),
@@ -73,6 +75,8 @@ pub(crate) const RUN_VARIABLES: [(&str, &str); 13] = [
     (MAX_PAGE_MEMORY_FLAG, "STRAUM_MAX_PAGE_MEMORY"),
     (MAX_STREAM_MEMORY_FLAG, "STRAUM_MAX_STREAM_MEMORY"),
     (MAX_MEMORY_FLAG, "STRAUM_MAX_MEMORY"),
+    (SAVE_DIR_FLAG, "STRAUM_SAVE_DIR"),
+    (SAVE_EVERY_FLAG, "STRAUM_SAVE_EVERY"),
 ];
 const FOUR_GIBIBYTES: u64 = 4 << 30;
 const LIMITS: Limits = Limits {
@@ -107,6 +111,12 @@ const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 /// The shortest `--max-lag`. Straum reads the WAL a second after the last
 /// reading ends, so an idle Straum lags a second plus the reading.
 const MIN_LAG: Duration = Duration::from_secs(2);
+/// How long after a save ends, or after the start, the writer saves
+/// again. A save writes the whole store, and the server keeps the WAL
+/// after a redo point for about half an hour (ADR-0027).
+const SAVE_EVERY: Duration = Duration::from_mins(5);
+/// What `--save-every` takes, as its error says.
+const SAVE_EVERY_TAKES: &str = "whole seconds above 0";
 /// What `--max-lag` takes, as its error says.
 const MAX_LAG_TAKES: &str = "whole seconds of 2 or more";
 /// What `--timeout` takes, as its error says.
@@ -210,6 +220,8 @@ impl Name {
                 MAX_PAGE_MEMORY_FLAG,
                 MAX_STREAM_MEMORY_FLAG,
                 MAX_MEMORY_FLAG,
+                SAVE_DIR_FLAG,
+                SAVE_EVERY_FLAG,
             ],
             Name::Plan => &[
                 WAL_FLAG,
@@ -288,6 +300,10 @@ pub(crate) struct Run {
     /// Bytes of resident memory before Straum stops; `None`, the default,
     /// sets no limit and never reads it.
     pub(crate) max_memory: Option<u64>,
+    /// Where a start resumes from and the writer saves to; `None`, the
+    /// default, loads each start in full and saves nothing.
+    pub(crate) save_dir: Option<String>,
+    pub(crate) save_every: Duration,
 }
 
 /// What `straum plan` was told.
@@ -354,6 +370,8 @@ pub(crate) enum UsageError {
     VersionTakesNothing,
     AskNeedsQuery,
     PageMemoryNeedsPhysical,
+    /// `--save-dir` on the line with `--wal logical`.
+    SaveNeedsPhysical,
     FlagNotTaken {
         command: Name,
         flag: String,
@@ -396,6 +414,8 @@ impl Display for UsageError {
             UsageError::PageMemoryNeedsPhysical => {
                 formatter.write_str("--max-page-memory takes --wal physical")
             }
+            UsageError::SaveNeedsPhysical => formatter
+                .write_str("--save-dir takes --wal physical: the logical stream cannot resume"),
             UsageError::FlagNotTaken { command, flag } => {
                 write!(formatter, "straum {} takes no {flag:?}", command.as_str())?;
                 let mut flags = command.flags().to_vec();
@@ -678,11 +698,16 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     let is_physical = matches!(replication, Replication::Physical { .. });
     // Straum ignores the variable when it does not apply, so that one set
     // of variables can serve both WALs. It refuses the flag.
-    let on_line = flags
-        .given(MAX_PAGE_MEMORY_FLAG)
-        .is_some_and(|given| given.variable.is_none());
-    if on_line && !is_physical {
+    let on_line = |flag| {
+        flags
+            .given(flag)
+            .is_some_and(|given| given.variable.is_none())
+    };
+    if on_line(MAX_PAGE_MEMORY_FLAG) && !is_physical {
         return Err(UsageError::PageMemoryNeedsPhysical);
+    }
+    if on_line(SAVE_DIR_FLAG) && !is_physical {
+        return Err(UsageError::SaveNeedsPhysical);
     }
     let max_lag = flags.parsed(MAX_LAG_FLAG, LIMITS.max_lag, lag, MAX_LAG_TAKES)?;
     let max_retained_wal = flags.parsed(
@@ -727,6 +752,8 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
         max_transaction_rows,
         max_answer_rows,
         max_memory: flags.parsed_if_given(MAX_MEMORY_FLAG, bytes, BYTE_LIMIT_TAKES)?,
+        save_dir: flags.text(SAVE_DIR_FLAG).filter(|_| is_physical),
+        save_every: flags.parsed(SAVE_EVERY_FLAG, SAVE_EVERY, seconds, SAVE_EVERY_TAKES)?,
     }))
 }
 

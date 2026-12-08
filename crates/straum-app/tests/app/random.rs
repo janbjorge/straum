@@ -20,7 +20,7 @@ use crate::fake::{Database, Fake, Row, Write, id};
 
 /// splitmix64. `src/lag.rs` has its own: a unit test can't reach an
 /// integration test's helpers, and the crate exports no test code.
-struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -31,12 +31,12 @@ impl Rng {
         bits ^ (bits >> 31)
     }
 
-    fn below(&mut self, bound: usize) -> usize {
+    pub fn below(&mut self, bound: usize) -> usize {
         let bound = u64::try_from(bound).expect("a usize fits a u64");
         usize::try_from(self.next() % bound).expect("below a usize")
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub fn chance(&mut self, percent: usize) -> bool {
         self.below(100) < percent
     }
 
@@ -87,7 +87,7 @@ fn random_login(random: &mut Rng) -> Row {
 }
 
 /// One transaction's writes. `next_key` hands out fact keys.
-fn random_writes(random: &mut Rng, database: &Database, next_key: &mut i64) -> Vec<Write> {
+pub fn random_writes(random: &mut Rng, database: &Database, next_key: &mut i64) -> Vec<Write> {
     let mut transaction = Transaction::new(database, *next_key);
     let mut writes = Vec::new();
     for _ in 0..=random.below(4) {
@@ -449,7 +449,7 @@ fn follow(seed: u64, tally: &mut Seen) {
 /// One step: the LSN it reached, or `None` after counting its failure.
 fn step(writer: &mut Writer<Fake>, tally: &mut Seen) -> Option<Lsn> {
     match writer.step() {
-        Ok(Step::Started(lsn) | Step::Applied(lsn)) => Some(lsn),
+        Ok(Step::Started(lsn) | Step::Applied(lsn) | Step::Resumed(lsn)) => Some(lsn),
         Err(error) => {
             tally.failed += 1;
             if let Error::Unfit { .. } = error {

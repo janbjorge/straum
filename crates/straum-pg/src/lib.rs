@@ -5,7 +5,8 @@
 //! (`physical.rs`, `wal/`) into commits, and loads each table with one
 //! `COPY` (`load.rs`) while the thread reads on, as `watchdog.rs` keeps
 //! the slot from holding too much WAL. `source::check` runs the setup
-//! check alone, for `straum check`.
+//! check alone, for `straum check`. `origin.rs` reads what a save file
+//! must agree with before a start resumes from it.
 //! `wire.rs` is the connection under all of it, on libpq through
 //! `straum-libpq`. `copy_scripts.rs` writes the psql scripts that copy
 //! the spec's tables into another database.
@@ -20,6 +21,7 @@ mod copy_scripts;
 mod decode;
 mod error;
 mod load;
+mod origin;
 mod pgoutput;
 mod physical;
 mod plan;

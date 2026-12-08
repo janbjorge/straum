@@ -397,8 +397,18 @@ open.
   redo point that a resume can stream from for a save at an applied
   LSN. Each transaction open at that LSN got its xid after it
   ([The save file](design.md#the-save-file), ADR-0027).
-- **Schema hash**: a hash of each spec table, column and type. HEADER
-  holds it, and a start compares it with the server (ADR-0027).
+- **Schema hash**: a SHA-256 hash of each spec table, its file node and
+  each column and type, which PostgreSQL computes. HEADER holds it, and
+  a start compares it with the server
+  ([The origin](save-file.md#the-origin), ADR-0027).
+- **Spec hash**: a SHA-256 hash of the spec as Straum parsed it. HEADER
+  holds it ([The origin](save-file.md#the-origin)).
+- **Save directory** (`--save-dir`): the directory of the save file of
+  `straum run`, which one process at a time holds
+  ([The file of straum run](save-file.md#the-file-of-straum-run)).
+- **Saved** (`Saved`): the port of `straum-app` that the save file sits
+  behind: read, write and delete
+  ([A start from the save file](save-file.md#a-start-from-the-save-file)).
 - **Critical section**: a section that a reader must know. An unknown
   one makes the file unsupported, and Straum loads in full (ADR-0026).
 - **Save frame** (`frame` in `straum-disk`): 1 byte to 4 MiB of a

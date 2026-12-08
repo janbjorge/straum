@@ -40,8 +40,9 @@ rules apply:
 - An empty variable is unset.
 - A bad value is a command line error that names the variable, as
   `STRAUM_MAX_LAG takes whole seconds of 2 or more, not "30s"`.
-- With `--wal logical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY`. Thus
-  one set of variables can serve `--wal logical` and `--wal physical`.
+- With `--wal logical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY` and
+  `STRAUM_SAVE_DIR`. Thus one set of variables can serve `--wal
+  logical` and `--wal physical`.
 - Straum ignores each other `STRAUM_` name, such as `STRAUM_PORT`, which
   a Kubernetes Service can add to a pod.
 - Only `straum run` reads these variables. `straum plan` and `straum
@@ -113,6 +114,8 @@ changes and answers [asks](asks.md) over HTTP.
 | `--max-page-memory BYTES` | `1Gi` | Only with `--wal physical`, else a command line error: the rows Straum may hold from the WAL, pages and open transactions' changes, before it stops. It counts the rows' bytes, not the maps that track pages and transactions or the reader's buffer. That buffer holds a record that Straum reads, up to 1020 MiB, and a copy of it. Of a record that Straum passes by, it holds about one page. |
 | `--max-stream-memory BYTES` | `1Gi` | Commits Straum may hold, read from the stream ahead of the writer. Past it while the tables load, Straum [stops](how-it-works.md#following). After the load, a full queue waits for the writer. A transaction whose rows hold more bytes than this stops Straum too, on both streams ([Large transactions](deploy.md#large-transactions)). The queue and the transaction the stream reads can each hold this much, so the memory ahead of the writer can be up to twice the limit. It counts the rows' bytes, text by its length, not `Vec` slack. Without `--max-memory`, the ask bodies that Straum reads, the answers that it has not sent yet and the subscriptions may hold this much too ([Connections](deploy.md#connections)). Then the memory on top of the cells can be up to three times the limit. |
 | `--max-memory BYTES` | Off | Resident memory Straum may hold before it [stops](deploy.md#states). Straum reads resident memory about once a second from the start on, loads included, set or not, for [`straum status`](#straum-status): `VmRSS` in `/proc/self/status` on Linux, `ps -o rss=` where that file is missing, as on macOS. Where neither can be read, a set limit fails the start. A figure that can no longer be read while Straum runs stops it, set or not. Set it under the memory limit of the pod or host ([Kubernetes](deploy.md#kubernetes)). The ask bodies that Straum reads, the answers that it has not sent yet and the subscriptions may hold a quarter of it; an answer gets [503](asks.md#errors) when too few of these bytes are free, and 400 when it is larger than all of them, or of 4 GiB or more ([Connections](deploy.md#connections)). |
+| `--save-dir DIRECTORY` | Off | Only with `--wal physical`, else a command line error: the directory of the [save file](save-file.md#the-file-of-straum-run), made if it is not there. A start resumes from the file when each check passes, else it loads in full. The writer saves to it each `--save-every`. One Straum at a time holds the directory. |
+| `--save-every SECONDS` | `300` | The time from the end of a save, or from the start, to the next save. Only with `--save-dir`. |
 
 It logs to stderr, each line starting `straum: `: the address it
 listens on, the stream it opened with each table to load, its
@@ -131,6 +134,17 @@ The estimates come from PostgreSQL's catalog: rows as the last
 has read, and the size of the table's main file. A failure logs a line per
 problem and exits with 1. A failed connection names the host and port
 it tried, as does a connection that does not start within 10 s.
+
+With `--save-dir`, a start says if it resumes or loads in full, and
+why. Each save says the LSN, the redo point and how long it took
+([A start from the save file](save-file.md#a-start-from-the-save-file)):
+
+```text
+straum: resumes from the save file at 0/17BE050; streams from the redo point 0/17BDC80
+straum: resumed from the save file; streaming from 0/17BE3F8
+straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
+straum: loads each table in full: the server no longer holds the WAL from the saved redo point
+```
 
 On SIGTERM or SIGINT it stops accepting, finishes the asks in flight
 for at most 10 seconds and exits; PostgreSQL drops the slot as the
@@ -520,7 +534,7 @@ problem:            none, the file is whole
 | `file` | The path and the length of the file in bytes. |
 | `version`, `file id` | The layout version and the 16 random bytes of this save, in hex. |
 | `LSN` to `format fingerprint` | The fields of HEADER. The spec hash, the schema hash and the fingerprint are in hex. |
-| `section N` | The tag, `unknown` for a tag that this build does not know, critical or optional, the flags, the length and the byte where the section starts. This build knows only HEADER. |
+| `section N` | The tag, `unknown` for a tag that this build does not know, critical or optional, the flags, the length and the byte where the section starts. This build knows HEADER and tag 2, the store ([The file of straum run](save-file.md#the-file-of-straum-run)). |
 | `frames` | The save frames read and the CRC result of each. `not whole` shows that the reader stopped in the section. |
 | `END` | Where END starts, the sections that it counts, and whether it matches the sections. |
 | `problem` | The first problem, or `none`. |

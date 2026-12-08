@@ -1,6 +1,6 @@
 # ADR-0027: A restart resumes from the save file
 
-Status: Accepted 2026-12-08
+Status: Accepted 2026-12-08; revised 2026-12-08
 
 ## Context
 
@@ -19,14 +19,17 @@ A restart of the physical stream (ADR-0008) resumes from the save file
 slower than a full load, and Straum still resumes.
 
 PostgreSQL stays the source of truth. The save file is a cache that
-can only skip work. Any doubt gives a full load, never a resume. A full
-load deletes the file first.
+can only skip work. Any doubt gives a full load, never a resume. Each
+start deletes the file after it reads it. So a resume that fails is
+never tried again, and the next start loads in full.
 
 A save holds the cells, the log sequence number (LSN) of the last
 applied commit and a checkpoint redo point. That redo point is at or
 before the saved LSN, and before each transaction open at that LSN. A
 resume makes a new temporary physical slot and streams from the saved
-redo point. It skips each commit at or below the saved LSN (Q4).
+redo point. It skips each commit at or below the saved LSN (Q4). Asks
+get not ready until the resume reaches where the server stood when it
+began, as during a full load.
 
 Only the rules of the server keep that WAL: the checkpoint,
 `wal_keep_size` and archiving (Q2). So a long outage gives a full load,

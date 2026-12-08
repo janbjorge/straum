@@ -40,7 +40,7 @@ fn variable_of(flag: &str) -> String {
 
 /// Each flag of `straum run`, a value for it, and a different value. The
 /// line has `--wal physical`, so that `--max-page-memory` applies.
-const RUN_VALUES: [(&str, &str, &str); 13] = [
+const RUN_VALUES: [(&str, &str, &str); 15] = [
     ("--listen", "0.0.0.0:8080", "127.0.0.1:9"),
     ("--health-listen", "0.0.0.0:8081", "127.0.0.1:10"),
     ("--allow-hosts", "straum:8080,localhost:8080", "straum"),
@@ -54,6 +54,8 @@ const RUN_VALUES: [(&str, &str, &str); 13] = [
     ("--max-page-memory", "256Mi", "2Gi"),
     ("--max-stream-memory", "512Mi", "3Gi"),
     ("--max-memory", "2Gi", "4Ki"),
+    ("--save-dir", "/data", "/other"),
+    ("--save-every", "60", "120"),
 ];
 
 /// `run s`, with `flag` and its value, and with `--wal physical` unless
@@ -237,6 +239,36 @@ fn the_page_memory_variable_applies_only_to_the_physical_wal() {
     assert_eq!(run.replication, page);
 }
 
+/// `--save-dir` applies only with `--wal physical`, as the logical stream
+/// cannot resume. Its variable with `--wal logical` is ignored, so one
+/// set of variables serves both WALs.
+#[test]
+fn the_save_directory_applies_only_to_the_physical_wal() {
+    let set = with_variables(&[("STRAUM_SAVE_DIR", "/data")]);
+    let Ok(Command::Run(run)) = command(&args("run s --wal logical"), &set) else {
+        panic!("logical");
+    };
+    assert_eq!(run.save_dir, None);
+    let Ok(Command::Run(run)) = command(&args("run s --wal physical"), &set) else {
+        panic!("physical");
+    };
+    assert_eq!(run.save_dir.as_deref(), Some("/data"));
+    assert_eq!(
+        usage_with(
+            "run s --wal logical --save-dir /data",
+            &Environment::default()
+        ),
+        "--save-dir takes --wal physical: the logical stream cannot resume"
+    );
+    assert_eq!(
+        usage_with(
+            "run s --wal physical --save-every 0",
+            &Environment::default()
+        ),
+        "--save-every takes whole seconds above 0, not \"0\""
+    );
+}
+
 /// Straum reads only the variables of the run flags. Kubernetes puts
 /// `STRAUM_PORT` and more in the environment of a pod, and the tests
 /// read `STRAUM_TEST_*`, so a different name is not an error.
@@ -324,6 +356,8 @@ fn reads_run_and_plan() {
             max_transaction_rows: MAX_TRANSACTION_ROWS,
             max_answer_rows: MAX_ANSWER_ROWS,
             max_memory: None,
+            save_dir: None,
+            save_every: SAVE_EVERY,
         }))
     );
     assert_eq!(
@@ -332,7 +366,7 @@ fn reads_run_and_plan() {
              --health-listen 127.0.0.1:10 \
              --max-lag 5 --max-retained-wal 512Mi --max-transaction-rows 2500 --wal physical \
              --max-page-memory 256Mi --max-memory 2Gi --max-answer-rows 50 \
-             --max-stream-memory 512Mi"
+             --max-stream-memory 512Mi --save-dir /data --save-every 60"
         )),
         Ok(Command::Run(Run {
             spec: "s".into(),
@@ -352,6 +386,8 @@ fn reads_run_and_plan() {
             max_transaction_rows: 2500,
             max_answer_rows: 50,
             max_memory: Some(2 << 30),
+            save_dir: Some("/data".into()),
+            save_every: Duration::from_secs(60),
         }))
     );
 }

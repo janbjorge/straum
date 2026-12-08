@@ -19,7 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Reason, Source, SourceError, Wal};
+use straum_app::{
+    Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Reason, Source, SourceError, Wal,
+};
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
@@ -27,6 +29,7 @@ use crate::catalog::{self, Checked, ColumnVersions, Followed, Tables};
 use crate::decode::Decoder;
 use crate::error::Error;
 use crate::load;
+use crate::origin;
 use crate::physical::{self, Physical};
 use crate::problem::{Problem, TableProblem, WaitProblem};
 use crate::stream::{Reader, Stream};
@@ -799,20 +802,20 @@ impl Source for Postgres {
             None => Err(self.guard.blame(error).into()),
         }
     }
-}
 
-impl Postgres {
+    /// Read on a connection of its own, with no slot.
+    fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
+        Ok(origin::read(&self.settings.dsn, spec)?)
+    }
+
     /// Starts a physical stream from `from`, a redo point of a save, that
     /// skips each commit at or below `skip_through`, the saved LSN. No
     /// table loads: the save holds the cells. Drops any stream before it.
     /// A [`straum_app::WalRemoved`] error says that the server no longer
     /// holds the WAL, and [`straum_app::refused`] chooses what follows.
-    ///
-    /// # Errors
-    ///
-    /// The setup does not fit the spec, the stream is logical, or the
-    /// server refuses the slot or the stream.
-    pub fn resume(&mut self, spec: &Spec, from: Lsn, skip_through: Lsn) -> Result<(), SourceError> {
+    /// It fails when the setup does not fit the spec, the stream is
+    /// logical, or the server refuses the slot or the stream.
+    fn resume(&mut self, spec: &Spec, from: Lsn, skip_through: Lsn) -> Result<(), SourceError> {
         self.guard.stop();
         self.state = State::Closed;
         self.plain = None;
@@ -846,14 +849,16 @@ impl Postgres {
     /// The newest checkpoint redo point that a save at `applied` can
     /// resume from (ADR-0027), if the physical stream knows one. `applied`
     /// is a commit that the writer applied, and never falls.
-    pub fn redo(&self, applied: Lsn) -> Option<Lsn> {
+    fn redo(&self, applied: Lsn) -> Option<Lsn> {
         match &self.state {
             State::Loading(snapshot) => snapshot.stream.redo(applied),
             State::Streaming(stream) => stream.redo(applied),
             State::Closed => None,
         }
     }
+}
 
+impl Postgres {
     /// Ends the snapshot or the stream after `error`, which starts Straum
     /// over: kept through the backoff, a snapshot would hold its tables'
     /// locks and the vacuum horizon, and the slot its WAL, up to a minute.

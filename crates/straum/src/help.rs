@@ -63,6 +63,9 @@ on the line wins, and an empty variable is unset.
                                stops (1Gi)
   --max-memory BYTES           resident memory before Straum stops (off;
                                takes Ki, Mi, Gi or Ti)
+  --save-dir DIRECTORY         with --wal physical: where the save file
+                               goes, which a start resumes from (off)
+  --save-every SECONDS         time from a save to the next one (300)
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-run
 ";

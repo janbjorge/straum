@@ -151,9 +151,10 @@ physical` reads the write-ahead log (WAL) a server you run already
 writes; RDS, Aurora and Cloud SQL do not hand out that stream
 ([setup](https://janbjorge.github.io/straum/postgresql.html)).
 
-Straum keeps nothing on disk: every start loads the tables again, and a
-crash leaves no slot behind holding WAL. It is not a SQL engine, a
-replica or a cache, and answers only what its spec declares.
+Straum keeps no table rows on disk. Each start loads the tables again,
+unless `--save-dir` lets the physical stream resume from a save file. A
+crash leaves no slot behind that holds WAL. Straum is not a SQL engine,
+a replica or a cache, and answers only what its spec declares.
 
 > [!WARNING]
 > Straum is not stable yet. The spec, the asks and the flags may change.

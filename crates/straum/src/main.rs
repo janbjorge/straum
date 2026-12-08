@@ -4,7 +4,9 @@
 //! which loads every table, then applies the stream, and ends the process
 //! on a failure, while `straum-http` serves asks. A thread watches
 //! resident memory where Linux gives it (`memory.rs`), records it for
-//! `/status` and ends the process past `--max-memory`. The other commands talk to a running
+//! `/status` and ends the process past `--max-memory`. With `--save-dir`,
+//! the writer resumes from the save file and saves to it (`saved.rs`).
+//! The other commands talk to a running
 //! Straum through `client.rs`, or prompt at it (`shell.rs`). `straum inspect`
 //! reads a save file only (`inspect.rs`).
 
@@ -17,6 +19,7 @@ mod help;
 mod inspect;
 mod line;
 mod memory;
+mod saved;
 mod shell;
 #[cfg(test)]
 mod testing;
@@ -27,12 +30,13 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::panic;
+use std::path::Path;
 use std::process::{self, ExitCode};
 use std::thread;
 
 use rustyline::error::ReadlineError;
 use straum_app::{App, MemoryReadings, SourceError, Step, Writer};
-use straum_disk::ReadError;
+use straum_disk::{LockError, ReadError};
 use straum_domain::{Ask, Definition, Literal, Spec};
 use straum_http::{AskSyntax, Listeners, QueryError, ServeLimits};
 use straum_notation::SqlError;
@@ -44,6 +48,7 @@ use crate::command_line::{
 };
 use crate::help::HELP;
 use crate::memory::MemoryError;
+use crate::saved::SaveDirectory;
 use crate::shell::PipeError;
 
 // 2, not 1, so a script can tell a misused command line from a failed run.
@@ -110,6 +115,11 @@ enum Failure {
         error: io::Error,
     },
     StartingWriter(io::Error),
+    /// The save directory cannot be made, or another process holds it.
+    SaveDirectory {
+        path: String,
+        error: LockError,
+    },
     /// A set `--max-memory` whose reading failed at the start.
     Memory(MemoryError),
     StartingWatch(io::Error),
@@ -152,6 +162,9 @@ impl Display for Failure {
                 write!(formatter, "listening on {address}: {error}")
             }
             Failure::StartingWriter(error) => write!(formatter, "starting the writer: {error}"),
+            Failure::SaveDirectory { path, error } => {
+                write!(formatter, "the save directory {path}: {error}")
+            }
             Failure::Memory(error) => error.fmt(formatter),
             Failure::StartingWatch(error) => {
                 write!(formatter, "starting the memory watch: {error}")
@@ -568,6 +581,8 @@ fn run(
         max_transaction_rows,
         max_answer_rows,
         max_memory,
+        save_dir,
+        save_every,
     }: Run,
 ) -> Result<(), Failure> {
     let SpecFile { spec, definitions } = read_spec(&spec)?;
@@ -588,9 +603,10 @@ fn run(
         }
     }));
 
+    let saved = lock_save_directory(save_dir)?;
     let app = App::new(spec, limits);
     start_memory_watch(max_memory, app.memory_readings())?;
-    let writer = Writer::new(
+    let mut writer = Writer::new(
         app.clone(),
         Postgres::new(
             dsn,
@@ -602,6 +618,9 @@ fn run(
         ),
     )
     .reporting(log);
+    if let Some(saved) = saved {
+        writer = writer.saving(Box::new(saved), save_every);
+    }
     // Before the writer, whose failure may end the process at once.
     log(&format!("listening on {address}"));
     if let Some(Bound { address, .. }) = &health {
@@ -642,6 +661,18 @@ fn run(
     // Leaving closes the replication connections, and PostgreSQL drops
     // their temporary slots.
     Ok(())
+}
+
+/// The save directory, made and locked, before the writer starts: a
+/// second Straum on one directory stops here.
+fn lock_save_directory(save_dir: Option<String>) -> Result<Option<SaveDirectory>, Failure> {
+    let Some(path) = save_dir else {
+        return Ok(None);
+    };
+    match SaveDirectory::lock(Path::new(&path)) {
+        Ok(saved) => Ok(Some(saved)),
+        Err(error) => Err(Failure::SaveDirectory { path, error }),
+    }
 }
 
 /// Whether a panic on the thread named `thread` ends Straum. Only the
@@ -699,6 +730,9 @@ fn run_writer(mut writer: Writer<Postgres>) {
     loop {
         match writer.step() {
             Ok(Step::Started(lsn)) => log(&format!("loaded every table; streaming from {lsn}")),
+            Ok(Step::Resumed(lsn)) => {
+                log(&format!("resumed from the save file; streaming from {lsn}"));
+            }
             Ok(Step::Applied(_)) => {}
             Err(error) => {
                 log(&error.to_string());
@@ -880,6 +914,13 @@ mod tests {
                 "starting the memory watch: gone",
             ),
             (Failure::Serving(gone()), "serving HTTP: gone"),
+            (
+                Failure::SaveDirectory {
+                    path: "/data".into(),
+                    error: LockError::Held,
+                },
+                "the save directory /data: another process holds straum.lock",
+            ),
         ];
         for (failure, said) in cases {
             assert_eq!(failure.to_string(), said);
