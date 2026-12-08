@@ -7,7 +7,8 @@ gives the rules and the reasons. The
 [glossary](glossary.md#saved-state) gives each term.
 
 With `--save-dir`, `straum run --wal physical` saves its cells to a save
-file at an interval. A start resumes from that file when each check
+file at an interval and at a clean stop. A start resumes from that file
+when each check
 passes, and skips the full load
 ([ADR-0027](https://github.com/janbjorge/straum/blob/main/docs/adr/0027-a-restart-resumes-from-the-save-file.md)).
 Without `--save-dir`, each start loads each table from PostgreSQL.
@@ -454,7 +455,20 @@ straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
 straum: skipped a save at 0/17BE3F8: the stream knows no safe redo point yet
 ```
 
-A stop with SIGTERM does not save. The file of the last save stays.
+A stop with SIGTERM or SIGINT saves one more time, after the asks in
+flight end. The writer reads the server's WAL, saves as above and
+applies no more commits. Thus a restart catches up only on the WAL
+written after the stop. A WAL reading that fails gives no save, and the
+process exits 1 as on each other failure. Straum waits 10 seconds at
+most for this save, also after a second signal. A save that does not
+end in time keeps the file of the last save, and the log says:
+
+```text
+straum: the last save did not end in time: the next start uses the save before it
+```
+
+A stop during a load or a resume saves nothing. A kill or a crash saves
+nothing, and the file of the last save stays.
 
 ## Test the format
 

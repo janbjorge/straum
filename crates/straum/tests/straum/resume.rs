@@ -1,7 +1,8 @@
 //! A restart with `--save-dir` resumes from the save file (ADR-0027):
 //! the first run saves, the second resumes and answers as PostgreSQL
 //! does, and once the server removed the WAL from the saved redo point,
-//! the next start loads in full and deletes the file.
+//! the next start loads in full and deletes the file. A clean stop saves
+//! once more, and a kill does not.
 
 use std::path::Path;
 use std::thread;
@@ -74,6 +75,83 @@ fn remove_wal(pg: &PostgresContainer, next: &mut u32) {
             pg.psql("SELECT pg_switch_wal()");
         }
         pg.psql("CHECKPOINT");
+    }
+}
+
+/// An LSN written as in `0/16B3740`.
+fn lsn(text: &str) -> u64 {
+    let (high, low) = text.split_once('/').unwrap();
+    (u64::from_str_radix(high, 16).unwrap() << 32) | u64::from_str_radix(low, 16).unwrap()
+}
+
+/// The LSN after `marker` in the log.
+fn logged_lsn(log: &str, marker: &str) -> u64 {
+    let (_, after) = log.split_once(marker).unwrap_or_else(|| panic!("{log}"));
+    lsn(after.split([' ', ';', '\n']).next().unwrap())
+}
+
+/// With saves only each hour, a SIGTERM saves the store with the last
+/// write, and the restart resumes from that save. A SIGKILL saves
+/// nothing, so the start after it loads in full.
+#[test]
+fn a_clean_stop_saves_and_a_kill_does_not() {
+    let pg = physical_postgres();
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    pg.psql(TABLES);
+    set_up_physical(&pg, &spec);
+    let directory = scratch.path.join("save");
+    let saved = directory.join("straum.save");
+    let directory = directory.to_str().unwrap();
+    let dsn = pg.dsn("straum");
+    let args = [
+        "run",
+        &spec,
+        "--save-dir",
+        directory,
+        "--wal",
+        "physical",
+        "--listen",
+        "127.0.0.1:0",
+        "--save-every",
+        "3600",
+    ];
+
+    for (signal, next) in [("-KILL", 100), ("-TERM", 200)] {
+        let mut straum = run(&args, &dsn);
+        straum.wait_for_rows(&pg, "the full load");
+        // The first start has no file, and the kill left none.
+        let log = straum.log();
+        assert!(
+            log.contains("straum: loads each table in full: no save file reads whole"),
+            "{log}"
+        );
+        // A redo point that the stream knows, then the last write.
+        pg.psql("CHECKPOINT");
+        pg.psql("SELECT pg_log_standby_snapshot()");
+        let before = lsn(&pg.psql("SELECT pg_current_wal_lsn()"));
+        trip(&pg, next);
+        straum.wait_for_rows(&pg, "the last write");
+        let (code, log) = straum.stop(signal);
+        if signal == "-KILL" {
+            assert!(!log.contains("straum: saved the store at "), "{log}");
+            assert!(!exists(&saved), "{log}");
+            continue;
+        }
+        assert_eq!(code, Some(0), "{log}");
+        let saved_at = logged_lsn(&log, "straum: saved the store at ");
+        assert!(
+            saved_at > before,
+            "the save is before the last write:\n{log}"
+        );
+        assert!(exists(&saved), "{log}");
+
+        let mut again = run(&args, &dsn);
+        again.wait_for_rows(&pg, "the resume");
+        let log = again.log();
+        let resumed_at = logged_lsn(&log, "straum: resumes from the save file at ");
+        assert_eq!(resumed_at, saved_at, "{log}");
+        assert!(!log.contains("loaded every table"), "{log}");
     }
 }
 

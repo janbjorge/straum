@@ -8,10 +8,11 @@
 //! time before its changes, so a width kept only for a time drops what
 //! falls behind it. With a [`Saved`] port, a start resumes from the save
 //! file when [`decide`] allows it, and the writer saves the store at an
-//! interval (ADR-0027).
+//! interval and once more at a clean stop (ADR-0027).
 
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use straum_domain::{Identifier, RowError, Spec, Store};
@@ -56,6 +57,8 @@ pub struct Writer<S> {
     /// The save file, when the writer saves. `None` loads each start in
     /// full and saves nothing.
     saving: Option<Saving>,
+    /// Set by another thread at a clean stop: see [`Writer::stopper`].
+    stop: Arc<AtomicBool>,
 }
 
 /// The save file and when the next save falls due.
@@ -96,6 +99,9 @@ pub enum Step {
     Resumed(Lsn),
     /// Applied the commits queued, the last of which ends here.
     Applied(Lsn),
+    /// Read the server's WAL, saved the store once if saves are on, and
+    /// applied nothing: the stop that [`Writer::stopper`] asked for.
+    Stopped,
 }
 
 impl Progress {
@@ -199,6 +205,7 @@ impl<S: Source> Writer<S> {
             wal_due_at: Instant::now(),
             report: report_nothing,
             saving: None,
+            stop: Arc::default(),
         }
     }
 
@@ -226,6 +233,14 @@ impl<S: Source> Writer<S> {
         Writer { report, ..self }
     }
 
+    /// The flag that stops the writer. Set it at a clean stop: the next
+    /// step that follows the stream reads the server's WAL, saves once
+    /// if saves are on, and gives [`Step::Stopped`]. A load or a resume
+    /// in progress ends first. A failed step saves nothing.
+    pub fn stopper(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
     /// The app this writer keeps in step, for asks.
     pub fn app(&self) -> &App {
         &self.app
@@ -237,7 +252,9 @@ impl<S: Source> Writer<S> {
     /// queue is empty or a reading of the WAL is due. The wait for the lock
     /// does not count, so a long ask delays the reading and not the batch.
     /// After an error Straum is not ready and the writer is done: Straum
-    /// starts again with a new app and writer, from a new stream.
+    /// starts again with a new app and writer, from a new stream. Once the
+    /// flag of [`Writer::stopper`] is set, a step that follows the stream
+    /// gives [`Step::Stopped`].
     ///
     /// # Panics
     ///
@@ -245,7 +262,7 @@ impl<S: Source> Writer<S> {
     pub fn step(&mut self) -> Result<Step, Error> {
         let step = match self.phase {
             Phase::Loading => self.start(),
-            Phase::Following => self.apply_next().map(Step::Applied),
+            Phase::Following => self.apply_next(),
             Phase::Failed => panic!("{FAILED}"),
         };
         if step.is_err() {
@@ -421,10 +438,17 @@ impl<S: Source> Writer<S> {
         Ok(())
     }
 
-    fn apply_next(&mut self) -> Result<Lsn, Error> {
+    fn apply_next(&mut self) -> Result<Step, Error> {
         loop {
-            if Instant::now() >= self.wal_due_at {
+            let stopping = self.stop.load(Ordering::Relaxed);
+            // At a stop, the reading shows that the stream still works:
+            // a failed reading fails the step and saves nothing.
+            if stopping || Instant::now() >= self.wal_due_at {
                 self.take_wal_reading()?;
+            }
+            if stopping {
+                self.save();
+                return Ok(Step::Stopped);
             }
             self.save_if_due();
             let wait = self.wal_due_at.saturating_duration_since(Instant::now());
@@ -445,11 +469,11 @@ impl<S: Source> Writer<S> {
                     drop(progress);
                     // The reading of the WAL never runs under the lock.
                     if Instant::now() >= due_at {
-                        return Ok(commit.lsn);
+                        return Ok(Step::Applied(commit.lsn));
                     }
                     match self.source.next_commit(Duration::ZERO)? {
                         Some(next) => commit = next,
-                        None => return Ok(commit.lsn),
+                        None => return Ok(Step::Applied(commit.lsn)),
                     }
                 }
             }
@@ -457,16 +481,26 @@ impl<S: Source> Writer<S> {
     }
 
     /// Saves the store once the interval has passed since the last save
-    /// ended. A save holds the store's lock for reading: asks go on, and
-    /// the writer applies nothing until it ends. A save needs a redo point
-    /// from the stream, and the save is skipped without one. A failed save
-    /// keeps the old file, and Straum goes on.
+    /// ended.
     fn save_if_due(&mut self) {
+        if let Some(saving) = &self.saving
+            && Instant::now() >= saving.due_at
+        {
+            self.save();
+        }
+    }
+
+    /// Saves the store at the last commit applied, when saves are on. A
+    /// save holds the store's lock for reading: asks go on, and the writer
+    /// applies nothing until it ends. A save needs a redo point from the
+    /// stream, and the save is skipped without one. A failed save keeps
+    /// the old file, and Straum goes on.
+    fn save(&mut self) {
         let Some(saving) = &mut self.saving else {
             return;
         };
         // The start reads the origin, so a writer that follows has it.
-        let (Some(origin), true) = (saving.origin, Instant::now() >= saving.due_at) else {
+        let Some(origin) = saving.origin else {
             return;
         };
         let state = self.app.read();

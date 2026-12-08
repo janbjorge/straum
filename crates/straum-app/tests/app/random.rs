@@ -450,6 +450,7 @@ fn follow(seed: u64, tally: &mut Seen) {
 fn step(writer: &mut Writer<Fake>, tally: &mut Seen) -> Option<Lsn> {
     match writer.step() {
         Ok(Step::Started(lsn) | Step::Applied(lsn) | Step::Resumed(lsn)) => Some(lsn),
+        Ok(Step::Stopped) => panic!("nothing stops the writer"),
         Err(error) => {
             tally.failed += 1;
             if let Error::Unfit { .. } = error {

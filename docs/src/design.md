@@ -92,7 +92,9 @@ a reason of Straum ends `serve` with the error, and `run` exits 1; an
 accept that fails for one client's connection is passed by.
 
 `run_writer` logs a failed step's error and exits 1, and PostgreSQL
-drops the temporary slot as the connection closes. Straum never retries
+drops the temporary slot as the connection closes. With `--save-dir`,
+`run` sets the flag of `Writer::stopper` after the asks in flight
+end, and waits 10 s at most for the writer thread to return. Straum never retries
 inside the process: whatever runs it starts it again, and the new
 process loads afresh ([States](deploy.md#states)).
 
@@ -589,6 +591,9 @@ the stream reaches where the server stood. Then it swaps the store in,
 as after a load, and `Step::Resumed` says so. A `WalRemoved` before the
 saved LSN gives a full load in the same start. In the follow loop, the
 writer saves at each interval, with the redo point of `Source::redo`.
+When the stop flag is set, the next step reads the server's WAL, saves
+once and gives `Step::Stopped`. A failed reading fails the step, and
+the writer saves nothing.
 [The save file](save-file.md#a-start-from-the-save-file) gives each
 step.
 

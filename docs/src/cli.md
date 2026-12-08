@@ -114,7 +114,7 @@ changes and answers [asks](asks.md) over HTTP.
 | `--max-page-memory BYTES` | `1Gi` | Only with `--wal physical`, else a command line error: the rows Straum may hold from the WAL, pages and open transactions' changes, before it stops. It counts the rows' bytes, not the maps that track pages and transactions or the reader's buffer. That buffer holds a record that Straum reads, up to 1020 MiB, and a copy of it. Of a record that Straum passes by, it holds about one page. |
 | `--max-stream-memory BYTES` | `1Gi` | Commits Straum may hold, read from the stream ahead of the writer. Past it while the tables load, Straum [stops](how-it-works.md#following). After the load, a full queue waits for the writer. A transaction whose rows hold more bytes than this stops Straum too, on both streams ([Large transactions](deploy.md#large-transactions)). The queue and the transaction the stream reads can each hold this much, so the memory ahead of the writer can be up to twice the limit. It counts the rows' bytes, text by its length, not `Vec` slack. Without `--max-memory`, the ask bodies that Straum reads, the answers that it has not sent yet and the subscriptions may hold this much too ([Connections](deploy.md#connections)). Then the memory on top of the cells can be up to three times the limit. |
 | `--max-memory BYTES` | Off | Resident memory Straum may hold before it [stops](deploy.md#states). Straum reads resident memory about once a second from the start on, loads included, set or not, for [`straum status`](#straum-status): `VmRSS` in `/proc/self/status` on Linux, `ps -o rss=` where that file is missing, as on macOS. Where neither can be read, a set limit fails the start. A figure that can no longer be read while Straum runs stops it, set or not. Set it under the memory limit of the pod or host ([Kubernetes](deploy.md#kubernetes)). The ask bodies that Straum reads, the answers that it has not sent yet and the subscriptions may hold a quarter of it; an answer gets [503](asks.md#errors) when too few of these bytes are free, and 400 when it is larger than all of them, or of 4 GiB or more ([Connections](deploy.md#connections)). |
-| `--save-dir DIRECTORY` | Off | Only with `--wal physical`, else a command line error: the directory of the [save file](save-file.md#the-file-of-straum-run), made if it is not there. A start resumes from the file when each check passes, else it loads in full. The writer saves to it each `--save-every`. One Straum at a time holds the directory. |
+| `--save-dir DIRECTORY` | Off | Only with `--wal physical`, else a command line error: the directory of the [save file](save-file.md#the-file-of-straum-run), made if it is not there. A start resumes from the file when each check passes, else it loads in full. The writer saves to it each `--save-every`, and once at a clean stop. One Straum at a time holds the directory. |
 | `--save-every SECONDS` | `300` | The time from the end of a save, or from the start, to the next save. Only with `--save-dir`. |
 
 It logs to stderr, each line starting `straum: `: the address it
@@ -148,7 +148,9 @@ straum: loads each table in full: the server no longer holds the WAL from the sa
 
 On SIGTERM or SIGINT it stops accepting, finishes the asks in flight
 for at most 10 seconds and exits; PostgreSQL drops the slot as the
-connection closes. A second signal exits at once.
+connection closes. A second signal ends that wait at once. With
+`--save-dir`, Straum then saves once, in 10 seconds at most
+([Saves while Straum runs](save-file.md#saves-while-straum-runs)).
 
 ## straum plan
 

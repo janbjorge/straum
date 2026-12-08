@@ -5,7 +5,8 @@
 //! on a failure, while `straum-http` serves asks. A thread watches
 //! resident memory where Linux gives it (`memory.rs`), records it for
 //! `/status` and ends the process past `--max-memory`. With `--save-dir`,
-//! the writer resumes from the save file and saves to it (`saved.rs`).
+//! the writer resumes from the save file and saves to it (`saved.rs`),
+//! also once at a clean stop.
 //! The other commands talk to a running
 //! Straum through `client.rs`, or prompt at it (`shell.rs`). `straum inspect`
 //! reads a save file only (`inspect.rs`).
@@ -32,7 +33,10 @@ use std::net::{SocketAddr, TcpListener};
 use std::panic;
 use std::path::Path;
 use std::process::{self, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use rustyline::error::ReadlineError;
 use straum_app::{App, MemoryReadings, SourceError, Step, Writer};
@@ -63,6 +67,11 @@ const UNSUPPORTED: u8 = 5;
 
 // What a failed writer ends the process with, as every other failure.
 const WRITER_FAILED: i32 = 1;
+
+// How long a clean stop waits for the writer's last save. The chart
+// gives 30 s: 5 s of preStop sleep, 10 s of drain, this, and a margin.
+// A save cut off keeps the old file, as a kill does.
+const LAST_SAVE_DEADLINE: Duration = Duration::from_secs(10);
 
 // What the memory watch ends the process with, past `--max-memory` or
 // on a figure it can no longer read, as every other failure.
@@ -618,6 +627,7 @@ fn run(
         ),
     )
     .reporting(log);
+    let saves_at_stop = saved.is_some();
     if let Some(saved) = saved {
         writer = writer.saving(Box::new(saved), save_every);
     }
@@ -626,10 +636,7 @@ fn run(
     if let Some(Bound { address, .. }) = &health {
         log(&format!("serving /livez, /readyz and /status on {address}"));
     }
-    thread::Builder::new()
-        .name("straum-writer".into())
-        .spawn(move || run_writer(writer))
-        .map_err(Failure::StartingWriter)?;
+    let writer = spawn_writer(writer)?;
 
     // Asks are Straum SQL: read and their errors worded by straum-notation.
     let syntax = AskSyntax {
@@ -657,6 +664,9 @@ fn run(
         say_stopping,
     )
     .map_err(Failure::Serving)?;
+    if saves_at_stop {
+        writer.stop();
+    }
     log("stopped");
     // Leaving closes the replication connections, and PostgreSQL drops
     // their temporary slots.
@@ -721,8 +731,39 @@ fn say_stopping() {
     log("stopping: finishing the asks in flight");
 }
 
-/// Steps the writer until a step fails, then ends the process: Straum
-/// fails hard, and whatever runs it starts it again, from a new slot. No
+/// The writer thread: its stop flag, and the channel that says it ended.
+struct WriterThread {
+    stop: Arc<AtomicBool>,
+    ended: mpsc::Receiver<()>,
+}
+
+fn spawn_writer(writer: Writer<Postgres>) -> Result<WriterThread, Failure> {
+    let stop = writer.stopper();
+    let (ending, ended) = mpsc::channel();
+    thread::Builder::new()
+        .name("straum-writer".into())
+        .spawn(move || {
+            run_writer(writer);
+            ending.send(()).ok();
+        })
+        .map_err(Failure::StartingWriter)?;
+    Ok(WriterThread { stop, ended })
+}
+
+impl WriterThread {
+    /// Sets the stop flag, and waits for the writer's last save for
+    /// [`LAST_SAVE_DEADLINE`] at most.
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if self.ended.recv_timeout(LAST_SAVE_DEADLINE).is_err() {
+            log("the last save did not end in time: the next start uses the save before it");
+        }
+    }
+}
+
+/// Steps the writer until a clean stop sets its stop flag, then returns.
+/// When a step fails, ends the process: Straum fails hard, and whatever
+/// runs it starts it again, from a new slot. No
 /// state of a failed run carries over to answer from. Ending the process
 /// closes the replication connections, and PostgreSQL drops their
 /// temporary slots.
@@ -734,6 +775,7 @@ fn run_writer(mut writer: Writer<Postgres>) {
                 log(&format!("resumed from the save file; streaming from {lsn}"));
             }
             Ok(Step::Applied(_)) => {}
+            Ok(Step::Stopped) => return,
             Err(error) => {
                 log(&error.to_string());
                 process::exit(WRITER_FAILED);

@@ -5,7 +5,10 @@
 //! of the database at the same LSN. Each file must hold the store at its
 //! LSN, with the redo point that the stream gave.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -200,6 +203,7 @@ fn checked_step(
             tally.saves += usize::from(disk.save() != before);
             lsn
         }
+        Ok(Step::Stopped) => panic!("nothing stops the writer"),
         Err(error) => {
             assert!(!matches!(error, Error::Save(_)), "{error}");
             tally.failed += 1;
@@ -315,6 +319,50 @@ fn a_save_waits_for_its_interval() {
     assert!(matches!(writer.step(), Ok(Step::Started(_))));
     let lsn = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
     assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
+    assert_eq!(disk.save(), None);
+}
+
+/// A writer that saves each hour, and its first step, a full load.
+fn saving_each_hour(database: &Rc<RefCell<Database>>, disk: &Disk) -> Writer<Fake> {
+    let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(database));
+    let mut writer = writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600));
+    assert!(matches!(writer.step(), Ok(Step::Started(_))));
+    writer
+}
+
+/// A clean stop saves the store at the last commit applied, before the
+/// interval has passed, and then the writer applies nothing more.
+#[test]
+fn a_stop_saves_the_latest_applied_state() {
+    let database = database();
+    let disk = Disk::default();
+    let mut writer = saving_each_hour(&database, &disk);
+    let lsn = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
+    assert_eq!(disk.save(), None);
+    // Queued, and not applied: the stop takes no more commits.
+    database.borrow_mut().commit(vec![zone(2, "Bronx")]);
+    writer.stopper().store(true, Ordering::Relaxed);
+    assert_eq!(writer.step().unwrap(), Step::Stopped);
+    let save = disk.save().unwrap();
+    assert_eq!((save.lsn, save.redo), (lsn, Lsn(lsn.0 - 10)));
+    assert_eq!(save.origin, database.borrow().origin);
+    file_as_saved(&disk, &database.borrow(), lsn);
+    assert_eq!(writer.app().status().applied, Some(lsn));
+}
+
+/// A stop on a stream that failed saves nothing: the step fails, and the
+/// old file stays.
+#[test]
+fn a_failed_stream_does_not_save_at_a_stop() {
+    let database = database();
+    let disk = Disk::default();
+    let mut writer = saving_each_hour(&database, &disk);
+    let lsn = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
+    database.borrow_mut().drop_connection = true;
+    writer.stopper().store(true, Ordering::Relaxed);
+    assert!(writer.step().is_err());
     assert_eq!(disk.save(), None);
 }
 
