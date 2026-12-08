@@ -136,3 +136,118 @@ fn measure(name: &str, aggregate: &Aggregate) -> Measure {
         filter: Vec::new(),
     }
 }
+
+fn retained_rollup() -> Rollup {
+    let fact = Fact {
+        as_text: Vec::new(),
+        name: id("trips"),
+        table: Table {
+            schema: id("public"),
+            name: id("trips"),
+        },
+        time: Time {
+            column: id("at"),
+            width: Width {
+                seconds: DATE_BIN_SECONDS,
+            },
+            wider: vec![Width {
+                seconds: HOUR_SECONDS,
+            }],
+            retained: vec![Retention {
+                width: Width {
+                    seconds: DATE_BIN_SECONDS,
+                },
+                kept_for: Width {
+                    seconds: HOUR_SECONDS,
+                },
+            }],
+            name: id("bucket"),
+        },
+        refs: Vec::new(),
+        by_keys: vec![ByKey::Column {
+            column: id("pay"),
+            name: id("pay"),
+        }],
+        filter: Vec::new(),
+        measures: vec![measure("fare", &Aggregate::Sum(id("fare")))],
+    };
+    Rollup::new(&fact)
+}
+
+/// `add_rows` produces the same buckets, cells and sums as `add` for
+/// empty batches, contiguous runs, interleaved buckets, null times and
+/// rows before a retention horizon.
+#[test]
+fn add_rows_matches_add_across_bucket_runs_nulls_and_horizon() {
+    let mut batch = retained_rollup();
+    let mut one_by_one = retained_rollup();
+    batch.advance(7_200);
+    one_by_one.advance(7_200);
+
+    batch.add_rows(&[]).unwrap();
+    assert_eq!(batch.level_cells(), one_by_one.level_cells());
+
+    let rows: &[[Datum; 3]] = &[
+        // Dropped at date_bin (< 3600), kept at hour.
+        [Datum::Int(0), Datum::Int(1), Datum::Int(10)],
+        [Datum::Int(100), Datum::Int(1), Datum::Int(20)],
+        // Contiguous run in bucket 3600.
+        [Datum::Int(3_600), Datum::Int(1), Datum::Int(30)],
+        [Datum::Int(3_700), Datum::Int(2), Datum::Int(40)],
+        [Datum::Int(3_800), Datum::Int(1), Datum::Int(50)],
+        // Null-time run.
+        [Datum::Null, Datum::Int(3), Datum::Int(60)],
+        [Datum::Null, Datum::Int(3), Datum::Int(70)],
+        // Interleaved buckets and a dropped row in the middle.
+        [Datum::Int(4_500), Datum::Int(2), Datum::Int(80)],
+        [Datum::Int(3_599), Datum::Int(4), Datum::Int(90)],
+        [Datum::Int(3_650), Datum::Int(2), Datum::Int(100)],
+        [Datum::Int(7_200), Datum::Int(1), Datum::Int(110)],
+        [Datum::Int(7_300), Datum::Int(1), Datum::Int(120)],
+        [Datum::Null, Datum::Int(1), Datum::Int(130)],
+        // Dropped row at the end of the batch.
+        [Datum::Int(900), Datum::Int(5), Datum::Int(140)],
+    ];
+
+    let mut flat = Vec::with_capacity(rows.len() * 3);
+    for row in rows {
+        flat.extend_from_slice(row);
+        one_by_one.add(row).unwrap();
+    }
+    batch.add_rows(&flat).unwrap();
+
+    assert_eq!(batch.level_cells(), one_by_one.level_cells());
+    for level in 0..batch.level_count() {
+        let level = LevelIndex(level);
+        let actual = batch.buckets(level);
+        let expected = one_by_one.buckets(level);
+        assert_eq!(actual.len(), expected.len());
+        for ((start, actual_cells), (expected_start, expected_cells)) in
+            actual.iter().zip(expected.iter())
+        {
+            assert_eq!(start, expected_start);
+            assert_eq!(actual_cells.len(), expected_cells.len());
+            for cell in 0..expected_cells.len() {
+                let key = expected_cells.key(cell);
+                let actual_cell = actual_cells.find(key).expect("key exists");
+                assert_eq!(
+                    actual_cells.rows().get(actual_cell),
+                    expected_cells.rows().get(cell)
+                );
+                let State::Sum {
+                    sums: actual_sum, ..
+                } = actual_cells.state(InputIndex(0))
+                else {
+                    panic!("the first state is a sum");
+                };
+                let State::Sum {
+                    sums: expected_sum, ..
+                } = expected_cells.state(InputIndex(0))
+                else {
+                    panic!("the first state is a sum");
+                };
+                assert_eq!(actual_sum.get(actual_cell), expected_sum.get(cell));
+            }
+        }
+    }
+}

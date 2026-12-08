@@ -417,17 +417,19 @@ impl Rollup {
     /// of cells on its own thread, since they share nothing but the rows.
     /// If a row fails [`Rollup::add`]'s checks, none is added.
     pub(crate) fn add_rows(&mut self, rows: &[Datum]) -> Result<(), RowError> {
-        let rows: Vec<&[Datum]> = split_rows(rows, self.column_count())?.collect();
-        for row in &rows {
+        let width = self.column_count();
+        let chunks = split_rows(rows, width)?;
+        for row in chunks.clone() {
             self.check(row)?;
         }
         let mut keys = mem::take(&mut self.key);
         keys.clear();
-        for row in &rows {
+        for row in chunks {
             self.code(row, &mut keys);
         }
         let coded = CodedRows {
-            rows: &rows,
+            rows,
+            row_width: width,
             keys: &keys,
             key_parts: self.key_columns.len(),
         };

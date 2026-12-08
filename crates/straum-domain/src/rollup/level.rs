@@ -53,7 +53,8 @@ pub struct KeptFrom {
 #[derive(Clone, Copy)]
 pub(super) struct CodedRows<'a> {
     // Borrowed from the load, so each level's thread reads the one copy.
-    pub(super) rows: &'a [&'a [Datum]],
+    pub(super) rows: &'a [Datum],
+    pub(super) row_width: usize,
     /// `key_parts` codes a row, end to end.
     pub(super) keys: &'a [u32],
     pub(super) key_parts: usize,
@@ -89,46 +90,75 @@ struct Run {
 impl Level {
     /// The start of the bucket `time` falls in; none for a null time.
     pub(super) fn bucket(&self, time: &Datum) -> Option<i64> {
-        match *time {
-            // Unchecked: `Rollup::check_time` turned away every time whose
-            // bucket start `i64` can't hold before the row got here.
-            Datum::Int(seconds) => {
-                let width = i64::from(self.width.seconds);
-                Some(seconds.div_euclid(width) * width)
-            }
-            _ => None,
-        }
+        bucket_of(self.width, time)
     }
 
     /// Adds a checked row under its key codes.
     pub(super) fn add(&mut self, row: &[Datum], key: &[u32], inputs: &[Input]) -> Shift {
-        if self.dropped(&row[TIME]) {
+        let start = self.bucket(&row[TIME]);
+        if self.dropped_bucket(start) {
             return Shift::Same;
         }
-        let cells = self.cells_of(&row[TIME], key.len(), inputs);
-        let entry = cells.entry(key);
-        let cell = entry.position;
-        cells.rows.add(cell, 1);
-        for (state, input) in cells.states.iter_mut().zip(inputs) {
-            state.add(cell, &row[input.column.0]);
+        let cells = self.cells_of_bucket(start, key.len(), inputs);
+        if add_row(cells, row, key, inputs) {
+            Shift::New
+        } else {
+            Shift::Same
         }
-        if entry.new { Shift::New } else { Shift::Same }
     }
 
     /// The cells of the bucket `time` falls in, made if it has none.
     fn cells_of(&mut self, time: &Datum, key_parts: usize, inputs: &[Input]) -> &mut Cells {
         let start = self.bucket(time);
+        self.cells_of_bucket(start, key_parts, inputs)
+    }
+
+    /// The cells of the bucket at `start`, made if it has none.
+    fn cells_of_bucket(
+        &mut self,
+        start: Option<i64>,
+        key_parts: usize,
+        inputs: &[Input],
+    ) -> &mut Cells {
         (self.buckets.entry(start)).or_insert_with(|| Cells::new(key_parts, new_states(inputs, 0)))
     }
 
     /// Adds every row of a load; how many cells are new.
     pub(super) fn add_coded(&mut self, coded: CodedRows<'_>, inputs: &[Input]) -> usize {
+        let width = coded.row_width;
         let parts = coded.key_parts;
+        let row_count = coded.rows.len() / width;
+        if row_count == 0 {
+            return 0;
+        }
+        let bucket_width = self.width;
         let mut new_cells = 0;
-        for (row_index, row) in coded.rows.iter().enumerate() {
-            let key = &coded.keys[row_index * parts..][..parts];
-            if let Shift::New = self.add(row, key, inputs) {
-                new_cells += 1;
+        let mut row_index = 0;
+        let mut start = bucket_of(bucket_width, &coded.rows[TIME]);
+        while row_index < row_count {
+            if self.dropped_bucket(start) {
+                row_index += 1;
+                if row_index < row_count {
+                    start = bucket_of(bucket_width, &coded.rows[row_index * width + TIME]);
+                }
+                continue;
+            }
+            let cells = self.cells_of_bucket(start, parts, inputs);
+            loop {
+                let row = &coded.rows[row_index * width..][..width];
+                let key = &coded.keys[row_index * parts..][..parts];
+                if add_row(cells, row, key, inputs) {
+                    new_cells += 1;
+                }
+                row_index += 1;
+                if row_index == row_count {
+                    break;
+                }
+                let next_start = bucket_of(bucket_width, &coded.rows[row_index * width + TIME]);
+                if next_start != start {
+                    start = next_start;
+                    break;
+                }
             }
         }
         new_cells
@@ -141,10 +171,11 @@ impl Level {
         key: &[u32],
         inputs: &[Input],
     ) -> Result<Shift, RowError> {
-        if self.dropped(&row[TIME]) {
+        let start = self.bucket(&row[TIME]);
+        if self.dropped_bucket(start) {
             return Ok(Shift::Same);
         }
-        let Entry::Occupied(mut bucket) = self.buckets.entry(self.bucket(&row[TIME])) else {
+        let Entry::Occupied(mut bucket) = self.buckets.entry(start) else {
             return Err(RowError::Missing);
         };
         let cells = bucket.get_mut();
@@ -201,11 +232,11 @@ impl Level {
         Ok(Shift::Removed)
     }
 
-    /// Whether `time` falls before the horizon, in a bucket this level
+    /// Whether `start` falls before the horizon, in a bucket this level
     /// dropped or never makes. A null time falls in no bucket an ask reads,
     /// so its bucket is always kept.
-    fn dropped(&self, time: &Datum) -> bool {
-        let (Some(start), Some(kept_from)) = (self.bucket(time), self.kept_from()) else {
+    fn dropped_bucket(&self, start: Option<i64>) -> bool {
+        let (Some(start), Some(kept_from)) = (start, self.kept_from()) else {
             return false;
         };
         start < kept_from
@@ -271,6 +302,30 @@ impl Level {
         let buckets = self.buckets.range(Some(from)..Some(to));
         buckets.map(move |(start, cells)| covered(width, *start, cells))
     }
+}
+
+/// The start of the bucket `time` falls in; none for a null time.
+fn bucket_of(width: Width, time: &Datum) -> Option<i64> {
+    match *time {
+        // Unchecked: `Rollup::check_time` turned away every time whose
+        // bucket start `i64` can't hold before the row got here.
+        Datum::Int(seconds) => {
+            let seconds_per_bucket = i64::from(width.seconds);
+            Some(seconds.div_euclid(seconds_per_bucket) * seconds_per_bucket)
+        }
+        _ => None,
+    }
+}
+
+/// Adds `row` under `key` to `cells`; true when the cell is new.
+fn add_row(cells: &mut Cells, row: &[Datum], key: &[u32], inputs: &[Input]) -> bool {
+    let entry = cells.entry(key);
+    let cell = entry.position;
+    cells.rows.add(cell, 1);
+    for (state, input) in cells.states.iter_mut().zip(inputs) {
+        state.add(cell, &row[input.column.0]);
+    }
+    entry.new
 }
 
 /// Takes out `cell`, whose last row went, and its bucket with it once

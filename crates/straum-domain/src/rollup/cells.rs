@@ -205,7 +205,7 @@ impl Cells {
 
     /// Indexes the cells anew, in as few slots as they need.
     fn reindex(&mut self) {
-        self.index = Index::default();
+        self.index = Index::with_room(self.len());
         for cell in 0..self.len() {
             let keys = Keys {
                 codes: &self.keys,
@@ -332,6 +332,40 @@ mod tests {
             // What it gave it takes in again, and is as it was either way.
             assert!(!gives || cells.absorb(0, count, &other.states, 0));
             assert_eq!(held(&cells), before, "{others:?}");
+        }
+    }
+
+    /// Reindexing empty, small and large buckets preserves every key and
+    /// its row count.
+    #[test]
+    fn reindex_preserves_cells_across_sizes() {
+        for count in [0_u32, 1, 3, 200] {
+            let mut cells = Cells::new(1, vec![State::with_room(StateKind::Sum, 0)]);
+            for code in 0..count {
+                let entry = cells.entry(&[code]);
+                assert!(entry.new);
+                cells.rows.add(entry.position, u64::from(code) + 1);
+                cells.states[0].add(entry.position, &Datum::Int(i64::from(code)));
+            }
+            let map: Vec<u32> = (0..count).map(|code| code + 10).collect();
+            cells.recode(&[Some(map)]);
+            assert_eq!(cells.len(), count as usize);
+            for code in 0..count {
+                let position = cells.find(&[code + 10]).expect("recoded key exists");
+                assert_eq!(cells.rows.get(position), u64::from(code) + 1);
+            }
+            if count == 200 {
+                // Remove most cells to trigger `shrink_if_sparse`.
+                for code in 0..180_u32 {
+                    let position = cells.find(&[code + 10]).expect("key exists");
+                    cells.swap_remove(position);
+                }
+                assert_eq!(cells.len(), 20);
+                for code in 180..200_u32 {
+                    let position = cells.find(&[code + 10]).expect("kept key exists");
+                    assert_eq!(cells.rows.get(position), u64::from(code) + 1);
+                }
+            }
         }
     }
 }
