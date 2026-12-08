@@ -230,14 +230,14 @@ change, and stops if none does within 10 s. The stream stays open
 during that wait.
 
 With `--save-dir`, Straum saves its cells at an interval and at a clean
-stop, with the LSN
-of the last applied commit and a checkpoint redo point (ADR-0027). A
-start reads the save file, then deletes it. When the file agrees with
-the server, the spec and this build, Straum makes a new temporary slot
-and streams from the saved redo point. It skips each commit at or below
-the saved LSN. If the server no longer holds that WAL, Straum loads in
-full. [The save file](save-file.md#a-start-from-the-save-file) gives
-each check.
+stop, with the LSN of the last applied commit and a checkpoint redo
+point (ADR-0027). A start reads the save file, then deletes it. When the
+file agrees with the server, the spec and this build, Straum makes a new
+temporary slot and streams from the saved redo point. It skips each
+commit at or below the saved LSN. If the server no longer holds the WAL
+up to the saved LSN, Straum loads in full.
+[The save file](save-file.md#a-start-from-the-save-file) gives each
+check.
 
 ## Answering an ask
 

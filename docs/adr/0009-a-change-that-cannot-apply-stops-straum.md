@@ -12,8 +12,8 @@ that exits.
 ## Decision
 
 A failure of the writer or the server ends Straum with exit 1. The next
-start makes a new slot and loads in full. When the resume ships, the
-physical stream can resume from the save file (ADR-0027). Straum also
+start makes a new slot and loads in full, or the physical stream
+resumes from the save file (ADR-0027). Straum also
 stops past `--max-transaction-rows`, `--max-stream-memory`,
 `--max-retained-wal` and `--max-memory` (ADR-0010). Azure fixes
 `max_slot_wal_keep_size` at `-1`, so there `--max-retained-wal` is the

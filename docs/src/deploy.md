@@ -248,8 +248,8 @@ speaks HTTP/2 to the browser removes this limit.
 
 *Loading turns Ready once every table is in. Ready turns Lagging past
 `--max-lag` and back when it catches up. Any failure ends the process
-with exit 1, and the new process whatever runs Straum starts loads from
-a new slot. SIGTERM leads to Stopping.*
+with exit 1, and the new process whatever runs Straum starts loads or
+resumes from a new slot. SIGTERM leads to Stopping.*
 
 | State | `/readyz` | Asks |
 | --- | --- | --- |
@@ -352,8 +352,9 @@ A new spec rolls the pod. Unless `save.persistent` is set, the new
 pod loads every table before the old one stops, so asks keep answering, and PostgreSQL holds two slots until
 the old pod is gone. Kubernetes gives that load an hour before it calls
 the rollout failed. A stopping pod leaves the Service, pauses 5
-seconds, then takes SIGTERM and finishes the asks in flight, within its
-30 second grace period.
+seconds, then takes SIGTERM and finishes the asks in flight. With a save
+file, it then saves once. All of this fits in its 30 second grace
+period.
 
 The chart passes `--listen 0.0.0.0:8080`, or `[::]:8080` on an
 IPv6-only cluster, so any pod that reaches the Service can ask
@@ -407,9 +408,13 @@ so that a deploy resumes too. The claim is ReadWriteOnce and attaches
 to one node only. Thus the chart uses the `Recreate` strategy: the
 old pod stops before the new one starts, and asks get no answer until
 the new pod is ready. With `save.persistent`, `replicaCount` is 1 at
-most. PostgreSQL stays the source of truth. Each start checks the file
+most.
+
+PostgreSQL stays the source of truth. Each start checks the file
 against the server and loads in full when a check fails, so a lost
-claim costs only a full load.
+claim costs only a full load. With `save.persistent`, a new spec gives a
+gap in answers: the spec hash changes, so the new pod loads in full
+after the old pod stops.
 
 To examine a save file in the pod, run
 `kubectl exec POD -- /straum inspect PATH`. The command only reads the

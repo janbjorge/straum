@@ -40,10 +40,11 @@ bundle, from existing Secrets. `scripts/check-chart.py` runs
 Kubernetes the chart takes, read from its `kubeVersion`, and on 1.36.
 The chart requires 1.30 or newer: its preStop pause is a sleep action,
 on by default from 1.30 and stable from 1.34.
-When the resume ships, the save file lives on an `emptyDir` by default
-(ADR-0027). An opt-in chart value puts it on a volume that survives a
-deploy, with a StatefulSet or the Recreate strategy. The surge rollout
-of the Deployment stays the default, and the root stays read-only.
+With `wal: physical`, the save file lives on an `emptyDir` by default
+(ADR-0027). The opt-in value `save.persistent` puts it on a claim that
+survives a deploy, and the Deployment then uses the Recreate strategy.
+The surge rollout of the Deployment stays the default, and the root
+stays read-only.
 
 Besides the chart, `deploy/` holds two more ways to run the same
 image, chosen to cover where long-running services run: Docker

@@ -14,8 +14,8 @@ buckets could stay, be dropped, or move out of memory.
 Every bucket of every width stays in memory for as long as Straum
 runs, unless the spec keeps the width for a time (ADR-0004). Memory is
 sized for the whole range the spec's facts hold, and a restart loads
-from PostgreSQL. When the resume ships, a restart of the physical
-stream can read the cells from the save file instead (ADR-0027).
+from PostgreSQL. With `--save-dir`, a restart of the physical stream
+can read the cells from the save file instead (ADR-0027).
 
 A width written `keep('<width>', '<duration>')` keeps its buckets from
 a horizon on: PostgreSQL's time less the duration, floored to the
@@ -68,8 +68,8 @@ a count of cells bounds bytes only loosely.
 - `GET /views` and `straum views` show each width's cells, so an
   operator sees which width costs the memory.
 - Not yet: keeping the widest width for a time, and a sliding window.
-- The root filesystem stays read-only (ADR-0012). Straum keeps nothing
-  on disk until the resume ships. Then it keeps one save file on a
-  volume, and it never answers from that file (ADR-0027).
+- The root filesystem stays read-only (ADR-0012). With `--save-dir`,
+  Straum keeps one save file on a volume, and it never answers from
+  that file (ADR-0027).
 - Bringing spill back starts from `git log -p` on this record and on
   `crates/straum-domain/src/sealed.rs`.

@@ -1,18 +1,20 @@
 # The save file
 
-How does Straum write its state to disk, and how does it know that the
-file it reads back is correct? The code is in `crates/straum-disk`.
-[ADR-0026](https://github.com/janbjorge/straum/blob/main/docs/adr/0026-the-save-file-is-a-container-of-checked-sections.md)
-gives the rules and the reasons. The
-[glossary](glossary.md#saved-state) gives each term.
-
-With `--save-dir`, `straum run --wal physical` saves its cells to a save
-file at an interval and at a clean stop. A start resumes from that file
-when each check
-passes, and skips the full load
+A full load reads each row of each spec table, and each restart puts
+that load on PostgreSQL again. With `--save-dir`, `straum run --wal
+physical` saves its cells to a save file, at an interval and at a clean
+stop. A start resumes from that file when each check passes, and skips
+the full load
 ([ADR-0027](https://github.com/janbjorge/straum/blob/main/docs/adr/0027-a-restart-resumes-from-the-save-file.md)).
 Without `--save-dir`, each start loads each table from PostgreSQL.
+
+This page tells how Straum writes the file, and how it knows that the
+file it reads back is correct. Then it tells how `straum run` uses the
+file. The format is in `crates/straum-disk`, and
+[ADR-0026](https://github.com/janbjorge/straum/blob/main/docs/adr/0026-the-save-file-is-a-container-of-checked-sections.md)
+gives the rules and the reasons.
 [`straum inspect`](cli.md#straum-inspect) reads a file for a person.
+The [glossary](glossary.md#saved-state) gives each term.
 
 ## Why Straum has its own format
 
@@ -422,7 +424,7 @@ A start does these steps (`Writer` in `straum-app`):
 1. Read the origin from the server.
 2. Read the file. A damaged file, a file of another layout, a store
    that does not decode for the spec and a missing file each count as
-   no file. The log says why.
+   no file. The log says `cannot use the save file:` and the reason.
 3. Delete the file. Thus a resume that fails is never tried again, and
    the next start loads in full.
 4. Call `decide`. A full load says its reason in the log, for example
@@ -448,7 +450,8 @@ save writes the store, the LSN of the last commit that the writer
 applied, and the newest safe redo point that the stream gives for that
 LSN (`Source::redo`). Without a safe redo point, the writer skips the
 save and tries again after the interval. A save that fails keeps the
-old file, and Straum goes on. The log says each outcome:
+old file, and Straum goes on. The log says each outcome, and a failed
+save says `the save at LSN failed:` and the error:
 
 ```text
 straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
@@ -467,8 +470,10 @@ end in time keeps the file of the last save, and the log says:
 straum: the last save did not end in time: the next start uses the save before it
 ```
 
-A stop during a load or a resume saves nothing. A kill or a crash saves
-nothing, and the file of the last save stays.
+The same 10 seconds also cover a load or a resume that is in
+progress at the stop. The writer saves only after it ends, so a long
+load or resume saves nothing. A kill or a crash saves nothing, and the
+file of the last save stays.
 
 ## Test the format
 

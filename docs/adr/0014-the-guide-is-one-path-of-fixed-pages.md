@@ -1,6 +1,6 @@
 # ADR-0014: The guide is one path of fixed pages
 
-Status: Accepted 2026-11-16; revised 2026-12-07
+Status: Accepted 2026-11-16; revised 2026-12-08
 
 ## Context
 
@@ -62,9 +62,11 @@ Off the path, looked up rather than read:
   names the code; the mechanism it links to How Straum works.
   `save-file.md` is the save file: why Straum has its own format, the
   layout from the file to the byte, the CRCs, the reader's outcomes,
-  the durable save, how a later version extends it. It owns the byte
-  maps and the example of `straum inspect`. ADR-0026 owns the decision
-  and the reasons; `cli.md` owns the command and its exit codes.
+  the durable save, how a later version extends it. It also owns the
+  file of `straum run`: the origin, the steps of a start that resumes,
+  and when Straum saves. It owns the byte maps and the example of
+  `straum inspect`. ADR-0026 and ADR-0027 own the decisions and the
+  reasons; `cli.md` owns the command, its flags and its exit codes.
 
 Rules for every page:
 

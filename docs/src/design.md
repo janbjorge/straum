@@ -94,9 +94,10 @@ accept that fails for one client's connection is passed by.
 `run_writer` logs a failed step's error and exits 1, and PostgreSQL
 drops the temporary slot as the connection closes. With `--save-dir`,
 `run` sets the flag of `Writer::stopper` after the asks in flight
-end, and waits 10 s at most for the writer thread to return. Straum never retries
-inside the process: whatever runs it starts it again, and the new
-process loads afresh ([States](deploy.md#states)).
+end, and waits 10 s at most for the writer thread to return. Straum
+never retries inside the process: whatever runs it starts it again,
+and the new process loads afresh or resumes from the save file
+([States](deploy.md#states)).
 
 `straum plan --copy` writes the psql scripts that copy the spec's
 tables into another database (ADR-0015) and reads no database itself,
@@ -552,51 +553,54 @@ answer can, for at most the 10 s of the drain.
 
 ## The save file
 
-`straum-disk` writes the state of Straum to a save file, and reads it
-back with a check of each part (ADR-0026). [The save file](save-file.md)
-tells why Straum has its own format and gives the layout to the byte.
+A start without a save file loads each table again. With `--save-dir`,
+the binary gives the `Writer` a `Saved` port, and the writer saves the
+store and resumes from it (ADR-0027).
+[The save file](save-file.md) tells why Straum has its own format,
+gives the layout to the byte and gives each step of a start.
 
-`decide` in `straum-app` (`resume.rs`) chooses at a start if Straum
-resumes from the save file or loads each table in full (ADR-0027). It
-compares the origin of the save with the origin of this build, the spec
-and the server. Only the physical stream resumes, and each doubt gives
-a full load. `refused` chooses when the server refuses the WAL of a
-resume.
+`straum-disk` writes the save file in checked sections, reads it back
+with a check of each part, and makes each save durable (ADR-0026).
+`saved.rs` in the binary implements `Saved` on it, and puts the store
+in one section.
 
-`Postgres::resume` in `straum-pg` starts a resume. It makes a new
-temporary physical slot and streams from the saved redo point. A status
-update with that redo point goes to the server at once, so the slot
-holds the WAL of the catch-up. The pipeline skips each commit that ends
-at or below the saved LSN, and applies the commits after it as usual.
-No table loads.
+A start first reads the origin from `Source::origin` (`origin.rs` in
+`straum-pg`). Then it reads the save file and deletes it, so that a
+resume that fails is never tried again. `decide` in `straum-app`
+(`resume.rs`) compares the origin of the save with the origin of this
+build, the spec and the server. Only the physical stream resumes, and
+each doubt gives a full load.
 
-The stream finds the redo point of the next save (`wal/redo.rs`). The
-first `RUNNING_XACTS` after a checkpoint record gives `next_xid`. A
-later one with an oldest running xid at or past it makes the redo point
-safe from that record on. Each transaction that runs then got its xid
-after the redo point, so a resume reads it whole. `Postgres::redo`
-gives the newest safe redo point for an applied LSN, or `None`.
+For a resume, `Postgres::resume` in `straum-pg` makes a new temporary
+physical slot and streams from the saved redo point. A status update
+with that redo point goes to the server at once, so the slot holds the
+WAL of the catch-up. The pipeline skips each commit that ends at or
+below the saved LSN. The writer applies the commits after it to the
+saved store outside the lock, until the stream reaches where the server
+stood. Then it swaps the store in, as after a load, and
+`Step::Resumed` says so. No table loads.
 
-A resume can fail in two ways, and a full load then follows. A server
-that no longer holds the WAL sends `58P01`, and the source gives a
-`WalRemoved` error with the LSN that the stream reached. A commit after
-the saved LSN that is not whole in the WAL read stops the stream.
+A resume can fail in two ways. A server that no longer holds the WAL
+sends `58P01`, and the source gives a `WalRemoved` error with the LSN
+that the stream reached. Before the saved LSN, `refused` gives a full
+load in the same start. A `WalRemoved` at or after the saved LSN fails
+the writer, as does a commit after the saved LSN that is not whole in
+the WAL read. Then Straum stops, and the next start loads in full,
+because the file is gone.
 
-The `Writer` puts these parts together when the binary gives it a
-`Saved` port, which `--save-dir` does. At a start it reads the origin
-from `Source::origin` (`origin.rs` in `straum-pg`), reads the save
-file and deletes it, then calls `decide`. For a resume it applies the
-commits after the saved LSN to the saved store outside the lock, until
-the stream reaches where the server stood. Then it swaps the store in,
-as after a load, and `Step::Resumed` says so. A `WalRemoved` before the
-saved LSN gives a full load in the same start. In the follow loop, the
-writer saves at each interval, with the redo point of `Source::redo`.
-When the stop flag is set, the next step reads the server's WAL, saves
-once and gives `Step::Stopped`. A failed reading fails the step, and
-the writer saves nothing.
-[The save file](save-file.md#a-start-from-the-save-file) gives each
-step.
+A save needs a safe redo point, which the stream finds in
+`wal/redo.rs`. The first `RUNNING_XACTS` after a checkpoint record
+gives `next_xid`. A later one with an oldest running xid at or past it
+makes the redo point safe from that record on. Each transaction that
+runs then got its xid after the redo point, so a resume reads it whole.
+`Postgres::redo` gives the newest safe redo point for an applied LSN,
+or `None`.
 
+In the follow loop, the writer saves at each interval with the redo
+point of `Source::redo`, and skips the save on `None`. At a clean
+stop, `run` sets the flag of `Writer::stopper`. The next step reads
+the server's WAL, saves once and gives `Step::Stopped`. A failed
+reading fails the step, and the writer saves nothing.
 
 ## Model
 
