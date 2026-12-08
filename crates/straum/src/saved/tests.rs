@@ -2,10 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use straum_app::{Lsn, Origin, Save, Saved};
-use straum_disk::LockError;
+use straum_disk::{Criticality, FileId, FileWriter, LockError};
 use straum_domain::{ColumnType, Datum, Spec, Store};
 
-use super::{NAME, SaveDirectory};
+use super::{NAME, STORE, SaveDirectory, header_of};
 use crate::inspect::KNOWN_TAGS;
 
 /// An empty directory of the test's own.
@@ -135,5 +135,113 @@ fn a_second_process_cannot_hold_the_directory() {
     assert!(matches!(SaveDirectory::lock(&path), Err(LockError::Held)));
     drop(held);
     assert!(SaveDirectory::lock(&path).is_ok());
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A section of a save file that a test writes by hand.
+enum Section {
+    Store,
+    /// A section with a tag that Straum does not know.
+    Other(Criticality),
+}
+
+/// Writes the save file in `path` with `sections`, in that order.
+fn write_by_hand(path: &std::path::Path, spec: &Spec, sections: &[Section]) {
+    let file = fs::File::create(path.join(NAME)).unwrap();
+    let mut writer = FileWriter::new(file, FileId([5; 16]), &header_of(&save())).unwrap();
+    for section in sections {
+        match section {
+            Section::Store => {
+                let payload = bytes(&store(spec));
+                writer
+                    .write_section(STORE, Criticality::Critical, &payload, 1_024)
+                    .unwrap();
+            }
+            Section::Other(criticality) => {
+                writer
+                    .write_section(9, *criticality, b"other", 1_024)
+                    .unwrap();
+            }
+        }
+    }
+    writer.finish().unwrap();
+}
+
+/// A section of another tag that is optional is skipped. A critical one,
+/// before or after the store, makes the file unusable, and a file without
+/// a store is unusable too.
+#[test]
+fn a_section_of_another_tag_is_skipped_only_if_optional() {
+    let path = directory("tags");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    let optional = Section::Other(Criticality::Optional);
+    write_by_hand(&path, &spec, &[optional, Section::Store]);
+    let (read, decoded) = saved.read(&spec).unwrap().unwrap();
+    assert_eq!(read, save());
+    assert_eq!(bytes(&decoded), bytes(&store(&spec)));
+    let unknown = "is critical, and its tag 9 is unknown";
+    let cases = [
+        (
+            vec![Section::Other(Criticality::Critical), Section::Store],
+            unknown,
+        ),
+        (
+            vec![Section::Store, Section::Other(Criticality::Critical)],
+            unknown,
+        ),
+        (vec![], "the file holds no store"),
+        (
+            vec![Section::Other(Criticality::Optional)],
+            "the file holds no store",
+        ),
+    ];
+    for (sections, said) in cases {
+        write_by_hand(&path, &spec, &sections);
+        let error = saved.read(&spec).unwrap_err().to_string();
+        assert!(error.ends_with(said), "{error}");
+        assert!(error.starts_with(&path.join(NAME).display().to_string()));
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A file that is there but cannot be opened is an error, not a missing
+/// file: only a missing file starts a full load without a reason.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_opened_is_not_a_missing_file() {
+    let path = directory("unopened");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    assert!(saved.read(&spec).unwrap().is_none());
+    // A link to itself cannot be opened.
+    std::os::unix::fs::symlink(NAME, path.join(NAME)).unwrap();
+    let error = saved.read(&spec).unwrap_err().to_string();
+    assert!(
+        error.starts_with(&path.join(NAME).display().to_string()),
+        "{error}"
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A write that cannot put the file in place fails and names the file.
+/// When the place is free again, the next write succeeds.
+#[test]
+fn a_write_that_cannot_put_the_file_in_place_fails() {
+    let path = directory("unplaced");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    // A directory in the place of the file cannot be replaced by a file.
+    fs::create_dir(path.join(NAME)).unwrap();
+    fs::write(path.join(NAME).join("keep"), b"").unwrap();
+    let error = saved.write(&save(), &store(&spec)).unwrap_err().to_string();
+    assert!(error.contains("cannot put the file in place"), "{error}");
+    assert!(
+        error.starts_with(&path.join(NAME).display().to_string()),
+        "{error}"
+    );
+    fs::remove_dir_all(path.join(NAME)).unwrap();
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert_eq!(saved.read(&spec).unwrap().unwrap().0, save());
     fs::remove_dir_all(path).unwrap();
 }

@@ -819,6 +819,29 @@ mod tests {
         assert!(ends_straum(None));
     }
 
+    /// Without --save-dir nothing is locked. A save directory that another
+    /// process holds stops the start, so that two processes never write
+    /// one save file.
+    #[test]
+    fn a_held_save_directory_stops_the_start() {
+        assert!(lock_save_directory(None).unwrap().is_none());
+        let path = env::temp_dir().join(format!("straum-main-held-{}", process::id()));
+        let _ = fs::remove_dir_all(&path);
+        let text = path.display().to_string();
+        let held = lock_save_directory(Some(text.clone())).unwrap();
+        assert!(held.is_some());
+        let failure = lock_save_directory(Some(text.clone()))
+            .err()
+            .expect("a second lock fails");
+        assert_eq!(
+            failure.to_string(),
+            format!("the save directory {text}: another process holds straum.lock")
+        );
+        drop(held);
+        assert!(lock_save_directory(Some(text)).unwrap().is_some());
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn reads_asks_as_straum_sql() {
         let Err(errors) = read_ask("SELECT trips", &[]) else {
