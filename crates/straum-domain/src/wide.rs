@@ -31,6 +31,16 @@ const TEN_TO_19: u128 = 10_000_000_000_000_000_000;
 impl U256 {
     pub(crate) const ZERO: U256 = U256 { high: 0, low: 0 };
 
+    /// The high half and the low half, as a save writes them.
+    pub(crate) fn halves(self) -> [u128; 2] {
+        [self.high, self.low]
+    }
+
+    /// The number of these halves.
+    pub(crate) fn from_halves(high: u128, low: u128) -> U256 {
+        U256 { high, low }
+    }
+
     /// The whole product of two `u128`s, which no `u128` holds.
     pub fn product(left: u128, right: u128) -> U256 {
         let (left_high, left_low) = (left >> 64, left & LOW_64);

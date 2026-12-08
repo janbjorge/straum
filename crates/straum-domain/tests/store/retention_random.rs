@@ -97,7 +97,7 @@ fn floor_to(at: i64, width: u32) -> i64 {
 /// No retention, the quarter hour alone, or the quarter hour, the hour
 /// and maybe the day, each kept for a whole number of the next wider
 /// width and no less than the width before.
-fn random_retention(rng: &mut Rng) -> Vec<Retention> {
+pub(crate) fn random_retention(rng: &mut Rng) -> Vec<Retention> {
     let quarter = keep(WIDTH, HOUR * *rng.pick(&[1, 6, 24, 72]));
     match rng.below(3) {
         0 => Vec::new(),

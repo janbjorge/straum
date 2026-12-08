@@ -69,6 +69,18 @@ impl Index {
         (slot + 1) & (self.slots.len() - 1)
     }
 
+    /// No cells yet, with slots for `cells` cells.
+    pub(crate) fn with_room(cells: usize) -> Index {
+        let mut slots = 4;
+        while slots * 3 < cells * 4 {
+            slots *= 2;
+        }
+        Index {
+            slots: vec![EMPTY; slots],
+            seed: Seeded::default(),
+        }
+    }
+
     /// How many slots the index holds, taken or not.
     pub(crate) fn slots(&self) -> usize {
         self.slots.len()

@@ -3,6 +3,7 @@
 //! it meets one and keeps the value, so a cell key or a projection row is
 //! a few integers, and an answer looks the value up again by its code.
 
+use crate::encoding::{Fault, Problem, Reader, Stop, Writer};
 use crate::hash::FastMap;
 use crate::value::Datum;
 
@@ -43,6 +44,31 @@ impl Codes {
     /// How many codes have been given.
     pub(crate) fn len(&self) -> usize {
         self.values.len()
+    }
+
+    /// Each value in the order of its code, as a save keeps them.
+    pub(crate) fn encode(&self, writer: &mut Writer<'_>) -> Result<(), Stop> {
+        writer.values(&self.values)
+    }
+
+    /// The codes [`Codes::encode`] wrote, each value under the same code.
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Codes, Fault> {
+        let values = reader.values()?;
+        let mut codes = FastMap::default();
+        // A value two times, or more values than codes, leaves the map
+        // smaller than the list.
+        for (value, code) in values.iter().zip(0..=u32::MAX) {
+            codes.insert(value.clone(), code);
+        }
+        if codes.len() != values.len() {
+            return Err(reader.fault(Problem::TwoTimes));
+        }
+        Ok(Codes { codes, values })
+    }
+
+    /// The first value, `Null` in a dim's codes.
+    pub(crate) fn first(&self) -> Option<&Datum> {
+        self.values.first()
     }
 
     /// Keeps the values whose code is `live`, numbered again from 0 in

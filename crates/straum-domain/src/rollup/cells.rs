@@ -43,6 +43,19 @@ impl Cells {
         }
     }
 
+    /// As [`Cells::new`], with room for `cells` cells in the index, the
+    /// keys and the rows. Each cell holds rows, so the rows start in a
+    /// column of their own.
+    pub(super) fn with_room(key_parts: usize, states: Vec<State>, cells: usize) -> Cells {
+        Cells {
+            key_parts,
+            index: Index::with_room(cells),
+            keys: Vec::with_capacity(cells * key_parts),
+            rows: Counts::U8(Vec::with_capacity(cells)),
+            states,
+        }
+    }
+
     fn keys(&self) -> Keys<'_> {
         Keys {
             codes: &self.keys,
@@ -253,7 +266,10 @@ mod tests {
 
     /// One cell of key 7, whose count and sum read `values`.
     fn cell_of(values: &[Datum]) -> Cells {
-        let states = vec![State::new(StateKind::Count), State::new(StateKind::Sum)];
+        let states = vec![
+            State::with_room(StateKind::Count, 0),
+            State::with_room(StateKind::Sum, 0),
+        ];
         let mut cells = Cells::new(1, states);
         let entry = cells.entry(&[7]);
         assert!(entry.new && entry.position == 0);

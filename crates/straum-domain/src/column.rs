@@ -339,9 +339,9 @@ pub(crate) enum Sums {
 }
 
 impl Sums {
-    /// No cells yet, in the narrowest type.
-    pub(crate) const fn new() -> Sums {
-        Sums::I32(Vec::new())
+    /// No cells yet, in the narrowest type, with room for `cells` cells.
+    pub(crate) fn with_room(cells: usize) -> Sums {
+        Sums::I32(Vec::with_capacity(cells))
     }
 
     /// `length` sums in the narrowest type that holds `least` and
@@ -491,8 +491,9 @@ pub(crate) enum Squares {
 }
 
 impl Squares {
-    pub(crate) const fn new() -> Squares {
-        Squares::Narrow(Sums::new())
+    /// No cells yet, with room for `cells` cells.
+    pub(crate) fn with_room(cells: usize) -> Squares {
+        Squares::Narrow(Sums::with_room(cells))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -754,7 +755,7 @@ mod tests {
     fn sums_follow_a_list_at_every_width() {
         for most in [1_000_i128, 3_000_000_000, i128::from(i64::MAX) * 3] {
             let mut rng = Rng::new(7);
-            let mut sums = Sums::new();
+            let mut sums = Sums::with_room(0);
             let mut list: Vec<i128> = Vec::new();
             let (mut least, mut greatest) = (0, 0);
             for step in 0..4_000 {
@@ -813,7 +814,7 @@ mod tests {
     fn squares_follow_a_list_past_an_i128() {
         for seed in 0..4 {
             let mut rng = Rng::new(seed);
-            let mut squares = Squares::new();
+            let mut squares = Squares::with_room(0);
             let mut list: Vec<U256> = Vec::new();
             for step in 0..2_000 {
                 let at = format!("seed {seed}, step {step}");
@@ -863,7 +864,7 @@ mod tests {
         // Its square is just below 2^127, the most a narrow take holds.
         let root: u128 = 13_000_000_000_000_000_000;
         let square = U256::product(root, root);
-        let mut squares = Squares::new();
+        let mut squares = Squares::with_room(0);
         squares.push();
         squares.sub(0, square);
         assert!(matches!(squares, Squares::Narrow(_)));

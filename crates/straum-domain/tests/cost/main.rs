@@ -6,7 +6,7 @@
 //! column's min or max, and its ask holds the values of its range,
 //! however many cells lie outside it. A store advanced past its retained
 //! buckets gives their heap back. `churn.rs` holds what a store keeps as
-//! rows come and go.
+//! rows come and go, and `save.rs` what a save of a store costs.
 //!
 //! A counting allocator stands in for the system one: each thread tallies
 //! its own allocations and live bytes, and a test reads the tally before
@@ -26,6 +26,7 @@ use straum_domain::{
 mod common;
 
 mod churn;
+mod save;
 
 use common::{dim, id, measure, percentile, table};
 

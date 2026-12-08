@@ -4,6 +4,7 @@
 //! join columns up here to find the dim's rows as they are now.
 
 use crate::codes::{Codes, worth_recoding};
+use crate::encoding::{Fault, Problem, Reader, Stop, Writer};
 use crate::hash::{FastMap, give_back_room};
 use crate::rollup::{RowError, arity, split_rows};
 use crate::spec::Dim;
@@ -234,6 +235,109 @@ impl Projection {
     pub(crate) fn check(&self, row: &[Datum]) -> Result<(), RowError> {
         arity(self.column_count(), row.len())
     }
+
+    /// The type of each column of a row, the key first.
+    pub(crate) fn types(&self) -> &[ColumnType] {
+        &self.types
+    }
+
+    /// The codes of each attribute, then each key in ascending order with
+    /// its rows. A key's rows keep their order.
+    pub(crate) fn encode(&self, writer: &mut Writer<'_>) -> Result<(), Stop> {
+        writer.count(self.key_columns);
+        writer.count(self.codes.len());
+        writer.end_record()?;
+        for codes in &self.codes {
+            codes.encode(writer)?;
+        }
+        // The map's order is random, so the keys are sorted.
+        let mut keys = Vec::with_capacity(self.rows.len());
+        for key in self.rows.keys() {
+            keys.push(key);
+        }
+        keys.sort_unstable();
+        writer.count(keys.len());
+        writer.end_record()?;
+        for key in keys {
+            for datum in key {
+                writer.datum(datum)?;
+            }
+            let rows = &self.rows[key];
+            writer.count(rows.len());
+            for (index, row) in rows.iter().enumerate() {
+                writer.entry(index)?;
+                for &code in row {
+                    writer.u32(code);
+                }
+            }
+            writer.end_record()?;
+        }
+        Ok(())
+    }
+
+    /// Reads what [`Projection::encode`] wrote into this empty
+    /// projection, and checks it.
+    pub(crate) fn decode(&mut self, reader: &mut Reader<'_>) -> Result<(), Fault> {
+        if reader.count()? != self.key_columns || reader.count()? != self.codes.len() {
+            return Err(reader.fault(Problem::OtherSpec));
+        }
+        reader.end_record();
+        for codes in &mut self.codes {
+            *codes = Codes::decode(reader)?;
+            if codes.first() != Some(&Datum::Null) {
+                return Err(reader.fault(Problem::BadNull));
+            }
+        }
+        let keys = reader.count()?;
+        reader.end_record();
+        let mut last: Option<Box<[Datum]>> = None;
+        for _ in 0..keys {
+            let mut key = Vec::with_capacity(self.key_columns);
+            for _ in 0..self.key_columns {
+                key.push(reader.datum()?);
+            }
+            let key = key.into_boxed_slice();
+            if key.contains(&Datum::Null) {
+                return Err(reader.fault(Problem::BadNull));
+            }
+            if let Some(last) = &last
+                && *last >= key
+            {
+                return Err(reader.fault(Problem::NotAscending));
+            }
+            let rows = self.decode_rows(reader)?;
+            reader.end_record();
+            self.held += rows.len();
+            if rows.len() > 1 {
+                self.many += 1;
+            }
+            self.rows.insert(key.clone(), rows);
+            last = Some(key);
+        }
+        Ok(())
+    }
+
+    /// The attribute codes of the rows under one key.
+    fn decode_rows(&self, reader: &mut Reader<'_>) -> Result<Vec<Box<[u32]>>, Fault> {
+        let count = reader.count()?;
+        if count == 0 {
+            return Err(reader.fault(Problem::Empty));
+        }
+        let mut rows = Vec::new();
+        for index in 0..count {
+            reader.entry(index);
+            let mut row = Vec::with_capacity(self.codes.len());
+            for codes in &self.codes {
+                let code = reader.u32()?;
+                if u64::from(code) >= codes.len() as u64 {
+                    return Err(reader.fault(Problem::UnknownCode));
+                }
+                row.push(code);
+            }
+            rows.push(row.into_boxed_slice());
+        }
+        Ok(rows)
+    }
 }
 
 /// Where among `held` the row of these attribute values lies, if any
@@ -359,5 +463,146 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    //! A projection's rows against each check of decode, as in
+    //! `rollup/save/tests.rs`.
+
+    use super::*;
+    use crate::encoding::{Fault, Problem, Reader, Writer};
+    use crate::save_fixture::zones;
+
+    fn text(value: &str) -> Datum {
+        Datum::Text(value.into())
+    }
+
+    /// Two zones under one key, one under another, and one with a null
+    /// key, which the projection does not keep.
+    fn loaded() -> Projection {
+        let mut projection = Projection::new(&zones(&["borough"]));
+        for (key, borough) in [(11, text("m")), (12, Datum::Null), (12, text("q"))] {
+            projection.add(&[Datum::Int(key), borough]).unwrap();
+        }
+        projection.add(&[Datum::Null, text("x")]).unwrap();
+        projection
+    }
+
+    fn encode(projection: &Projection) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut put = |piece: &[u8]| {
+            bytes.extend_from_slice(piece);
+            true
+        };
+        let mut writer = Writer::new(usize::MAX, &mut put);
+        projection.encode(&mut writer).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    fn decode(dim: &Dim, bytes: Vec<u8>) -> Result<Projection, Fault> {
+        let mut pieces = vec![bytes].into_iter();
+        let mut next = || pieces.next();
+        let mut reader = Reader::new(&mut next);
+        let mut projection = Projection::new(dim);
+        projection.decode(&mut reader)?;
+        reader.finish()?;
+        Ok(projection)
+    }
+
+    fn broken(projection: &Projection) -> Problem {
+        let decoded = decode(&zones(&["borough"]), encode(projection));
+        decoded.expect_err("bytes that break a rule").problem
+    }
+
+    #[test]
+    fn a_projection_gives_the_same_bytes_again() {
+        let projection = loaded();
+        let bytes = encode(&projection);
+        let decoded = decode(&zones(&["borough"]), bytes.clone()).unwrap();
+        assert_eq!(encode(&decoded), bytes);
+        assert_eq!((decoded.held, decoded.many), (3, 1));
+        assert!(!decoded.is_unique());
+    }
+
+    /// More rows under a key than one record holds continue in the next.
+    #[test]
+    fn many_rows_under_one_key_continue_in_the_next_records() {
+        let mut projection = Projection::new(&zones(&["borough"]));
+        for _ in 0..3_000 {
+            projection.add(&[Datum::Int(1), text("m")]).unwrap();
+        }
+        let bytes = encode(&projection);
+        let decoded = decode(&zones(&["borough"]), bytes.clone()).unwrap();
+        assert_eq!(encode(&decoded), bytes);
+        assert_eq!(decoded.len(), 3_000);
+    }
+
+    #[test]
+    fn a_projection_of_another_dim_is_refused() {
+        let bytes = encode(&loaded());
+        let mut two_keys = zones(&["borough"]);
+        two_keys.key.push(two_keys.attributes[0].clone());
+        for other in [zones(&["borough", "zone"]), two_keys] {
+            let problem = decode(&other, bytes.clone()).err().unwrap().problem;
+            assert_eq!(problem, Problem::OtherSpec);
+        }
+    }
+
+    #[test]
+    fn codes_that_do_not_start_with_null_are_refused() {
+        let mut projection = loaded();
+        projection.codes[0] = Codes::default();
+        projection.codes[0].code(&text("m"));
+        assert_eq!(broken(&projection), Problem::BadNull);
+    }
+
+    #[test]
+    fn a_key_with_a_null_is_refused() {
+        let mut projection = loaded();
+        let row: Box<[u32]> = Box::new([NULL]);
+        projection.rows.insert(Box::new([Datum::Null]), vec![row]);
+        assert_eq!(broken(&projection), Problem::BadNull);
+    }
+
+    #[test]
+    fn a_key_with_no_rows_is_refused() {
+        let mut projection = loaded();
+        projection
+            .rows
+            .insert(Box::new([Datum::Int(13)]), Vec::new());
+        assert_eq!(broken(&projection), Problem::Empty);
+    }
+
+    #[test]
+    fn an_unknown_code_is_refused() {
+        let mut projection = loaded();
+        let rows = projection.rows.get_mut(&[Datum::Int(11)][..]).unwrap();
+        rows[0][0] = 99;
+        assert_eq!(broken(&projection), Problem::UnknownCode);
+    }
+
+    /// Each key is an integer: its tag, then its value.
+    #[test]
+    fn keys_out_of_order_are_refused() {
+        let mut bytes = encode(&loaded());
+        let mut keys = Vec::new();
+        for key in [11_i64, 12] {
+            let mut pattern = vec![2];
+            pattern.extend_from_slice(&key.to_le_bytes());
+            let mut found = None;
+            for (start, window) in bytes.windows(pattern.len()).enumerate() {
+                if window == pattern.as_slice() {
+                    found = Some(start);
+                }
+            }
+            keys.push(found.unwrap());
+        }
+        bytes[keys[0] + 1..keys[0] + 9].copy_from_slice(&12_i64.to_le_bytes());
+        bytes[keys[1] + 1..keys[1] + 9].copy_from_slice(&11_i64.to_le_bytes());
+        let problem = decode(&zones(&["borough"]), bytes).err().unwrap().problem;
+        assert_eq!(problem, Problem::NotAscending);
     }
 }

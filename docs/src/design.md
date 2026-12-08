@@ -306,6 +306,17 @@ column holds more than 4,096 codes and its dead codes outnumber its
 live ones, the end of a store change drops the dead ones and numbers
 the rest again (`Store::reclaim_codes`), so a value's code can change.
 
+`Store::encode` gives the store as bytes for a save, and
+`Store::decode` makes it again from the bytes and the spec
+(`store/save.rs`). The encoding holds the types, the codes and the
+keyed cells of each fact, and the types, the codes and the rows of each
+dim. It holds no bound cells: a decode pours the keyed cells into them
+(`Store::rebuild_fact`). It holds no `Touched` marks, so a decoded
+store is touched whole, as after a load. Each rollup writes and reads
+its own part (`rollup/save.rs`), and so does each projection.
+[The encoding of the store](save-file.md#the-encoding-of-the-store)
+gives the layout, the checks of a decode and the steps to change it.
+
 ## Applying a commit
 
 Once ready, the writer loops on `Writer::apply_next`. Each turn first

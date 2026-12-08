@@ -118,7 +118,7 @@ impl Level {
     /// The cells of the bucket `time` falls in, made if it has none.
     fn cells_of(&mut self, time: &Datum, key_parts: usize, inputs: &[Input]) -> &mut Cells {
         let start = self.bucket(time);
-        (self.buckets.entry(start)).or_insert_with(|| Cells::new(key_parts, new_states(inputs)))
+        (self.buckets.entry(start)).or_insert_with(|| Cells::new(key_parts, new_states(inputs, 0)))
     }
 
     /// Adds every row of a load; how many cells are new.
@@ -283,10 +283,11 @@ fn drop_cell(mut bucket: OccupiedEntry<'_, Option<i64>, Cells>, cell: usize) {
     }
 }
 
-fn new_states(inputs: &[Input]) -> Vec<State> {
+/// A state for each input, with room for `cells` cells.
+pub(super) fn new_states(inputs: &[Input], cells: usize) -> Vec<State> {
     let mut states = Vec::with_capacity(inputs.len());
     for input in inputs {
-        states.push(State::new(input.kind));
+        states.push(State::with_room(input.kind, cells));
     }
     states
 }

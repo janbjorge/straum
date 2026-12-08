@@ -32,8 +32,13 @@ impl Store {
             let dim = self.dim_index(table).expect(IN_SPEC);
             self.projections[dim.0].set_types(types)?;
         }
-        // A bound row's types are the fact's and its dims', whichever
-        // came last.
+        self.bind_types();
+        Ok(())
+    }
+
+    /// Sets the types of each bound row: the fact's and its dims',
+    /// whichever came last.
+    pub(super) fn bind_types(&mut self) {
         for (rollup, bound) in self.rollups.iter().zip(&mut self.bound) {
             let Some(bound) = bound else {
                 continue;
@@ -47,7 +52,6 @@ impl Store {
             }
             (bound.rollup.set_types(&types)).expect("a bound row is as wide as its types");
         }
-        Ok(())
     }
 
     /// Adds rows laid end to end, as a load reads them, each a row of
@@ -318,7 +322,8 @@ impl Store {
         }
     }
 
-    fn rebuild_fact(&mut self, fact: FactIndex) {
+    /// Pours every keyed cell of `fact` into its bound cells, made anew.
+    pub(super) fn rebuild_fact(&mut self, fact: FactIndex) {
         let Some(bound) = self.bound[fact.0].as_mut() else {
             return;
         };

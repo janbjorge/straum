@@ -255,7 +255,7 @@ mod tests {
         fn new(spacing: i64) -> Followed {
             let mut columns = Vec::new();
             for _ in 0..COLUMNS {
-                let mut state = State::new(StateKind::Distinct);
+                let mut state = State::with_room(StateKind::Distinct, 0);
                 for _ in 0..CELLS {
                     state.push();
                 }

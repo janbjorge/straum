@@ -261,6 +261,101 @@ no reader for an older or a newer version. A change to the encoding in
 a section changes the format fingerprint in HEADER, which the caller
 computes.
 
+## The encoding of the store
+
+`straum-domain` gives the bytes of the store for a section, and reads
+them back. No code writes them to a file yet. `Store::encode` in
+`store/save.rs` writes the store, and `Store::decode` makes it again
+from the bytes and the spec.
+
+The encoding holds the column types, the codes and the keyed cells of
+each fact, then the column types, the codes and the rows of each dim.
+It does not hold the bound cells. `Store::decode` pours the keyed cells
+into them, as a dim truncate does. It does not hold the `Touched`
+marks, so a decoded store is touched whole, as after a load.
+
+`Store::encode` gives the bytes in pieces of at most `piece_max`
+bytes, one piece at a time. Each piece ends where a record ends, so the
+caller can give each piece to `FileWriter::write_frame` with
+`piece_max` set to `FRAME_MAX`. A long text or a long list continues
+in the next records, so a record is never long. `Store::decode` takes
+the pieces in the same order. A record that continues past the end of
+its piece is an error.
+
+Each integer is little-endian and has a fixed width. The encoding sorts
+each hash map, so one state gives one byte string. This is the layout,
+in order:
+
+```text
+store   header, each fact, each dim, check
+header  facts u64, dims u64
+fact    types, shape, the codes of each key part, each level
+types   count u64, then for each column a tag u8, and a scale u32
+        or a zone flag u8
+shape   columns u64, key parts u64, inputs u64, a kind u8 for each
+        input, levels u64, then for each level the width u32 and a
+        horizon flag u8, and the horizon i64 when it is set
+codes   count u64, then each value in its own record
+level   buckets u64, then each bucket in time order
+bucket  a time flag u8 and the start i64, cells u64, a flag u8 for
+        each count of distinct values, then each cell in its own record
+cell    a code u32 for each key part, rows u64, an entry for each state
+dim     types, key columns u64, attributes u64, the codes of each
+        attribute, keys u64, then for each key in ascending order: the
+        key values, rows u64, a code u32 for each attribute of each row
+value   a tag u8, then nothing (null), a u8 (bool), an i64 (int),
+        length u64 and UTF-8 (text), an i32 (date) or 16 bytes (uuid)
+check   u64
+```
+
+| State | Entry of a cell |
+| --- | --- |
+| `Count` | Nulls u64 |
+| `Sum` | Sum i128, nulls u64, and for a variance the sum of squares as two u128 |
+| `Extent`, `Distinct` of numbers | Count u64, then each value i64 and its count u64, ascending |
+| `Distinct` of values | Count u64, then each value and its count u64, sorted |
+| `Bools` | Trues u64, falses u64 |
+
+The check is the last 8 bytes. It reads the bytes before it in blocks
+of 64 bytes, and pads the last block with zeros. Word `i` of 8 bytes in
+each block goes to lane `i` of 8 lanes. Each lane mixes its words as
+splitmix64 mixes its state. Then one state mixes each lane in order, and
+then the length in bytes. Each step is a bijection, so a change in one
+word always changes the check. The lanes do not wait for each other, so
+one thread computes the check fast.
+
+`Store::decode` checks each value before it uses it. It never
+allocates from a length or a count before the bytes are there. A code
+must be one that its column gave, and a count of values or nulls must
+not be more than the rows of its cell. Keys, values and bucket starts
+must be in ascending order, and a bucket must be on an edge of its
+width. A shape of other views is an error too. Each error is a
+`DecodeError::Invalid` with the byte and the `Problem`. Then the caller
+loads in full.
+
+### The format fingerprint
+
+`Store::FORMAT_FINGERPRINT` is the check of the encoding of the golden
+store in `crates/straum-domain/src/store/save/tests.rs`. The caller will
+write it in the format fingerprint of HEADER. A change of the encoding
+changes the check of the golden store, so the test
+`the_fingerprint_is_the_check_of_the_golden_store` fails.
+
+To change the encoding, do these steps in one commit:
+
+1. Change the encode and the decode of the part together:
+   `encoding.rs`, `codes.rs`, `projection.rs`, `rollup/save.rs` or
+   `store/save.rs`.
+2. Add a test for each new check of the decode, with a broken value
+   that the decode refuses.
+3. Run `just test straum-domain`. The fingerprint test fails and gives
+   the new value.
+4. Set `FORMAT_FINGERPRINT` to that value.
+5. Change the layout on this page.
+
+`just cost-bench` gives the bytes of a store the size of the taxi month,
+the bytes for each row, and the time to encode and decode it.
+
 ## Test the format
 
 Run the tests of the crate:

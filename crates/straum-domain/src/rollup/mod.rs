@@ -20,6 +20,7 @@ mod cells;
 mod distinct;
 mod level;
 mod row_error;
+mod save;
 mod state;
 #[cfg(test)]
 mod tests;

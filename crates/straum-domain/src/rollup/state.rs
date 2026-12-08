@@ -78,28 +78,31 @@ pub(super) struct CellRows {
 }
 
 impl State {
-    /// An empty column of `kind`.
-    pub(super) fn new(kind: StateKind) -> State {
+    /// An empty column of `kind`, with room for `cells` cells. A column
+    /// of zeros needs no room.
+    pub(super) fn with_room(kind: StateKind, cells: usize) -> State {
         match kind {
             StateKind::Count => State::Count {
                 nulls: Counts::Zero(0),
             },
             StateKind::Sum => State::Sum {
-                sums: Sums::new(),
+                sums: Sums::with_room(cells),
                 nulls: Counts::Zero(0),
                 squares: None,
             },
             StateKind::Spread => State::Sum {
-                sums: Sums::new(),
+                sums: Sums::with_room(cells),
                 nulls: Counts::Zero(0),
-                squares: Some(Squares::new()),
+                squares: Some(Squares::with_room(cells)),
             },
             StateKind::Extent => State::Extent {
-                mins: Vec::new(),
-                maxs: Vec::new(),
-                counts: Vec::new(),
+                mins: Vec::with_capacity(cells),
+                maxs: Vec::with_capacity(cells),
+                counts: Vec::with_capacity(cells),
             },
-            StateKind::Distinct => State::Distinct(DistinctCells::Numbers(Vec::new())),
+            StateKind::Distinct => {
+                State::Distinct(DistinctCells::Numbers(Vec::with_capacity(cells)))
+            }
             StateKind::Bools => State::Bools {
                 trues: Counts::Zero(0),
                 falses: Counts::Zero(0),
