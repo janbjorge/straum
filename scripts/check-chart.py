@@ -4,7 +4,8 @@
 # dependencies = []
 # ///
 """Lint the Helm chart, run its unit tests, and check what it renders
-against the schemas of the oldest and newest Kubernetes it targets.
+and docs/k8s/ against the schemas of the oldest and newest Kubernetes
+the chart targets.
 
 The oldest is the floor of the chart's `kubeVersion` in Chart.yaml, so
 the check moves with the chart; the newest is NEWEST_KUBERNETES. First
@@ -17,10 +18,19 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHART = ROOT / "deploy" / "helm" / "straum"
 VALUES = CHART / "ci" / "values.yaml"
+LOCAL_K8S = ROOT / "docs" / "k8s"
+LOCAL_MANIFEST = LOCAL_K8S / "postgres.yaml"
+LOCAL_VALUES_SCRIPT = LOCAL_K8S / "values.py"
+LOCAL_CASES = [
+    [],
+    ["--local"],
+    ["--wal", "physical", "--persistent"],
+]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 NEWEST_KUBERNETES = "1.36.0"
 # kubeVersion: ">=1.30.0-0"; the "-0" lets pre-releases of the floor pass.
@@ -91,6 +101,31 @@ def release_errors() -> list[str]:
     return errors
 
 
+def check_values(values_file: pathlib.Path, versions: list[str]) -> None:
+    """Lint the chart with `values_file` and check the output with kubeconform."""
+    subprocess.run(
+        ["helm", "lint", "--strict", str(CHART), "--values", str(values_file)],
+        check=True,
+    )
+    rendered = subprocess.run(
+        ["helm", "template", "straum", str(CHART), "--values", str(values_file)],
+        check=True,
+        capture_output=True,
+    ).stdout
+    for version in versions:
+        subprocess.run(
+            [
+                "kubeconform",
+                "-strict",
+                "-summary",
+                "-kubernetes-version",
+                version,
+            ],
+            input=rendered,
+            check=True,
+        )
+
+
 def main() -> int:
     errors = release_errors()
     for error in errors:
@@ -104,18 +139,21 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    versions = [oldest, NEWEST_KUBERNETES]
     try:
-        subprocess.run(
-            ["helm", "lint", "--strict", str(CHART), "--values", str(VALUES)],
-            check=True,
-        )
+        check_values(VALUES, versions)
+        with tempfile.TemporaryDirectory() as directory:
+            for index, args in enumerate(LOCAL_CASES):
+                generated = subprocess.run(
+                    [str(LOCAL_VALUES_SCRIPT), *args],
+                    check=True,
+                    capture_output=True,
+                ).stdout
+                path = pathlib.Path(directory) / f"values-{index}.yaml"
+                path.write_bytes(generated)
+                check_values(path, versions)
         subprocess.run(["helm", "unittest", str(CHART)], check=True)
-        rendered = subprocess.run(
-            ["helm", "template", "straum", str(CHART), "--values", str(VALUES)],
-            check=True,
-            capture_output=True,
-        ).stdout
-        for version in [oldest, NEWEST_KUBERNETES]:
+        for version in versions:
             subprocess.run(
                 [
                     "kubeconform",
@@ -123,8 +161,8 @@ def main() -> int:
                     "-summary",
                     "-kubernetes-version",
                     version,
+                    str(LOCAL_MANIFEST),
                 ],
-                input=rendered,
                 check=True,
             )
     except subprocess.CalledProcessError as e:

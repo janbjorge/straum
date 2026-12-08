@@ -87,7 +87,7 @@ claim with the release.
 `just chart` runs `helm lint --strict`, the
 [helm-unittest](https://github.com/helm-unittest/helm-unittest) suites in
 `tests/`, and [kubeconform](https://github.com/yannh/kubeconform) on what
-the chart renders with `ci/values.yaml`. It also checks that the helm
-command in the release notes sets each required value that `values.yaml`
-leaves empty, and that the release job shows the error of a failed
-`helm push`. CI runs it too.
+the chart renders with `ci/values.yaml` and the files in `docs/k8s/`. It
+also checks that the helm command in the release notes sets each required
+value that `values.yaml` leaves empty, and that the release job shows the
+error of a failed `helm push`. CI runs it too.

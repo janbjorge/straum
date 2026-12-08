@@ -28,7 +28,9 @@ way stays shut.
 """
 
 import collections.abc
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -819,6 +821,126 @@ class ChartReleaseCommand(unittest.TestCase):
 
     def test_the_release_job_passes(self):
         self.assertEqual(chart.release_errors(), [])
+
+
+class LocalK8sValues(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "k8s_values", chart.LOCAL_VALUES_SCRIPT
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.values = module
+
+    def test_defaults_to_official_image_and_logical_wal(self):
+        out = self.values.render([], {})
+        self.assertIn('repository: "ghcr.io/janbjorge/straum"', out)
+        self.assertIn('tag: "latest"', out)
+        self.assertIn('pullPolicy: "IfNotPresent"', out)
+        self.assertIn('wal: "logical"', out)
+        self.assertNotIn("persistent: true", out)
+
+    def test_local_flag_and_env_select_local_image(self):
+        for argv, env in [
+            (["--local"], {}),
+            ([], {"STRAUM_LOCAL": "1"}),
+            ([], {"STRAUM_LOCAL": "true"}),
+        ]:
+            with self.subTest(argv=argv, env=env):
+                out = self.values.render(argv, env)
+                self.assertIn('repository: "straum"', out)
+                self.assertIn('tag: "latest"', out)
+                self.assertIn('pullPolicy: "Never"', out)
+
+    def test_env_and_flags_override_image_tag_wal_and_persistent(self):
+        out = self.values.render(
+            [],
+            {
+                "STRAUM_IMAGE": "registry.example/straum",
+                "STRAUM_TAG": "1.2.3",
+                "STRAUM_WAL": "physical",
+                "STRAUM_PERSISTENT": "yes",
+            },
+        )
+        self.assertIn('repository: "registry.example/straum"', out)
+        self.assertIn('tag: "1.2.3"', out)
+        self.assertIn('wal: "physical"', out)
+        self.assertIn("persistent: true", out)
+
+        override = self.values.render(
+            ["--tag", "2.0.0"], {"STRAUM_TAG": "1.2.3"}
+        )
+        self.assertIn('tag: "2.0.0"', override)
+
+    def test_refuses_persistent_with_logical_wal_and_bad_wal_env(self):
+        for argv, env, expected in [
+            (["--persistent"], {}, "--persistent needs --wal physical"),
+            ([], {"STRAUM_PERSISTENT": "1"}, "--persistent needs --wal physical"),
+            ([], {"STRAUM_WAL": "invalid"}, "STRAUM_WAL"),
+        ]:
+            with self.subTest(argv=argv, env=env):
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    self.values.render(argv, env)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(expected, stderr.getvalue())
+
+
+class LocalK8sRunner(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "k8s_runner", chart.LOCAL_K8S / "k8s.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.runner = module
+
+    def test_accepts_known_local_contexts_and_refuses_remote_by_default(self):
+        for name in ["docker-desktop", "kind-straum-test", "minikube", "k3d-dev"]:
+            with self.subTest(name=name):
+                self.assertEqual(self.runner.resolve_context(None, name), name)
+        self.assertEqual(
+            self.runner.resolve_context("prod-aks", "prod-aks"), "prod-aks"
+        )
+        with self.assertRaises(SystemExit) as raised:
+            self.runner.resolve_context(None, "p-pio-we-aks-1-admin")
+        self.assertIn("--context", str(raised.exception))
+
+    def test_extracts_kind_cluster_name(self):
+        self.assertEqual(
+            self.runner.kind_cluster_name("kind-straum-test"), "straum-test"
+        )
+        self.assertIsNone(self.runner.kind_cluster_name("docker-desktop"))
+        self.assertIsNone(self.runner.kind_cluster_name("kind-"))
+
+    def test_forwards_chart_flags_to_values_script(self):
+        args = self.runner.parse_args(
+            ["--local", "--wal", "physical", "--persistent", "--tag", "dev"], {}
+        )
+        forwarded = self.runner.values_argv(args)
+        rendered = self.runner.k8s_values.render(forwarded, {})
+        self.assertIn('repository: "straum"', rendered)
+        self.assertIn('tag: "dev"', rendered)
+        self.assertIn('pullPolicy: "Never"', rendered)
+        self.assertIn('wal: "physical"', rendered)
+        self.assertIn("persistent: true", rendered)
+
+    def test_refuses_persistent_without_physical_wal(self):
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.runner.parse_args(["--persistent"], {})
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--persistent needs --wal physical", stderr.getvalue())
 
 
 class OpenApiCheck(unittest.TestCase):

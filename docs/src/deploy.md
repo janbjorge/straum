@@ -338,7 +338,9 @@ release: its `appVersion` is 0.0.0, so an install from a checkout needs
 [README](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/README.md)
 says what it requires, and
 [`values.yaml`](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/values.yaml)
-documents every value.
+documents every value. To try the chart on a local cluster with the
+taxi trips, use the files in
+[`docs/k8s/`](https://github.com/janbjorge/straum/tree/main/docs/k8s).
 
 It runs one pod. The spec is a ConfigMap; the data source name (DSN)
 comes from a Secret the chart never holds. Readiness is `/readyz` and

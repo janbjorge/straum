@@ -152,3 +152,13 @@ usage-events *args:
 [group('try')]
 demo *args:
     bench/demo.py "$@"
+
+# Print Helm values for a local cluster; --help lists the flags and STRAUM_* variables
+[group('try')]
+k8s-values *args:
+    @docs/k8s/values.py "$@"
+
+# Start PostgreSQL, load taxi trips, and install Straum on a local cluster; --help lists the flags
+[group('try')]
+k8s *args:
+    docs/k8s/k8s.py "$@"

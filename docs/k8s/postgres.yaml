@@ -1,0 +1,166 @@
+# Try Straum on a local Kubernetes cluster (1.30 or newer).
+# Starts PostgreSQL 18, creates the straum-dsn Secret, and loads one month
+# of New York taxi trips with the setup SQL for logical and physical WAL.
+# `just k8s` runs these steps in one command (`just k8s --help` lists flags).
+#
+#   kubectl create namespace straum
+#   kubectl -n straum apply -f docs/k8s/postgres.yaml
+#   kubectl -n straum wait --for=condition=complete job/load-taxi-trips --timeout=300s
+#
+# Install the chart with the official image (pass --tag X.Y.Z for a release):
+#
+#   helm -n straum upgrade --install straum deploy/helm/straum \
+#     -f <(docs/k8s/values.py) --wait
+#
+# Or install the chart with a local image from `just image`
+# (or set STRAUM_LOCAL=1):
+#
+#   just image
+#   helm -n straum upgrade --install straum deploy/helm/straum \
+#     -f <(docs/k8s/values.py --local) --wait
+#
+# Add `--wal physical --persistent` to test the physical WAL with a PVC.
+#
+# Open the shell inside the pod, or forward port 8080:
+#
+#   kubectl -n straum exec -it deploy/straum -- /straum shell
+#   kubectl -n straum port-forward svc/straum 8080:8080
+#
+# Remove everything when done:
+#
+#   kubectl delete namespace straum
+apiVersion: v1
+kind: Secret
+metadata:
+  name: straum-dsn
+type: Opaque
+stringData:
+  dsn: postgres://straum:straum@postgres:5432/postgres?sslmode=disable
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: straum-taxi-setup
+data:
+  setup.sql: |
+    -- Straum setup: run once, as an owner of the tables; a superuser runs the lines said so.
+    -- A superuser: wal_level takes a restart. On Azure, set the server parameter instead.
+    ALTER SYSTEM SET wal_level = logical;
+    -- A superuser creates the role Straum connects as.
+    -- REPLICATION is a privilege of that role, not another user.
+    CREATE ROLE "straum" LOGIN REPLICATION PASSWORD 'straum';
+    GRANT USAGE ON SCHEMA "public" TO "straum";
+    GRANT SELECT ON "public"."taxi_zones", "public"."yellow_trips" TO "straum";
+    -- Lets --wal physical start without waiting for the next checkpoint; a superuser grants it.
+    GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
+    CREATE PUBLICATION "straum" FOR TABLE "public"."taxi_zones", "public"."yellow_trips";
+    -- fact trips: Straum needs the old row of every update and delete; inserts cost no more.
+    ALTER TABLE "public"."yellow_trips" REPLICA IDENTITY FULL;
+    -- dim taxi_zones: Straum holds its key and the columns the views read, and follows it.
+    ALTER TABLE "public"."taxi_zones" REPLICA IDENTITY FULL;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:18
+          args:
+            - postgres
+            - -c
+            - wal_level=logical
+          env:
+            - name: POSTGRES_PASSWORD
+              value: postgres
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -h
+                - 127.0.0.1
+                - -U
+                - postgres
+            initialDelaySeconds: 2
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: load-taxi-trips
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:18
+          command:
+            - sh
+            - -c
+            - until pg_isready -h postgres -U postgres; do sleep 1; done
+      containers:
+        - name: load
+          image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+          env:
+            - name: PGHOST
+              value: postgres
+            - name: PGUSER
+              value: postgres
+            - name: PGPASSWORD
+              value: postgres
+            - name: PGDATABASE
+              value: postgres
+            - name: PGSSLMODE
+              value: disable
+          command:
+            - /usr/local/bin/uv
+            - run
+            - https://raw.githubusercontent.com/janbjorge/straum/main/bench/load_taxi_trips.py
+            - --months
+            - "1"
+            - --data
+            - /data
+            - --setup
+            - /setup/setup.sql
+          volumeMounts:
+            - name: setup
+              mountPath: /setup
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: setup
+          configMap:
+            name: straum-taxi-setup
+        - name: data
+          emptyDir: {}
