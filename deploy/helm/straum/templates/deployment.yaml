@@ -106,6 +106,8 @@ spec:
             {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
             - --save-dir
             - /var/lib/straum
+            - --save-every
+            - {{ .Values.save.every | int64 | quote }}
             {{- end }}
             {{- with .Values.maxMemory }}
             - --max-memory

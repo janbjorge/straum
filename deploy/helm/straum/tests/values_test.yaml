@@ -209,6 +209,30 @@ tests:
       - failedTemplate:
           errorPattern: "fsGroup"
 
+  - it: takes a save interval of one second
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.every: 1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --save-every
+
+  - it: refuses a save interval of nothing
+    set:
+      save.every: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "every"
+
+  - it: refuses a save interval with a unit
+    set:
+      save.every: "300s"
+    asserts:
+      - failedTemplate:
+          errorPattern: "every"
+
   - it: refuses keys it doesn't know, such as a misspelt one
     set:
       maxlag: 5

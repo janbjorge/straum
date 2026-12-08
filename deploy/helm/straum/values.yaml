@@ -151,6 +151,9 @@ save:
   # user, 65532, can write it. Set null on OpenShift, where restricted-v2
   # assigns a group from the range of the project.
   fsGroup: 65532
+  # save.every is how many seconds straum waits from the end of a save,
+  # or from the start, to the next save. It passes --save-every.
+  every: 300
 
 # replicaCount is how many pods run. Each holds its own replication slot
 # and walsender on PostgreSQL, so keep it low.

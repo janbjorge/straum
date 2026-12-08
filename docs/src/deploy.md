@@ -399,7 +399,8 @@ file instead of a full load ([straum run](cli.md#straum-run)). With
 `wal: physical`, the chart passes `--save-dir /var/lib/straum` on an
 `emptyDir`. An `emptyDir` survives a restart of the container, but it
 goes with the pod, so a deploy still loads in full. With
-`save.enabled: false`, the chart saves nothing.
+`save.enabled: false`, the chart saves nothing. The chart passes
+`save.every`, `300` seconds by default, as `--save-every`.
 
 Set `save.persistent` to put the save file on a PersistentVolumeClaim,
 so that a deploy resumes too. The claim is ReadWriteOnce and attaches

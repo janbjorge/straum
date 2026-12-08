@@ -217,6 +217,8 @@ tests:
             - 256Mi
             - --save-dir
             - /var/lib/straum
+            - --save-every
+            - "300"
 
   - it: reads the physical WAL with the page memory limit that is set
     template: deployment.yaml
@@ -251,6 +253,8 @@ tests:
             - 512Mi
             - --save-dir
             - /var/lib/straum
+            - --save-every
+            - "300"
 
   - it: passes no memory limit unless one is set
     template: deployment.yaml
@@ -518,6 +522,9 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --save-dir
       - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --save-every
+      - notContains:
           path: spec.template.spec.volumes
           content:
             name: save
@@ -533,10 +540,26 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --save-dir
       - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --save-every
+      - notContains:
           path: spec.template.spec.volumes
           content:
             name: save
           any: true
+
+  - it: saves at the interval that is set
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.every: 60
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --save-every
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "60"
 
   - it: gives each of several pods its own emptyDir
     template: deployment.yaml

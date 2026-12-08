@@ -71,6 +71,8 @@ on an `emptyDir` of at most `save.size`, `8Gi` by default. A restart
 of the container resumes from the save file there, but a deploy loads
 in full. `save.enabled: false` saves nothing. Each start checks the
 file against PostgreSQL, and loads in full when a check fails.
+`save.every` passes `--save-every`: the seconds from the end of a
+save, or from the start, to the next save, `300` by default.
 
 `save.persistent: true` puts the save file on a PersistentVolumeClaim
 of `save.size`, so that a deploy resumes too. The claim is
