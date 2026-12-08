@@ -91,6 +91,19 @@ needs an ADR.
 Back when: a user runs more than one Straum behind one address and
 needs their own write in the answer.
 
+### More than one Straum
+
+Each pod makes its own slot, uses one WAL sender and loads each table
+in full. research/REPLICAS.md gives two steps. First, a new pod seeds
+from the save of a ready peer, then streams from PostgreSQL. A deploy
+then has no full load and no gap in answers. Second, one leader holds
+the only slot, and the other pods stream its commits. Do the first step
+before the second.
+
+Back when: one pod cannot serve the asks at a measured rate, a user
+needs a Straum that stays up when a pod stops, or the gap in answers
+at a deploy is a problem.
+
 ## Open in the records
 
 - A reload of one table, and applying a large commit in pieces

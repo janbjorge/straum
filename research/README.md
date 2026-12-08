@@ -55,6 +55,10 @@ v1 doesn't build.
   [persistence/](persistence/). Section 11 covers the file format.
   Start at
   [persistence/MODEL.md](persistence/MODEL.md).
+- [REPLICAS.md](REPLICAS.md): more than one Straum pod: what other
+  systems do, a peer seed, and one leader with followers. It gives
+  findings and makes no decision. The five reports with each quote are
+  in [replicas/](replicas/).
 - [ALTERNATIVES.md](ALTERNATIVES.md): what the documentation of pg_ivm
   and of TimescaleDB continuous aggregates says, quoted, and which
   managed services offered each; nothing in it was run.
