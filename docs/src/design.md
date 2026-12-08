@@ -106,8 +106,10 @@ so `copy_scripts.rs` sits beside `plan.rs` in `straum-pg`, outside the
 `Writer::start` fills a store that is exactly current at one point in
 the log, and hands over to the stream at that point.
 
-The first connection of `Source::open` picks the server from the DSN.
-Each later connection of the start goes to that server
+The first connection of a start picks the server from the DSN. With
+`--save-dir`, that is the connection of `Source::origin`, else the
+first connection of `Source::open`. Each later connection of the start
+goes to that server
 (`Connection::same_server`). After the DSN, Straum adds its `host` and
 `port`, and `load_balance_hosts=disable`. It adds the address as
 `hostaddr` too, unless that address is IPv6 link-local. Thus a list of

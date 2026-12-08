@@ -18,9 +18,12 @@ const IDENTIFY: &str = "IDENTIFY_SYSTEM";
 const HASHES: &str = "the hashes of the spec and its tables";
 
 /// The origin of a start now, read on a replication connection of its
-/// own. It makes no slot.
-pub(crate) fn read(dsn: &Dsn, spec: &Spec) -> Result<Origin, Error> {
+/// own, and `dsn` kept on the server that the connection reached. It
+/// makes no slot. With a list of hosts, the stream of the start must
+/// reach this server, or the origin can name another server.
+pub(crate) fn read(dsn: &Dsn, spec: &Spec) -> Result<(Origin, Dsn), Error> {
     let mut connection = Connection::connect(dsn, ConnectionKind::Replication)?;
+    let server = connection.same_server(dsn);
     let identified = connection.rows(IDENTIFY)?;
     let system = first_row_value(&identified, 0).and_then(|value| value.parse().ok());
     let timeline = first_row_value(&identified, 1).and_then(|value| value.parse().ok());
@@ -33,13 +36,14 @@ pub(crate) fn read(dsn: &Dsn, spec: &Spec) -> Result<Origin, Error> {
     let (Some(spec_hash), Some(schema)) = (spec_hash, schema) else {
         return Err(Error::Protocol(Unexpected::CatalogShape(HASHES)));
     };
-    Ok(Origin {
+    let origin = Origin {
         system,
         timeline,
         spec_hash,
         format: Store::FORMAT_FINGERPRINT,
         schema,
-    })
+    };
+    Ok((origin, server))
 }
 
 /// The SQL that gives two hashes. The spec hash covers the spec as

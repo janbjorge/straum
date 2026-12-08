@@ -397,7 +397,10 @@ of a store the size of the taxi month takes about 7 ms
 ### The origin
 
 The origin is what the cells agree with. A start reads it before it
-opens a stream, and each save of that run writes it:
+opens a stream, and each save of that run writes it. The stream of the
+start then connects to the server that the origin came from. Thus a
+list of hosts cannot give the origin of one server to the cells of
+another:
 
 | Field | From |
 | --- | --- |

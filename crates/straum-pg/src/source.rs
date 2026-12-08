@@ -107,6 +107,10 @@ pub struct Postgres {
     /// Reads the server's WAL, since the stream's connection is busy
     /// streaming. Connects again after an error.
     plain: Option<Connection>,
+    /// The DSN of the last [`Source::origin`], kept on the server that it
+    /// reached. The next open or resume takes it, so that the stream
+    /// comes from the server of the origin (ADR-0027).
+    pinned: Option<Dsn>,
 }
 
 /// What every start reads PostgreSQL with, fixed when the source is made.
@@ -209,16 +213,23 @@ impl Postgres {
             followed: Followed::default(),
             server: Dsn::default(),
             plain: None,
+            pinned: None,
         }
     }
 }
 
 /// A new temporary logical slot streaming from its consistent point, and a
 /// transaction on a plain connection in the snapshot the slot exported.
-fn snapshot(settings: &Settings, spec: &Spec, guard: &mut SlotGuard) -> Result<Snapshot, Error> {
+/// It connects with `dsn`.
+fn snapshot(
+    settings: &Settings,
+    dsn: &Dsn,
+    spec: &Spec,
+    guard: &mut SlotGuard,
+) -> Result<Snapshot, Error> {
     let wait = settings.consistent_wait;
-    let mut replication = Connection::connect(&settings.dsn, ConnectionKind::Replication)?;
-    let server = replication.same_server(&settings.dsn);
+    let mut replication = Connection::connect(dsn, ConnectionKind::Replication)?;
+    let server = replication.same_server(dsn);
     let dsn = &server;
     let slot = slot_name();
     // PostgreSQL makes the slot once every transaction that writes and
@@ -316,15 +327,17 @@ fn begin_in_snapshot(connection: &mut Connection, exported: &str) -> Result<(), 
 /// A physical stream reading from the last redo point, and a transaction
 /// on a plain connection whose snapshot is taken once every transaction
 /// committing after it is whole in the WAL the stream read (ADR-0008).
+/// It connects with `dsn`.
 fn physical_snapshot(
     settings: &Settings,
+    dsn: &Dsn,
     spec: &Spec,
     pages: PageLimits,
     guard: &mut SlotGuard,
 ) -> Result<Snapshot, Error> {
     let wait = settings.consistent_wait;
-    let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
-    let server = connection.same_server(&settings.dsn);
+    let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
+    let server = connection.same_server(dsn);
     let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
     let checked = checked(&tables);
     let started = start_physical_stream(
@@ -367,15 +380,17 @@ fn physical_snapshot(
 
 /// A physical stream that resumes from a save: no load, so no snapshot.
 /// Returns the stream, the DSN kept on its server and the spec's tables.
+/// It connects with `dsn`.
 fn resumed(
     settings: &Settings,
+    dsn: &Dsn,
     spec: &Spec,
     pages: PageLimits,
     resume: Resume,
     guard: &mut SlotGuard,
 ) -> Result<(PhysicalStream, Dsn, Tables), Error> {
-    let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
-    let server = connection.same_server(&settings.dsn);
+    let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
+    let server = connection.same_server(dsn);
     let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
     let checked = checked(&tables);
     let started = start_physical_stream(
@@ -706,15 +721,16 @@ impl Source for Postgres {
         self.guard.stop();
         self.state = State::Closed;
         self.plain = None;
+        let dsn = self.dsn();
         let settings = &self.settings;
         let opened = match settings.replication {
-            Replication::Logical => snapshot(settings, spec, &mut self.guard),
+            Replication::Logical => snapshot(settings, &dsn, spec, &mut self.guard),
             Replication::Physical { max_page_memory } => {
                 let pages = PageLimits {
                     limit: settings.max_transaction_rows,
                     max_page_memory,
                 };
-                physical_snapshot(settings, spec, pages, &mut self.guard)
+                physical_snapshot(settings, &dsn, spec, pages, &mut self.guard)
             }
         };
         let snapshot = match opened {
@@ -803,9 +819,12 @@ impl Source for Postgres {
         }
     }
 
-    /// Read on a connection of its own, with no slot.
+    /// Read on a replication connection of its own, with no slot. The
+    /// next open or resume connects to the server that it reached.
     fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
-        Ok(origin::read(&self.settings.dsn, spec)?)
+        let (origin, server) = origin::read(&self.settings.dsn, spec)?;
+        self.pinned = Some(server);
+        Ok(origin)
     }
 
     /// Starts a physical stream from `from`, a redo point of a save, that
@@ -819,6 +838,7 @@ impl Source for Postgres {
         self.guard.stop();
         self.state = State::Closed;
         self.plain = None;
+        let dsn = self.dsn();
         let Replication::Physical { max_page_memory } = self.settings.replication else {
             return Err(Reason::Logical.to_string().into());
         };
@@ -827,7 +847,7 @@ impl Source for Postgres {
             max_page_memory,
         };
         let resume = Resume { from, skip_through };
-        let resumed = resumed(&self.settings, spec, pages, resume, &mut self.guard);
+        let resumed = resumed(&self.settings, &dsn, spec, pages, resume, &mut self.guard);
         let (started, server, tables) = match resumed {
             Ok(resumed) => resumed,
             Err(error) => return Err(self.failed(error)),
@@ -859,6 +879,14 @@ impl Source for Postgres {
 }
 
 impl Postgres {
+    /// The DSN of a new stream: the server of the last origin once, else
+    /// the DSN of the settings, from which libpq picks a server.
+    fn dsn(&mut self) -> Dsn {
+        self.pinned
+            .take()
+            .unwrap_or_else(|| self.settings.dsn.clone())
+    }
+
     /// Ends the snapshot or the stream after `error`, which starts Straum
     /// over: kept through the backoff, a snapshot would hold its tables'
     /// locks and the vacuum horizon, and the slot its WAL, up to a minute.

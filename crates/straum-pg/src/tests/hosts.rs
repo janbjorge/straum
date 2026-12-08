@@ -2,7 +2,8 @@
 //! and `load_balance_hosts=random` shuffles the hosts: libpq picks a server
 //! for each connection. The first connection of a start picks the server,
 //! and each later connection of that start reaches that server at the
-//! same address. The next start picks again. A proxy in front of each
+//! same address. The next start picks again. A start that reads the
+//! origin picks the server with that connection. A proxy in front of each
 //! server counts the connections that it takes.
 
 use std::io::{self, Write};
@@ -20,7 +21,7 @@ use super::references::*;
 use super::support::*;
 use super::tls::SocketDirectory;
 use crate::Dsn;
-use crate::source::{self, Replication};
+use crate::source::{self, Replication, parse_lsn};
 use crate::wire::{Connection, ConnectionKind};
 
 /// The SQLSTATE of a server that takes no connections now, as one that
@@ -164,6 +165,61 @@ fn a_wait_for_the_slot_stays(
     assert!(error.contains(&format!(": xid {xid};")), "{error}");
     assert_eq!(first.taken(), 1, "{error}");
     holder.run("COMMIT");
+}
+
+/// The origin over the hosts A and B, in that order. A refuses the first
+/// connection, so the origin comes from B. The open after it reaches B
+/// too, though A takes connections by then. Thus the stream and the
+/// origin come from one server. An open with no origin before it picks
+/// the server again, and reaches A. A resume after the origin reaches B
+/// too.
+#[test]
+fn a_start_streams_from_the_server_of_its_origin() {
+    let (first_server, second_server) = (postgres(), postgres());
+    let mut dbs = [
+        Db::new(&first_server, NAME, TABLES),
+        Db::new(&second_server, NAME, TABLES),
+    ];
+    let spec = dbs[0].spec(SPEC);
+    let first = Proxy::new(first_server.container.port, 1);
+    let second = Proxy::new(second_server.container.port, 0);
+    let mut source = source_over(listed(&first, &second, ""), NAME, Replication::Logical);
+    let origin = source.origin(&spec).unwrap();
+    let systems = dbs.each_mut().map(|db| {
+        let rows = db.rows("SELECT system_identifier::text FROM pg_control_system()");
+        rows[0][0].clone()
+    });
+    assert_ne!(
+        systems[0], systems[1],
+        "the servers have one system identifier"
+    );
+    assert_eq!(Some(origin.system.to_string()), systems[1]);
+    source.open(&spec).unwrap();
+    assert_eq!(
+        first.taken(),
+        1,
+        "the stream reached A, the origin came from B"
+    );
+    wait_for_slots(&mut dbs, [0, 1]);
+    source.open(&spec).unwrap();
+    wait_for_slots(&mut dbs, [1, 0]);
+    drop(source);
+    wait_for_slots(&mut dbs, [0, 0]);
+
+    let first = Proxy::new(first_server.container.port, 1);
+    let second = Proxy::new(second_server.container.port, 0);
+    let mut source = source_over(listed(&first, &second, ""), NAME, PHYSICAL);
+    source.origin(&spec).unwrap();
+    dbs[1].run("CHECKPOINT");
+    let rows = dbs[1].rows("SELECT redo_lsn FROM pg_control_checkpoint()");
+    let redo = parse_lsn(rows[0][0].as_deref().unwrap()).unwrap();
+    source.resume(&spec, redo, redo).unwrap();
+    assert_eq!(
+        first.taken(),
+        1,
+        "the resume reached A, the origin came from B"
+    );
+    wait_for_slots(&mut dbs, [0, 1]);
 }
 
 /// With `load_balance_hosts=random`, libpq shuffles the hosts for each
