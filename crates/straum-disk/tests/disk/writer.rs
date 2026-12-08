@@ -4,6 +4,7 @@
 //! writer writes nothing for it.
 
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use straum_disk::{Criticality, FRAME_MAX, FileWriter, WriteError};
 
@@ -24,6 +25,25 @@ fn refuses_a_reserved_tag() {
     writer
         .begin_section(2, Criticality::Critical, 0)
         .expect("tag 2 is free");
+}
+
+/// The writer finds a repeated tag in a time that grows with the
+/// section count, not with its square. A check of each tag against each
+/// tag before it took 80 s for 200,000 sections in a debug build.
+#[test]
+fn writes_many_sections_in_little_time() {
+    let mut writer = FileWriter::new(io::sink(), ID, &header()).expect("writes");
+    let started = Instant::now();
+    for tag in 2..200_002 {
+        writer
+            .begin_section(tag, Criticality::Optional, 0)
+            .expect("a new tag");
+    }
+    let result = writer.begin_section(2, Criticality::Optional, 0);
+    let elapsed = started.elapsed();
+    assert!(matches!(result, Err(WriteError::DuplicateTag(2))));
+    writer.finish().expect("END writes");
+    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
 }
 
 /// A tag the file already has is refused, and a frame after the refusal

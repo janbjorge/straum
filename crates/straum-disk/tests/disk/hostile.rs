@@ -134,6 +134,44 @@ fn a_tag_two_times_is_damage() {
     assert_eq!(quick(&raw, &[]).problem, Problem::DuplicateTag(HEADER));
 }
 
+/// Many empty sections, with each CRC correct. A check of each tag
+/// against each tag before it took 80 s for them in a debug build.
+const MANY: u32 = 200_000;
+
+/// A file of `MANY` empty optional sections after HEADER.
+fn many_sections() -> RawFile {
+    let mut raw = raw();
+    for tag in 2..2 + MANY {
+        raw = raw.section(tag, 0, &[]);
+    }
+    raw
+}
+
+/// The reader finds a repeated tag in a time that grows with the
+/// section count, not with its square.
+#[test]
+fn many_sections_read_in_little_time() {
+    let bytes = many_sections().encode();
+    let started = Instant::now();
+    let file = read(&bytes, &[]).expect("reads");
+    let elapsed = started.elapsed();
+    assert_eq!(file.sections, Vec::new());
+    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+}
+
+/// A repeated tag after many sections is damage at the head of the
+/// second section with that tag.
+#[test]
+fn a_tag_two_times_after_many_sections_is_damage() {
+    let raw = many_sections().section(2, 0, &[]);
+    let found = corrupt(&raw.encode(), &[]);
+    let offset = SECOND_SECTION + u64::from(MANY) * 20;
+    assert_eq!(
+        (found.problem, found.offset, found.section),
+        (Problem::DuplicateTag(2), offset, Some(MANY + 1))
+    );
+}
+
 /// A file whose first section is not HEADER is damage, and a file with
 /// END right after the file id is too.
 #[test]

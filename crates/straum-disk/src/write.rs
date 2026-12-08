@@ -5,6 +5,7 @@
 //! each CRC while it writes, and writes END last. The same input and file
 //! id always give the same bytes.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Write};
 
@@ -110,6 +111,8 @@ pub struct FileWriter<W: Write> {
     out: W,
     file_id: FileId,
     written: Vec<EndEntry>,
+    /// The tag of each section in `written`, to find a repeated tag.
+    tags: HashSet<u32>,
     open: Option<OpenSection>,
 }
 
@@ -123,6 +126,7 @@ impl<W: Write> FileWriter<W> {
             out,
             file_id,
             written: Vec::new(),
+            tags: HashSet::new(),
             open: None,
         };
         writer.open_section(HEADER, CRITICAL, HEADER_LENGTH)?;
@@ -169,10 +173,8 @@ impl<W: Write> FileWriter<W> {
 
     fn open_section(&mut self, tag: u32, flags: u32, length: u64) -> Result<(), WriteError> {
         self.close_section()?;
-        for entry in &self.written {
-            if entry.tag == tag {
-                return Err(WriteError::DuplicateTag(tag));
-            }
+        if self.tags.contains(&tag) {
+            return Err(WriteError::DuplicateTag(tag));
         }
         // The count of END must fit a u32 once this section is in it.
         let count =
@@ -246,6 +248,7 @@ impl<W: Write> FileWriter<W> {
             self.open = Some(open);
             return Err(error);
         }
+        self.tags.insert(open.entry.tag);
         self.written.push(EndEntry {
             crc: open.crc.finish(),
             ..open.entry

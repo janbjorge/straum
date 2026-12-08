@@ -7,6 +7,7 @@
 //! checks its frames. END must list each section, and no byte may follow
 //! it.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufReader, Read};
 
@@ -233,6 +234,8 @@ pub struct FileReader<R: Read> {
     file_id: FileId,
     header: Header,
     sections: Vec<EndEntry>,
+    /// The tag of each section head read, to find a repeated tag.
+    tags: HashSet<u32>,
     open: Option<OpenSection>,
     place: Place,
     frame: Vec<u8>,
@@ -261,6 +264,7 @@ impl<R: Read> FileReader<R> {
             file_id: FileId::default(),
             header: Header::default(),
             sections: Vec::new(),
+            tags: HashSet::new(),
             open: None,
             place: Place {
                 section: None,
@@ -495,10 +499,8 @@ impl<R: Read> FileReader<R> {
             return Err(self.corrupt(Problem::HeadCrc, offset));
         }
         self.need(length)?;
-        for entry in &self.sections {
-            if entry.tag == tag {
-                return Err(self.corrupt(Problem::DuplicateTag(tag), offset));
-            }
+        if !self.tags.insert(tag) {
+            return Err(self.corrupt(Problem::DuplicateTag(tag), offset));
         }
         let entry = EndEntry {
             tag,
