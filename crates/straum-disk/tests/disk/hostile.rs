@@ -10,7 +10,7 @@ use straum_disk::{
 };
 
 use crate::reference::{RawFile, RawFrame, bitwise_crc, header_bytes};
-use crate::{ID, corrupt, header, read};
+use crate::{ID, MANY, assert_linear, corrupt, header, read};
 
 /// The byte where the section after HEADER starts.
 const SECOND_SECTION: u64 = 28 + 20 + 4 + HEADER_LENGTH + 4;
@@ -134,14 +134,11 @@ fn a_tag_two_times_is_damage() {
     assert_eq!(quick(&raw, &[]).problem, Problem::DuplicateTag(HEADER));
 }
 
-/// Many empty sections, with each CRC correct. A check of each tag
-/// against each tag before it took 80 s for them in a debug build.
-const MANY: u32 = 200_000;
-
-/// A file of `MANY` empty optional sections after HEADER.
-fn many_sections() -> RawFile {
+/// A file of `count` empty optional sections after HEADER, with each
+/// CRC correct.
+fn many_sections(count: u32) -> RawFile {
     let mut raw = raw();
-    for tag in 2..2 + MANY {
+    for tag in 2..2 + count {
         raw = raw.section(tag, 0, &[]);
     }
     raw
@@ -151,19 +148,21 @@ fn many_sections() -> RawFile {
 /// section count, not with its square.
 #[test]
 fn many_sections_read_in_little_time() {
-    let bytes = many_sections().encode();
-    let started = Instant::now();
-    let file = read(&bytes, &[]).expect("reads");
-    let elapsed = started.elapsed();
-    assert_eq!(file.sections, Vec::new());
-    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+    assert_linear(|count| {
+        let bytes = many_sections(count).encode();
+        let started = Instant::now();
+        let file = read(&bytes, &[]).expect("reads");
+        let elapsed = started.elapsed();
+        assert_eq!(file.sections, Vec::new());
+        elapsed
+    });
 }
 
 /// A repeated tag after many sections is damage at the head of the
 /// second section with that tag.
 #[test]
 fn a_tag_two_times_after_many_sections_is_damage() {
-    let raw = many_sections().section(2, 0, &[]);
+    let raw = many_sections(MANY).section(2, 0, &[]);
     let found = corrupt(&raw.encode(), &[]);
     let offset = SECOND_SECTION + u64::from(MANY) * 20;
     assert_eq!(

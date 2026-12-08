@@ -4,11 +4,11 @@
 //! writer writes nothing for it.
 
 use std::io::{self, Write};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use straum_disk::{Criticality, FRAME_MAX, FileWriter, WriteError};
 
-use crate::{ID, Section, cut, header, read, write};
+use crate::{ID, Section, assert_linear, cut, header, read, write};
 
 fn writer() -> FileWriter<Vec<u8>> {
     FileWriter::new(Vec::new(), ID, &header()).expect("writes")
@@ -27,23 +27,29 @@ fn refuses_a_reserved_tag() {
         .expect("tag 2 is free");
 }
 
-/// The writer finds a repeated tag in a time that grows with the
-/// section count, not with its square. A check of each tag against each
-/// tag before it took 80 s for 200,000 sections in a debug build.
+/// The writer finds a repeated tag in a time that does not grow with the
+/// section count. A refusal writes nothing, so the time of `count`
+/// refusals of the last tag after `count` sections holds only the
+/// search for the tag.
 #[test]
 fn writes_many_sections_in_little_time() {
-    let mut writer = FileWriter::new(io::sink(), ID, &header()).expect("writes");
-    let started = Instant::now();
-    for tag in 2..200_002 {
-        writer
-            .begin_section(tag, Criticality::Optional, 0)
-            .expect("a new tag");
-    }
-    let result = writer.begin_section(2, Criticality::Optional, 0);
-    let elapsed = started.elapsed();
-    assert!(matches!(result, Err(WriteError::DuplicateTag(2))));
-    writer.finish().expect("END writes");
-    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+    assert_linear(|count| {
+        let mut writer = FileWriter::new(io::sink(), ID, &header()).expect("writes");
+        for tag in 2..2 + count {
+            writer
+                .begin_section(tag, Criticality::Optional, 0)
+                .expect("a new tag");
+        }
+        let last = 1 + count;
+        let started = Instant::now();
+        for _ in 0..count {
+            let result = writer.begin_section(last, Criticality::Optional, 0);
+            assert!(matches!(result, Err(WriteError::DuplicateTag(tag)) if tag == last));
+        }
+        let elapsed = started.elapsed();
+        writer.finish().expect("END writes");
+        elapsed
+    });
 }
 
 /// A tag the file already has is refused, and a frame after the refusal

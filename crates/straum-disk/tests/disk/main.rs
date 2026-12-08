@@ -24,6 +24,8 @@ mod sweep;
 mod unsupported;
 mod writer;
 
+use std::time::Duration;
+
 use straum_disk::{Corrupt, Criticality, FileId, FileReader, FileWriter, Header, ReadError};
 
 /// splitmix64 from a fixed seed, as in the other crates: a test helper
@@ -205,6 +207,26 @@ pub(crate) fn random_header(random: &mut Rng) -> Header {
         schema_hash: random.bytes(32).try_into().expect("32 bytes"),
         format_fingerprint: random.next(),
     }
+}
+
+/// The section count of the tests that time many sections.
+pub(crate) const MANY: u32 = 20_000;
+
+/// Asserts that `time(count)` grows with the count, not with its square.
+/// For `MANY` sections it must be less than 40 times the time for a
+/// twentieth of them. Linear code gives about 20, and square code gives
+/// about 400. Each round times the two counts one after the other, so
+/// that they see the same load from parallel tests. The median of 5
+/// rounds cuts noise.
+pub(crate) fn assert_linear(time: impl Fn(u32) -> Duration) {
+    let mut ratios: Vec<f64> = (0..5)
+        .map(|_| {
+            let twentieth = time(MANY / 20);
+            time(MANY).as_secs_f64() / twentieth.as_secs_f64()
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    assert!(ratios[2] < 40.0, "the time ratios are {ratios:.1?}");
 }
 
 /// The tags that the sample file has and the reader knows.
