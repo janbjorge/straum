@@ -188,7 +188,48 @@ pub(crate) fn cut(text: &str) -> String {
 
 /// `text` as a JSON string, with its quotes.
 pub(crate) fn quoted(text: &str) -> String {
-    serde_json::to_string(text).expect("a str is a JSON string")
+    let mut out = String::with_capacity(text.len() + 2);
+    push_quoted(&mut out, text);
+    out
+}
+
+/// Appends `text` as a JSON string, with its quotes.
+pub(crate) fn push_quoted(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                out.push_str(&text[start..index]);
+                let encoded = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(byte >> 4) as usize],
+                    HEX[(byte & 0x0f) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&encoded).expect("ASCII hex escape"));
+                start = index + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        out.push_str(escape);
+        start = index + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
 }
 
 /// JSON's null, as a value Straum writes.
@@ -321,6 +362,30 @@ mod tests {
                 Json::parse(decimal.as_bytes()).is_ok(),
                 "{number} at {scale}"
             );
+        }
+    }
+
+    #[test]
+    fn push_quoted_matches_serde_json() {
+        let mut all_controls = String::new();
+        for byte in 0u8..=0x1f {
+            all_controls.push(byte as char);
+        }
+        let samples = [
+            "",
+            "plain ASCII 0123456789",
+            "\"quotes\" and \\backslashes\\",
+            "\x08\x0c\n\r\t",
+            &all_controls,
+            "\x7f",
+            "café ø 日本語 🚀",
+            "prefix\nmiddle\"quote\\slash\x00\x1fsuffix",
+        ];
+        for sample in samples {
+            let mut out = String::from("keep:");
+            push_quoted(&mut out, sample);
+            let expected = serde_json::to_string(sample).expect("a str is a JSON string");
+            assert_eq!(&out["keep:".len()..], expected, "sample {sample:?}");
         }
     }
 }

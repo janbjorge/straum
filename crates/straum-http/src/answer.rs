@@ -39,11 +39,11 @@ use std::time::SystemTime;
 use jiff::Timestamp;
 use straum_app::Answered;
 use straum_domain::{
-    AnswerColumn, AnswerRow, Ask, Cut, Datum, Value, decimal, format_date, format_uuid,
-    push_decimal, push_wide_decimal,
+    AnswerColumn, AnswerRow, Ask, Cut, Datum, Value, format_date, format_uuid, push_decimal,
+    push_wide_decimal,
 };
 
-use crate::json::quoted;
+use crate::json::{push_quoted, quoted};
 use crate::time::{rfc3339_of, rfc3339_or_unix_second};
 
 /// How far an ask's range stays clear of the earliest time jiff can write,
@@ -317,8 +317,7 @@ fn push_key_json(out: &mut String, column: &AnswerColumn, key: &Datum, last_time
             }
             out.push_str(&last_time.quoted);
         }
-        Datum::Int(integer) => push_decimal(out, i128::from(*integer), column.scale),
-        key => out.push_str(&datum_json(key, column.scale)),
+        key => push_datum_json(out, key, column.scale),
     }
 }
 
@@ -519,14 +518,45 @@ fn row_count(cut: Cut) -> String {
 }
 
 fn datum_json(datum: &Datum, scale: u32) -> String {
+    let mut text = String::new();
+    push_datum_json(&mut text, datum, scale);
+    text
+}
+
+fn push_datum_json(out: &mut String, datum: &Datum, scale: u32) {
     match datum {
-        Datum::Null => "null".to_owned(),
-        Datum::Bool(boolean) => boolean.to_string(),
-        Datum::Int(integer) => decimal(i128::from(*integer), scale),
-        Datum::Text(text) => quoted(text),
-        Datum::Date(days) => quoted(&format_date(*days)),
-        Datum::Uuid(bytes) => quoted(&format_uuid(bytes)),
+        Datum::Null => out.push_str("null"),
+        Datum::Bool(true) => out.push_str("true"),
+        Datum::Bool(false) => out.push_str("false"),
+        Datum::Int(integer) => push_decimal(out, i128::from(*integer), scale),
+        Datum::Text(text) => push_quoted(out, text),
+        Datum::Date(days) => {
+            out.push('"');
+            out.push_str(&format_date(*days));
+            out.push('"');
+        }
+        Datum::Uuid(bytes) => {
+            out.push('"');
+            push_uuid(out, bytes);
+            out.push('"');
+        }
     }
+}
+
+fn push_uuid(out: &mut String, bytes: &[u8; 16]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buffer = [0u8; 36];
+    let mut cursor = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            buffer[cursor] = b'-';
+            cursor += 1;
+        }
+        buffer[cursor] = HEX[(byte >> 4) as usize];
+        buffer[cursor + 1] = HEX[(byte & 0x0f) as usize];
+        cursor += 2;
+    }
+    out.push_str(std::str::from_utf8(&buffer).expect("ASCII UUID"));
 }
 
 fn value_json(value: &Value, scale: u32) -> String {
@@ -619,6 +649,54 @@ mod tests {
              \"abababab-abab-abab-abab-abababababab\" null 0.07 0.375 true false \
              10000000000000000000000000000000.00000000 "
         );
+    }
+
+    #[test]
+    fn push_key_json_writes_all_datum_variants() {
+        let uuid = [
+            0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38,
+            0x0a, 0x11,
+        ];
+        let cases = [
+            (column("k", 0, false), Datum::Null, "null"),
+            (column("k", 0, false), Datum::Bool(true), "true"),
+            (column("k", 0, false), Datum::Bool(false), "false"),
+            (column("k", 0, false), Datum::Int(42), "42"),
+            (column("k", 2, false), Datum::Int(-125), "-1.25"),
+            (
+                column("t", 0, true),
+                Datum::Int(0),
+                "\"1970-01-01T00:00:00Z\"",
+            ),
+            (
+                column("k", 0, false),
+                Datum::Text("a\"b\\c\n\u{1}ø".into()),
+                "\"a\\\"b\\\\c\\n\\u0001ø\"",
+            ),
+            (column("k", 0, false), Datum::Date(8_780), "\"2024-01-15\""),
+            (
+                column("k", 0, false),
+                Datum::Date(-746_480),
+                "\"0045-03-17 BC\"",
+            ),
+            (column("k", 0, false), Datum::Date(i32::MAX), "\"infinity\""),
+            (
+                column("k", 0, false),
+                Datum::Date(i32::MIN),
+                "\"-infinity\"",
+            ),
+            (
+                column("k", 0, false),
+                Datum::Uuid(uuid),
+                "\"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\"",
+            ),
+        ];
+        let mut last_time = LastTime::default();
+        for (col, key, expected) in cases {
+            let mut out = String::new();
+            push_key_json(&mut out, &col, &key, &mut last_time);
+            assert_eq!(out, expected);
+        }
     }
 
     fn column(name: &str, scale: u32, is_time: bool) -> AnswerColumn {
