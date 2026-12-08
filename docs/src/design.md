@@ -189,6 +189,11 @@ after every batch that the stream has not failed. Any error on the way
 is a `Failure`, and Straum exits. A writer starts once; a failed one
 takes no more steps.
 
+The stream thread calculates each commit's queue size before it sends
+the commit. The queue keeps the byte and change counts beside the
+commit. The writer subtracts these counts without another scan of the
+rows, also when a failed load drops the commits before its error.
+
 ### The physical start
 
 `--wal physical` (ADR-0008) has no snapshot tied to a slot, so it
