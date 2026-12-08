@@ -57,7 +57,7 @@ fmt *args:
 lint crates=changed: (_named crates)
     cargo clippy {{ if crates == "all" { "--workspace" } else { prepend("-p ", crates) } }} --all-targets -- -D warnings
 
-# Run the tests; args go to cargo test: just test straum-pg -- NAME
+# Run the tests; args go to cargo test: just test straum-pg -- NAME; STRAUM_TEST_SEEDS=20 runs 20 random seeds
 [group('check')]
 test crates=changed *args: (_named crates)
     cargo test --no-fail-fast {{ if crates == "all" { "--workspace" } else { prepend("-p ", crates) } }} {{ args }}

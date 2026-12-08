@@ -8,13 +8,15 @@
 //! the tests are split by subject: `serve.rs` a Straum serving a database
 //! through every command, `stops.rs` how it fails and stops, `plan.rs`
 //! `straum plan`, `check.rs` `straum check`, `inspect.rs` `straum inspect`
-//! on a save file, `resume.rs` a restart from the save file, and
-//! `usage.rs` help, usage and errors.
+//! on a save file, `resume.rs` a restart from the save file,
+//! `resume_random.rs` restarts on random workloads, and `usage.rs` help,
+//! usage and errors.
 
 mod check;
 mod inspect;
 mod plan;
 mod resume;
+mod resume_random;
 mod serve;
 mod stops;
 mod usage;
