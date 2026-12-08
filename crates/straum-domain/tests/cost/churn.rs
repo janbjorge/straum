@@ -4,13 +4,100 @@
 //! a join or a filter remembers only the ids it read. A count of
 //! distinct values and a dim give back the room of the values and rows
 //! that went. Each test reads the heap through the counting allocator of
-//! `main.rs`.
+//! `main.rs`. Writes into existing cells allocate nothing for code checks.
 
+use super::common::table;
 use super::{
     ColumnType, Condition, Datum, HOUR, Literal, RefKind, Spec, Store, ZONES, Zones,
     allocations_of, ask, borough, held, id, load_zones, peak, spec, spec_measuring, spec_of,
     tip_distinct, trip_row,
 };
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WriteAllocations {
+    added: usize,
+    removed: usize,
+    updated: usize,
+}
+
+/// Two copies of each row keep the cell and its values through every write.
+fn existing_cell_writes(store: &mut Store) -> WriteAllocations {
+    const ROUNDS: usize = 1_000;
+    let old = trip_row(store, 0, 0);
+    let new = trip_row(store, 0, 1);
+    for row in [&old, &new, &old, &new] {
+        store.add_row("trips", row).unwrap();
+    }
+    let ask = ask(&["pay", "pu"], 0, 1);
+    let before = store.ask(&ask).unwrap();
+    let mut allocations = WriteAllocations::default();
+    for _ in 0..ROUNDS {
+        allocations.added += allocations_of(|| store.add_row("trips", &old).unwrap());
+        allocations.removed += allocations_of(|| store.remove_row("trips", &old).unwrap());
+        allocations.updated += allocations_of(|| store.update_row("trips", &old, &new).unwrap());
+        allocations.updated += allocations_of(|| store.update_row("trips", &new, &old).unwrap());
+    }
+    assert_eq!(store.ask(&ask).unwrap(), before);
+    allocations
+}
+
+/// A code check below the recode threshold needs no map or other allocation.
+#[test]
+fn existing_cell_writes_allocate_nothing_for_code_checks() {
+    let mut store = Store::new(spec_of(&[], Zones::Apart));
+    let allocations = existing_cell_writes(&mut store);
+    assert_eq!(allocations, WriteAllocations::default());
+}
+
+/// Each extra view holds cells but reads a table that the measured writes omit.
+fn store_with_unrelated_rollups(extra: usize, zones: Zones) -> Store {
+    let active = spec_of(&[], Zones::Apart);
+    let unrelated = spec_of(&[24], zones);
+    let mut facts = active.facts().to_vec();
+    for index in 0..extra {
+        let name = format!("other_{index}");
+        let mut fact = unrelated.facts()[0].clone();
+        fact.name = id(&name);
+        fact.table = table(&name);
+        facts.push(fact);
+    }
+    let spec = Spec::new(unrelated.dims().to_vec(), facts).unwrap();
+    let mut store = Store::new(spec);
+    if zones != Zones::Apart {
+        load_zones(&mut store);
+    }
+    let row = trip_row(&store, 0, 0);
+    for index in 0..extra {
+        let name = format!("other_{index}");
+        store.add_row(&name, &row).unwrap();
+        assert_eq!(store.cells(&name), Some(1));
+        if zones == Zones::Bound {
+            assert_eq!(store.bound_cells(&name), Some(1));
+        }
+    }
+    store
+}
+
+fn check_unrelated_rollups(zones: Zones) {
+    let mut alone = store_with_unrelated_rollups(0, zones);
+    let mut beside = store_with_unrelated_rollups(16, zones);
+    let alone = existing_cell_writes(&mut alone);
+    let beside = existing_cell_writes(&mut beside);
+    eprintln!("{alone:?} alone, {beside:?} with unrelated rollups");
+    assert_eq!(beside, alone);
+}
+
+/// Unrelated keyed rollups add no allocation to a fact row change.
+#[test]
+fn unrelated_keyed_rollups_add_no_allocations_to_existing_cell_writes() {
+    check_unrelated_rollups(Zones::Apart);
+}
+
+/// Unrelated bound rollups add no allocation to a fact row change.
+#[test]
+fn unrelated_bound_rollups_add_no_allocations_to_existing_cell_writes() {
+    check_unrelated_rollups(Zones::Bound);
+}
 
 /// A truncate gives back the codes of the values the view held, not only
 /// its cells: the store holds what a new one does.
@@ -282,6 +369,27 @@ fn thinned(pickups: i64, kept: i64, hours: Hours) -> Store {
     }
     assert_eq!(store.cells("trips"), Some(usize::try_from(kept).unwrap()));
     store
+}
+
+/// A recode keeps both widths correct, and a dead key can return afterward.
+#[test]
+fn code_reclamation_preserves_answers_and_later_writes() {
+    let mut reclaimed = thinned(20_000, 2, Hours::One);
+    let mut fresh = thinned(2, 2, Hours::One);
+    for hours in [1, 24] {
+        let ask = ask(&["pay", "pu"], 0, hours);
+        assert_eq!(reclaimed.ask(&ask).unwrap(), fresh.ask(&ask).unwrap());
+    }
+    let returned = pickup_row(&fresh, 10_000, Hours::One);
+    let removed = pickup_row(&fresh, 0, Hours::One);
+    for store in [&mut reclaimed, &mut fresh] {
+        store.add_row("trips", &returned).unwrap();
+        store.remove_row("trips", &removed).unwrap();
+    }
+    for hours in [1, 24] {
+        let ask = ask(&["pay", "pu"], 0, hours);
+        assert_eq!(reclaimed.ask(&ask).unwrap(), fresh.ask(&ask).unwrap());
+    }
 }
 
 /// A bucket gives back its room as its cells go, at the hour and the

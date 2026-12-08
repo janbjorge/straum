@@ -311,6 +311,8 @@ A value keeps its code after its last cell or dim row goes. Once a
 column holds more than 4,096 codes and its dead codes outnumber its
 live ones, the end of a store change drops the dead ones and numbers
 the rest again (`Store::reclaim_codes`), so a value's code can change.
+A rollup allocates the code maps only when a column meets the threshold
+for this pass.
 
 `Store::encode` gives the store as bytes for a save, and
 `Store::decode` makes it again from the bytes and the spec

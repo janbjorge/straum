@@ -509,8 +509,17 @@ impl Rollup {
     /// most as many live codes as there are cells at the widest level.
     pub(crate) fn reclaim_codes(&mut self) {
         let widest_cells = self.level_cells[self.widest().0];
-        let mut maps = Vec::with_capacity(self.codes.len());
         let mut any = false;
+        for codes in &self.codes {
+            if worth_recoding(codes.len(), widest_cells) {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut maps = Vec::with_capacity(self.codes.len());
         for part in 0..self.codes.len() {
             if !worth_recoding(self.codes[part].len(), widest_cells) {
                 maps.push(None);
@@ -518,10 +527,6 @@ impl Rollup {
             }
             let live = self.live_codes(PartIndex(part));
             maps.push(Some(self.codes[part].keep(&live)));
-            any = true;
-        }
-        if !any {
-            return;
         }
         for level in &mut self.levels {
             for cells in level.buckets.values_mut() {
