@@ -195,6 +195,20 @@ tests:
       - failedTemplate:
           errorPattern: "pullPolicy"
 
+  - it: refuses a save volume size that Kubernetes can't read
+    set:
+      save.size: 8GB
+    asserts:
+      - failedTemplate:
+          errorPattern: "save"
+
+  - it: refuses a save volume group of nothing
+    set:
+      save.fsGroup: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "fsGroup"
+
   - it: refuses keys it doesn't know, such as a misspelt one
     set:
       maxlag: 5

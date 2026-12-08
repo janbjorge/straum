@@ -1,8 +1,9 @@
 # straum chart
 
 Runs straum on Kubernetes: a Deployment, the spec in a ConfigMap, a
-ClusterIP Service and a ServiceAccount. No volume claims; straum keeps
-everything in memory and loads every table again when its pod starts.
+ClusterIP Service and a ServiceAccount. straum keeps everything in
+memory. With `wal: physical` it keeps a save file too, so that a
+restart of the container resumes instead of a full load.
 The [user guide](https://janbjorge.github.io/straum/deploy.html#kubernetes)
 says what that means. `values.yaml` documents every value, and
 `values.schema.json` refuses what straum can't take. It takes the
@@ -64,6 +65,20 @@ quarter of it. Set it a little under
 `resources.limits.memory`. Keep three quarters of it above twice
 `maxStreamMemory` plus the cells, and `maxPageMemory` too with
 `wal: physical`.
+
+With `wal: physical`, the chart passes `--save-dir /var/lib/straum`
+on an `emptyDir` of at most `save.size`, `8Gi` by default. A restart
+of the container resumes from the save file there, but a deploy loads
+in full. `save.enabled: false` saves nothing. Each start checks the
+file against PostgreSQL, and loads in full when a check fails.
+
+`save.persistent: true` puts the save file on a PersistentVolumeClaim
+of `save.size`, so that a deploy resumes too. The claim is
+ReadWriteOnce, so the Deployment uses the `Recreate` strategy, and
+asks get no answer until the new pod is ready. `replicaCount` is 1 at
+most. The pod gets `fsGroup` 65532, so the image's user can write the
+claim. On OpenShift, set `save.fsGroup` to null. Helm deletes the
+claim with the release.
 
 ## Checks
 

@@ -348,8 +348,8 @@ and never restarts it. The probes read port 8081 (`healthPort`), which
 does not expose that port. Each replica holds its own slot and loads every
 table.
 
-A new spec rolls the pod. The new pod loads every table before the old
-one stops, so asks keep answering, and PostgreSQL holds two slots until
+A new spec rolls the pod. Unless `save.persistent` is set, the new
+pod loads every table before the old one stops, so asks keep answering, and PostgreSQL holds two slots until
 the old pod is gone. Kubernetes gives that load an hour before it calls
 the rollout failed. A stopping pod leaves the Service, pauses 5
 seconds, then takes SIGTERM and finishes the asks in flight, within its
@@ -395,10 +395,20 @@ postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/e
 For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
 
 With `--wal physical`, `--save-dir` lets a restart resume from a save
-file instead of a full load ([straum run](cli.md#straum-run)). Give it
-a directory that survives a restart of the container, such as an
-`emptyDir` volume. An `emptyDir` goes with the pod, so a deploy still
-loads in full. The chart does not set `--save-dir` yet.
+file instead of a full load ([straum run](cli.md#straum-run)). With
+`wal: physical`, the chart passes `--save-dir /var/lib/straum` on an
+`emptyDir`. An `emptyDir` survives a restart of the container, but it
+goes with the pod, so a deploy still loads in full. With
+`save.enabled: false`, the chart saves nothing.
+
+Set `save.persistent` to put the save file on a PersistentVolumeClaim,
+so that a deploy resumes too. The claim is ReadWriteOnce and attaches
+to one node only. Thus the chart uses the `Recreate` strategy: the
+old pod stops before the new one starts, and asks get no answer until
+the new pod is ready. With `save.persistent`, `replicaCount` is 1 at
+most. PostgreSQL stays the source of truth. Each start checks the file
+against the server and loads in full when a check fails, so a lost
+claim costs only a full load.
 
 To examine a save file in the pod, run
 `kubectl exec POD -- /straum inspect PATH`. The command only reads the

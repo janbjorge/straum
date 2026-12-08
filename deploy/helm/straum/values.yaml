@@ -123,6 +123,35 @@ maxTransactionRows: 100000
 # whole in memory, so an ask whose answer has more is refused with 400.
 maxAnswerRows: 100000
 
+# save, with wal "physical", keeps the store in a save file, so that a
+# restart resumes from the file instead of a full load. The chart passes
+# --save-dir /var/lib/straum. PostgreSQL stays the source of truth: each
+# start checks the file against the server, and loads in full when a
+# check fails. With wal "logical" the chart saves nothing.
+save:
+  # save.enabled passes --save-dir. By default the save file is on an
+  # emptyDir, which survives a restart of the container but not a deploy.
+  enabled: true
+  # save.persistent puts the save file on a PersistentVolumeClaim, so
+  # that a deploy resumes too. It takes wal "physical" and replicaCount 1
+  # at most. The Deployment then uses the Recreate strategy: the old pod
+  # stops before the new one starts, because a ReadWriteOnce volume
+  # attaches to one node only. Asks get no answer until the new pod is
+  # ready.
+  persistent: false
+  # save.size is the size of the claim, or the size limit of the
+  # emptyDir, with a Ki, Mi, Gi or Ti suffix. A save writes a temp file
+  # before it replaces the last file, so give it two times the cells. The
+  # default is two times the 4Gi memory limit.
+  size: "8Gi"
+  # save.storageClassName is the StorageClass of the claim; empty means
+  # the default StorageClass of the cluster.
+  storageClassName: ""
+  # save.fsGroup is the group that owns the claim, so that the image's
+  # user, 65532, can write it. Set null on OpenShift, where restricted-v2
+  # assigns a group from the range of the project.
+  fsGroup: 65532
+
 # replicaCount is how many pods run. Each holds its own replication slot
 # and walsender on PostgreSQL, so keep it low.
 replicaCount: 1

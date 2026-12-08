@@ -1,0 +1,45 @@
+suite: persistentvolumeclaim
+templates:
+  - persistentvolumeclaim.yaml
+release:
+  name: demo
+set:
+  image.tag: "1.0.0"
+  dsn.existingSecret: straum-dsn
+  wal: physical
+tests:
+  - it: makes no claim unless persistent
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: makes a claim for the save file when persistent
+    set:
+      save.persistent: true
+    asserts:
+      - isKind:
+          of: PersistentVolumeClaim
+      - equal:
+          path: metadata.name
+          value: demo-straum-save
+      - equal:
+          path: spec
+          value:
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 8Gi
+
+  - it: takes the size and the StorageClass
+    set:
+      save.persistent: true
+      save.size: 20Gi
+      save.storageClassName: managed-csi
+    asserts:
+      - equal:
+          path: spec.storageClassName
+          value: managed-csi
+      - equal:
+          path: spec.resources.requests.storage
+          value: 20Gi

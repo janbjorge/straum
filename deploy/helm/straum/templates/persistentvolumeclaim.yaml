@@ -1,0 +1,20 @@
+{{- if .Values.save.persistent }}
+# The save file. It survives a deploy, and the next pod resumes from it.
+# Helm deletes the claim with the release: PostgreSQL holds the data, and
+# a start without a save file loads in full.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "straum.fullname" . }}-save
+  labels:
+    {{- include "straum.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.save.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.save.size | quote }}
+{{- end }}

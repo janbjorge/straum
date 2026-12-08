@@ -215,6 +215,8 @@ tests:
             - physical
             - --max-page-memory
             - 256Mi
+            - --save-dir
+            - /var/lib/straum
 
   - it: reads the physical WAL with the page memory limit that is set
     template: deployment.yaml
@@ -247,6 +249,8 @@ tests:
             - physical
             - --max-page-memory
             - 512Mi
+            - --save-dir
+            - /var/lib/straum
 
   - it: passes no memory limit unless one is set
     template: deployment.yaml
@@ -478,6 +482,143 @@ tests:
           value:
             app.kubernetes.io/name: straum
             app.kubernetes.io/instance: demo
+
+  - it: saves to an emptyDir and rolls the pod, with the physical WAL
+    template: deployment.yaml
+    set:
+      wal: physical
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --save-dir
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: /var/lib/straum
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value:
+            name: save
+            emptyDir:
+              sizeLimit: 8Gi
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[1]
+          value:
+            name: save
+            mountPath: /var/lib/straum
+      - equal:
+          path: spec.strategy.type
+          value: RollingUpdate
+      - notExists:
+          path: spec.template.spec.securityContext.fsGroup
+
+  - it: saves nothing with the logical WAL
+    template: deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --save-dir
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: save
+          any: true
+
+  - it: saves nothing when saves are off
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.enabled: false
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --save-dir
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: save
+          any: true
+
+  - it: gives each of several pods its own emptyDir
+    template: deployment.yaml
+    set:
+      wal: physical
+      replicaCount: 3
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[1].emptyDir.sizeLimit
+          value: 8Gi
+
+  - it: saves to a claim and stops the old pod first, when persistent
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.persistent: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --save-dir
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: /var/lib/straum
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value:
+            name: save
+            persistentVolumeClaim:
+              claimName: demo-straum-save
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+            fsGroup: 65532
+            fsGroupChangePolicy: OnRootMismatch
+
+  - it: lets the platform assign the group of the claim
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.persistent: true
+      save.fsGroup: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.securityContext.fsGroup
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
+  - it: refuses a claim with the logical WAL
+    template: deployment.yaml
+    set:
+      save.persistent: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "save.persistent: takes wal physical"
+
+  - it: refuses a claim when saves are off
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.enabled: false
+      save.persistent: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "save.persistent: takes save.enabled"
+
+  - it: refuses a claim with more than one pod
+    template: deployment.yaml
+    set:
+      wal: physical
+      save.persistent: true
+      replicaCount: 2
+    asserts:
+      - failedTemplate:
+          errorPattern: "save.persistent: takes replicaCount 1 at most"
 
   - it: needs an image
     template: deployment.yaml

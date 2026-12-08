@@ -8,11 +8,17 @@ spec:
   replicas: {{ .Values.replicaCount }}
   progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds | int64 }}
   strategy:
+    {{- if .Values.save.persistent }}
+    # The save volume is ReadWriteOnce: it attaches to one node, so the
+    # old pod stops before the new one starts.
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     # The new pod loads every table before the old one stops.
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "straum.selectorLabels" . | nindent 6 }}
@@ -52,6 +58,11 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+        {{- if and .Values.save.persistent (not (kindIs "invalid" .Values.save.fsGroup)) }}
+        # The image's user writes the save volume through this group.
+        fsGroup: {{ .Values.save.fsGroup | int64 }}
+        fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
       containers:
         - name: straum
           image: {{ include "straum.image" . | quote }}
@@ -80,6 +91,21 @@ spec:
             {{- if eq .Values.wal "physical" }}
             - --max-page-memory
             - {{ .Values.maxPageMemory | quote }}
+            {{- end }}
+            {{- if .Values.save.persistent }}
+            {{- if ne .Values.wal "physical" }}
+            {{- fail "save.persistent: takes wal physical, because the logical stream cannot resume" }}
+            {{- end }}
+            {{- if not .Values.save.enabled }}
+            {{- fail "save.persistent: takes save.enabled" }}
+            {{- end }}
+            {{- if gt (int .Values.replicaCount) 1 }}
+            {{- fail "save.persistent: takes replicaCount 1 at most, because the pods would share one save directory" }}
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
+            - --save-dir
+            - /var/lib/straum
             {{- end }}
             {{- with .Values.maxMemory }}
             - --max-memory
@@ -142,6 +168,10 @@ spec:
               mountPath: /etc/straum-tls
               readOnly: true
             {{- end }}
+            {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
+            - name: save
+              mountPath: /var/lib/straum
+            {{- end }}
       volumes:
         - name: spec
           configMap:
@@ -153,6 +183,19 @@ spec:
             items:
               - key: {{ $.Values.rootCert.key | quote }}
                 path: ca.pem
+        {{- end }}
+        {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
+        - name: save
+          {{- if .Values.save.persistent }}
+          persistentVolumeClaim:
+            claimName: {{ include "straum.fullname" . }}-save
+          {{- else }}
+          # It survives a restart of the container, not a deploy. Past
+          # the limit the kubelet evicts the pod, and the next one loads
+          # in full.
+          emptyDir:
+            sizeLimit: {{ .Values.save.size | quote }}
+          {{- end }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
