@@ -333,6 +333,13 @@ width. A shape of other views is an error too. Each error is a
 `DecodeError::Invalid` with the byte and the `Problem`. Then the caller
 loads in full.
 
+`Store::decode` does not check that the levels of a fact agree. A file
+with a daily cell that is not the sum of its hourly cells decodes, and
+its asks disagree. Damage on disk cannot make such a file, because the
+CRCs and the check value find each changed bit. Only a person who can
+write the volume can make it (ADR-0026). A check would cost a rebuild
+of each wider level, and decode stays fast without it.
+
 ### The format fingerprint
 
 `Store::FORMAT_FINGERPRINT` is the check of the encoding of the golden
