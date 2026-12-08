@@ -398,19 +398,7 @@ impl Groups {
         for (position, grouping) in by.iter().enumerate() {
             ranks.push(grouping.ranks(rollup, &self.met(by.len(), position)));
         }
-        // Per group, its key's places, `by.len()` a group, group 1's first.
-        let mut places = Vec::with_capacity(self.made_numbers.len());
-        for (index, &number) in self.made_numbers.iter().enumerate() {
-            places.push(ranks[index % by.len()].by_number[number as usize]);
-        }
-        let mut widths = Vec::with_capacity(ranks.len());
-        for key in &ranks {
-            widths.push(bits_for(key.count));
-        }
-        match packed_order(&places, &widths, made) {
-            Some(order) => order,
-            None => in_place_order(&places, by.len(), made),
-        }
+        order_groups(&self.made_numbers, &ranks, made)
     }
 
     /// The numbers the groups have for by key `position`, each once.
@@ -431,21 +419,59 @@ impl Groups {
     }
 }
 
-/// Groups 1 to `made` ordered by their key places, `widths.len()` a
-/// group: each place in its key's width of bits, then the group, packed
-/// in one integer. None when they don't fit.
-fn packed_order(places: &[u32], widths: &[u32], made: u32) -> Option<Vec<u32>> {
+/// Returns groups 1 to `made` in the order of their key ranks.
+/// Packs keys into one integer when they fit.
+fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
+    let mut widths = Vec::with_capacity(ranks.len());
     let mut bits = GROUP_BITS;
-    for width in widths {
-        bits += width;
+    for key_ranks in ranks {
+        let width = bits_for(key_ranks.count);
+        widths.push(width);
+        bits = bits.saturating_add(width);
     }
-    if bits > u128::BITS {
-        return None;
+    if bits <= u64::BITS {
+        return packed_order_u64(made_numbers, ranks, &widths, made);
     }
+    if bits <= u128::BITS {
+        return packed_order_u128(made_numbers, ranks, &widths, made);
+    }
+    // Stores the places of each group in order, with `ranks.len()` places per group.
+    let mut places = Vec::with_capacity(made_numbers.len());
+    for group_numbers in made_numbers.chunks_exact(ranks.len()) {
+        for (&number, key_ranks) in group_numbers.iter().zip(ranks) {
+            places.push(key_ranks.by_number[number as usize]);
+        }
+    }
+    in_place_order(&places, ranks.len(), made)
+}
+
+/// Returns groups 1 to `made` in the order of their key ranks, packed into `u64`.
+fn packed_order_u64(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made: u32) -> Vec<u32> {
     let mut packed = Vec::with_capacity(made as usize);
-    for (index, group_places) in places.chunks_exact(widths.len().max(1)).enumerate() {
+    for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
+        let mut key: u64 = 0;
+        for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
+            let place = key_ranks.by_number[number as usize];
+            key = (key << width) | u64::from(place);
+        }
+        let group = u32::try_from(index + 1).expect("fewer groups than cells");
+        packed.push((key << GROUP_BITS) | u64::from(group));
+    }
+    packed.sort_unstable();
+    let mut order = Vec::with_capacity(packed.len());
+    for key in packed {
+        order.push(u32::try_from(key & u64::from(u32::MAX)).expect("masked to u32"));
+    }
+    order
+}
+
+/// Returns groups 1 to `made` in the order of their key ranks, packed into `u128`.
+fn packed_order_u128(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made: u32) -> Vec<u32> {
+    let mut packed = Vec::with_capacity(made as usize);
+    for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
         let mut key: u128 = 0;
-        for (&place, &width) in group_places.iter().zip(widths) {
+        for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
+            let place = key_ranks.by_number[number as usize];
             key = (key << width) | u128::from(place);
         }
         let group = u32::try_from(index + 1).expect("fewer groups than cells");
@@ -456,7 +482,7 @@ fn packed_order(places: &[u32], widths: &[u32], made: u32) -> Option<Vec<u32>> {
     for key in packed {
         order.push(u32::try_from(key & u128::from(u32::MAX)).expect("masked to u32"));
     }
-    Some(order)
+    order
 }
 
 /// Groups 1 to `made` ordered by their key places, `key_count` a group,
@@ -525,15 +551,31 @@ fn assign_known(
 
 #[cfg(test)]
 mod tests {
-    use super::{in_place_order, packed_order};
+    use super::{
+        Ranks, bits_for, in_place_order, order_groups, packed_order_u64, packed_order_u128,
+    };
     use crate::test_rng::Rng;
 
+    /// Returns a key count whose bit width equals `width`.
+    fn count_for_width(width: u32) -> u32 {
+        match width {
+            0 => 1,
+            32 => u32::MAX,
+            other => 1_u32 << other,
+        }
+    }
+
     /// Groups 1 to `made` sorted by their places, then by number.
-    fn reference(places: &[u32], key_count: usize, made: u32) -> Vec<u32> {
+    fn reference(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
+        let key_count = ranks.len();
         let mut keyed = Vec::new();
         for group in 1..=made {
             let start = (group as usize - 1) * key_count;
-            keyed.push((places[start..start + key_count].to_vec(), group));
+            let mut places = Vec::with_capacity(key_count);
+            for (&number, key_ranks) in made_numbers[start..start + key_count].iter().zip(ranks) {
+                places.push(key_ranks.by_number[number as usize]);
+            }
+            keyed.push((places, group));
         }
         keyed.sort();
         let mut order = Vec::new();
@@ -543,29 +585,124 @@ mod tests {
         order
     }
 
-    #[test]
-    fn both_orders_sort_groups_by_their_places() {
-        let mut rng = Rng::new(7);
-        for widths in [vec![1], vec![3, 2], vec![2, 1, 3], vec![32, 32, 32]] {
-            let made = 200;
-            let mut places = Vec::new();
-            for _ in 0..made {
-                for &width in &widths {
-                    // Small places, so that groups tie on some keys.
-                    let place = rng.below(1 << width.min(3));
-                    places.push(u32::try_from(place).unwrap());
-                }
+    /// Builds random group numbers and non-identity ranks for `widths`.
+    fn random_case(rng: &mut Rng, widths: &[u32], made: u32) -> (Vec<u32>, Vec<Ranks>) {
+        let mut ranks = Vec::with_capacity(widths.len());
+        let mut domain_sizes = Vec::with_capacity(widths.len());
+        for &width in widths {
+            // Small domains create frequent ties across groups.
+            let domain = 1_u32 << width.min(3);
+            let mut by_number = Vec::with_capacity(domain as usize);
+            for index in 0..domain {
+                // Reverses number order so ranks are not the identity map.
+                by_number.push(domain - 1 - index);
             }
-            let wanted = reference(&places, widths.len(), made);
-            assert_eq!(packed_order(&places, &widths, made), Some(wanted.clone()));
-            assert_eq!(in_place_order(&places, widths.len(), made), wanted);
+            let count = count_for_width(width);
+            assert_eq!(bits_for(count), width);
+            ranks.push(Ranks { by_number, count });
+            domain_sizes.push(u64::from(domain));
+        }
+        let mut made_numbers = Vec::with_capacity(made as usize * widths.len());
+        for _ in 0..made {
+            for &domain in &domain_sizes {
+                let number = u32::try_from(rng.below(domain)).unwrap();
+                made_numbers.push(number);
+            }
+        }
+        (made_numbers, ranks)
+    }
+
+    #[test]
+    fn u64_packed_order_matches_reference() {
+        let mut rng = Rng::new(7);
+        for widths in [
+            vec![0],
+            vec![1],
+            vec![3, 2],
+            vec![2, 1, 3],
+            vec![16, 16],
+            vec![32],
+        ] {
+            let made = 200;
+            let (made_numbers, ranks) = random_case(&mut rng, &widths, made);
+            let wanted = reference(&made_numbers, &ranks, made);
+            assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
+            assert_eq!(
+                packed_order_u64(&made_numbers, &ranks, &widths, made),
+                wanted
+            );
         }
     }
 
     #[test]
-    fn places_too_wide_to_pack_are_left_to_the_slower_order() {
-        let places = [0, 0, 0, 1];
-        assert_eq!(packed_order(&places, &[32, 32, 32, 1], 1), None);
-        assert_eq!(in_place_order(&places, 4, 1), [1]);
+    fn u128_packed_order_matches_reference() {
+        let mut rng = Rng::new(11);
+        for widths in [vec![17, 16], vec![32, 1], vec![32, 32, 32]] {
+            let made = 200;
+            let (made_numbers, ranks) = random_case(&mut rng, &widths, made);
+            let wanted = reference(&made_numbers, &ranks, made);
+            assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
+            assert_eq!(
+                packed_order_u128(&made_numbers, &ranks, &widths, made),
+                wanted
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_order_handles_keys_wider_than_u128() {
+        let mut rng = Rng::new(19);
+        let widths = vec![32, 32, 32, 1];
+        let made = 200;
+        let (made_numbers, ranks) = random_case(&mut rng, &widths, made);
+        let wanted = reference(&made_numbers, &ranks, made);
+        assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
+        let mut places = Vec::with_capacity(made_numbers.len());
+        for group_numbers in made_numbers.chunks_exact(ranks.len()) {
+            for (&number, key_ranks) in group_numbers.iter().zip(&ranks) {
+                places.push(key_ranks.by_number[number as usize]);
+            }
+        }
+        assert_eq!(in_place_order(&places, ranks.len(), made), wanted);
+    }
+
+    #[test]
+    fn exact_bit_boundaries_keep_high_bits_and_tie_order() {
+        // 64 bits exact: [16, 16] with full 16-bit places and equal-value ties.
+        let ranks_64 = vec![
+            Ranks {
+                by_number: vec![0xFFFF, 0],
+                count: count_for_width(16),
+            },
+            Ranks {
+                by_number: vec![0xFFFF, 0],
+                count: count_for_width(16),
+            },
+        ];
+        // Groups 1 and 3 tie at (0xFFFF, 0); group 2 is (0, 0xFFFF); group 4 is (0xFFFF, 0xFFFF).
+        let numbers_64 = vec![0, 1, 1, 0, 0, 1, 0, 0];
+        assert_eq!(order_groups(&numbers_64, &ranks_64, 4), vec![2, 1, 3, 4]);
+
+        // 128 bits exact: [32, 32, 32] with full 32-bit places and equal-value ties.
+        let ranks_128 = vec![
+            Ranks {
+                by_number: vec![u32::MAX, 0],
+                count: count_for_width(32),
+            },
+            Ranks {
+                by_number: vec![u32::MAX, 0],
+                count: count_for_width(32),
+            },
+            Ranks {
+                by_number: vec![u32::MAX, 0],
+                count: count_for_width(32),
+            },
+        ];
+        // Groups 1 and 4 tie at (MAX, 0, MAX); group 2 is (0, MAX, MAX); group 3 is (MAX, MAX, 0).
+        let numbers_128 = vec![0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0];
+        assert_eq!(order_groups(&numbers_128, &ranks_128, 4), vec![2, 1, 4, 3]);
+
+        // Empty input returns an empty order.
+        assert_eq!(order_groups(&[], &ranks_64, 0), Vec::<u32>::new());
     }
 }
