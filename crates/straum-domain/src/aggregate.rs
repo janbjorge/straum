@@ -670,6 +670,9 @@ impl<'s> Partials<'s> {
     /// Every cell of a bucket into one group. Folding in registers beats
     /// adding to one place in memory, each add waiting on the last.
     fn merge_into(&mut self, group: u32, rows: &Counts, state: Option<&'s State>) {
+        if group == 0 {
+            return;
+        }
         let at = lane(0, group);
         let group = group as usize;
         match (self, state) {
@@ -706,26 +709,21 @@ impl<'s> Partials<'s> {
                 }
                 seen[at] |= any_value(mins, maxs);
             }
-            (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) if group != 0 => {
+            (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) => {
                 for cell in 0..cells.len() {
                     seen[group].meet(cells, cell);
                 }
             }
-            (Partials::Distinct { seen, .. }, Some(State::Extent { counts, .. })) if group != 0 => {
+            (Partials::Distinct { seen, .. }, Some(State::Extent { counts, .. })) => {
                 for cell in counts {
                     seen[group].meet_numbers(cell);
                 }
             }
-            (Partials::Percentile { values, .. }, Some(State::Extent { counts, .. }))
-                if group != 0 =>
-            {
+            (Partials::Percentile { values, .. }, Some(State::Extent { counts, .. })) => {
                 for cell in counts {
                     values[group].meet(cell);
                 }
             }
-            // Group 0 is never finished, and a value set or list costs its merge.
-            (Partials::Distinct { .. }, Some(State::Distinct(_) | State::Extent { .. }))
-            | (Partials::Percentile { .. }, Some(State::Extent { .. })) => {}
             (
                 Partials::Bools { trues, falses, .. },
                 Some(State::Bools {
@@ -891,5 +889,183 @@ impl Partials<'_> {
                 count: tally.count as u64,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::column::{Counts, Squares, Sums};
+    use crate::rollup::{DistinctCells, State};
+    use crate::value_counts::ValueCounts;
+
+    fn two_rows() -> Counts {
+        let mut rows = Counts::Zero(2);
+        rows.add(0, 1);
+        rows.add(1, 1);
+        rows
+    }
+
+    fn sum_state(values: [i64; 2], with_squares: bool) -> State {
+        let mut sums = Sums::with_room(2);
+        let mut squares = with_squares.then(|| Squares::with_room(2));
+        for (cell, value) in values.into_iter().enumerate() {
+            sums.push();
+            sums.add(cell, i128::from(value));
+            if let Some(sq) = &mut squares {
+                sq.push();
+                let mag = u128::from(value.unsigned_abs());
+                sq.add(cell, U256::product(mag, mag));
+            }
+        }
+        State::Sum {
+            sums,
+            nulls: Counts::Zero(2),
+            squares,
+        }
+    }
+
+    fn extent_state(values: [i64; 2]) -> State {
+        let mut counts = vec![
+            ValueCounts::from_ascending(&[]),
+            ValueCounts::from_ascending(&[]),
+        ];
+        for (cell, value) in values.into_iter().enumerate() {
+            counts[cell].add(value, 1);
+        }
+        State::Extent {
+            mins: values.to_vec(),
+            maxs: values.to_vec(),
+            counts,
+        }
+    }
+
+    fn distinct_state(values: [i64; 2]) -> State {
+        let mut counts = vec![
+            ValueCounts::from_ascending(&[]),
+            ValueCounts::from_ascending(&[]),
+        ];
+        for (cell, value) in values.into_iter().enumerate() {
+            counts[cell].add(value, 1);
+        }
+        State::Distinct(DistinctCells::Numbers(counts))
+    }
+
+    fn bool_state(values: [bool; 2]) -> State {
+        let mut trues = Counts::Zero(2);
+        let mut falses = Counts::Zero(2);
+        for (cell, value) in values.into_iter().enumerate() {
+            if value {
+                trues.add(cell, 1);
+            } else {
+                falses.add(cell, 1);
+            }
+        }
+        State::Bools { trues, falses }
+    }
+
+    #[test]
+    fn merge_skips_all_zero_bucket_without_grow() {
+        let col = Identifier::new("x").unwrap();
+        let half = Fraction::new(5, 1).unwrap();
+        let rows = two_rows();
+        let count_nulls = State::Count {
+            nulls: Counts::Zero(2),
+        };
+        let sum = sum_state([10, 20], false);
+        let spread = sum_state([10, 20], true);
+        let extent = extent_state([3, 7]);
+        let distinct = distinct_state([1, 2]);
+        let bools = bool_state([true, false]);
+
+        let cases: Vec<(Aggregate, Option<&State>)> = vec![
+            (Aggregate::Count, None),
+            (Aggregate::CountNotNull(col.clone()), Some(&count_nulls)),
+            (Aggregate::Sum(col.clone()), Some(&sum)),
+            (Aggregate::Avg(col.clone()), Some(&sum)),
+            (Aggregate::StddevPop(col.clone()), Some(&spread)),
+            (Aggregate::Min(col.clone()), Some(&extent)),
+            (Aggregate::Max(col.clone()), Some(&extent)),
+            (Aggregate::BoolAnd(col.clone()), Some(&bools)),
+            (Aggregate::BoolOr(col.clone()), Some(&bools)),
+            (Aggregate::CountDistinct(col.clone()), Some(&distinct)),
+            (Aggregate::CountDistinct(col.clone()), Some(&extent)),
+            (
+                Aggregate::PercentileDisc {
+                    fraction: half,
+                    column: col.clone(),
+                },
+                Some(&extent),
+            ),
+            (Aggregate::Mode(col), Some(&extent)),
+        ];
+
+        // Partials has 0 groups; merging an all-zero bucket must return early without indexing.
+        for (aggregate, state) in cases {
+            let mut partials = Partials::new(&aggregate);
+            partials.merge(&[0, 0], &rows, state);
+        }
+    }
+
+    #[test]
+    fn merge_all_zero_all_one_and_mixed_buckets() {
+        let col = Identifier::new("x").unwrap();
+        let half = Fraction::new(5, 1).unwrap();
+        let rows = two_rows();
+
+        let kept_sum = sum_state([10, 20], false);
+        let drop_sum = sum_state([999, 999], false);
+        let mixed_sum = sum_state([500, 30], false);
+
+        let mut count = Partials::new(&Aggregate::Count);
+        count.grow(2);
+        count.merge(&[0, 0], &rows, None);
+        count.merge(&[1, 1], &rows, None);
+        count.merge(&[0, 1], &rows, None);
+        assert_eq!(count.finish(1), Value::Int(3));
+
+        let mut sum = Partials::new(&Aggregate::Sum(col.clone()));
+        sum.grow(2);
+        sum.merge(&[0, 0], &rows, Some(&drop_sum));
+        sum.merge(&[1, 1], &rows, Some(&kept_sum));
+        sum.merge(&[0, 1], &rows, Some(&mixed_sum));
+        assert_eq!(sum.finish(1), Value::Int(60));
+
+        let kept_ext = extent_state([10, 20]);
+        let drop_ext = extent_state([1, 999]);
+        let mixed_ext = extent_state([0, 30]);
+
+        let mut min = Partials::new(&Aggregate::Min(col.clone()));
+        min.grow(2);
+        min.merge(&[0, 0], &rows, Some(&drop_ext));
+        min.merge(&[1, 1], &rows, Some(&kept_ext));
+        min.merge(&[0, 1], &rows, Some(&mixed_ext));
+        assert_eq!(min.finish(1), Value::Int(10));
+
+        let mut max = Partials::new(&Aggregate::Max(col.clone()));
+        max.grow(2);
+        max.merge(&[0, 0], &rows, Some(&drop_ext));
+        max.merge(&[1, 1], &rows, Some(&kept_ext));
+        max.merge(&[0, 1], &rows, Some(&mixed_ext));
+        assert_eq!(max.finish(1), Value::Int(30));
+
+        let mut pct = Partials::new(&Aggregate::PercentileDisc {
+            fraction: half,
+            column: col.clone(),
+        });
+        pct.grow(2);
+        pct.merge(&[0, 0], &rows, Some(&drop_ext));
+        pct.merge(&[1, 1], &rows, Some(&kept_ext));
+        pct.merge(&[0, 1], &rows, Some(&mixed_ext));
+        assert_eq!(pct.finish(1), Value::Int(20));
+
+        let kept_bool = bool_state([true, true]);
+        let drop_bool = bool_state([false, false]);
+
+        let mut bool_and = Partials::new(&Aggregate::BoolAnd(col));
+        bool_and.grow(2);
+        bool_and.merge(&[0, 0], &rows, Some(&drop_bool));
+        bool_and.merge(&[1, 1], &rows, Some(&kept_bool));
+        assert_eq!(bool_and.finish(1), Value::Bool(true));
     }
 }
