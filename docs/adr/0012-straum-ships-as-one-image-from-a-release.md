@@ -1,6 +1,6 @@
 # ADR-0012: Straum ships as one image, from a release
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-08
 
 ## Context
 
@@ -40,6 +40,10 @@ bundle, from existing Secrets. `scripts/check-chart.py` runs
 Kubernetes the chart takes, read from its `kubeVersion`, and on 1.36.
 The chart requires 1.30 or newer: its preStop pause is a sleep action,
 on by default from 1.30 and stable from 1.34.
+When the resume ships, the save file lives on an `emptyDir` by default
+(ADR-0027). An opt-in chart value puts it on a volume that survives a
+deploy, with a StatefulSet or the Recreate strategy. The surge rollout
+of the Deployment stays the default, and the root stays read-only.
 
 Besides the chart, `deploy/` holds two more ways to run the same
 image, chosen to cover where long-running services run: Docker

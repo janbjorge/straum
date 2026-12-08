@@ -1,6 +1,6 @@
 # ADR-0010: Every bucket stays in memory
 
-Status: Accepted 2026-11-11; revised 2026-11-28
+Status: Accepted 2026-11-11; revised 2026-12-08
 
 ## Context
 
@@ -14,7 +14,8 @@ buckets could stay, be dropped, or move out of memory.
 Every bucket of every width stays in memory for as long as Straum
 runs, unless the spec keeps the width for a time (ADR-0004). Memory is
 sized for the whole range the spec's facts hold, and a restart loads
-from PostgreSQL.
+from PostgreSQL. When the resume ships, a restart of the physical
+stream can read the cells from the save file instead (ADR-0027).
 
 A width written `keep('<width>', '<duration>')` keeps its buckets from
 a horizon on: PostgreSQL's time less the duration, floored to the
@@ -30,7 +31,7 @@ A dim change moves bound cells level by level, since the narrowest
 level no longer holds every row's time.
 
 Retention is opt-in and drops data rather than moving it: PostgreSQL
-stays the source of truth, so an old bucket is one restart away and
+stays the source of truth, so an old bucket is one full load away and
 nothing need be kept on disk to answer for it. Spill stays out for the
 reasons below. Retention bounds the same memory without those costs.
 
@@ -67,7 +68,8 @@ a count of cells bounds bytes only loosely.
 - `GET /views` and `straum views` show each width's cells, so an
   operator sees which width costs the memory.
 - Not yet: keeping the widest width for a time, and a sliding window.
-- The root filesystem stays read-only and Straum keeps nothing on
-  disk (ADR-0012).
+- The root filesystem stays read-only (ADR-0012). Straum keeps nothing
+  on disk until the resume ships. Then it keeps one save file on a
+  volume, and it never answers from that file (ADR-0027).
 - Bringing spill back starts from `git log -p` on this record and on
   `crates/straum-domain/src/sealed.rs`.

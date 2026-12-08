@@ -1,6 +1,6 @@
 # ADR-0008: Straum reads physical WAL where logical decoding is off
 
-Status: Accepted 2026-11-14; revised 2026-11-20
+Status: Accepted 2026-11-14; revised 2026-12-08
 
 ## Context
 
@@ -29,6 +29,8 @@ skipped. A table rewrite, DDL or a TOASTed value Straum can't rebuild
 is `Unfit` and stops Straum. Neither stream is a default: `straum run`
 and the setup `straum plan` prints take `--wal logical` or `--wal
 physical`, since the two need different server settings and setup.
+When the resume ships, a resume starts at the redo point of the save
+file (ADR-0027).
 
 The reader knows the spec tables' relation files and passes by each
 record that names only other files' pages and whose resource manager

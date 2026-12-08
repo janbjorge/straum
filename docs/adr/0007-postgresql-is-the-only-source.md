@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-08
 
 ## Context
 
@@ -34,11 +34,13 @@ connection, in a transaction that used its snapshot, and nothing read
 the slot until the last load.
 
 A start runs from one `Source::open` to the next, or to the end of the
-process. Each open makes a new slot and a new snapshot. `straum check`
-is a start of its own. The first connection of a start picks the
-server. libpq picks it from a list of hosts, the addresses of a host
-name or `load_balance_hosts=random`. Each later connection of the start
-gets keys after the DSN that keep it on that server.
+process. Each open makes a new slot and a new snapshot. When the
+resume ships, an open of the physical stream that resumes from the
+save file takes no snapshot and loads nothing (ADR-0027).
+`straum check` is a start of its own. The first connection of a start
+picks the server. libpq picks it from a list of hosts, the addresses of
+a host name or `load_balance_hosts=random`. Each later connection of
+the start gets keys after the DSN that keep it on that server.
 
 The keys are `host`, `port`, `hostaddr` and
 `load_balance_hosts=disable`. `host` is the name or the socket
