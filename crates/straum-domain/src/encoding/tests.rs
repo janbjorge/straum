@@ -214,3 +214,27 @@ fn each_problem_has_its_own_text() {
     }
     assert_eq!(texts.len(), problems.len());
 }
+
+#[test]
+fn reader_text_refuses_invalid_utf8_for_short_and_chunked_text() {
+    let mut short = record(|writer| writer.datum(&Datum::Text("abcd".into())).unwrap());
+    short[9] = 0xff;
+    assert_eq!(read_datum(short).unwrap_err().problem, Problem::NotUtf8);
+
+    let long_text = "a".repeat(TEXT_CHUNK + 32);
+    let mut pieces = written(20 << 10, |writer| {
+        writer
+            .datum(&Datum::Text(long_text.as_str().into()))
+            .unwrap();
+        writer.end_record().unwrap();
+    });
+    pieces[0][10] = 0xff;
+    let problem = read(pieces, |reader| {
+        let datum = reader.datum()?;
+        reader.end_record();
+        Ok(datum)
+    })
+    .unwrap_err()
+    .problem;
+    assert_eq!(problem, Problem::NotUtf8);
+}

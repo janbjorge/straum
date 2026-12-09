@@ -570,6 +570,13 @@ impl<'next> Reader<'next> {
     /// they come, so a false length allocates nothing.
     fn text(&mut self) -> Result<Arc<str>, Fault> {
         let mut left = self.count()?;
+        if left <= TEXT_CHUNK {
+            let slice = self.take(left)?;
+            let Ok(text) = std::str::from_utf8(slice) else {
+                return Err(self.fault(Problem::NotUtf8));
+            };
+            return Ok(Arc::from(text));
+        }
         let mut bytes = Vec::new();
         loop {
             let length = left.min(TEXT_CHUNK);
@@ -588,9 +595,12 @@ impl<'next> Reader<'next> {
 
     /// As [`Writer::values`].
     pub(crate) fn values(&mut self) -> Result<Vec<Datum>, Fault> {
+        // Bound the first reservation so a false count allocates little before
+        // reading bytes; larger lists grow as real datums arrive.
+        const INITIAL_CAP: usize = 128;
         let count = self.count()?;
         self.end_record();
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(count.min(self.left()).min(INITIAL_CAP));
         for _ in 0..count {
             values.push(self.datum()?);
             self.end_record();
@@ -600,8 +610,9 @@ impl<'next> Reader<'next> {
 
     /// As [`Writer::types`].
     pub(crate) fn types(&mut self) -> Result<Vec<ColumnType>, Fault> {
+        const INITIAL_CAP: usize = 256;
         let count = self.count()?;
-        let mut types = Vec::new();
+        let mut types = Vec::with_capacity(count.min(self.left()).min(INITIAL_CAP));
         for _ in 0..count {
             let column_type = match self.u8()? {
                 TYPE_INT => ColumnType::Int,
