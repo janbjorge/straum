@@ -446,3 +446,60 @@ fn runs_give_back_the_room_of_values_taken() {
     let (grown, kept) = runs_thinned(one_in_100);
     assert_eq!(run_capacity(&kept), grown);
 }
+
+#[test]
+fn for_each_value_matches_iter_across_forms_and_widths() {
+    let cases = [
+        ValueCounts::EMPTY,
+        ValueCounts::from_ascending(&[entry(-5, 1), entry(0, 1), entry(12, 1)]),
+        ValueCounts::from_ascending(&[entry(i64::MIN, 1), entry(0, 3), entry(i64::MAX, 2)]),
+        ValueCounts::from_ascending(&once(100, 10_000, 5)),
+        ValueCounts::from_ascending(&once(5_000, -100_000, 17)),
+        ValueCounts::from_ascending(&{
+            let mut wide = Vec::new();
+            for index in 0..3_000_i64 {
+                wide.push(entry(
+                    index * (1_i64 << 33),
+                    1 + (index.cast_unsigned() % 3),
+                ));
+            }
+            wide
+        }),
+    ];
+    for counts in &cases {
+        let mut visited = Vec::new();
+        counts.for_each_value(|value| visited.push(value));
+        let mut expected = Vec::new();
+        for item in counts.iter() {
+            expected.push(item.value);
+        }
+        assert_eq!(visited, expected);
+    }
+}
+
+#[test]
+fn runs_boundary_keys_and_empty_add_counts() {
+    let mut counts = ValueCounts::from_ascending(&once(5_000, 1_000, 10));
+    assert_eq!(form(&counts), "runs");
+    // Below first run's key, exact key, between runs, above last.
+    assert!(!counts.has(500, 1));
+    assert!(!counts.sub(500, 1));
+    counts.add(500, 1);
+    assert!(counts.has(500, 1));
+    assert!(counts.sub(500, 1));
+    assert!(!counts.has(500, 1));
+
+    assert!(counts.has(1_000, 1));
+    assert!(!counts.has(1_005, 1));
+    counts.add(60_000, 1);
+    assert!(counts.has(60_000, 1));
+    assert!(counts.sub(60_000, 1));
+
+    // add_counts onto empty clones directly; onto non-empty merges.
+    let mut empty = ValueCounts::EMPTY;
+    empty.add_counts(&counts);
+    assert!(empty.iter().eq(counts.iter()));
+    let mut non_empty = ValueCounts::from_ascending(&[entry(1_000, 2)]);
+    non_empty.add_counts(&counts);
+    assert!(non_empty.has(1_000, 3));
+}

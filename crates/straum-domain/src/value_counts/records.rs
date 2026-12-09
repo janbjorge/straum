@@ -116,6 +116,9 @@ impl<'bytes> Records<'bytes> {
 
     /// How many rows hold the value of record `record`.
     pub(super) fn count(self, record: usize) -> u64 {
+        if self.widths.count == 0 {
+            return 1;
+        }
         unsigned(self.bytes, self.at(record + 1), self.widths.count) + 1
     }
 
@@ -124,6 +127,30 @@ impl<'bytes> Records<'bytes> {
         ValueCount {
             value: self.value(record),
             count: self.count(record),
+        }
+    }
+
+    /// Calls `visit` with each distinct value, ascending, without reading
+    /// counts or multiplying per record.
+    pub(super) fn for_each_value(self, mut visit: impl FnMut(i64)) {
+        let value_width = self.widths.value;
+        let step = self.size();
+        let mut end = self.start + value_width;
+        let base = self.base;
+        if value_width > 4 {
+            let shift = 64 - 8 * value_width;
+            for _ in 0..self.record_count {
+                let offset = i64::from_le_bytes(word(self.bytes, end - 8)) >> shift;
+                visit(base.wrapping_add(offset));
+                end += step;
+            }
+        } else {
+            let shift = 32 - 8 * value_width;
+            for _ in 0..self.record_count {
+                let offset = i64::from(i32::from_le_bytes(word(self.bytes, end - 4)) >> shift);
+                visit(base.wrapping_add(offset));
+                end += step;
+            }
         }
     }
 
@@ -332,6 +359,9 @@ fn unsigned(bytes: &[u8], end: usize, width: usize) -> u64 {
 
 /// Writes the low `width` bytes of `number` to end at `end`.
 pub(super) fn write(bytes: &mut [u8], end: usize, width: usize, number: u64) {
+    if width == 0 {
+        return;
+    }
     if width > 4 {
         let ahead = 64 - 8 * width;
         let kept = u64::from_le_bytes(word(bytes, end - 8)) & ((1 << ahead) - 1);
@@ -467,15 +497,6 @@ pub(super) fn runs_into(entries: &[ValueCount], runs: &mut BTreeMap<i64, Vec<u8>
         );
     }
     runs.insert(least, run);
-}
-
-/// The key of the run that holds `value` if any does: the last key that is
-/// `value` or less, or the first, whose run holds what is below every key.
-pub(super) fn key_of(runs: &BTreeMap<i64, Vec<u8>>, value: i64) -> i64 {
-    if let Some((&key, _)) = runs.range(..=value).next_back() {
-        return key;
-    }
-    *runs.keys().next().expect("runs hold a run")
 }
 
 /// What a run that a value left is kept as, if not as it is: in the cell,

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, btree_map};
 use std::mem;
 
 use records::{
-    Placement, Records, Search, Taken, Widths, byte, count_width, key_of, put, record, runs_into,
-    settled, signed_width, take, write,
+    Placement, Records, Search, Taken, Widths, byte, count_width, put, record, runs_into, settled,
+    signed_width, take, write,
 };
 
 /// Bytes of records a cell holds in itself, where a run's pointer would
@@ -45,7 +45,7 @@ pub(crate) struct ValueCount {
 /// two bytes each, where a pair of integers took 16. The widths are fixed
 /// within a run, so a value is found by halving, and a value or a count
 /// too wide for its run has the run encoded anew.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum ValueCounts {
     /// Few values, in the cell itself behind [`CELL_HEADER`], their base
     /// zero.
@@ -75,6 +75,11 @@ impl ValueCounts {
         cell[1] = 1;
         cell
     });
+
+    /// Whether this cell holds no value.
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, ValueCounts::Inline(cell) if cell[0] == 0)
+    }
 
     /// The counts of `entries`, which ascend by value, each counted once
     /// at least.
@@ -123,8 +128,13 @@ impl ValueCounts {
                 }
             }
             ValueCounts::Runs(runs) => {
-                let key = key_of(runs, value);
-                if !put(runs.get_mut(&key).expect("its key"), value, count) {
+                let (key, fits) = if let Some((&key, run)) = runs.range_mut(..=value).next_back() {
+                    (key, put(run, value, count))
+                } else {
+                    let (&key, run) = runs.iter_mut().next().expect("runs hold a run");
+                    (key, put(run, value, count))
+                };
+                if !fits {
                     let run = runs.remove(&key).expect("its key");
                     runs_into(&Records::of(&run).with(value, count), runs);
                 }
@@ -152,17 +162,17 @@ impl ValueCounts {
                 }
             },
             ValueCounts::Runs(runs) => {
-                let key = key_of(runs, value);
-                let run = runs.get_mut(&key).expect("its key");
-                let taken = take(run, value, count);
+                let (key, taken, empty) =
+                    if let Some((&key, run)) = runs.range_mut(..=value).next_back() {
+                        take_in_run(key, run, value, count)
+                    } else {
+                        let (&key, run) = runs.iter_mut().next().expect("runs hold a run");
+                        take_in_run(key, run, value, count)
+                    };
                 if taken == Taken::TooFew {
                     return false;
                 }
-                // As `settled` does for one run.
-                if taken == Taken::Last && run.len() <= run.capacity() / 2 {
-                    run.shrink_to_fit();
-                }
-                if run.len() == RUN_HEADER {
+                if empty {
                     runs.remove(&key);
                 }
                 // One run stands without a tree.
@@ -180,6 +190,10 @@ impl ValueCounts {
 
     /// Counts every value of `other` here too.
     pub(crate) fn add_counts(&mut self, other: &ValueCounts) {
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
         for entry in other.iter() {
             self.add(entry.value, entry.count);
         }
@@ -206,7 +220,7 @@ impl ValueCounts {
     /// Whether this cell holds `value` `count` times at least.
     pub(crate) fn has(&self, value: i64, count: u64) -> bool {
         let records = match self {
-            ValueCounts::Runs(runs) => Records::of(&runs[&key_of(runs, value)]),
+            ValueCounts::Runs(runs) => Records::of(run_for(runs, value)),
             ValueCounts::Inline(cell) => Records::in_cell(cell),
             ValueCounts::Run(run) => Records::of(run),
         };
@@ -245,6 +259,19 @@ impl ValueCounts {
         }
     }
 
+    /// Calls `visit` with each distinct value held, ascending by value.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(i64)) {
+        match self {
+            ValueCounts::Inline(cell) => Records::in_cell(cell).for_each_value(visit),
+            ValueCounts::Run(run) => Records::of(run).for_each_value(visit),
+            ValueCounts::Runs(runs) => {
+                for run in runs.values() {
+                    Records::of(run).for_each_value(&mut visit);
+                }
+            }
+        }
+    }
+
     /// The least and greatest value held.
     pub(crate) fn ends(&self) -> Ends {
         let (first, last) = match self {
@@ -261,6 +288,25 @@ impl ValueCounts {
             greatest: greatest_in(last),
         }
     }
+}
+
+/// The run that holds `value` if any does: the last whose key is `value`
+/// or less, or the first, which holds values below every key.
+fn run_for(runs: &BTreeMap<i64, Vec<u8>>, value: i64) -> &Vec<u8> {
+    if let Some((_, run)) = runs.range(..=value).next_back() {
+        return run;
+    }
+    runs.values().next().expect("runs hold a run")
+}
+
+/// Takes `count` of `value` out of one run, shrinking it when half empty.
+fn take_in_run(key: i64, run: &mut Vec<u8>, value: i64, count: u64) -> (i64, Taken, bool) {
+    let taken = take(run, value, count);
+    // As `settled` does for one run.
+    if taken == Taken::Last && run.len() <= run.capacity() / 2 {
+        run.shrink_to_fit();
+    }
+    (key, taken, run.len() == RUN_HEADER)
 }
 
 /// Each value and its count of one cell, ascending by value: the records

@@ -5,7 +5,7 @@
 //! too far apart; and [`Tally`], how many there were and what they add
 //! up to.
 
-use crate::hash::{FastMap, FastSet};
+use crate::hash::{FastMap, FastSet, Seeded};
 use crate::rollup::DistinctCells;
 use crate::value::Datum;
 use crate::value_counts::ValueCounts;
@@ -69,6 +69,14 @@ impl<'s> Distinct<'s> {
     /// The values met, a number met both as a number and as a value
     /// counted once.
     pub(crate) fn tally(&self, tallied: Tallied) -> Tally {
+        if matches!(self.numbers, Numbers::None) && matches!(tallied, Tallied::Count) {
+            let count = match &self.values {
+                Values::None => 0,
+                Values::OneCell(values) => values.len(),
+                Values::Cells(seen) => seen.len(),
+            };
+            return Tally { count, sum: 0 };
+        }
         let mut tally = self.numbers.tally(tallied);
         match &self.values {
             Values::None => {}
@@ -101,6 +109,9 @@ impl<'s> Distinct<'s> {
 
 impl<'s> Numbers<'s> {
     fn meet(&mut self, counts: &'s ValueCounts) {
+        if counts.is_empty() {
+            return;
+        }
         match self {
             Numbers::None => *self = Numbers::OneCell(counts),
             Numbers::OneCell(first) => *self = Numbers::Cells(vec![*first, counts]),
@@ -118,9 +129,9 @@ impl<'s> Numbers<'s> {
                 };
                 // A count alone reads the length, not every value.
                 if let Tallied::CountAndSum = tallied {
-                    for entry in counts.iter() {
-                        tally.sum += i128::from(entry.value);
-                    }
+                    counts.for_each_value(|value| {
+                        tally.sum += i128::from(value);
+                    });
                 }
                 tally
             }
@@ -150,10 +161,16 @@ impl<'s> Numbers<'s> {
 
 impl<'s> Values<'s> {
     fn meet(&mut self, values: &'s FastMap<Datum, u64>) {
+        if values.is_empty() {
+            return;
+        }
         match self {
             Values::None => *self = Values::OneCell(values),
             Values::OneCell(first) => {
-                let mut seen = FastSet::default();
+                let mut seen = FastSet::with_capacity_and_hasher(
+                    first.len() + values.len(),
+                    Seeded::default(),
+                );
                 seen.extend(first.keys());
                 seen.extend(values.keys());
                 *self = Values::Cells(seen);
@@ -186,9 +203,6 @@ fn distinct_of_cells(cells: &[&ValueCounts], tallied: Tallied) -> Tally {
         greatest = greatest.max(ends.greatest);
         entries += counts.len();
     }
-    if entries == 0 {
-        return Tally::default();
-    }
     let span = u128::from(greatest.abs_diff(least)) + 1;
     if span <= entries as u128 * BITS_PER_ENTRY {
         return distinct_by_bits(cells, least, span, tallied);
@@ -204,10 +218,11 @@ fn distinct_by_bits(cells: &[&ValueCounts], least: i64, span: u128, tallied: Tal
     let words = usize::try_from(span.div_ceil(WORD_BITS as u128)).expect("span is bounded");
     let mut bits = vec![0_u64; words];
     for counts in cells {
-        for entry in counts.iter() {
-            let offset = usize::try_from(entry.value.abs_diff(least)).expect("within the span");
+        counts.for_each_value(|value| {
+            let offset = usize::try_from(value.wrapping_sub(least).cast_unsigned())
+                .expect("within the span");
             bits[offset / WORD_BITS] |= 1 << (offset % WORD_BITS);
-        }
+        });
     }
     if let Tallied::Count = tallied {
         let mut count = 0;
@@ -216,26 +231,30 @@ fn distinct_by_bits(cells: &[&ValueCounts], least: i64, span: u128, tallied: Tal
         }
         return Tally { count, sum: 0 };
     }
-    let mut tally = Tally::default();
+    let mut count = 0;
+    let mut offset_sum: i128 = 0;
     for (word, &set) in bits.iter().enumerate() {
+        if set == 0 {
+            continue;
+        }
+        let base_offset = word * WORD_BITS;
         let mut left = set;
         while left != 0 {
-            let offset = word * WORD_BITS + left.trailing_zeros() as usize;
-            tally.count += 1;
-            tally.sum += i128::from(least) + offset as i128;
+            let offset = base_offset + left.trailing_zeros() as usize;
+            count += 1;
+            offset_sum += offset as i128;
             left &= left - 1;
         }
     }
-    tally
+    let sum = i128::from(least) * (count as i128) + offset_sum;
+    Tally { count, sum }
 }
 
 /// [`distinct_of_cells`] over values too far apart for a set of bits.
 fn distinct_by_sorting(cells: &[&ValueCounts], entries: usize, tallied: Tallied) -> Tally {
     let mut values = Vec::with_capacity(entries);
     for counts in cells {
-        for entry in counts.iter() {
-            values.push(entry.value);
-        }
+        counts.for_each_value(|value| values.push(value));
     }
     values.sort_unstable();
     values.dedup();
@@ -365,5 +384,62 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn values_only_count_and_empty_cells_preserve_one_cell() {
+        use crate::hash::FastMap;
+        use crate::rollup::DistinctCells;
+        use crate::value::Datum;
+
+        let empty_values: FastMap<Datum, u64> = FastMap::default();
+        let mut first_values: FastMap<Datum, u64> = FastMap::default();
+        first_values.insert(Datum::Text("alpha".into()), 2);
+        first_values.insert(Datum::Text("beta".into()), 1);
+        let mut second_values: FastMap<Datum, u64> = FastMap::default();
+        second_values.insert(Datum::Text("beta".into()), 3);
+        second_values.insert(Datum::Text("gamma".into()), 1);
+
+        let cells = DistinctCells::Values(vec![empty_values, first_values, second_values]);
+
+        let mut none_distinct = distinct_none();
+        none_distinct.meet(&cells, 0);
+        assert_eq!(
+            none_distinct.tally(Tallied::Count),
+            Tally { count: 0, sum: 0 }
+        );
+
+        let mut one_cell = distinct_none();
+        one_cell.meet(&cells, 0);
+        one_cell.meet(&cells, 1);
+        one_cell.meet(&cells, 0);
+        assert_eq!(one_cell.tally(Tallied::Count), Tally { count: 2, sum: 0 });
+
+        one_cell.meet(&cells, 2);
+        assert_eq!(one_cell.tally(Tallied::Count), Tally { count: 3, sum: 0 });
+
+        // Empty number cell must not split OneCell into Cells.
+        let empty_numbers = ValueCounts::EMPTY;
+        let single_numbers = cell_of(&[-10, 20]);
+        let mut num_distinct = distinct_none();
+        num_distinct.meet_numbers(&empty_numbers);
+        num_distinct.meet_numbers(&single_numbers);
+        num_distinct.meet_numbers(&empty_numbers);
+        assert_eq!(
+            num_distinct.tally(Tallied::CountAndSum),
+            Tally { count: 2, sum: 10 }
+        );
+    }
+
+    #[test]
+    fn distinct_by_bits_skips_zero_words_with_negative_least() {
+        let cells = [cell_of(&[-1_000, -500]), cell_of(&[-500, 1_000])];
+        assert_eq!(
+            tally_cells(&cells, Tallied::CountAndSum),
+            Tally {
+                count: 3,
+                sum: -1_000 - 500 + 1_000,
+            }
+        );
     }
 }
