@@ -3,14 +3,17 @@
 //! joins resolve now. A dim row changes the projection; the bound cells
 //! whose join columns name the changed dim key move to what it joins now.
 
+use std::ops::Range;
+
 use crate::projection::Projection;
-use crate::rollup::{Direction, LevelBucket, LevelIndex, Rollup, RowError};
+use crate::rollup::{Cells, Direction, LevelBucket, LevelIndex, Rollup, RowError};
 use crate::value::{ColumnType, Datum};
 
-use super::bound::{Bound, KeyedCell, Overlay, cell_holds};
+use super::bound::{Bound, KeyCodes, KeyedCell, Overlay, cell_holds};
 use super::{DimIndex, FactIndex, IN_SPEC, POURED, Store, Touched};
 
 /// One dim row and whether it goes into the projection or out of it.
+#[derive(Clone, Copy)]
 struct DimRowChange<'r> {
     // Borrows the row of the change at hand.
     row: &'r [Datum],
@@ -58,7 +61,9 @@ impl Store {
     /// `table` wide.
     pub fn add_rows(&mut self, table: &str, rows: &[Datum]) -> Result<(), RowError> {
         let added = self.add_rows_coded(table, rows);
-        self.reclaim_codes();
+        if let Some(dim) = self.dim_index(table) {
+            self.reclaim_dim(dim);
+        }
         self.touch_if_failed(added)
     }
 
@@ -85,7 +90,9 @@ impl Store {
     /// Adds one row, as the stream brings it.
     pub fn add_row(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
         let added = self.add_row_coded(table, row);
-        self.reclaim_codes();
+        if let Some(dim) = self.dim_index(table) {
+            self.reclaim_dim(dim);
+        }
         self.touch_if_failed(added)
     }
 
@@ -100,14 +107,14 @@ impl Store {
             row,
             direction: Direction::Add,
         };
-        self.change_dim(dim, &[change])
+        self.change_dim(dim, change, None)
     }
 
     /// Removes one row equal to the one given. A row never added is not
     /// found, so the caller stops.
     pub fn remove_row(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
         let removed = self.remove_row_coded(table, row);
-        self.reclaim_codes();
+        self.reclaim_table(table);
         self.touch_if_failed(removed)
     }
 
@@ -122,7 +129,7 @@ impl Store {
             row,
             direction: Direction::Remove,
         };
-        self.change_dim(dim, &[change])
+        self.change_dim(dim, change, None)
     }
 
     /// An update: the old row out and the new one in. A dim row that
@@ -141,7 +148,7 @@ impl Store {
             return self.touch_if_failed(checked);
         }
         let updated = self.update_row_coded(table, old, new);
-        self.reclaim_codes();
+        self.reclaim_table(table);
         self.touch_if_failed(updated)
     }
 
@@ -160,35 +167,45 @@ impl Store {
             self.projections[dim.0].check(new)?;
             let key_columns = self.projections[dim.0].key_column_count();
             if old.get(..key_columns) == new.get(..key_columns) {
-                let changes = [
-                    DimRowChange {
-                        row: old,
-                        direction: Direction::Remove,
-                    },
-                    DimRowChange {
-                        row: new,
-                        direction: Direction::Add,
-                    },
-                ];
-                return self.change_dim(dim, &changes);
+                let removed = DimRowChange {
+                    row: old,
+                    direction: Direction::Remove,
+                };
+                let added = DimRowChange {
+                    row: new,
+                    direction: Direction::Add,
+                };
+                return self.change_dim(dim, removed, Some(added));
             }
         }
         self.remove_row_coded(table, old)?;
         self.add_row_coded(table, new)
     }
 
-    /// Drops the codes no cell or dim row holds any more, wherever they
-    /// may be most of a column's codes. Run once a change is whole, so no
-    /// code is held across it.
-    fn reclaim_codes(&mut self) {
-        for rollup in &mut self.rollups {
-            rollup.reclaim_codes();
+    /// Drops dead codes only from the rollup(s) or projection that a change
+    /// to `table` mutated.
+    fn reclaim_table(&mut self, table: &str) {
+        if let Some(fact) = self.fact_index(table) {
+            self.reclaim_fact(fact);
+        } else {
+            let dim = self.dim_index(table).expect(IN_SPEC);
+            self.reclaim_dim(dim);
         }
-        for bound in self.bound.iter_mut().flatten() {
+    }
+
+    fn reclaim_fact(&mut self, fact: FactIndex) {
+        self.rollups[fact.0].reclaim_codes();
+        if let Some(bound) = &mut self.bound[fact.0] {
             bound.rollup.reclaim_codes();
         }
-        for projection in &mut self.projections {
-            projection.reclaim_codes();
+    }
+
+    fn reclaim_dim(&mut self, dim: DimIndex) {
+        self.projections[dim.0].reclaim_codes();
+        for bound in self.bound.iter_mut().flatten() {
+            if bound.reads(dim) {
+                bound.rollup.reclaim_codes();
+            }
         }
     }
 
@@ -207,23 +224,22 @@ impl Store {
         self.rebuild_dim(dim);
     }
 
-    /// Applies `changes`, rows that share one key, to `dim`'s projection,
+    /// Applies one or two changes that share a key to `dim`'s projection,
     /// then moves the bound cells that name the key once.
-    fn change_dim(&mut self, dim: DimIndex, changes: &[DimRowChange<'_>]) -> Result<(), RowError> {
-        let Some(first) = changes.first() else {
-            return Ok(());
-        };
+    fn change_dim(
+        &mut self,
+        dim: DimIndex,
+        first: DimRowChange<'_>,
+        second: Option<DimRowChange<'_>>,
+    ) -> Result<(), RowError> {
         let key_columns = self.projections[dim.0].key_column_count();
         let key = first.row.get(..key_columns).unwrap_or(&[]);
         // Owned, so the bound cells can leave the rows the key held after
         // the projection has moved on.
         let old = self.projections[dim.0].matches(key).to_vec();
-        for change in changes {
-            let projection = &mut self.projections[dim.0];
-            match change.direction {
-                Direction::Add => projection.add(change.row)?,
-                Direction::Remove => projection.remove(change.row)?,
-            }
+        apply_dim_change(&mut self.projections[dim.0], first)?;
+        if let Some(second) = second {
+            apply_dim_change(&mut self.projections[dim.0], second)?;
         }
         if old == self.projections[dim.0].matches(key) {
             return Ok(());
@@ -272,6 +288,8 @@ impl Store {
 
     /// `dim`'s `key` held the `old` attribute rows before it changed.
     /// Bound cells whose join columns name `key` move; the rest stay.
+    /// Scans the widest level first and visits only overlapping buckets in
+    /// narrower levels.
     fn retarget(
         &mut self,
         fact: FactIndex,
@@ -279,9 +297,9 @@ impl Store {
         key: &[Datum],
         old: &[Box<[u32]>],
     ) -> Result<(), RowError> {
-        let Some(bound) = self.bound[fact.0].as_mut() else {
-            return Ok(());
-        };
+        let bound = self.bound[fact.0]
+            .as_mut()
+            .expect("bound fact has bound cells");
         let keyed = &self.rollups[fact.0];
         let codes = bound.key_codes(keyed, dim, key);
         if codes.is_empty() {
@@ -292,18 +310,39 @@ impl Store {
             key,
             rows: old,
         };
-        for level in 0..keyed.level_count() {
+        let widest = LevelIndex(keyed.level_count() - 1);
+        let widest_seconds = i64::from(keyed.level_width(widest).seconds);
+        let mut matched_null = false;
+        let mut matched_spans: Vec<Range<i64>> = Vec::new();
+        for (start, cells) in keyed.buckets(widest) {
+            let at = LevelBucket {
+                level: widest,
+                start: *start,
+            };
+            if retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay)? {
+                match *start {
+                    None => matched_null = true,
+                    Some(wide_start) => matched_spans.push(wide_start..wide_start + widest_seconds),
+                }
+            }
+        }
+        if !matched_null && matched_spans.is_empty() {
+            return Ok(());
+        }
+        for level in 0..widest.0 {
             let level = LevelIndex(level);
-            for (start, cells) in keyed.buckets(level) {
-                let at = LevelBucket {
-                    level,
-                    start: *start,
-                };
-                for cell in 0..cells.len() {
-                    let cell = KeyedCell { cells, cell };
-                    if cell_holds(cell, &codes) {
-                        move_cell(bound, keyed, &self.projections, at, cell, overlay)?;
-                    }
+            let buckets = keyed.buckets(level);
+            if matched_null && let Some(cells) = buckets.get(&None) {
+                let at = LevelBucket { level, start: None };
+                retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay)?;
+            }
+            for span in &matched_spans {
+                for (start, cells) in buckets.range(Some(span.start)..Some(span.end)) {
+                    let at = LevelBucket {
+                        level,
+                        start: *start,
+                    };
+                    retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay)?;
                 }
             }
         }
@@ -324,9 +363,9 @@ impl Store {
 
     /// Pours every keyed cell of `fact` into its bound cells, made anew.
     pub(super) fn rebuild_fact(&mut self, fact: FactIndex) {
-        let Some(bound) = self.bound[fact.0].as_mut() else {
-            return;
-        };
+        let bound = self.bound[fact.0]
+            .as_mut()
+            .expect("bound fact has bound cells");
         bound.rollup.clear();
         let keyed = &self.rollups[fact.0];
         for level in 0..keyed.level_count() {
@@ -340,6 +379,35 @@ impl Store {
             }
         }
     }
+}
+
+fn apply_dim_change(projection: &mut Projection, change: DimRowChange<'_>) -> Result<(), RowError> {
+    match change.direction {
+        Direction::Add => projection.add(change.row),
+        Direction::Remove => projection.remove(change.row),
+    }
+}
+
+/// Moves every cell of one keyed bucket that holds `codes`; returns
+/// whether any cell matched.
+fn retarget_bucket(
+    bound: &mut Bound,
+    keyed: &Rollup,
+    projections: &[Projection],
+    at: LevelBucket,
+    cells: &Cells,
+    codes: &[KeyCodes],
+    overlay: Overlay<'_>,
+) -> Result<bool, RowError> {
+    let mut matched = false;
+    for cell in 0..cells.len() {
+        let cell = KeyedCell { cells, cell };
+        if cell_holds(cell, codes) {
+            matched = true;
+            move_cell(bound, keyed, projections, at, cell, overlay)?;
+        }
+    }
+    Ok(matched)
 }
 
 /// Moves a keyed cell's share of the bound cells from the join rows it

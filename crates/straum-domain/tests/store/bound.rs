@@ -235,3 +235,172 @@ fn the_range_is_the_range_of_the_bound_cells() {
     assert_eq!(store.bound_cells("trips"), Some(1));
     assert_eq!(store.range("trips"), Some(later..later + i64::from(WIDTH)));
 }
+
+/// Builds a three-level store (quarter, hour, day) with trips across four
+/// day buckets plus a null-time bucket, where only day 1 and null reference
+/// zone 42 and none references zone 999.
+fn multi_level_retarget_store() -> Store {
+    use crate::{DAY, HOUR};
+    use straum_domain::Width;
+
+    let base = zones_spec(Some(RefKind::Left), Widths::QuarterAndHour);
+    let mut facts = base.facts().to_vec();
+    facts[0].time.wider.push(Width { seconds: DAY });
+    let mut store = Store::new(Spec::new(base.dims().to_vec(), facts).unwrap());
+
+    for (zone, borough) in [(1, "m"), (2, "q"), (42, "b"), (999, "u")] {
+        store
+            .add_row("zones", &[Datum::Int(zone), text(borough)])
+            .unwrap();
+    }
+    for day in 0..4_i64 {
+        let at = START + day * i64::from(DAY);
+        store
+            .add_row("trips", &[Datum::Int(at), Datum::Int(1), Datum::Int(1)])
+            .unwrap();
+        store
+            .add_row(
+                "trips",
+                &[
+                    Datum::Int(at + i64::from(HOUR)),
+                    Datum::Int(1),
+                    Datum::Int(2),
+                ],
+            )
+            .unwrap();
+    }
+    let day1 = START + i64::from(DAY);
+    store
+        .add_row(
+            "trips",
+            &[
+                Datum::Int(day1 + 2 * i64::from(WIDTH)),
+                Datum::Int(1),
+                Datum::Int(42),
+            ],
+        )
+        .unwrap();
+    store
+        .add_row("trips", &[Datum::Null, Datum::Int(1), Datum::Int(42)])
+        .unwrap();
+    store
+}
+
+/// `Store::retarget` scans the widest level first: an unreferenced dim key
+/// stops before touching narrower levels, and a key referenced only in a
+/// subset of wider buckets updates every level with exact parity.
+#[test]
+fn retarget_skips_unreferenced_key_and_prunes_narrow_levels() {
+    use crate::{DAY, HOUR};
+
+    let mut store = multi_level_retarget_store();
+    let day1 = START + i64::from(DAY);
+    let ask_day = trips_ask(&["trips"], vec![AskKey::Key(id("borough"))]);
+    let ask_hour = Ask {
+        from: Some(day1),
+        to: Some(day1 + i64::from(HOUR)),
+        ..ask_day.clone()
+    };
+    let ask_quarter = Ask {
+        from: Some(day1),
+        to: Some(day1 + 3 * i64::from(WIDTH)),
+        ..ask_day.clone()
+    };
+
+    let before = (
+        store.ask(&ask_day).unwrap(),
+        store.ask(&ask_hour).unwrap(),
+        store.ask(&ask_quarter).unwrap(),
+    );
+
+    // Unreferenced zone 999 changes nothing at any level.
+    store
+        .update_row(
+            "zones",
+            &[Datum::Int(999), text("u")],
+            &[Datum::Int(999), text("z")],
+        )
+        .unwrap();
+    assert_eq!(store.ask(&ask_day).unwrap(), before.0);
+    assert_eq!(store.ask(&ask_hour).unwrap(), before.1);
+    assert_eq!(store.ask(&ask_quarter).unwrap(), before.2);
+
+    // Retarget zone 42 from "b" to "m": every level sees the exact move.
+    store
+        .update_row(
+            "zones",
+            &[Datum::Int(42), text("b")],
+            &[Datum::Int(42), text("m")],
+        )
+        .unwrap();
+    let after_day = store.ask(&ask_day).unwrap();
+    assert_eq!(after_day.rows.len(), 2);
+    assert_eq!(after_day.rows[0].keys, [text("m")]);
+    assert_eq!(after_day.rows[0].values, [Value::Int(5)]);
+    assert_eq!(after_day.rows[1].keys, [text("q")]);
+    assert_eq!(after_day.rows[1].values, [Value::Int(4)]);
+
+    for ask in [&ask_hour, &ask_quarter] {
+        let answer = store.ask(ask).unwrap();
+        assert_eq!(answer.rows.len(), 1);
+        assert_eq!(answer.rows[0].keys, [text("m")]);
+        assert_eq!(answer.rows[0].values, [Value::Int(2)]);
+    }
+}
+
+/// Mutating an unrelated dim skips bound rollups that do not read it.
+#[test]
+fn reclaim_dim_skips_bound_facts_not_reading_that_dim() {
+    use crate::common::{attribute, by_key, dim, measure, table};
+    use straum_domain::{Aggregate, Fact, Ref, Time, Via, Width};
+
+    let base = zones_spec(Some(RefKind::Left), Widths::Quarter);
+    let mut dims = base.dims().to_vec();
+    dims.push(dim("extras", &["id"], &["note"]));
+    let mut facts = base.facts().to_vec();
+    facts.push(Fact {
+        as_text: Vec::new(),
+        name: id("notes"),
+        table: table("notes"),
+        time: Time {
+            column: id("at"),
+            width: Width { seconds: WIDTH },
+            wider: Vec::new(),
+            retained: Vec::new(),
+            name: id("bucket"),
+        },
+        refs: vec![Ref {
+            alias: id("ext"),
+            dim: id("extras"),
+            via: vec![Via::Fact(id("extra_id"))],
+            kind: RefKind::Left,
+            reads: vec![attribute("extra_note", "note")],
+        }],
+        by_keys: vec![by_key("extra_id")],
+        filter: Vec::new(),
+        measures: vec![measure("count", Aggregate::Count)],
+    });
+    let mut store = Store::new(Spec::new(dims, facts).unwrap());
+    store.add_row("zones", &[Datum::Int(1), text("m")]).unwrap();
+    store
+        .add_row("trips", &[Datum::Int(START), Datum::Int(1), Datum::Int(1)])
+        .unwrap();
+    store
+        .add_row("extras", &[Datum::Int(10), text("alpha")])
+        .unwrap();
+    store
+        .update_row(
+            "extras",
+            &[Datum::Int(10), text("alpha")],
+            &[Datum::Int(10), text("beta")],
+        )
+        .unwrap();
+    store
+        .remove_row("extras", &[Datum::Int(10), text("beta")])
+        .unwrap();
+
+    let answer = store.ask(&by_borough()).unwrap();
+    assert_eq!(answer.rows.len(), 1);
+    assert_eq!(answer.rows[0].keys, [text("m")]);
+    assert_eq!(answer.rows[0].values, [Value::Int(1)]);
+}
