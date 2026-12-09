@@ -115,8 +115,14 @@ pub(crate) struct Rollup {
     /// order without the bucket.
     key_columns: Vec<Coded>,
     inputs: Vec<Input>,
-    /// What each measure reads of its column, which a row's value must be.
-    column_reads: Vec<ColumnRead>,
+    /// Columns whose values must be integers or null.
+    number_columns: Vec<ColumnIndex>,
+    /// Columns whose values must be booleans or null.
+    bool_columns: Vec<ColumnIndex>,
+    /// Inclusive time bounds whose bucket start and end fit in `i64` at
+    /// every level.
+    min_time: i64,
+    max_time: i64,
     /// One per rollup-key column: its values under small codes, so a cell
     /// key is a few integers.
     codes: Vec<Codes>,
@@ -128,6 +134,13 @@ pub(crate) struct Rollup {
     /// allocation per row.
     key: Vec<u32>,
     types: Vec<ColumnType>,
+}
+
+/// Inclusive range of Unix seconds valid across every level of a rollup.
+#[derive(Debug, Clone, Copy)]
+struct TimeBounds {
+    min_time: i64,
+    max_time: i64,
 }
 
 /// What a rollup-key part codes of a row.
@@ -166,15 +179,6 @@ impl Coded {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Input {
     kind: StateKind,
-    column: ColumnIndex,
-}
-
-/// A column a measure reads, and what of it. Read from the aggregate, not
-/// the input: `sum(DISTINCT c)` keeps the state `count(DISTINCT c)` does,
-/// which tells any values apart, yet adds its values, so reads numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ColumnRead {
-    reads: Reads,
     column: ColumnIndex,
 }
 
@@ -269,7 +273,8 @@ impl Rollup {
 
     fn build(fact: &Fact, columns: Vec<Identifier>, key_columns: Vec<Coded>) -> Rollup {
         let mut inputs = Vec::new();
-        let mut column_reads = Vec::new();
+        let mut number_columns = Vec::new();
+        let mut bool_columns = Vec::new();
         for measure in &fact.measures {
             let aggregate = &measure.aggregate;
             let (Some(kind), Some(reads), Some(name)) =
@@ -282,15 +287,17 @@ impl Rollup {
             if !inputs.contains(&input) {
                 inputs.push(input);
             }
-            let read = ColumnRead { reads, column };
-            if !column_reads.contains(&read) {
-                column_reads.push(read);
+            match reads {
+                Reads::Numbers if !number_columns.contains(&column) => number_columns.push(column),
+                Reads::Booleans if !bool_columns.contains(&column) => bool_columns.push(column),
+                Reads::Numbers | Reads::Booleans | Reads::Nullness | Reads::Values => {}
             }
         }
         let inputs = shared(&inputs);
         let mut widths = Vec::with_capacity(1 + fact.time.wider.len());
         widths.push(fact.time.width);
         widths.extend_from_slice(&fact.time.wider);
+        let bounds = valid_time_bounds(&widths);
         let mut levels = Vec::with_capacity(widths.len());
         for (index, width) in widths.iter().enumerate() {
             levels.push(Level {
@@ -307,7 +314,10 @@ impl Rollup {
             codes,
             key_columns,
             inputs,
-            column_reads,
+            number_columns,
+            bool_columns,
+            min_time: bounds.min_time,
+            max_time: bounds.max_time,
             key: Vec::new(),
             types: vec![ColumnType::Int; columns.len()],
             columns,
@@ -317,6 +327,11 @@ impl Rollup {
     /// Columns a row holds, as [`Fact::columns`].
     pub(crate) fn column_count(&self) -> usize {
         self.columns.len()
+    }
+
+    /// Codes in one cell's rollup key.
+    pub(crate) fn key_parts(&self) -> usize {
+        self.key_columns.len()
     }
 
     /// Cells at the `date_bin` width; a cell goes when its last row is
@@ -346,6 +361,11 @@ impl Rollup {
     /// wider one.
     pub(crate) fn level_count(&self) -> usize {
         self.levels.len()
+    }
+
+    /// The bucket width of `level`.
+    pub(crate) fn level_width(&self, level: LevelIndex) -> Width {
+        self.levels[level.0].width
     }
 
     /// Moves the horizon of every level kept for a time to `at`, in Unix
@@ -422,8 +442,8 @@ impl Rollup {
         for row in chunks.clone() {
             self.check(row)?;
         }
-        let mut keys = mem::take(&mut self.key);
-        keys.clear();
+        let key_parts = self.key_columns.len();
+        let mut keys = Vec::with_capacity(chunks.len() * key_parts);
         for row in chunks {
             self.code(row, &mut keys);
         }
@@ -431,10 +451,9 @@ impl Rollup {
             rows,
             row_width: width,
             keys: &keys,
-            key_parts: self.key_columns.len(),
+            key_parts,
         };
         add_on_threads(&mut self.levels, coded, &self.inputs, &mut self.level_cells);
-        self.key = keys;
         Ok(())
     }
 
@@ -609,14 +628,10 @@ impl Rollup {
     /// Rejects a time so early or so late that some level's bucket for it
     /// would start or end outside the seconds `i64` holds.
     fn check_time(&self, seconds: i64) -> Result<(), RowError> {
-        for level in &self.levels {
-            let start = level.width.bucket_start(seconds);
-            let end = start.and_then(|start| start.checked_add(i64::from(level.width.seconds)));
-            if end.is_none() {
-                return Err(RowError::TimeOutOfRange {
-                    column: self.columns[TIME].clone(),
-                });
-            }
+        if seconds < self.min_time || seconds > self.max_time {
+            return Err(RowError::TimeOutOfRange {
+                column: self.columns[TIME].clone(),
+            });
         }
         Ok(())
     }
@@ -633,20 +648,17 @@ impl Rollup {
             self.check_time(seconds)?;
         }
         // Numbers before booleans, so a row wrong in both names a number.
-        for read in &self.column_reads {
-            let column = read.column.0;
-            if read.reads == Reads::Numbers && !matches!(row[column], Datum::Null | Datum::Int(_)) {
+        for &column in &self.number_columns {
+            if !matches!(row[column.0], Datum::Null | Datum::Int(_)) {
                 return Err(RowError::NotInt {
-                    column: self.columns[column].clone(),
+                    column: self.columns[column.0].clone(),
                 });
             }
         }
-        for read in &self.column_reads {
-            let column = read.column.0;
-            if read.reads == Reads::Booleans && !matches!(row[column], Datum::Null | Datum::Bool(_))
-            {
+        for &column in &self.bool_columns {
+            if !matches!(row[column.0], Datum::Null | Datum::Bool(_)) {
                 return Err(RowError::NotBool {
-                    column: self.columns[column].clone(),
+                    column: self.columns[column.0].clone(),
                 });
             }
         }
@@ -660,6 +672,27 @@ impl Rollup {
             key.push(codes.code(&coded.datum(row)));
         }
     }
+}
+
+/// Computes the exact inclusive Unix-second bounds for which every width
+/// in `widths` has both its bucket start and bucket end in `i64`.
+fn valid_time_bounds(widths: &[Width]) -> TimeBounds {
+    let mut min_time = i64::MIN;
+    let mut max_time = i64::MAX;
+    for width in widths {
+        let span = i64::from(width.seconds);
+        let remainder = i64::MIN.rem_euclid(span);
+        let level_min = if remainder == 0 {
+            i64::MIN
+        } else {
+            i64::MIN + (span - remainder)
+        };
+        let max_start = ((i64::MAX - span) / span) * span;
+        let level_max = max_start + (span - 1);
+        min_time = min_time.max(level_min);
+        max_time = max_time.min(level_max);
+    }
+    TimeBounds { min_time, max_time }
 }
 
 /// The horizon of the level of `widths[index]`, when the view keeps that
@@ -686,16 +719,28 @@ fn count_shift(cells: &mut usize, shift: Shift) {
     }
 }
 
+/// Minimum rows in a batch before adding wider levels on separate threads.
+const THREAD_MIN_ROWS: usize = 1_024;
+
 /// Adds a load's rows at every level, each wider level on a thread of
-/// its own, and counts each level's new cells into `level_cells`.
+/// its own for large batches, and counts each level's new cells into
+/// `level_cells`.
 fn add_on_threads(
     levels: &mut [Level],
     coded: CodedRows<'_>,
     inputs: &[Input],
     level_cells: &mut [usize],
 ) {
+    let row_count = coded.rows.len() / coded.row_width;
     let (date_bin, wider) = levels.split_first_mut().expect("a rollup has its width");
     let (date_bin_cells, wider_cells) = level_cells.split_first_mut().expect("one count per level");
+    if row_count < THREAD_MIN_ROWS || wider.is_empty() {
+        *date_bin_cells += date_bin.add_coded(coded, inputs);
+        for (level, cells) in wider.iter_mut().zip(wider_cells) {
+            *cells += level.add_coded(coded, inputs);
+        }
+        return;
+    }
     // `thread::scope` and `spawn` take closures: a scoped thread may
     // borrow the rows, and the scope waits for every thread it spawned.
     thread::scope(|scope| {

@@ -4,10 +4,13 @@
 //! whole cell's entries move in or out of a bound cell at once.
 
 use crate::column::{Counts, grow};
-use crate::index::{Index, Keys};
+use crate::index::{Index, Keys, Probe};
 
 use super::state::{CellRows, State};
 use super::{InputIndex, PartIndex};
+
+/// Smallest index size that [`Cells::shrink_if_sparse`] shrinks.
+const MIN_SHRINK_SLOTS: usize = 64;
 
 /// The cells of one bucket, side by side: cell `c` has key
 /// `keys[c * key_parts..][..key_parts]`, `rows[c]` rows and entry `c` of
@@ -47,9 +50,14 @@ impl Cells {
     /// keys and the rows. Each cell holds rows, so the rows start in a
     /// column of their own.
     pub(super) fn with_room(key_parts: usize, states: Vec<State>, cells: usize) -> Cells {
+        let index = if key_parts == 0 {
+            Index::default()
+        } else {
+            Index::with_room(cells)
+        };
         Cells {
             key_parts,
-            index: Index::with_room(cells),
+            index,
             keys: Vec::with_capacity(cells * key_parts),
             rows: Counts::U8(Vec::with_capacity(cells)),
             states,
@@ -64,13 +72,21 @@ impl Cells {
     }
 
     /// The position of the cell with `key`.
-    pub(super) fn find(&self, key: &[u32]) -> Option<usize> {
+    pub(crate) fn find(&self, key: &[u32]) -> Option<usize> {
+        if self.key_parts == 0 {
+            return (!self.is_empty()).then_some(0);
+        }
         self.index.get(key, self.keys())
     }
 
     /// How many cells the bucket holds.
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Whether the bucket holds no cell.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The key codes of `cell`.
@@ -166,12 +182,32 @@ impl Cells {
     /// The position of the cell with `key`, made empty if it's new, and
     /// whether it is.
     pub(super) fn entry(&mut self, key: &[u32]) -> CellEntry {
-        if let Some(position) = self.find(key) {
+        if self.key_parts == 0 {
+            if !self.is_empty() {
+                return CellEntry {
+                    position: 0,
+                    new: false,
+                };
+            }
+            self.rows.push();
+            for state in &mut self.states {
+                state.push();
+            }
             return CellEntry {
-                position,
-                new: false,
+                position: 0,
+                new: true,
             };
         }
+        let empty_slot = match self.index.find_slot(key, self.keys()) {
+            Probe::Found(position) => {
+                return CellEntry {
+                    position,
+                    new: false,
+                };
+            }
+            Probe::Empty(slot) => Some(slot),
+            Probe::Unallocated => None,
+        };
         let cell = self.len();
         grow(&mut self.keys, self.key_parts);
         self.keys.extend_from_slice(key);
@@ -183,7 +219,7 @@ impl Cells {
             codes: &self.keys,
             codes_per_key: self.key_parts,
         };
-        self.index.insert(cell, keys);
+        self.index.place_at(cell, empty_slot, keys);
         CellEntry {
             position: cell,
             new: true,
@@ -193,6 +229,9 @@ impl Cells {
     /// Gives each key part with a map the codes it maps to, then indexes
     /// the cells again, since their keys hash anew.
     pub(super) fn recode(&mut self, maps: &[Option<Vec<u32>>]) {
+        if self.key_parts == 0 {
+            return;
+        }
         for key in self.keys.chunks_exact_mut(self.key_parts) {
             for (code, map) in key.iter_mut().zip(maps) {
                 if let Some(map) = map {
@@ -205,6 +244,9 @@ impl Cells {
 
     /// Indexes the cells anew, in as few slots as they need.
     fn reindex(&mut self) {
+        if self.key_parts == 0 {
+            return;
+        }
         self.index = Index::with_room(self.len());
         for cell in 0..self.len() {
             let keys = Keys {
@@ -223,7 +265,10 @@ impl Cells {
     // once. A half would put the edge where a rebuild lands, and rebuild
     // at every cell that goes.
     fn shrink_if_sparse(&mut self) {
-        if self.len() * 8 > self.index.slots() {
+        if self.is_empty()
+            || self.index.slots() <= MIN_SHRINK_SLOTS
+            || self.len() * 8 > self.index.slots()
+        {
             return;
         }
         self.reindex();
@@ -236,6 +281,13 @@ impl Cells {
 
     /// Drops `cell`, the last cell taking its place.
     pub(super) fn swap_remove(&mut self, cell: usize) {
+        if self.key_parts == 0 {
+            self.rows.swap_remove(cell);
+            for state in &mut self.states {
+                state.swap_remove(cell);
+            }
+            return;
+        }
         let last = self.len() - 1;
         let key_parts = self.key_parts;
         let keys = Keys {
@@ -366,6 +418,70 @@ mod tests {
                     assert_eq!(cells.rows.get(position), u64::from(code) + 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn zero_key_parts_uses_no_index_and_reuses_single_cell() {
+        let states = vec![State::with_room(StateKind::Sum, 0)];
+        let mut cells = Cells::with_room(0, states, 4);
+        assert_eq!(cells.index.slots(), 0);
+        assert_eq!(cells.find(&[]), None);
+
+        let first = cells.entry(&[]);
+        assert!(first.new && first.position == 0);
+        assert_eq!(cells.index.slots(), 0);
+        cells.rows.add(0, 3);
+        cells.states[0].add(0, &Datum::Int(12));
+
+        assert_eq!(cells.find(&[]), Some(0));
+        let second = cells.entry(&[]);
+        assert!(!second.new && second.position == 0);
+
+        cells.recode(&[]);
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells.find(&[]), Some(0));
+
+        cells.swap_remove(0);
+        assert_eq!(cells.len(), 0);
+        assert_eq!(cells.find(&[]), None);
+        assert_eq!(cells.index.slots(), 0);
+    }
+
+    #[test]
+    fn shrink_if_sparse_keeps_small_index_below_floor() {
+        let mut small = Cells::new(1, vec![State::with_room(StateKind::Count, 0)]);
+        for code in 0..10_u32 {
+            let entry = small.entry(&[code]);
+            assert!(entry.new);
+            small.rows.add(entry.position, 1);
+        }
+        let slots_before = small.index.slots();
+        assert!(slots_before <= MIN_SHRINK_SLOTS);
+        for code in 0..9_u32 {
+            let position = small.find(&[code]).expect("key exists");
+            small.swap_remove(position);
+        }
+        assert_eq!(small.len(), 1);
+        assert_eq!(small.index.slots(), slots_before);
+        assert!(small.find(&[9]).is_some());
+
+        let mut large = Cells::new(1, vec![State::with_room(StateKind::Count, 0)]);
+        for code in 0..100_u32 {
+            let entry = large.entry(&[code]);
+            assert!(entry.new);
+            large.rows.add(entry.position, 1);
+        }
+        let large_before = large.index.slots();
+        assert!(large_before > MIN_SHRINK_SLOTS);
+        for code in 0..90_u32 {
+            let position = large.find(&[code]).expect("key exists");
+            large.swap_remove(position);
+        }
+        assert_eq!(large.len(), 10);
+        assert!(large.index.slots() < large_before);
+        for code in 90..100_u32 {
+            assert!(large.find(&[code]).is_some());
         }
     }
 }

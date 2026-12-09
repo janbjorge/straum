@@ -154,9 +154,9 @@ impl Level {
                 if row_index == row_count {
                     break;
                 }
-                let next_start = bucket_of(bucket_width, &coded.rows[row_index * width + TIME]);
-                if next_start != start {
-                    start = next_start;
+                let next_time = &coded.rows[row_index * width + TIME];
+                if !same_bucket(start, next_time, bucket_width) {
+                    start = bucket_of(bucket_width, next_time);
                     break;
                 }
             }
@@ -317,6 +317,19 @@ fn bucket_of(width: Width, time: &Datum) -> Option<i64> {
     }
 }
 
+/// Whether `time` falls in the bucket starting at `start`. Both `start`
+/// and `time` passed `Rollup::check_time`, so `start + width <= i64::MAX`
+/// and an unsigned difference below `width` holds only inside the bucket.
+fn same_bucket(start: Option<i64>, time: &Datum, width: Width) -> bool {
+    match (start, time) {
+        (Some(bucket_start), Datum::Int(seconds)) => {
+            seconds.wrapping_sub(bucket_start).cast_unsigned() < u64::from(width.seconds)
+        }
+        (None, Datum::Null) => true,
+        _ => false,
+    }
+}
+
 /// Adds `row` under `key` to `cells`; true when the cell is new.
 fn add_row(cells: &mut Cells, row: &[Datum], key: &[u32], inputs: &[Input]) -> bool {
     let entry = cells.entry(key);
@@ -332,10 +345,11 @@ fn add_row(cells: &mut Cells, row: &[Datum], key: &[u32], inputs: &[Input]) -> b
 /// the bucket holds no cell.
 fn drop_cell(mut bucket: OccupiedEntry<'_, Option<i64>, Cells>, cell: usize) {
     let cells = bucket.get_mut();
-    cells.swap_remove(cell);
-    if cells.len() == 0 {
+    if cells.len() == 1 {
         bucket.remove();
+        return;
     }
+    cells.swap_remove(cell);
 }
 
 /// A state for each input, with room for `cells` cells.

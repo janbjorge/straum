@@ -251,3 +251,135 @@ fn add_rows_matches_add_across_bucket_runs_nulls_and_horizon() {
         }
     }
 }
+
+#[test]
+fn check_time_matches_bucket_start_at_extreme_boundaries() {
+    let mut tested = rollup(Vec::new());
+    let min_time = tested.min_time;
+    let max_time = tested.max_time;
+    assert!(min_time > i64::MIN);
+    assert!(max_time < i64::MAX);
+
+    for bad in [i64::MIN, min_time - 1, max_time + 1, i64::MAX] {
+        assert_eq!(
+            tested.add(&[Datum::Int(bad), Datum::Int(1)]),
+            Err(RowError::TimeOutOfRange { column: id("at") })
+        );
+    }
+
+    // Valid boundaries and same_bucket near both extremes succeed without
+    // signed subtraction overflow.
+    tested.add(&[Datum::Int(min_time), Datum::Int(1)]).unwrap();
+    tested
+        .add_rows(&[
+            Datum::Int(min_time),
+            Datum::Int(2),
+            Datum::Int(max_time),
+            Datum::Int(1),
+            Datum::Int(max_time - 1),
+            Datum::Int(2),
+        ])
+        .unwrap();
+    assert_eq!(tested.cells(), 4);
+}
+
+#[test]
+fn add_rows_keeps_scratch_key_bounded_across_bulk_and_single_level_loads() {
+    // Multi-level rollup triggers the threaded path at >= 1024 rows.
+    let mut multi = rollup(vec![measure("fare", &Aggregate::Sum(id("fare")))]);
+    let mut single_fact = Fact {
+        as_text: Vec::new(),
+        name: id("trips"),
+        table: Table {
+            schema: id("public"),
+            name: id("trips"),
+        },
+        time: Time {
+            column: id("at"),
+            width: Width {
+                seconds: DATE_BIN_SECONDS,
+            },
+            wider: Vec::new(),
+            retained: Vec::new(),
+            name: id("bucket"),
+        },
+        refs: Vec::new(),
+        by_keys: vec![ByKey::Column {
+            column: id("pay"),
+            name: id("pay"),
+        }],
+        filter: Vec::new(),
+        measures: vec![measure("fare", &Aggregate::Sum(id("fare")))],
+    };
+    let mut single = Rollup::new(&single_fact);
+    single_fact.time.wider.push(Width {
+        seconds: HOUR_SECONDS,
+    });
+    let mut one_by_one = Rollup::new(&single_fact);
+
+    let row_count = 1_500_i64;
+    let mut flat = Vec::with_capacity(usize::try_from(row_count).unwrap() * 3);
+    for index in 0..row_count {
+        let row = [
+            Datum::Int((index / 50) * i64::from(DATE_BIN_SECONDS)),
+            Datum::Int(index % 17),
+            Datum::Int(index),
+        ];
+        flat.extend_from_slice(&row);
+        one_by_one.add(&row).unwrap();
+    }
+    multi.add_rows(&flat).unwrap();
+    single.add_rows(&flat).unwrap();
+
+    assert_eq!(multi.level_cells(), one_by_one.level_cells());
+    assert_eq!(single.cells(), one_by_one.cells());
+    assert!(multi.key.capacity() <= multi.key_parts());
+    assert!(single.key.capacity() <= single.key_parts());
+}
+
+#[test]
+fn drop_cell_removes_last_cell_and_bucket_cleanly() {
+    let mut tested = rollup(Vec::new());
+    tested.add(&[Datum::Int(0), Datum::Int(7)]).unwrap();
+    assert_eq!(tested.cells(), 1);
+    assert_eq!(tested.buckets(DATE_BIN).len(), 1);
+    assert_eq!(tested.buckets(tested.widest()).len(), 1);
+
+    tested.remove(&[Datum::Int(0), Datum::Int(7)]).unwrap();
+    assert!(!tested.holds_cells());
+    assert!(tested.buckets(DATE_BIN).is_empty());
+    assert!(tested.buckets(tested.widest()).is_empty());
+
+    tested.add(&[Datum::Int(0), Datum::Int(7)]).unwrap();
+    assert_eq!(tested.cells(), 1);
+}
+
+#[test]
+fn check_reports_number_column_error_before_bool_column_error() {
+    let mut tested = rollup(vec![
+        measure("all_ok", &Aggregate::BoolAnd(id("ok"))),
+        measure("fare", &Aggregate::Sum(id("fare"))),
+    ]);
+    // Columns are [at, pay, ok, fare]: ok is bool (2), fare is number (3).
+    // Even though `ok` appears earlier in row order, number columns check
+    // before bool columns.
+    let error = tested
+        .add(&[
+            Datum::Int(0),
+            Datum::Int(1),
+            Datum::Text("bad_bool".into()),
+            Datum::Text("bad_num".into()),
+        ])
+        .unwrap_err();
+    assert_eq!(error, RowError::NotInt { column: id("fare") });
+
+    let bool_error = tested
+        .add(&[
+            Datum::Int(0),
+            Datum::Int(1),
+            Datum::Text("bad_bool".into()),
+            Datum::Int(10),
+        ])
+        .unwrap_err();
+    assert_eq!(bool_error, RowError::NotBool { column: id("ok") });
+}
