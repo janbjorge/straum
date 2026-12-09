@@ -37,6 +37,14 @@ pub(crate) fn pglz(source: &[u8], size: usize) -> Option<Vec<u8>> {
     while at < source.len() && out.len() < size {
         let mut control = source[at];
         at += 1;
+        if control == 0 {
+            let count = PGLZ_ITEMS_PER_CONTROL
+                .min(source.len() - at)
+                .min(size - out.len());
+            out.extend_from_slice(&source[at..at + count]);
+            at += count;
+            continue;
+        }
         for _ in 0..PGLZ_ITEMS_PER_CONTROL {
             if at >= source.len() || out.len() >= size {
                 break;
@@ -78,6 +86,9 @@ pub(crate) fn lz4(source: &[u8], size: usize) -> Option<Vec<u8>> {
         let token = *source.get(at)?;
         at += 1;
         let literals = lz4_length(source, &mut at, usize::from(token >> LZ4_LITERALS_SHIFT))?;
+        if literals > size - out.len() {
+            return None;
+        }
         out.extend_from_slice(source.get(at..at.checked_add(literals)?)?);
         at += literals;
         if at == source.len() {
@@ -86,8 +97,8 @@ pub(crate) fn lz4(source: &[u8], size: usize) -> Option<Vec<u8>> {
         let offset = usize::from(u16_at(source, at)?);
         at += LZ4_OFFSET_SIZE;
         let nibble = usize::from(token & LZ4_MATCH_LENGTH);
-        let length = lz4_length(source, &mut at, nibble)? + LZ4_SHORTEST_MATCH;
-        if offset == 0 || offset > out.len() || out.len() + length > size {
+        let length = lz4_length(source, &mut at, nibble)?.checked_add(LZ4_SHORTEST_MATCH)?;
+        if offset == 0 || offset > out.len() || length > size - out.len() {
             return None;
         }
         copy_back(&mut out, offset, length);
@@ -114,12 +125,28 @@ fn lz4_length(source: &[u8], at: &mut usize, nibble: usize) -> Option<usize> {
     Some(length)
 }
 
-/// Copies `length` bytes from `offset` back, a byte at a time, since the
-/// copy may overlap what it writes.
+/// Copies `length` bytes from `offset` back, using block copies for
+/// non-overlapping runs, fill for single-byte runs, and doubling copies
+/// for overlapping repeats.
 fn copy_back(out: &mut Vec<u8>, offset: usize, length: usize) {
-    let from = out.len() - offset;
-    for index in from..from + length {
-        out.push(out[index]);
+    if offset >= length {
+        let from = out.len() - offset;
+        out.extend_from_within(from..from + length);
+        return;
+    }
+    if offset == 1 {
+        let byte = out[out.len() - 1];
+        out.resize(out.len() + length, byte);
+        return;
+    }
+    let start = out.len();
+    let from = start - offset;
+    out.extend_from_within(from..start);
+    let mut copied = offset;
+    while copied < length {
+        let step = copied.min(length - copied);
+        out.extend_from_within(start..start + step);
+        copied += step;
     }
 }
 
@@ -309,5 +336,44 @@ mod tests {
         // Bytes left over once the page is whole.
         assert_eq!(pglz(&[0, b'a', b'b'], 1), None);
         assert_eq!(pglz(&[0, b'a'], 1), Some(vec![b'a']));
+    }
+
+    fn reference_copy_back(out: &mut Vec<u8>, offset: usize, length: usize) {
+        let from = out.len() - offset;
+        for index in from..from + length {
+            out.push(out[index]);
+        }
+    }
+
+    #[test]
+    fn copy_back_matches_reference_for_rle_non_overlapping_and_small_overlaps() {
+        let seed: Vec<u8> = b"0123456789abcdef".to_vec();
+        // Non-overlapping (offset >= length), RLE (offset == 1), small overlaps (2, 3, 5).
+        for offset in [1, 2, 3, 5, 8, 16] {
+            for length in [0, 1, 2, 3, 4, 5, 7, 8, 13, 16, 17, 33, 64] {
+                let mut actual = seed.clone();
+                let mut expected = seed.clone();
+                copy_back(&mut actual, offset, length);
+                reference_copy_back(&mut expected, offset, length);
+                assert_eq!(actual, expected, "offset {offset}, length {length}");
+            }
+        }
+    }
+
+    #[test]
+    fn pglz_control_zero_fast_path_and_lz4_oversize_literal() {
+        // Exactly 8 literals (full fast path), then 3 more.
+        let input = [
+            0, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', 0, b'x', b'y', b'z',
+        ];
+        assert_eq!(pglz(&input, 11), Some(b"abcdefghxyz".to_vec()));
+        // Output size smaller than available literals leaves trailing bytes -> None.
+        assert_eq!(pglz(&input[..9], 7), None);
+        // Fewer literals than expected output size -> None.
+        assert_eq!(pglz(&input[..9], 9), None);
+        // LZ4 literal run longer than requested output size fails before extending.
+        let oversize = [0x80, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8'];
+        assert_eq!(lz4(&oversize, 4), None);
+        assert_eq!(lz4(&oversize, 8), Some(b"12345678".to_vec()));
     }
 }
