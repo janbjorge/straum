@@ -62,13 +62,17 @@ impl std::error::Error for Error {}
 /// PostgreSQL then ends the session, and its temporary slot, at once.
 pub struct Connection {
     raw: NonNull<pq::PGconn>,
+    /// The socket descriptor cached at connect time.
+    socket: c_int,
+    /// OpenSSL's SSL handle owned by `raw`, cached at connect time.
+    tls: Option<NonNull<c_void>>,
     /// How long one wait for the server may take; `None` waits for as
     /// long as the server takes.
     read_timeout: Cell<Option<Duration>>,
 }
 
-// SAFETY: libpq lets a PGconn move between threads; `&mut self` keeps each
-// call on one thread at a time.
+// SAFETY: libpq lets a PGconn move between threads; `tls` belongs to `raw`
+// and moves with it, and `&mut self` keeps each call on one thread at a time.
 unsafe impl Send for Connection {}
 
 /// One `CopyData` message of the server, in the buffer that libpq
@@ -223,6 +227,8 @@ impl Conninfo {
         // A connection that never started: Drop only frees it.
         let stopped = Connection {
             raw: NonNull::new(raw).expect("libpq allocates a connection"),
+            socket: -1,
+            tls: None,
             read_timeout: Cell::new(None),
         };
         let (key, value) = STOP;
@@ -284,13 +290,19 @@ pub fn connect(info: &Conninfo) -> Result<Connection, Error> {
     // 1 reads the first dbname as a connection string.
     let raw = unsafe { pq::PQconnectdbParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 1) };
     let raw = NonNull::new(raw).expect("libpq allocates a connection");
-    let connection = Connection {
+    let mut connection = Connection {
         raw,
+        socket: -1,
+        tls: None,
         read_timeout: Cell::new(None),
     };
     if connection.status() != ConnStatusType::CONNECTION_OK {
         return Err(connection.libpq_error());
     }
+    // SAFETY: a live PGconn; the socket and OpenSSL handle stay fixed until Drop.
+    connection.socket = unsafe { pq::PQsocket(raw.as_ptr()) };
+    // SAFETY: a live PGconn, and a name that ends in NUL.
+    connection.tls = NonNull::new(unsafe { pq::PQsslStruct(raw.as_ptr(), c"OpenSSL".as_ptr()) });
     // libpq writes a notice of the start to stderr, as for psql; this
     // keeps the notices after it silent.
     // SAFETY: a live PGconn; `silent` keeps no state.
@@ -383,7 +395,12 @@ impl Connection {
     ) -> Result<(), E> {
         self.start_copy(sql, ExecStatusType::PGRES_COPY_OUT)?;
         loop {
-            match self.take_copy_data()? {
+            let mut taken = self.take_copy_data()?;
+            if matches!(taken, Taken::Waiting) {
+                self.consume()?;
+                taken = self.take_copy_data()?;
+            }
+            match taken {
                 Taken::Data(data) => each(data.data())?,
                 Taken::Ended => break,
                 Taken::Waiting => {
@@ -422,12 +439,21 @@ impl Connection {
         if let Some(data) = self.ready_copy_data()? {
             return Ok(Some(data));
         }
-        match self.wait() {
-            Err(Error::TimedOut) => return Ok(None),
-            waited => waited?,
-        }
         self.consume()?;
-        self.ready_copy_data()
+        if let Some(data) = self.ready_copy_data()? {
+            return Ok(Some(data));
+        }
+        let end = self.deadline();
+        loop {
+            match self.wait_until(end) {
+                Err(Error::TimedOut) => return Ok(None),
+                waited => waited?,
+            }
+            self.consume()?;
+            if let Some(data) = self.ready_copy_data()? {
+                return Ok(Some(data));
+            }
+        }
     }
 
     /// How long each wait for the server may take before the read gives
@@ -438,7 +464,7 @@ impl Connection {
 
     /// A handle that can shut the socket from another thread.
     pub fn closer(&self) -> io::Result<Closer> {
-        let socket = self.socket();
+        let socket = self.socket;
         if socket < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -477,11 +503,6 @@ impl Connection {
         unsafe { pq::PQstatus(self.raw.as_ptr()) }
     }
 
-    fn socket(&self) -> c_int {
-        // SAFETY: a live PGconn.
-        unsafe { pq::PQsocket(self.raw.as_ptr()) }
-    }
-
     /// libpq's last error on this connection, on one line.
     fn libpq_error(&self) -> Error {
         // SAFETY: a live PGconn; the text lives until the next call on it.
@@ -511,14 +532,13 @@ impl Connection {
     /// Waits until the socket has bytes to read, or the read timeout
     /// passes.
     fn wait(&self) -> Result<(), Error> {
-        if self.tls_pending() {
-            return Ok(());
-        }
-        let socket = self.socket();
-        if socket < 0 {
-            return Err(self.libpq_error());
-        }
-        let end = match self.read_timeout.get() {
+        self.wait_until(self.deadline())
+    }
+
+    /// The absolute deadline for the current read timeout, or -1 for no
+    /// timeout.
+    fn deadline(&self) -> pq::pg_usec_time_t {
+        match self.read_timeout.get() {
             None => -1,
             Some(timeout) => {
                 let timeout = pq::pg_usec_time_t::try_from(timeout.as_micros())
@@ -526,10 +546,20 @@ impl Connection {
                 // SAFETY: no arguments.
                 unsafe { pq::PQgetCurrentTimeUSec() }.saturating_add(timeout)
             }
-        };
+        }
+    }
+
+    /// Waits until the socket has bytes to read, or `end` passes.
+    fn wait_until(&self, end: pq::pg_usec_time_t) -> Result<(), Error> {
+        if self.tls_pending() {
+            return Ok(());
+        }
+        if self.socket < 0 {
+            return Err(self.libpq_error());
+        }
         let ready = loop {
             // SAFETY: plain values, and a socket that libpq keeps open.
-            let ready = unsafe { pq::PQsocketPoll(socket, 1, 0, end) };
+            let ready = unsafe { pq::PQsocketPoll(self.socket, 1, 0, end) };
             if ready >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break ready;
             }
@@ -546,13 +576,11 @@ impl Connection {
     /// This is a guard only. In libpq 19.0, each `pqReadData` that returns
     /// bytes moves all of them into libpq's buffer (fe-misc.c:634, 916).
     fn tls_pending(&self) -> bool {
-        // SAFETY: a live PGconn, and a name that ends in NUL.
-        let tls = unsafe { pq::PQsslStruct(self.raw.as_ptr(), c"OpenSSL".as_ptr()) };
-        if tls.is_null() {
+        let Some(tls) = self.tls else {
             return false;
-        }
+        };
         // SAFETY: libpq names it OpenSSL's SSL, which lives as long as the connection.
-        unsafe { openssl_sys::SSL_pending(tls.cast()) > 0 }
+        unsafe { openssl_sys::SSL_pending(tls.as_ptr().cast()) > 0 }
     }
 
     /// The next result of the query sent, waiting for it; `None` once
@@ -699,8 +727,10 @@ impl QueryResult {
                 pq::PQnfields(self.0.as_ptr()),
             )
         };
+        rows.reserve(usize::try_from(count).unwrap_or(0));
+        let column_count = usize::try_from(width).unwrap_or(0);
         for row in 0..count {
-            let mut values = Vec::new();
+            let mut values = Vec::with_capacity(column_count);
             for field in 0..width {
                 values.push(self.value(row, field)?);
             }
@@ -809,3 +839,197 @@ unsafe extern "C" fn silent(_: *mut c_void, _: *const c_char) {}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wire_tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use super::*;
+
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1 + 4 + body.len());
+        bytes.push(tag);
+        let length = u32::try_from(body.len() + 4).unwrap();
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn read_startup(stream: &mut TcpStream) {
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
+        let mut rest = vec![0_u8; length - 4];
+        stream.read_exact(&mut rest).unwrap();
+    }
+
+    fn read_query(stream: &mut TcpStream) {
+        let mut tag = [0_u8; 1];
+        stream.read_exact(&mut tag).unwrap();
+        assert_eq!(tag[0], b'Q');
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
+        let mut rest = vec![0_u8; length - 4];
+        stream.read_exact(&mut rest).unwrap();
+    }
+
+    fn handshake(stream: &mut TcpStream) {
+        read_startup(stream);
+        stream
+            .write_all(&message(b'R', &0_u32.to_be_bytes()))
+            .unwrap();
+        stream.write_all(&message(b'Z', b"I")).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn row_description(columns: &[&str]) -> Vec<u8> {
+        let mut body = u16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
+        for name in columns {
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&[0_u8; 18]);
+        }
+        message(b'T', &body)
+    }
+
+    fn data_row(values: &[Option<&str>]) -> Vec<u8> {
+        let mut body = u16::try_from(values.len()).unwrap().to_be_bytes().to_vec();
+        for value in values {
+            match value {
+                None => body.extend_from_slice(&(-1_i32).to_be_bytes()),
+                Some(text) => {
+                    let length = i32::try_from(text.len()).unwrap();
+                    body.extend_from_slice(&length.to_be_bytes());
+                    body.extend_from_slice(text.as_bytes());
+                }
+            }
+        }
+        message(b'D', &body)
+    }
+
+    fn connect_local(port: u16) -> Connection {
+        let dsn = format!(
+            "host=127.0.0.1 port={port} user=straum dbname=straum \
+             password='' passfile=/nonexistent sslmode=disable"
+        );
+        connect(&Conninfo::parse(&dsn).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn push_rows_presizes_and_reads_multiple_rows() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            read_query(&mut stream);
+            stream
+                .write_all(&row_description(&["a", "b", "c"]))
+                .unwrap();
+            stream
+                .write_all(&data_row(&[Some("1"), None, Some("alpha")]))
+                .unwrap();
+            stream
+                .write_all(&data_row(&[Some("2"), Some("mid"), Some("beta")]))
+                .unwrap();
+            stream
+                .write_all(&data_row(&[None, Some(""), Some("gamma")]))
+                .unwrap();
+            stream
+                .write_all(&data_row(&[Some("4"), Some("ok"), None]))
+                .unwrap();
+            stream.write_all(&message(b'C', b"SELECT 4\0")).unwrap();
+            stream.write_all(&message(b'Z', b"I")).unwrap();
+            stream.flush().unwrap();
+        });
+        let mut connection = connect_local(port);
+        assert!(connection.socket >= 0);
+        assert!(connection.tls.is_none());
+        let rows = connection.rows("SELECT 1").unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.capacity() >= 4);
+        for row in &rows {
+            assert!(row.capacity() >= 3);
+        }
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("1".to_owned()), None, Some("alpha".to_owned())],
+                vec![
+                    Some("2".to_owned()),
+                    Some("mid".to_owned()),
+                    Some("beta".to_owned())
+                ],
+                vec![None, Some(String::new()), Some("gamma".to_owned())],
+                vec![Some("4".to_owned()), Some("ok".to_owned()), None],
+            ]
+        );
+        drop(connection);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn try_read_reassembles_split_copy_data_and_times_out_when_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = vec![b'w'; 64];
+        let copy_data = message(b'd', &payload);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            read_query(&mut stream);
+            stream.write_all(&message(b'W', &[0, 0, 0])).unwrap();
+            stream.flush().unwrap();
+            // Send a CopyData split across two writes with a gap between them.
+            let split = copy_data.len() / 2;
+            stream.write_all(&copy_data[..split]).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(15));
+            stream.write_all(&copy_data[split..]).unwrap();
+            stream.flush().unwrap();
+            // Stay open and quiet so the next try_read hits its timeout.
+            thread::sleep(Duration::from_millis(120));
+        });
+        let mut connection = connect_local(port);
+        connection.copy_both("START_REPLICATION").unwrap();
+        connection.set_read_timeout(Some(Duration::from_millis(200)));
+        let received = connection.try_read().unwrap().expect("full CopyData");
+        assert_eq!(received.data(), payload.as_slice());
+        connection.set_read_timeout(Some(Duration::from_millis(30)));
+        assert!(connection.try_read().unwrap().is_none());
+        drop(connection);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn copy_out_reads_buffered_and_streamed_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            read_query(&mut stream);
+            stream.write_all(&message(b'H', &[0, 0, 0])).unwrap();
+            stream.write_all(&message(b'd', b"first\n")).unwrap();
+            stream.write_all(&message(b'd', b"second\n")).unwrap();
+            stream.write_all(&message(b'c', &[])).unwrap();
+            stream.write_all(&message(b'C', b"COPY 2\0")).unwrap();
+            stream.write_all(&message(b'Z', b"I")).unwrap();
+            stream.flush().unwrap();
+        });
+        let mut connection = connect_local(port);
+        let mut seen = Vec::new();
+        connection
+            .copy_out("COPY t TO STDOUT", |chunk| -> Result<(), Error> {
+                seen.push(chunk.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, vec![b"first\n".to_vec(), b"second\n".to_vec()]);
+        drop(connection);
+        server.join().unwrap();
+    }
+}
