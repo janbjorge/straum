@@ -50,6 +50,14 @@ impl Width {
     /// `None` within a bucket of the earliest `i64`, where the start lies
     /// before any `i64`.
     pub fn bucket_start(self, seconds: i64) -> Option<i64> {
+        if self.seconds == 1 {
+            return Some(seconds);
+        }
+        if seconds >= 0 {
+            let positive = seconds.cast_unsigned();
+            let width = u64::from(self.seconds);
+            return Some((positive - positive % width).cast_signed());
+        }
         let width = i64::from(self.seconds);
         seconds.div_euclid(width).checked_mul(width)
     }
@@ -77,5 +85,46 @@ impl fmt::Display for Width {
         let count = self.seconds / unit.seconds;
         let plural = if count == 1 { "" } else { "s" };
         write!(f, "{count} {}{plural}", unit.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Width;
+
+    #[test]
+    fn bucket_start_matches_euclid_for_unit_positive_negative_and_overflow() {
+        let one_second = Width { seconds: 1 };
+        for timestamp in [i64::MIN, -100, -1, 0, 1, 100, i64::MAX] {
+            assert_eq!(one_second.bucket_start(timestamp), Some(timestamp));
+        }
+
+        for seconds in [2_u32, 60, 3_600, 86_400, 604_800] {
+            let width = Width { seconds };
+            let span = i64::from(seconds);
+            for timestamp in [
+                i64::MIN,
+                i64::MIN + span,
+                -span - 1,
+                -span,
+                -1,
+                0,
+                1,
+                span - 1,
+                span,
+                span + 1,
+                1_700_000_123,
+                i64::MAX,
+            ] {
+                let expected = timestamp.div_euclid(span).checked_mul(span);
+                assert_eq!(
+                    width.bucket_start(timestamp),
+                    expected,
+                    "width {seconds} at {timestamp}"
+                );
+            }
+        }
+        assert_eq!(Width { seconds: 2 }.bucket_start(i64::MIN), Some(i64::MIN));
+        assert_eq!(Width { seconds: 60 }.bucket_start(i64::MIN), None);
     }
 }

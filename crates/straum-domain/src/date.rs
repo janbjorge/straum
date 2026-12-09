@@ -25,8 +25,13 @@ const YEARS_PER_ERA: i64 = 400;
 /// has seven.
 const LEAST_YEAR_DIGITS: usize = 4;
 const MOST_YEAR_DIGITS: usize = 7;
-const MONTH_DIGITS: usize = 2;
-const DAY_DIGITS: usize = 2;
+/// Length of a four-digit year date, `YYYY-MM-DD`.
+const STANDARD_DATE_LENGTH: usize = 10;
+/// Length of `-MM-DD` after the year.
+const MONTH_DAY_SUFFIX: usize = 6;
+/// Maximum bytes a formatted `i32` date takes: seven year digits, `-MM-DD`,
+/// and ` BC`.
+const DATE_BUFFER_LENGTH: usize = 16;
 /// Past this many years from year 0 the day count could overflow; no
 /// date or timestamp PostgreSQL keeps comes near.
 const FARTHEST_YEAR: i64 = 1_000_000_000;
@@ -74,18 +79,28 @@ pub fn parse_date(text: &str) -> Option<i32> {
 /// to seven digits, which holds every date and timestamp PostgreSQL
 /// keeps, and keeps a timestamp's seconds far inside an `i64`.
 pub fn parse_calendar_day(text: &str, era: Era) -> Option<i64> {
-    let (year_month, day) = text.rsplit_once('-')?;
-    let (year, month) = year_month.rsplit_once('-')?;
-    let year_digits = LEAST_YEAR_DIGITS..=MOST_YEAR_DIGITS;
-    // Past four digits a year has no leading zero, as PostgreSQL prints it.
-    let padded = year.len() > LEAST_YEAR_DIGITS && year.starts_with('0');
-    if !year_digits.contains(&year.len()) || padded {
-        return None;
-    }
-    if month.len() != MONTH_DIGITS || day.len() != DAY_DIGITS {
-        return None;
-    }
-    let year = digits(year)?;
+    let bytes = text.as_bytes();
+    let (year_bytes, month_bytes, day_bytes) = if bytes.len() == STANDARD_DATE_LENGTH {
+        if bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        (&bytes[0..4], &bytes[5..7], &bytes[8..10])
+    } else {
+        let year_len = bytes.len().checked_sub(MONTH_DAY_SUFFIX)?;
+        if !(LEAST_YEAR_DIGITS..=MOST_YEAR_DIGITS).contains(&year_len) {
+            return None;
+        }
+        // Past four digits a year has no leading zero, as PostgreSQL prints it.
+        if bytes[0] == b'0' || bytes[year_len] != b'-' || bytes[year_len + 3] != b'-' {
+            return None;
+        }
+        (
+            &bytes[..year_len],
+            &bytes[year_len + 1..year_len + 3],
+            &bytes[year_len + 4..year_len + 6],
+        )
+    };
+    let year = digits(year_bytes)?;
     // 1 BC is year 0, 2 BC year -1; there is no year 0 either way.
     if year == 0 {
         return None;
@@ -94,22 +109,84 @@ pub fn parse_calendar_day(text: &str, era: Era) -> Option<i64> {
         Era::AnnoDomini => year,
         Era::BeforeChrist => 1 - year,
     };
-    days_from_civil(year, digits(month)?, digits(day)?)
+    days_from_civil(year, digits(month_bytes)?, digits(day_bytes)?)
+}
+
+/// Appends a date, days since 2000-01-01, as PostgreSQL prints it.
+pub fn push_date(out: &mut String, days: i32) {
+    match days {
+        DATE_INFINITY => {
+            out.push_str("infinity");
+            return;
+        }
+        DATE_MINUS_INFINITY => {
+            out.push_str("-infinity");
+            return;
+        }
+        _ => {}
+    }
+    let Civil { year, month, day } = civil_from_days(i64::from(days) + PG_EPOCH_DAYS);
+    let before_christ = year <= 0;
+    let display_year = if before_christ { 1 - year } else { year };
+    let mut buffer = [0_u8; DATE_BUFFER_LENGTH];
+    let mut cursor = write_year(&mut buffer, display_year.unsigned_abs());
+    let month = month.unsigned_abs();
+    let day = day.unsigned_abs();
+    buffer[cursor] = b'-';
+    buffer[cursor + 1] = b'0' + ((month / 10) % 10) as u8;
+    buffer[cursor + 2] = b'0' + (month % 10) as u8;
+    buffer[cursor + 3] = b'-';
+    buffer[cursor + 4] = b'0' + ((day / 10) % 10) as u8;
+    buffer[cursor + 5] = b'0' + (day % 10) as u8;
+    cursor += MONTH_DAY_SUFFIX;
+    if before_christ {
+        buffer[cursor..cursor + 3].copy_from_slice(BEFORE_CHRIST.as_bytes());
+        cursor += 3;
+    }
+    let text = std::str::from_utf8(&buffer[..cursor]).expect("date bytes are ASCII");
+    out.push_str(text);
+}
+
+/// Writes `year` into `buffer` padded to at least four digits, returning
+/// the byte count written.
+fn write_year(buffer: &mut [u8; DATE_BUFFER_LENGTH], year: u64) -> usize {
+    if year < 10_000 {
+        buffer[0] = b'0' + ((year / 1_000) % 10) as u8;
+        buffer[1] = b'0' + ((year / 100) % 10) as u8;
+        buffer[2] = b'0' + ((year / 10) % 10) as u8;
+        buffer[3] = b'0' + (year % 10) as u8;
+        return LEAST_YEAR_DIGITS;
+    }
+    let mut scratch = [0_u8; 8];
+    let mut start = scratch.len();
+    let mut rest = year;
+    while rest > 0 {
+        start -= 1;
+        scratch[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    let length = scratch.len() - start;
+    buffer[..length].copy_from_slice(&scratch[start..]);
+    length
 }
 
 /// A date, days since 2000-01-01, as PostgreSQL prints it.
 pub fn format_date(days: i32) -> String {
-    match days {
-        DATE_INFINITY => return "infinity".to_owned(),
-        DATE_MINUS_INFINITY => return "-infinity".to_owned(),
-        _ => {}
+    let mut text = String::new();
+    push_date(&mut text, days);
+    text
+}
+
+/// Days in `month` of proleptic Gregorian `year` (year 0 is 1 BC).
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year.trailing_zeros() >= 2 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 31,
     }
-    let Civil { year, month, day } = civil_from_days(i64::from(days) + PG_EPOCH_DAYS);
-    if year <= 0 {
-        let year = 1 - year;
-        return format!("{year:04}-{month:02}-{day:02}{BEFORE_CHRIST}");
-    }
-    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Days since 1970-01-01, after Howard Hinnant's `days_from_civil`.
@@ -122,16 +199,15 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(-FARTHEST_YEAR..=FARTHEST_YEAR).contains(&year) {
         return None;
     }
+    if day > 28 && day > days_in_month(year, month) {
+        return None;
+    }
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(YEARS_PER_ERA);
     let year_of_era = year - era * YEARS_PER_ERA;
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * DAYS_PER_ERA + day_of_era - UNIX_EPOCH_DAYS;
-    // A day past the month's end lands in the next month.
-    let year = if month <= 2 { year + 1 } else { year };
-    let civil = Civil { year, month, day };
-    (civil_from_days(days) == civil).then_some(days)
+    Some(era * DAYS_PER_ERA + day_of_era - UNIX_EPOCH_DAYS)
 }
 
 /// The calendar day of `days` since 1970-01-01, after Howard Hinnant's
@@ -155,14 +231,17 @@ fn civil_from_days(days: i64) -> Civil {
     Civil { year, month, day }
 }
 
-/// Digits only, no sign.
-fn digits(text: &str) -> Option<i64> {
-    for byte in text.bytes() {
-        if !byte.is_ascii_digit() {
+/// Digits only, no sign. Callers pass at most [`MOST_YEAR_DIGITS`] bytes.
+fn digits(bytes: &[u8]) -> Option<i64> {
+    let mut value: i64 = 0;
+    for &byte in bytes {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
             return None;
         }
+        value = value * 10 + i64::from(digit);
     }
-    text.parse().ok()
+    Some(value)
 }
 
 #[cfg(test)]
@@ -280,8 +359,56 @@ mod tests {
     fn days_from_civil_refuses_what_no_calendar_holds() {
         assert_eq!(days_from_civil(1970, 1, 1), Some(0));
         assert_eq!(days_from_civil(2000, 2, 29), Some(11_016));
+        assert_eq!(days_from_civil(2024, 2, 29), Some(19_782));
         assert_eq!(days_from_civil(1900, 2, 29), None);
+        assert_eq!(days_from_civil(2100, 2, 29), None);
+        assert_eq!(days_from_civil(2023, 2, 29), None);
+        assert_eq!(days_from_civil(2024, 2, 30), None);
+        assert_eq!(days_from_civil(0, 2, 29), Some(-719_469));
+        assert_eq!(days_from_civil(-1, 2, 29), None);
+        assert_eq!(days_from_civil(-100, 2, 29), None);
+        assert_eq!(days_from_civil(-400, 2, 29), Some(-865_566));
+        assert_eq!(days_from_civil(2024, 1, 0), None);
+        assert_eq!(days_from_civil(2024, 1, 32), None);
         assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
         assert_eq!(days_from_civil(i64::MAX, 3, 1), None);
+
+        let month_lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (index, &last_day) in month_lengths.iter().enumerate() {
+            let month = i64::try_from(index + 1).unwrap();
+            assert!(
+                days_from_civil(2023, month, last_day).is_some(),
+                "2023-{month}-{last_day}"
+            );
+            assert_eq!(
+                days_from_civil(2023, month, last_day + 1),
+                None,
+                "2023-{month}-{}",
+                last_day + 1
+            );
+        }
+    }
+
+    #[test]
+    fn push_date_appends_what_format_date_returns() {
+        let cases = [
+            DATE_MINUS_INFINITY,
+            -2_451_545,
+            -746_117,
+            -730_120,
+            -730_119,
+            -10_957,
+            -1,
+            0,
+            8_825,
+            3_778_591,
+            2_145_031_948,
+            DATE_INFINITY,
+        ];
+        for days in cases {
+            let mut out = String::from("d=");
+            push_date(&mut out, days);
+            assert_eq!(out, format!("d={}", format_date(days)), "{days}");
+        }
     }
 }

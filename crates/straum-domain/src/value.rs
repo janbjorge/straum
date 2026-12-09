@@ -308,39 +308,94 @@ pub fn decimal(units: i128, scale: u32) -> String {
     text
 }
 
-/// Digits an `i128` has at most.
-const I128_DIGITS: usize = 39;
+/// Two ASCII decimal digits for each number in `0..100`.
+const DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Largest power of ten that fits in a `u64` (19 digits).
+const TEN_19: u128 = 10_000_000_000_000_000_000;
+const CHUNK_DIGITS: usize = 19;
+/// Stack buffer for a formatted `i128` decimal: sign, `0.`, and up to 77
+/// fractional digits.
+const DECIMAL_BUFFER: usize = 80;
+const MAX_BUFFERED_SCALE: usize = DECIMAL_BUFFER - 3;
+
+/// Writes `rest` in decimal right-aligned to `end`, returning the first
+/// written index.
+fn write_u64_digits(buffer: &mut [u8], mut end: usize, mut rest: u64) -> usize {
+    while rest >= 100 {
+        let pair = usize::from((rest % 100) as u8) * 2;
+        rest /= 100;
+        end -= 2;
+        buffer[end] = DIGITS_2[pair];
+        buffer[end + 1] = DIGITS_2[pair + 1];
+    }
+    if rest >= 10 {
+        let pair = usize::from((rest % 100) as u8) * 2;
+        end -= 2;
+        buffer[end] = DIGITS_2[pair];
+        buffer[end + 1] = DIGITS_2[pair + 1];
+    } else {
+        end -= 1;
+        buffer[end] = b'0' + (rest % 10) as u8;
+    }
+    end
+}
 
 /// [`decimal`] onto the end of `out`, without a string of its own.
 // Benchmark: `bench/taxi.py`'s ask by hour and zone over six months,
 // 509,200 rows: written in place, with no string a value, its JSON took
 // 55 ms where it took 252.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "for any i128, unsigned_abs / 10^19 and % 10^19 both fit in u64"
+)]
 pub fn push_decimal(out: &mut String, units: i128, scale: u32) {
-    let mut digits = [0; I128_DIGITS];
-    let mut first = digits.len();
+    let mut buffer = [0_u8; DECIMAL_BUFFER];
     let magnitude = units.unsigned_abs();
-    // Dividing a u128 is a call; most magnitudes fit a u64.
-    if let Ok(mut rest) = u64::try_from(magnitude) {
-        loop {
-            first -= 1;
-            digits[first] = b'0' + (rest % 10) as u8;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
-        }
+    let mut start = if let Ok(small) = u64::try_from(magnitude) {
+        write_u64_digits(&mut buffer, DECIMAL_BUFFER, small)
     } else {
-        let mut rest = magnitude;
-        while rest > 0 {
-            first -= 1;
-            digits[first] = b'0' + (rest % 10) as u8;
-            rest /= 10;
+        let high = (magnitude / TEN_19) as u64;
+        let low = (magnitude % TEN_19) as u64;
+        let low_start = write_u64_digits(&mut buffer, DECIMAL_BUFFER, low);
+        let low_target = DECIMAL_BUFFER - CHUNK_DIGITS;
+        buffer[low_target..low_start].fill(b'0');
+        write_u64_digits(&mut buffer, low_target, high)
+    };
+    let digit_count = DECIMAL_BUFFER - start;
+    let scale_len = scale as usize;
+    if scale_len > MAX_BUFFERED_SCALE {
+        if units < 0 {
+            out.push('-');
+        }
+        push_placed(out, &buffer[start..], scale);
+        return;
+    }
+    if scale_len > 0 {
+        if digit_count <= scale_len {
+            let frac_start = DECIMAL_BUFFER - scale_len;
+            buffer[frac_start..start].fill(b'0');
+            start = frac_start - 2;
+            buffer[start] = b'0';
+            buffer[start + 1] = b'.';
+        } else {
+            let split = DECIMAL_BUFFER - scale_len;
+            buffer.copy_within(start..split, start - 1);
+            buffer[split - 1] = b'.';
+            start -= 1;
         }
     }
     if units < 0 {
-        out.push('-');
+        start -= 1;
+        buffer[start] = b'-';
     }
-    push_placed(out, &digits[first..], scale);
+    let text = std::str::from_utf8(&buffer[start..]).expect("decimal bytes are ASCII");
+    out.push_str(text);
 }
 
 /// A [`U256`] in units of `10^-scale`, as [`push_decimal`] prints an
@@ -374,9 +429,8 @@ fn push_placed(out: &mut String, digits: &[u8], scale: u32) {
 }
 
 fn push_digits(out: &mut String, digits: &[u8]) {
-    for &digit in digits {
-        out.push(char::from(digit));
-    }
+    let text = std::str::from_utf8(digits).expect("decimal digits are ASCII");
+    out.push_str(text);
 }
 
 #[cfg(test)]
@@ -387,18 +441,44 @@ mod tests {
     fn decimals_print_every_digit() {
         let cases = [
             (0, 0, "0"),
+            (9, 0, "9"),
+            (10, 0, "10"),
+            (99, 0, "99"),
+            (100, 0, "100"),
             (-7, 0, "-7"),
             (-1, 2, "-0.01"),
             (1250, 2, "12.50"),
             (5, 2, "0.05"),
             (-1250, 3, "-1.250"),
             (0, 3, "0.000"),
+            (i128::from(u64::MAX), 0, "18446744073709551615"),
+            (i128::from(u64::MAX) + 1, 0, "18446744073709551616"),
+            (10_000_000_000_000_000_000, 0, "10000000000000000000"),
+            (10_000_000_000_000_000_005, 0, "10000000000000000005"),
+            (-10_000_000_000_000_000_005, 19, "-1.0000000000000000005"),
             (i128::MIN, 0, "-170141183460469231731687303715884105728"),
+            (i128::MIN, 38, "-1.70141183460469231731687303715884105728"),
             (i128::MAX, 38, "1.70141183460469231731687303715884105727"),
+            (-1, 38, "-0.00000000000000000000000000000000000001"),
         ];
         for (units, scale, text) in cases {
             assert_eq!(decimal(units, scale), text, "{units} at {scale}");
+            let mut appended = String::from("v=");
+            push_decimal(&mut appended, units, scale);
+            assert_eq!(appended, format!("v={text}"), "{units} at {scale}");
         }
+        // Scales 0..=38 match exact string placement for small and large values.
+        for scale in 0..=MAX_SCALE {
+            let mut text = String::new();
+            push_decimal(&mut text, 12_345, scale);
+            let mut wide = String::new();
+            push_wide_decimal(&mut wide, U256::from(12_345_u128), scale);
+            assert_eq!(text, wide, "scale {scale}");
+        }
+        // Scales past the stack buffer fall back cleanly without panicking.
+        let mut beyond = String::new();
+        push_decimal(&mut beyond, -42, 80);
+        assert_eq!(beyond, format!("-0.{}42", "0".repeat(78)));
     }
 
     /// Every column type against every kind of value: only the matches
