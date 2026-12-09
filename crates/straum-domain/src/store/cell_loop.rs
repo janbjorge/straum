@@ -17,7 +17,7 @@ use crate::value::{Datum, Value};
 use super::ask::{HavingCheck, buckets, meets};
 use super::bound::{JoinRow, keep};
 use super::groups::{Grouping, Groups};
-use super::lookup::{ConditionCheck, JoinCheck, all_hold};
+use super::lookup::{ConditionCheck, JoinCheck, all_hold, all_hold_cell, has_impossible};
 use super::{AnswerRow, Cut, Window};
 
 /// What the cell loop fills in: per by key its grouping, the groups met,
@@ -124,55 +124,273 @@ fn state_in(cells: &Cells, input: Option<InputIndex>) -> Option<&State> {
     }
 }
 
+/// Maximum Cartesian product of pinned keys for direct point-lookup.
+const POINT_LOOKUP_MAX: usize = 16;
+
+/// Minimum ratio of bucket cells to probe keys for direct point-lookup.
+const POINT_LOOKUP_RATIO: usize = 8;
+
+/// Pre-resolved full rollup-key probes for direct [`Cells::find`] lookups.
+struct PointLookup {
+    /// Probe keys laid end to end, `key_parts` codes each.
+    keys: Vec<u32>,
+    key_parts: usize,
+    product: usize,
+    /// Indices in `CellLoop::filter` not already guaranteed by `keys`.
+    remaining_filters: Vec<usize>,
+}
+
+impl PointLookup {
+    /// Builds a point-lookup plan when every rollup-key part is pinned by
+    /// pre-resolved filter codes and the Cartesian product is at most
+    /// [`POINT_LOOKUP_MAX`].
+    fn new(key_parts: usize, filter: &[ConditionCheck<'_>]) -> Option<PointLookup> {
+        if key_parts == 0 {
+            return None;
+        }
+        let mut pinned: Vec<Option<&[u32]>> = vec![None; key_parts];
+        let mut remaining_filters = Vec::new();
+        for (index, check) in filter.iter().enumerate() {
+            if let Some((part, codes)) = check.pinned_codes()
+                && pinned[part.0].is_none()
+            {
+                pinned[part.0] = Some(codes);
+            } else {
+                remaining_filters.push(index);
+            }
+        }
+        let mut slices = Vec::with_capacity(key_parts);
+        let mut product = 1_usize;
+        for slot in pinned {
+            let codes = slot?;
+            product = product.saturating_mul(codes.len());
+            if product > POINT_LOOKUP_MAX {
+                return None;
+            }
+            slices.push(codes);
+        }
+        Some(PointLookup {
+            keys: build_probe_keys(&slices, product),
+            key_parts,
+            product,
+            remaining_filters,
+        })
+    }
+}
+
+/// Builds the Cartesian product of `pinned` slices, laid end to end.
+fn build_probe_keys(pinned: &[&[u32]], product: usize) -> Vec<u32> {
+    let key_parts = pinned.len();
+    let mut keys = Vec::with_capacity(product * key_parts);
+    let mut indices = vec![0_usize; key_parts];
+    for _ in 0..product {
+        for (part, &index) in indices.iter().enumerate() {
+            keys.push(pinned[part][index]);
+        }
+        for part in (0..key_parts).rev() {
+            indices[part] += 1;
+            if indices[part] < pinned[part].len() {
+                break;
+            }
+            indices[part] = 0;
+        }
+    }
+    keys
+}
+
+fn joins_hold(joins: &mut [JoinCheck<'_>], rollup: &Rollup, cells: &Cells, cell: usize) -> bool {
+    for join in joins {
+        if !join.holds_cell(rollup, cells, cell) {
+            return false;
+        }
+    }
+    true
+}
+
+fn remaining_hold(
+    filter: &mut [ConditionCheck<'_>],
+    remaining: &[usize],
+    rollup: &Rollup,
+    cells: &Cells,
+    cell: usize,
+) -> bool {
+    for &index in remaining {
+        if !filter[index].holds_cell(rollup, cells, cell) {
+            return false;
+        }
+    }
+    true
+}
+
 impl<'s> CellLoop<'s> {
     /// The loop for a view that counts each cell once or not at all:
     /// one row a key at most, none joined through another dim. `joins` drop
     /// the cells an inner, semi or anti join does.
     pub(super) fn ask_once(&mut self, joins: &mut [JoinCheck<'s>], ask: &Ask) {
+        if has_impossible(&self.filter) {
+            return;
+        }
         let rollup = self.rollup;
+        let plan = PointLookup::new(rollup.key_parts(), &self.filter);
         // Per cell of a bucket: 1 while it may pass, then its group; 0 for
         // cells passed over. Again per measure with a filter of its own.
         let mut cell_groups = Vec::new();
         let mut measure_groups = Vec::new();
         for covered in buckets(rollup, ask, self.cover) {
             let cells = covered.cells;
-            self.groups.enter(&mut self.by, covered.id.start);
-            cell_groups.clear();
-            cell_groups.resize(cells.len(), 1);
-            for join in joins.iter_mut() {
-                join.pass(rollup, cells, &mut cell_groups);
+            if let Some(plan) = &plan
+                && plan.product * POINT_LOOKUP_RATIO <= cells.len()
+            {
+                self.probe_bucket(plan, joins, covered.id.start, cells);
+                continue;
             }
-            for check in &mut self.filter {
-                check.pass(rollup, cells, &mut cell_groups);
-            }
-            (self.groups).assign(&mut self.by, rollup, cells, &mut cell_groups);
-            let made = self.groups.len();
-            let Some(held) = self.merging.held(made, &mut cell_groups) else {
+            self.scan_bucket(
+                joins,
+                covered.id.start,
+                cells,
+                &mut cell_groups,
+                &mut measure_groups,
+            );
+        }
+    }
+
+    /// Probes pinned keys directly in `cells` using [`Cells::find`].
+    fn probe_bucket(
+        &mut self,
+        plan: &PointLookup,
+        joins: &mut [JoinCheck<'s>],
+        bucket_start: i64,
+        cells: &'s Cells,
+    ) {
+        let rollup = self.rollup;
+        let mut entered = false;
+        for key in plan.keys.chunks_exact(plan.key_parts) {
+            let Some(cell) = cells.find(key) else {
                 continue;
             };
-            for measure in &mut self.measures {
-                if measure.shares.is_some() {
+            if !joins_hold(joins, rollup, cells, cell) {
+                continue;
+            }
+            if !remaining_hold(
+                &mut self.filter,
+                &plan.remaining_filters,
+                rollup,
+                cells,
+                cell,
+            ) {
+                continue;
+            }
+            if !entered {
+                self.groups.enter(&mut self.by, bucket_start);
+                entered = true;
+            }
+            self.merge_point_cell(cells, cell);
+        }
+    }
+
+    /// Assigns a single matched cell to its group and merges it into every
+    /// asked measure.
+    fn merge_point_cell(&mut self, cells: &'s Cells, cell: usize) {
+        let rollup = self.rollup;
+        let group_id = if self.by.is_empty() {
+            1
+        } else {
+            self.groups.numbers.clear();
+            for grouping in &mut self.by {
+                self.groups
+                    .numbers
+                    .push(grouping.number(rollup, cells, cell));
+            }
+            self.groups.insert()
+        };
+        let mut group = [group_id];
+        let Some(held) = self.merging.held(self.groups.len(), &mut group) else {
+            return;
+        };
+        if group[0] == 0 {
+            return;
+        }
+        for measure in &mut self.measures {
+            if measure.shares.is_some() || has_impossible(&measure.filter) {
+                continue;
+            }
+            if all_hold_cell(&mut measure.filter, rollup, cells, cell) {
+                measure.partials.grow(held);
+                let state = state_in(cells, measure.state);
+                measure
+                    .partials
+                    .merge_cell(group[0], cell, cells.rows(), state);
+            }
+        }
+    }
+
+    /// Scans all cells of one bucket, skipping grouping and measures if no
+    /// cell passes the joins and filter.
+    fn scan_bucket(
+        &mut self,
+        joins: &mut [JoinCheck<'s>],
+        bucket_start: i64,
+        cells: &'s Cells,
+        cell_groups: &mut Vec<u32>,
+        measure_groups: &mut Vec<u32>,
+    ) {
+        let rollup = self.rollup;
+        cell_groups.clear();
+        cell_groups.resize(cells.len(), 1);
+        let mut any_kept = !cells.is_empty();
+        for join in joins.iter_mut() {
+            if !any_kept {
+                break;
+            }
+            any_kept = join.pass(rollup, cells, cell_groups);
+        }
+        for check in &mut self.filter {
+            if !any_kept {
+                break;
+            }
+            any_kept = check.pass(rollup, cells, cell_groups);
+        }
+        if !any_kept {
+            return;
+        }
+        self.groups.enter(&mut self.by, bucket_start);
+        (self.groups).assign(&mut self.by, rollup, cells, cell_groups);
+        let made = self.groups.len();
+        let Some(held) = self.merging.held(made, cell_groups) else {
+            return;
+        };
+        for measure in &mut self.measures {
+            if measure.shares.is_some() || has_impossible(&measure.filter) {
+                continue;
+            }
+            let read = if measure.filter.is_empty() {
+                cell_groups.as_slice()
+            } else {
+                measure_groups.clone_from(cell_groups);
+                let mut measure_kept = true;
+                for check in &mut measure.filter {
+                    if !check.pass(rollup, cells, measure_groups) {
+                        measure_kept = false;
+                        break;
+                    }
+                }
+                if !measure_kept {
                     continue;
                 }
-                measure.partials.grow(held);
-                let read = if measure.filter.is_empty() {
-                    &cell_groups
-                } else {
-                    measure_groups.clone_from(&cell_groups);
-                    for check in &mut measure.filter {
-                        check.pass(rollup, cells, &mut measure_groups);
-                    }
-                    &measure_groups
-                };
-                let state = state_in(cells, measure.state);
-                measure.partials.merge(read, cells.rows(), state);
-            }
+                measure_groups.as_slice()
+            };
+            measure.partials.grow(held);
+            let state = state_in(cells, measure.state);
+            measure.partials.merge(read, cells.rows(), state);
         }
     }
 
     /// The loop for a view whose joins repeat a cell: each cell once per
     /// join row its joins resolve it to.
     pub(super) fn ask_expanded(&mut self, ask: &Ask, expander: &mut Expander<'s>) {
+        if has_impossible(&self.filter) {
+            return;
+        }
         let rollup = self.rollup;
         for covered in buckets(rollup, ask, self.cover) {
             let cells = covered.cells;
@@ -200,7 +418,7 @@ impl<'s> CellLoop<'s> {
             return;
         };
         for measure in &mut self.measures {
-            if measure.shares.is_some() {
+            if measure.shares.is_some() || has_impossible(&measure.filter) {
                 continue;
             }
             measure.partials.grow(held);
@@ -226,41 +444,43 @@ impl<'s> CellLoop<'s> {
             ..
         } = self;
         let group_count = groups.len();
-        let mut checked = vec![false; measures.len()];
-        for check in having {
-            checked[check.position] = true;
-        }
-        let checked_positions = positions_of(&checked);
         for measure in &mut measures {
             measure.partials.grow(group_count);
         }
         let mut values = vec![Value::Null; measures.len()];
-        let mut kept = groups.in_key_order(&by, rollup);
-        // The checked values of each kept group, in the order of `kept`. A
-        // percentile or a distinct count sorts its values when it finishes,
-        // so do not finish it two times.
+        if having.is_empty() {
+            return rows_without_having(&groups, &by, rollup, &mut measures, &mut values, window);
+        }
+        // Exclude Spread measures from `Which::Checked`: `meets()` reads
+        // moments directly, so `Spread::answer` runs only for emitted rows.
+        let mut checked = vec![false; measures.len()];
+        for check in having {
+            if measures[check.position].partials.spread().is_none() {
+                checked[check.position] = true;
+            }
+        }
+        let checked_positions = positions_of(&checked);
+        let mut meeting = Vec::new();
         let mut kept_values = Vec::new();
-        if !having.is_empty() {
-            let mut meeting = Vec::new();
-            for group in kept {
-                let place = group as usize;
+        for place in 1..group_count {
+            if !checked_positions.is_empty() {
                 finish_where(&mut measures, &checked, Which::Checked, place, &mut values);
-                if meets(&measures, place, &values, having) {
-                    meeting.push(group);
-                    for &position in &checked_positions {
-                        kept_values.push(mem::replace(&mut values[position], Value::Null));
-                    }
+            }
+            if meets(&measures, place, &values, having) {
+                meeting.push(u32::try_from(place).expect("fewer groups than cells"));
+                for &position in &checked_positions {
+                    kept_values.push(mem::replace(&mut values[position], Value::Null));
                 }
             }
-            kept = meeting;
         }
-        // Only the rows the window shows: a view of millions of cells
-        // asked for a few rows builds those few.
-        let cut = Cut::of(window, kept.len());
+        // Sort only the surviving groups in key order before cutting to the window.
+        let order = groups.order_subset(&by, rollup, &meeting);
+        let cut = Cut::of(window, order.len());
         let mut rows = Vec::with_capacity(cut.end() - cut.first);
-        for row in cut.first..cut.end() {
-            let group = kept[row];
-            let first_value = row * checked_positions.len();
+        for &slot_one_based in &order[cut.first..cut.end()] {
+            let slot = slot_one_based as usize - 1;
+            let group = meeting[slot];
+            let first_value = slot * checked_positions.len();
             for (offset, &position) in checked_positions.iter().enumerate() {
                 let value = &mut kept_values[first_value + offset];
                 values[position] = mem::replace(value, Value::Null);
@@ -279,6 +499,35 @@ impl<'s> CellLoop<'s> {
         }
         Rows { rows, cut }
     }
+}
+
+/// Builds the answer rows for `window` when the ask has no HAVING clause.
+fn rows_without_having(
+    groups: &Groups,
+    by: &[Grouping<'_>],
+    rollup: &Rollup,
+    measures: &mut [Asked<'_>],
+    values: &mut [Value],
+    window: Option<Window>,
+) -> Rows {
+    let unchecked = vec![false; measures.len()];
+    let kept = groups.in_key_order(by, rollup);
+    let cut = Cut::of(window, kept.len());
+    let mut rows = Vec::with_capacity(cut.end() - cut.first);
+    for &group in &kept[cut.first..cut.end()] {
+        finish_where(
+            measures,
+            &unchecked,
+            Which::Unchecked,
+            group as usize,
+            values,
+        );
+        rows.push(AnswerRow {
+            keys: groups.key_values(by, rollup, group),
+            values: values.to_vec(),
+        });
+    }
+    Rows { rows, cut }
 }
 
 impl CellLoop<'_> {

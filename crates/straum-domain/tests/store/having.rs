@@ -411,3 +411,74 @@ fn a_window_builds_the_rows_the_whole_answer_has_there() {
         }
     }
 }
+
+/// HAVING evaluates before sorting and skips `Spread::answer` for dropped
+/// groups while preserving exact key order, spread values, and window cuts.
+#[test]
+fn having_before_sort_preserves_order_spread_values_and_windows() {
+    let trips = trips_by_pay(vec![
+        measure("trips", Aggregate::Count),
+        measure("fare", Aggregate::Sum(id("fare"))),
+        measure("var_samp", Aggregate::VarSamp(id("fare"))),
+        measure("sd_samp", Aggregate::StddevSamp(id("fare"))),
+    ]);
+    let mut store = Store::new(Spec::new(vec![], vec![trips]).unwrap());
+    // Insert pays in scrambled order so sort order differs from insertion order.
+    for step in 0..40_i64 {
+        let pay = (step * 17 + 5) % 40;
+        for offset in [0_i64, pay + 1, (pay + 1) * 2] {
+            let row = [Datum::Int(START), Datum::Int(pay), Datum::Int(offset)];
+            store.add_row("trips", &row).unwrap();
+        }
+    }
+
+    let selected = ["trips", "fare", "var_samp", "sd_samp"];
+    let all = store
+        .ask(&trips_ask(&selected, vec![AskKey::Key(id("pay"))]))
+        .unwrap();
+
+    // Selective HAVING on Spread + Sum keeps only a strict subset of groups.
+    let conditions = vec![
+        having("var_samp", Comparison::Greater, Literal::Int(100)),
+        having("sd_samp", Comparison::LessOrEqual, Literal::Int(20)),
+        having("fare", Comparison::GreaterOrEqual, Literal::Int(36)),
+    ];
+    let filtered = Ask {
+        having: conditions,
+        ..trips_ask(&selected, vec![AskKey::Key(id("pay"))])
+    };
+    let kept = store.ask(&filtered).unwrap();
+    assert_ne!(kept.rows.len(), 0);
+    assert!(kept.rows.len() < all.rows.len());
+
+    // Exact match in key order and values against rows of `all`.
+    let mut expected = Vec::new();
+    for row in &all.rows {
+        let Datum::Int(pay) = row.keys[0] else {
+            panic!("pay is int");
+        };
+        let step = pay + 1;
+        // Fares are [0, step, 2*step]: var_samp = step^2, sd_samp = step, fare = 3*step.
+        if step * step > 100 && step <= 20 && 3 * step >= 36 {
+            expected.push(row.clone());
+        }
+    }
+    assert_eq!(kept.rows, expected);
+
+    // Windowed ask_window preserves exact cut and rows.
+    for window in [
+        Window {
+            start: Start::FromFirst(2),
+            count: 4,
+        },
+        Window {
+            start: Start::FromLast(3),
+            count: 2,
+        },
+    ] {
+        let cut = store.ask_window(&filtered, Some(window)).unwrap();
+        let range = sliced(window.start, window.count, expected.len());
+        assert_eq!(cut.cut.total, expected.len());
+        assert_eq!(cut.answer.rows, expected[range]);
+    }
+}

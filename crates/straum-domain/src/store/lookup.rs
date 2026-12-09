@@ -4,6 +4,9 @@
 //! it. Each is worked out once per code or per tuple of join codes and
 //! remembered, so a cell costs a lookup in a table, not in a dim.
 
+use std::slice;
+use std::sync::Arc;
+
 use crate::date::parse_date;
 use crate::hash::{FastMap, FastSet};
 use crate::projection::{AttributeIndex, NULL, Projection};
@@ -149,14 +152,28 @@ pub(super) struct JoinCheck<'s> {
 }
 
 impl JoinCheck<'_> {
-    /// Zeroes the group of each cell the join drops. Selects, not
-    /// branches, as [`ConditionCheck::pass`] does.
-    pub(super) fn pass(&mut self, rollup: &Rollup, cells: &Cells, groups: &mut [u32]) {
+    /// Zeroes the group of each cell the join drops; returns whether any
+    /// cell stays kept.
+    pub(super) fn pass(&mut self, rollup: &Rollup, cells: &Cells, groups: &mut [u32]) -> bool {
         let read = JoinRead::Kept(self.keeps);
+        let mut any_kept = false;
         for (cell, group) in groups.iter_mut().enumerate() {
-            let kept = self.joined.read(rollup, cells.key(cell), read);
-            *group = if kept == 1 { *group } else { 0 };
+            if *group == 0 {
+                continue;
+            }
+            if self.joined.read(rollup, cells.key(cell), read) == 1 {
+                any_kept = true;
+            } else {
+                *group = 0;
+            }
         }
+        any_kept
+    }
+
+    /// Whether `cell` passes this join check.
+    pub(super) fn holds_cell(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> bool {
+        let read = JoinRead::Kept(self.keeps);
+        self.joined.read(rollup, cells.key(cell), read) == 1
     }
 }
 
@@ -235,14 +252,38 @@ impl<'s> Lookup<'s> {
     }
 }
 
-/// A condition of a filter, worked out once per code of its key as the
-/// ask meets the code.
-pub(super) struct ConditionCheck<'s> {
-    pub(super) lookup: Lookup<'s>,
+/// Largest number of pre-resolved codes kept without a memo.
+const PRE_RESOLVE_LIMIT: usize = 16;
+
+/// Largest number of pre-resolved codes stored inline without a heap buffer.
+const FEW_LIMIT: usize = 4;
+
+/// A condition of a filter, either pre-resolved to rollup-key codes or
+/// worked out once per code of its key as the ask meets the code.
+pub(super) enum ConditionCheck<'s> {
+    /// No code in the rollup matches: no cell can pass.
+    Impossible,
+    /// Exactly one code of a rollup-key part matches.
+    Single { part: PartIndex, code: u32 },
+    /// Two to four codes of a rollup-key part match, kept inline.
+    Few {
+        part: PartIndex,
+        codes: [u32; FEW_LIMIT],
+        len: usize,
+    },
+    /// Five to [`PRE_RESOLVE_LIMIT`] codes of a rollup-key part match.
+    Many { part: PartIndex, codes: Vec<u32> },
+    /// Checked lazily per encountered code through a memo.
+    Memo(Box<MemoCheck<'s>>),
+}
+
+/// Lazy per-code filter state boxed inside [`ConditionCheck::Memo`].
+pub(super) struct MemoCheck<'s> {
+    lookup: Lookup<'s>,
     /// The values the key may have; copied from the condition, so the
     /// check borrows nothing but the store.
-    pub(super) wanted: Wanted,
-    pub(super) memo: KnownMemo,
+    wanted: Wanted,
+    memo: KnownMemo,
 }
 
 /// Whether the condition holds, per code of its key: in a list of every
@@ -293,18 +334,91 @@ pub(super) enum Known {
     Fails,
 }
 
-impl ConditionCheck<'_> {
-    /// Zeroes the group of each cell that fails. Whether a cell passes is
-    /// as likely as not, so the loop selects rather than branches; only a
-    /// code met first branches.
-    pub(super) fn pass(&mut self, rollup: &Rollup, cells: &Cells, groups: &mut [u32]) {
-        for (cell, group) in groups.iter_mut().enumerate() {
-            let code = self.lookup.code(rollup, cells, cell);
-            let mut known = self.memo.get(code);
-            if known == Known::Unknown && *group != 0 {
-                known = self.resolve(rollup, code);
+fn known_of(holds: bool) -> Known {
+    if holds { Known::Holds } else { Known::Fails }
+}
+
+impl<'s> ConditionCheck<'s> {
+    /// Builds a check for `lookup` and `wanted`, pre-resolving small
+    /// rollup-key filters directly to codes.
+    pub(super) fn new(
+        lookup: Lookup<'s>,
+        wanted: Wanted,
+        rollup: &Rollup,
+        cells: usize,
+    ) -> ConditionCheck<'s> {
+        let codes = lookup.bound(rollup);
+        if let Lookup::KeyPart(part) = lookup {
+            let candidates = wanted.candidate_count();
+            if (candidates <= PRE_RESOLVE_LIMIT || (candidates <= codes && candidates <= cells))
+                && let Some(matched) = resolve_key_part(part, &wanted, rollup)
+            {
+                return from_resolved(part, matched);
             }
-            *group = if known == Known::Holds { *group } else { 0 };
+        }
+        ConditionCheck::Memo(Box::new(MemoCheck {
+            memo: KnownMemo::new(codes, cells),
+            lookup,
+            wanted,
+        }))
+    }
+
+    /// Whether no cell in the rollup can pass this condition.
+    pub(super) fn is_impossible(&self) -> bool {
+        matches!(self, ConditionCheck::Impossible)
+    }
+
+    /// The rollup-key part and sorted matching codes when this check is
+    /// pre-resolved to one or more codes.
+    pub(super) fn pinned_codes(&self) -> Option<(PartIndex, &[u32])> {
+        match self {
+            ConditionCheck::Single { part, code } => Some((*part, slice::from_ref(code))),
+            ConditionCheck::Few { part, codes, len } => Some((*part, &codes[..*len])),
+            ConditionCheck::Many { part, codes } => Some((*part, codes.as_slice())),
+            ConditionCheck::Impossible | ConditionCheck::Memo(_) => None,
+        }
+    }
+
+    /// Zeroes the group of each cell that fails; returns whether any cell
+    /// stays kept.
+    pub(super) fn pass(&mut self, rollup: &Rollup, cells: &Cells, groups: &mut [u32]) -> bool {
+        match self {
+            ConditionCheck::Impossible => {
+                groups.fill(0);
+                false
+            }
+            ConditionCheck::Single { part, code } => pass_single(cells, *part, *code, groups),
+            ConditionCheck::Few { part, codes, len } => {
+                pass_codes(cells, *part, &codes[..*len], groups)
+            }
+            ConditionCheck::Many { part, codes } => pass_codes(cells, *part, codes, groups),
+            ConditionCheck::Memo(state) => pass_memo(
+                &mut state.lookup,
+                &state.wanted,
+                &mut state.memo,
+                rollup,
+                cells,
+                groups,
+            ),
+        }
+    }
+
+    /// Whether `cell` passes if this check is pre-resolved.
+    fn holds_resolved(&self, cells: &Cells, cell: usize) -> bool {
+        match self.pinned_codes() {
+            Some((part, codes)) => codes.contains(&cells.code(cell, part)),
+            None => false,
+        }
+    }
+
+    /// Whether `cell` passes in a view that counts each cell once.
+    pub(super) fn holds_cell(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> bool {
+        match self {
+            ConditionCheck::Memo(state) => {
+                let code = state.lookup.code(rollup, cells, cell);
+                memo_holds(&state.lookup, &state.wanted, &mut state.memo, rollup, code)
+            }
+            resolved => resolved.holds_resolved(cells, cell),
         }
     }
 
@@ -316,23 +430,146 @@ impl ConditionCheck<'_> {
         cell: usize,
         row: &JoinRow<'_>,
     ) -> bool {
-        let code = self.lookup.code_in(cells, cell, row);
-        let mut known = self.memo.get(code);
-        if known == Known::Unknown {
-            known = self.resolve(rollup, code);
+        match self {
+            ConditionCheck::Memo(state) => {
+                let code = state.lookup.code_in(cells, cell, row);
+                memo_holds(&state.lookup, &state.wanted, &mut state.memo, rollup, code)
+            }
+            resolved => resolved.holds_resolved(cells, cell),
         }
-        known == Known::Holds
     }
+}
 
-    fn resolve(&mut self, rollup: &Rollup, code: u32) -> Known {
-        let value = self.lookup.value(rollup, code);
-        let known = if self.wanted.holds(value) {
-            Known::Holds
+fn memo_holds(
+    lookup: &Lookup<'_>,
+    wanted: &Wanted,
+    memo: &mut KnownMemo,
+    rollup: &Rollup,
+    code: u32,
+) -> bool {
+    let mut known = memo.get(code);
+    if known == Known::Unknown {
+        known = known_of(wanted.holds(lookup.value(rollup, code)));
+        memo.set(code, known);
+    }
+    known == Known::Holds
+}
+
+fn pass_single(cells: &Cells, part: PartIndex, target: u32, groups: &mut [u32]) -> bool {
+    let mut any_kept = false;
+    for (cell, group) in groups.iter_mut().enumerate() {
+        if *group == 0 {
+            continue;
+        }
+        if cells.code(cell, part) == target {
+            any_kept = true;
         } else {
-            Known::Fails
-        };
-        self.memo.set(code, known);
-        known
+            *group = 0;
+        }
+    }
+    any_kept
+}
+
+fn pass_codes(cells: &Cells, part: PartIndex, targets: &[u32], groups: &mut [u32]) -> bool {
+    let mut any_kept = false;
+    for (cell, group) in groups.iter_mut().enumerate() {
+        if *group == 0 {
+            continue;
+        }
+        if targets.contains(&cells.code(cell, part)) {
+            any_kept = true;
+        } else {
+            *group = 0;
+        }
+    }
+    any_kept
+}
+
+fn pass_memo(
+    lookup: &mut Lookup<'_>,
+    wanted: &Wanted,
+    memo: &mut KnownMemo,
+    rollup: &Rollup,
+    cells: &Cells,
+    groups: &mut [u32],
+) -> bool {
+    let mut any_kept = false;
+    for (cell, group) in groups.iter_mut().enumerate() {
+        if *group == 0 {
+            continue;
+        }
+        let code = lookup.code(rollup, cells, cell);
+        if memo_holds(lookup, wanted, memo, rollup, code) {
+            any_kept = true;
+        } else {
+            *group = 0;
+        }
+    }
+    any_kept
+}
+
+fn push_if_found(
+    rollup: &Rollup,
+    part: PartIndex,
+    datum: &Datum,
+    matched: &mut Vec<u32>,
+) -> Option<()> {
+    if let Some(code) = rollup.code_of(part, datum) {
+        if matched.len() == PRE_RESOLVE_LIMIT {
+            return None;
+        }
+        matched.push(code);
+    }
+    Some(())
+}
+
+/// Resolves every candidate value in `wanted` against `part`'s codes in
+/// `rollup`; returns `None` when more than [`PRE_RESOLVE_LIMIT`] match.
+fn resolve_key_part(part: PartIndex, wanted: &Wanted, rollup: &Rollup) -> Option<Vec<u32>> {
+    let mut matched = Vec::new();
+    for &number in &wanted.ints {
+        push_if_found(rollup, part, &Datum::Int(number), &mut matched)?;
+    }
+    for text in &wanted.texts {
+        let datum = Datum::Text(Arc::from(text.as_str()));
+        push_if_found(rollup, part, &datum, &mut matched)?;
+    }
+    for &days in &wanted.dates {
+        push_if_found(rollup, part, &Datum::Date(days), &mut matched)?;
+    }
+    for &uuid in &wanted.uuids {
+        push_if_found(rollup, part, &Datum::Uuid(uuid), &mut matched)?;
+    }
+    for (index, &flag) in wanted.bools.iter().enumerate() {
+        if flag {
+            push_if_found(rollup, part, &Datum::Bool(index == 1), &mut matched)?;
+        }
+    }
+    // Sort so probe order stays identical across windowed passes.
+    matched.sort_unstable();
+    Some(matched)
+}
+
+fn from_resolved(part: PartIndex, matched: Vec<u32>) -> ConditionCheck<'static> {
+    match matched.len() {
+        0 => ConditionCheck::Impossible,
+        1 => ConditionCheck::Single {
+            part,
+            code: matched[0],
+        },
+        2..=FEW_LIMIT => {
+            let mut codes = [0; FEW_LIMIT];
+            codes[..matched.len()].copy_from_slice(&matched);
+            ConditionCheck::Few {
+                part,
+                codes,
+                len: matched.len(),
+            }
+        }
+        _ => ConditionCheck::Many {
+            part,
+            codes: matched,
+        },
     }
 }
 
@@ -389,6 +626,16 @@ impl Wanted {
         }
     }
 
+    /// How many distinct candidate values `self` may match.
+    fn candidate_count(&self) -> usize {
+        self.ints.len()
+            + self.texts.len()
+            + self.dates.len()
+            + self.uuids.len()
+            + usize::from(self.bools[0])
+            + usize::from(self.bools[1])
+    }
+
     /// Whether `value` is one of the values wanted.
     fn holds(&self, value: &Datum) -> bool {
         match value {
@@ -400,6 +647,31 @@ impl Wanted {
             Datum::Uuid(uuid) => self.uuids.contains(uuid),
         }
     }
+}
+
+/// Whether any check in `checks` is unsatisfiable.
+pub(super) fn has_impossible(checks: &[ConditionCheck<'_>]) -> bool {
+    for check in checks {
+        if check.is_impossible() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `cell` passes every check in a view that counts each cell once.
+pub(super) fn all_hold_cell(
+    checks: &mut [ConditionCheck<'_>],
+    rollup: &Rollup,
+    cells: &Cells,
+    cell: usize,
+) -> bool {
+    for check in checks {
+        if !check.holds_cell(rollup, cells, cell) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `cell` passes every check under one join row.
@@ -483,5 +755,127 @@ mod tests {
         assert!(wanted.holds(&Datum::Date(1)));
         assert!(!wanted.holds(&Datum::Date(i32::MAX)));
         assert!(!wanted.holds(&Datum::Uuid(found)));
+    }
+
+    fn single_key_rollup() -> Rollup {
+        use crate::aggregate::Aggregate;
+        use crate::identifier::Identifier;
+        use crate::spec::{ByKey, Fact, Measure, Table, Time};
+        use crate::width::Width;
+
+        let name = |text: &str| Identifier::new(text).expect("valid identifier");
+        let fact = Fact {
+            as_text: Vec::new(),
+            name: name("trips"),
+            table: Table {
+                schema: name("public"),
+                name: name("trips"),
+            },
+            time: Time {
+                column: name("at"),
+                width: Width { seconds: 900 },
+                wider: Vec::new(),
+                retained: Vec::new(),
+                name: name("bucket"),
+            },
+            refs: Vec::new(),
+            by_keys: vec![ByKey::Column {
+                column: name("pay"),
+                name: name("pay"),
+            }],
+            filter: Vec::new(),
+            measures: vec![Measure {
+                name: name("trips"),
+                aggregate: Aggregate::Count,
+                filter: Vec::new(),
+            }],
+        };
+        Rollup::new(&fact)
+    }
+
+    #[test]
+    fn condition_check_covers_impossible_resolved_and_memo_paths() {
+        let mut rollup = single_key_rollup();
+        for pay in 0..20_i64 {
+            rollup.add(&[Datum::Int(0), Datum::Int(pay)]).unwrap();
+        }
+        let cells = rollup
+            .buckets(crate::rollup::LevelIndex(0))
+            .get(&Some(0))
+            .unwrap();
+        let part = PartIndex(0);
+        let empty_row: JoinRow<'_> = Vec::new();
+
+        // Impossible check clears all groups and rejects every cell.
+        let mut impossible = ConditionCheck::new(
+            Lookup::KeyPart(part),
+            Wanted::new(&[Literal::Int(999)]),
+            &rollup,
+            cells.len(),
+        );
+        assert!(impossible.is_impossible());
+        assert!(impossible.pinned_codes().is_none());
+        let mut groups = vec![1; cells.len()];
+        assert!(!impossible.pass(&rollup, cells, &mut groups));
+        assert!(groups.iter().all(|&group| group == 0));
+        assert!(!impossible.holds_cell(&rollup, cells, 0));
+        assert!(!impossible.holds(&rollup, cells, 0, &empty_row));
+
+        // Single, Few, Many, and Memo checks all agree across holds_cell and holds.
+        let cases = [
+            vec![Literal::Int(3)],
+            vec![Literal::Int(1), Literal::Int(5), Literal::Int(9)],
+            (0..8_i64).map(Literal::Int).collect(),
+            (0..18_i64).map(Literal::Int).collect(),
+        ];
+        for literals in cases {
+            let mut check = ConditionCheck::new(
+                Lookup::KeyPart(part),
+                Wanted::new(&literals),
+                &rollup,
+                cells.len(),
+            );
+            let mut matched = 0;
+            for cell in 0..cells.len() {
+                let once = check.holds_cell(&rollup, cells, cell);
+                let joined = check.holds(&rollup, cells, cell, &empty_row);
+                assert_eq!(once, joined);
+                matched += usize::from(once);
+            }
+            assert_eq!(matched, literals.len());
+        }
+    }
+
+    #[test]
+    fn resolve_key_part_bails_past_limit_across_value_kinds() {
+        let mut rollup = single_key_rollup();
+        let mut text_lits = Vec::new();
+        let mut date_lits = Vec::new();
+        let mut uuid_lits = Vec::new();
+        for index in 0..=PRE_RESOLVE_LIMIT {
+            let label = format!("k{index}");
+            rollup
+                .add(&[Datum::Int(0), Datum::Text(Arc::from(label.as_str()))])
+                .unwrap();
+            text_lits.push(Literal::Text(label));
+
+            let day = i32::try_from(index + 1).unwrap();
+            let date_text = format!("2000-01-{:02}", index + 2);
+            rollup.add(&[Datum::Int(0), Datum::Date(day)]).unwrap();
+            date_lits.push(Literal::Text(date_text));
+
+            let uuid_text = format!("a0eebc99-9c0b-4ef8-bb6d-{index:012x}");
+            let uuid = parse_uuid(&uuid_text).unwrap();
+            rollup.add(&[Datum::Int(0), Datum::Uuid(uuid)]).unwrap();
+            uuid_lits.push(Literal::Text(uuid_text));
+        }
+        rollup.add(&[Datum::Int(0), Datum::Bool(true)]).unwrap();
+
+        let part = PartIndex(0);
+        assert!(resolve_key_part(part, &Wanted::new(&text_lits), &rollup).is_none());
+        assert!(resolve_key_part(part, &Wanted::new(&date_lits), &rollup).is_none());
+        assert!(resolve_key_part(part, &Wanted::new(&uuid_lits), &rollup).is_none());
+        let bool_codes = resolve_key_part(part, &Wanted::new(&[Literal::Bool(true)]), &rollup);
+        assert_eq!(bool_codes.map(|codes| codes.len()), Some(1));
     }
 }

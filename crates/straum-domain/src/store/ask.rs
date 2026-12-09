@@ -16,8 +16,7 @@ use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex, RefKind
 use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, ViaFrom};
 use super::groups::{Grouping, Groups};
 use super::lookup::{
-    AttributeLookup, ConditionCheck, JoinCheck, JoinKeeps, Joined, KnownMemo, Lookup, Memo,
-    UNKNOWN, Wanted,
+    AttributeLookup, ConditionCheck, JoinCheck, JoinKeeps, Joined, Lookup, Memo, UNKNOWN, Wanted,
 };
 use crate::value::{ColumnType, Threshold, Value};
 
@@ -215,15 +214,15 @@ impl Store {
                 }
             });
         }
-        let groups = Groups::new(&by);
-        let mut filter = self.condition_checks(fact, read, &fact.filter, cells, expanded);
-        filter.extend(self.condition_checks(fact, read, &ask.filter, cells, expanded));
+        let groups = Groups::new(&by, cells);
+        let filter =
+            self.condition_checks(fact, read, &[&fact.filter, &ask.filter], cells, expanded);
         let mut measures = Vec::with_capacity(asked.len());
         for (position, measure) in asked.iter().enumerate() {
             let mut next = Asked {
                 partials: Partials::new(&measure.aggregate),
                 state: rollup.state_of(&measure.aggregate),
-                filter: self.condition_checks(fact, read, &measure.filter, cells, expanded),
+                filter: self.condition_checks(fact, read, &[&measure.filter], cells, expanded),
                 shares: None,
             };
             next.share_tally(&mut measures, asked, position);
@@ -390,28 +389,31 @@ impl Store {
         &'s self,
         fact: &Fact,
         read: Read<'s>,
-        filter: &[Condition],
+        filters: &[&[Condition]],
         cells: usize,
         expanded: bool,
     ) -> Vec<ConditionCheck<'s>> {
         // Conditions on one key fold into one check, of the values they
         // share: each check keeps a memo of its key's codes, and
         // an ask may repeat a condition a thousand times.
-        let mut checks: Vec<ConditionCheck<'s>> = Vec::new();
         let mut keys: Vec<&Identifier> = Vec::new();
-        for condition in filter {
-            let wanted = Wanted::new(&condition.values);
-            if let Some(position) = position_of_key(&keys, &condition.key) {
-                checks[position].wanted.keep_shared(&wanted);
-                continue;
+        let mut wanted_by_key: Vec<Wanted> = Vec::new();
+        for filter in filters {
+            for condition in *filter {
+                let wanted = Wanted::new(&condition.values);
+                if let Some(position) = position_of_key(&keys, &condition.key) {
+                    wanted_by_key[position].keep_shared(&wanted);
+                    continue;
+                }
+                keys.push(&condition.key);
+                wanted_by_key.push(wanted);
             }
-            keys.push(&condition.key);
-            let lookup = self.lookup(fact, read, &condition.key, cells, expanded);
-            checks.push(ConditionCheck {
-                memo: KnownMemo::new(lookup.bound(read.rollup()), cells),
-                lookup,
-                wanted,
-            });
+        }
+        let rollup = read.rollup();
+        let mut checks = Vec::with_capacity(keys.len());
+        for (key, wanted) in keys.into_iter().zip(wanted_by_key) {
+            let lookup = self.lookup(fact, read, key, cells, expanded);
+            checks.push(ConditionCheck::new(lookup, wanted, rollup, cells));
         }
         checks
     }

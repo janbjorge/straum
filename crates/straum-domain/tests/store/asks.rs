@@ -260,3 +260,396 @@ fn conditions_on_one_key_hold_for_the_values_they_share() {
     let repeated = vec![pay_in(&[1]); 1_000];
     assert_eq!(trips_kept(&store, repeated), Value::Int(paid[1]));
 }
+
+/// Builds a two-key fact with a dim join, a filtered measure, and a
+/// wide bucket of `pay_count * vendor_count` cells for point-lookup and
+/// pre-resolved filter tests.
+fn wide_bucket_store() -> Store {
+    use crate::WIDTH;
+    use crate::common::{attribute, by_key, dim, measure, table, text};
+    use straum_domain::{Fact, Measure, Ref, RefKind, Spec, Time, Via, Width};
+
+    let vendors = dim("vendors", &["id"], &["label"]);
+    let fact = Fact {
+        as_text: Vec::new(),
+        name: id("trips"),
+        table: table("trips"),
+        time: Time {
+            column: id("at"),
+            width: Width { seconds: WIDTH },
+            wider: Vec::new(),
+            retained: Vec::new(),
+            name: id("bucket"),
+        },
+        refs: vec![Ref {
+            alias: id("vend"),
+            dim: id("vendors"),
+            via: vec![Via::Fact(id("vendor"))],
+            kind: RefKind::Left,
+            reads: vec![attribute("vend_label", "label")],
+        }],
+        by_keys: vec![by_key("pay"), by_key("vendor")],
+        filter: Vec::new(),
+        measures: vec![
+            measure("trips", Aggregate::Count),
+            measure("fare", Aggregate::Sum(id("fare"))),
+            Measure {
+                filter: vec![condition("pay", vec![Literal::Int(999)])],
+                ..measure("ghost_trips", Aggregate::Count)
+            },
+            Measure {
+                filter: vec![condition("pay", vec![Literal::Int(999)])],
+                ..measure("ghost_fare", Aggregate::Sum(id("fare")))
+            },
+            Measure {
+                filter: vec![condition("pay", vec![Literal::Int(3)])],
+                ..measure("pay3_fare", Aggregate::Sum(id("fare")))
+            },
+        ],
+    };
+    let mut store = Store::new(Spec::new(vec![vendors], vec![fact]).unwrap());
+    store
+        .set_types("vendors", &[ColumnType::Int, ColumnType::Text])
+        .unwrap();
+    for vendor in 0..8_i64 {
+        let label = if vendor % 2 == 0 { "even" } else { "odd" };
+        store
+            .add_row("vendors", &[Datum::Int(vendor), text(label)])
+            .unwrap();
+    }
+    // 25 pays x 8 vendors = 200 cells in one bucket (well above 16 * 8 = 128).
+    for pay in 0..25_i64 {
+        for vendor in 0..8_i64 {
+            let fare = pay * 100 + vendor + 1;
+            store
+                .add_row(
+                    "trips",
+                    &[
+                        Datum::Int(START),
+                        Datum::Int(pay),
+                        Datum::Int(vendor),
+                        Datum::Int(fare),
+                    ],
+                )
+                .unwrap();
+        }
+    }
+    store
+}
+
+#[test]
+fn pre_resolved_filters_cover_impossible_single_few_many_memo_and_measure_filters() {
+    let store = wide_bucket_store();
+
+    // Unsatisfiable top-level filter: 0 rows with GROUP BY, 1 zero/null row without.
+    let impossible_grouped = Ask {
+        filter: vec![pay_in(&[999])],
+        ..trips_ask(&["trips", "fare"], vec![AskKey::Key(id("pay"))])
+    };
+    assert_eq!(store.ask(&impossible_grouped).unwrap().rows, []);
+
+    let impossible_ungrouped = Ask {
+        filter: vec![pay_in(&[999])],
+        ..trips_ask(&["trips", "fare"], Vec::new())
+    };
+    assert_eq!(
+        store.ask(&impossible_ungrouped).unwrap().rows,
+        [AnswerRow {
+            keys: Vec::new(),
+            values: vec![Value::Int(0), Value::Null],
+        }]
+    );
+
+    // Unsatisfiable measure FILTER keeps the groups and zeroes/nulls only
+    // that measure.
+    let ghost_ask = Ask {
+        filter: vec![pay_in(&[3, 4])],
+        ..trips_ask(
+            &["trips", "ghost_trips", "ghost_fare", "pay3_fare"],
+            vec![AskKey::Key(id("pay"))],
+        )
+    };
+    let ghost_rows = store.ask(&ghost_ask).unwrap().rows;
+    assert_eq!(ghost_rows.len(), 2);
+    assert_eq!(ghost_rows[0].keys, [Datum::Int(3)]);
+    assert_eq!(
+        ghost_rows[0].values,
+        [Value::Int(8), Value::Int(0), Value::Null, Value::Int(2_436)]
+    );
+    assert_eq!(ghost_rows[1].keys, [Datum::Int(4)]);
+    assert_eq!(
+        ghost_rows[1].values,
+        [Value::Int(8), Value::Int(0), Value::Null, Value::Null]
+    );
+
+    // Single (1), Few (3), Many (10), and Memo (20) code sets all match exact sums.
+    for pays in [
+        vec![2],
+        vec![1, 5, 9],
+        (0..10_i64).collect(),
+        (0..20_i64).collect(),
+    ] {
+        let mut expected_trips = 0_i128;
+        let mut expected_fare = 0_i128;
+        for &pay in &pays {
+            for vendor in 0..8_i64 {
+                expected_trips += 1;
+                expected_fare += i128::from(pay * 100 + vendor + 1);
+            }
+        }
+        let filtered = Ask {
+            filter: vec![pay_in(&pays)],
+            ..trips_ask(&["trips", "fare"], Vec::new())
+        };
+        assert_eq!(
+            first_values(&store, &filtered),
+            [Value::Int(expected_trips), Value::Int(expected_fare)],
+            "pays={pays:?}"
+        );
+    }
+}
+
+/// `vendor IN (values)`.
+fn vendor_in(values: &[i64]) -> Condition {
+    let mut literals = Vec::new();
+    for &value in values {
+        literals.push(Literal::Int(value));
+    }
+    condition("vendor", literals)
+}
+
+#[test]
+fn point_lookup_fast_path_matches_full_scan_on_wide_buckets() {
+    use straum_domain::{Start, Window};
+
+    let store = wide_bucket_store();
+    let keys = vec![
+        AskKey::Key(id("pay")),
+        AskKey::Key(id("vendor")),
+        AskKey::Key(id("vend_label")),
+    ];
+    let measures = ["trips", "fare", "pay3_fare", "ghost_trips"];
+    let all = store.ask(&trips_ask(&measures, keys.clone())).unwrap();
+
+    // Multi-key equality (P = 1), IN product (P = 6), bound-key pin with
+    // dim label, missing key (unsatisfiable), and product > 16 fallback.
+    let cases = [
+        (vec![3], vec![2], Vec::new()),
+        (vec![1, 3, 5], vec![0, 4], Vec::new()),
+        (
+            vec![1, 3, 5],
+            vec![0, 1, 2, 3],
+            vec![condition("vend_label", vec![lit("even")])],
+        ),
+        (vec![3], vec![999], Vec::new()),
+        (vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3], Vec::new()),
+    ];
+    for (pays, vendors, extra) in cases {
+        let mut filter = vec![pay_in(&pays), vendor_in(&vendors)];
+        filter.extend(extra.clone());
+        let point_ask = Ask {
+            filter,
+            ..trips_ask(&measures, keys.clone())
+        };
+        let mut expected_rows = Vec::new();
+        for row in &all.rows {
+            let Datum::Int(pay) = row.keys[0] else {
+                panic!("pay is int");
+            };
+            let Datum::Int(vendor) = row.keys[1] else {
+                panic!("vendor is int");
+            };
+            let label_ok = extra.is_empty() || row.keys[2] == Datum::Text("even".into());
+            if pays.contains(&pay) && vendors.contains(&vendor) && label_ok {
+                expected_rows.push(row.clone());
+            }
+        }
+        assert_eq!(
+            store.ask(&point_ask).unwrap().rows,
+            expected_rows,
+            "pays={pays:?} vendors={vendors:?}"
+        );
+        let window = Window {
+            start: Start::FromFirst(1),
+            count: 2,
+        };
+        let windowed = store.ask_window(&point_ask, Some(window)).unwrap();
+        let start = expected_rows.len().min(1);
+        let end = expected_rows.len().min(3);
+        assert_eq!(windowed.answer.rows, expected_rows[start..end]);
+    }
+}
+
+#[test]
+fn single_key_point_lookup_matches_full_scan_on_wide_bucket() {
+    use crate::common::measure;
+    use crate::views::trips_by_pay;
+    use straum_domain::Spec;
+
+    let trips = trips_by_pay(vec![
+        measure("trips", Aggregate::Count),
+        measure("fare", Aggregate::Sum(id("fare"))),
+    ]);
+    let mut store = Store::new(Spec::new(vec![], vec![trips]).unwrap());
+    // 80 cells in one bucket: P = 1 and P = 4 both satisfy P * 8 <= 80.
+    for pay in 0..80_i64 {
+        store
+            .add_row(
+                "trips",
+                &[Datum::Int(START), Datum::Int(pay), Datum::Int(pay * 10)],
+            )
+            .unwrap();
+    }
+    let single = Ask {
+        filter: vec![pay_in(&[42])],
+        ..trips_ask(&["trips", "fare"], vec![AskKey::Key(id("pay"))])
+    };
+    assert_eq!(
+        store.ask(&single).unwrap().rows,
+        [AnswerRow {
+            keys: vec![Datum::Int(42)],
+            values: vec![Value::Int(1), Value::Int(420)],
+        }]
+    );
+    let few = Ask {
+        filter: vec![pay_in(&[10, 20, 79, 999])],
+        ..trips_ask(&["trips", "fare"], Vec::new())
+    };
+    assert_eq!(
+        first_values(&store, &few),
+        [Value::Int(3), Value::Int(1_090)]
+    );
+}
+
+#[test]
+fn ask_on_zero_key_fact_answers_without_point_lookup() {
+    use crate::WIDTH;
+    use crate::common::{measure, table};
+    use straum_domain::{Fact, Spec, Time, Width};
+
+    let fact = Fact {
+        as_text: Vec::new(),
+        name: id("trips"),
+        table: table("trips"),
+        time: Time {
+            column: id("at"),
+            width: Width { seconds: WIDTH },
+            wider: Vec::new(),
+            retained: Vec::new(),
+            name: id("bucket"),
+        },
+        refs: Vec::new(),
+        by_keys: Vec::new(),
+        filter: Vec::new(),
+        measures: vec![
+            measure("trips", Aggregate::Count),
+            measure("fare", Aggregate::Sum(id("fare"))),
+        ],
+    };
+    let mut store = Store::new(Spec::new(Vec::new(), vec![fact]).unwrap());
+    for fare in [10_i64, 20, 30] {
+        store
+            .add_row("trips", &[Datum::Int(START), Datum::Int(fare)])
+            .unwrap();
+    }
+    let ask = trips_ask(&["trips", "fare"], Vec::new());
+    assert_eq!(first_values(&store, &ask), [Value::Int(3), Value::Int(60)]);
+}
+
+#[test]
+fn offset_bound_zone_is_refused_on_wall_clock_time() {
+    use straum_domain::BoundZone;
+
+    let mut store = typed(&spec());
+    let mut types = trip_types();
+    types[AT] = ColumnType::Time { zoned: false };
+    store.set_types("trips", &types).unwrap();
+
+    let offset_ask = Ask {
+        bound_zone: BoundZone::Offset,
+        ..trips_ask(&["trips"], Vec::new())
+    };
+    assert_eq!(
+        store.ask(&offset_ask).unwrap_err(),
+        [AskError::OffsetOnWallClock]
+    );
+    assert!(store.ask(&trips_ask(&["trips"], Vec::new())).is_ok());
+
+    types[AT] = ColumnType::Time { zoned: true };
+    store.set_types("trips", &types).unwrap();
+    assert!(store.ask(&offset_ask).is_ok());
+}
+
+#[test]
+fn sparse_memo_filter_on_key_part_and_attribute() {
+    use crate::WIDTH;
+    use crate::common::{attribute, by_key, dim, measure, table, text};
+    use straum_domain::{Fact, Ref, RefKind, Spec, Time, Via, Width};
+
+    let vendors = dim("vendors", &["id"], &["label"]);
+    let fact = Fact {
+        as_text: Vec::new(),
+        name: id("trips"),
+        table: table("trips"),
+        time: Time {
+            column: id("at"),
+            width: Width { seconds: WIDTH },
+            wider: Vec::new(),
+            retained: Vec::new(),
+            name: id("bucket"),
+        },
+        refs: vec![Ref {
+            alias: id("vend"),
+            dim: id("vendors"),
+            via: vec![Via::Fact(id("vendor"))],
+            kind: RefKind::Left,
+            reads: vec![attribute("vend_label", "label")],
+        }],
+        by_keys: vec![by_key("pay"), by_key("vendor")],
+        filter: Vec::new(),
+        measures: vec![measure("trips", Aggregate::Count)],
+    };
+    let mut store = Store::new(Spec::new(vec![vendors], vec![fact]).unwrap());
+    store
+        .set_types("vendors", &[ColumnType::Int, ColumnType::Text])
+        .unwrap();
+    for vendor in 0..40_i64 {
+        let label = format!("label_{vendor}");
+        store
+            .add_row("vendors", &[Datum::Int(vendor), text(&label)])
+            .unwrap();
+    }
+    // First bucket populates 40 distinct pay codes; second bucket holds 10 cells.
+    for pay in 0..40_i64 {
+        store
+            .add_row(
+                "trips",
+                &[Datum::Int(START), Datum::Int(pay), Datum::Int(pay)],
+            )
+            .unwrap();
+    }
+    let later = START + i64::from(WIDTH);
+    for pay in 0..10_i64 {
+        let vendor = pay % 3;
+        store
+            .add_row(
+                "trips",
+                &[Datum::Int(later), Datum::Int(pay), Datum::Int(vendor)],
+            )
+            .unwrap();
+    }
+    // Queries only the 10-cell bucket: codes (40) > cells (10) forces Sparse memo
+    // on both the KeyPart (>16 candidates) and Attribute filters.
+    let pays: Vec<i64> = (0..20).collect();
+    let ask = Ask {
+        from: Some(later),
+        to: Some(later + i64::from(WIDTH)),
+        filter: vec![
+            pay_in(&pays),
+            condition("vend_label", vec![lit("label_0"), lit("label_2")]),
+        ],
+        ..trips_ask(&["trips"], Vec::new())
+    };
+    // pay in 0..10 with vendor = pay % 3 in {0, 2}: pays 0, 2, 3, 5, 6, 8, 9 -> 7 rows.
+    assert_eq!(first_values(&store, &ask), [Value::Int(7)]);
+}

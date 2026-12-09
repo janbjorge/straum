@@ -23,6 +23,9 @@ const NEW: u32 = u32::MAX;
 /// ask touches only the pages its groups fall on.
 const DENSE: usize = 1 << 20;
 
+/// Minimum dense table size cap when an ask reads few cells.
+const DENSE_FLOOR: usize = 4_096;
+
 /// At most two dense slots per encountered group or distinct code.
 const SORT_DENSITY: usize = 2;
 
@@ -105,7 +108,7 @@ impl<'s> Grouping<'s> {
         }
     }
 
-    fn number(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> u32 {
+    pub(super) fn number(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> u32 {
         match self {
             Grouping::Lookup { lookup, .. } => lookup.code(rollup, cells, cell),
             Grouping::Time { bucket_starts, .. } => current(bucket_starts),
@@ -125,28 +128,6 @@ impl<'s> Grouping<'s> {
             Grouping::Lookup { lookup, .. } => lookup.value(rollup, number).clone(),
             Grouping::Time { bucket_starts, .. } => Datum::Int(bucket_starts[number as usize]),
         }
-    }
-
-    /// Per number of the key, the place of its value among those `met`
-    /// has. A bucket's number is its place already.
-    fn ranks(&self, rollup: &Rollup, met: &[u32]) -> Ranks {
-        let lookup = match self {
-            Grouping::Lookup { lookup, .. } => lookup,
-            Grouping::Time { bucket_starts, .. } => {
-                let count = u32::try_from(bucket_starts.len()).expect("codes are u32");
-                return Ranks {
-                    by_number: RankIndex::Time,
-                    count,
-                };
-            }
-        };
-        let mut sorted = met.to_vec();
-        sorted.sort_unstable_by(|left, right| {
-            lookup
-                .value(rollup, *left)
-                .cmp(lookup.value(rollup, *right))
-        });
-        Ranks::sorted(&sorted)
     }
 }
 
@@ -225,6 +206,10 @@ pub(super) struct Groups {
     /// Per by key, what its number is multiplied by in the dense table;
     /// 0 for the bucket, which it leaves out.
     strides: Vec<usize>,
+    /// Positions of non-time keys in `by`, used as the sparse lookup key.
+    non_time: Vec<usize>,
+    /// Scratch buffer for non-time key numbers in `Sparse` mode.
+    sparse_key: Vec<u32>,
     /// Groups made before the time-key bucket at hand: a dense entry no
     /// greater is a group of an earlier bucket, so none of this one.
     before: u32,
@@ -248,28 +233,33 @@ enum GroupIndex {
 impl Groups {
     /// No groups yet, for the by keys `by`; without by keys, the one
     /// group.
-    pub(super) fn new(by: &[Grouping<'_>]) -> Groups {
+    pub(super) fn new(by: &[Grouping<'_>], cells: usize) -> Groups {
         let mut strides = Vec::with_capacity(by.len());
+        let mut non_time = Vec::with_capacity(by.len());
         let mut size = Some(1_usize);
         // Past an overflow the table is sparse, which reads no stride.
-        for grouping in by {
-            if let Some(so_far) = size {
-                match grouping {
-                    Grouping::Time { .. } => strides.push(0),
-                    Grouping::Lookup { bound, .. } => {
+        for (position, grouping) in by.iter().enumerate() {
+            match grouping {
+                Grouping::Time { .. } => strides.push(0),
+                Grouping::Lookup { bound, .. } => {
+                    non_time.push(position);
+                    if let Some(so_far) = size {
                         strides.push(so_far);
                         size = so_far.checked_mul(*bound);
                     }
                 }
             }
         }
+        let dense_cap = DENSE.min(cells.max(DENSE_FLOOR));
         let index = match size {
-            Some(size) if size <= DENSE => GroupIndex::Dense(vec![0; size]),
+            Some(size) if size <= dense_cap => GroupIndex::Dense(vec![0; size]),
             _ => GroupIndex::Sparse(FastMap::default()),
         };
         let mut groups = Groups {
             index,
             strides,
+            sparse_key: Vec::with_capacity(non_time.len()),
+            non_time,
             before: 0,
             made_numbers: Vec::new(),
             made: 0,
@@ -290,9 +280,16 @@ impl Groups {
 
     /// Moves each by key to the bucket that starts at `bucket`.
     pub(super) fn enter(&mut self, by: &mut [Grouping<'_>], bucket: i64) {
+        let mut new_time_key = false;
         for grouping in by {
             if grouping.enter(bucket) == Entered::NewTimeKey {
-                self.before = u32::try_from(self.made).expect("fewer groups than cells");
+                new_time_key = true;
+            }
+        }
+        if new_time_key {
+            self.before = u32::try_from(self.made).expect("fewer groups than cells");
+            if let GroupIndex::Sparse(map) = &mut self.index {
+                map.clear();
             }
         }
     }
@@ -377,10 +374,19 @@ impl Groups {
             }
             // Looked up before inserting, so only a new group allocates.
             GroupIndex::Sparse(map) => {
-                if let Some(&group) = map.get(self.numbers.as_slice()) {
+                let key = if self.non_time.len() == self.numbers.len() {
+                    self.numbers.as_slice()
+                } else {
+                    self.sparse_key.clear();
+                    for &position in &self.non_time {
+                        self.sparse_key.push(self.numbers[position]);
+                    }
+                    self.sparse_key.as_slice()
+                };
+                if let Some(&group) = map.get(key) {
                     group
                 } else {
-                    map.insert(self.numbers.as_slice().into(), next);
+                    map.insert(key.into(), next);
                     next
                 }
             }
@@ -416,42 +422,98 @@ impl Groups {
     // values took 118.
     pub(super) fn in_key_order(&self, by: &[Grouping<'_>], rollup: &Rollup) -> Vec<u32> {
         let made = u32::try_from(self.made).expect("fewer groups than cells");
-        if self.made <= 1 || by.is_empty() {
-            // Zero or one group needs no rank table.
+        if self.made <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
+            // Zero, one, or time-only groups already sit in key order.
             return (1..=made).collect();
         }
-        let mut ranks = Vec::with_capacity(by.len());
-        for (position, grouping) in by.iter().enumerate() {
-            ranks.push(grouping.ranks(rollup, &self.met(by.len(), position)));
-        }
+        let ranks = ranks_for(by, rollup, &self.made_numbers, self.made);
         order_groups(&self.made_numbers, &ranks, made)
     }
 
-    /// The numbers the groups have for by key `position`, each once.
-    fn met(&self, key_count: usize, position: usize) -> Vec<u32> {
-        let mut met = Vec::new();
-        let mut seen = Vec::new();
-        let mut sparse = FastSet::default();
-        let dense_bound = self.made.saturating_mul(SORT_DENSITY);
-        for numbers in self.made_numbers.chunks_exact(key_count) {
-            let number = numbers[position] as usize;
-            // Large codes cost one set entry, not every code below them.
-            if number >= dense_bound {
-                if sparse.insert(numbers[position]) {
-                    met.push(numbers[position]);
-                }
-                continue;
+    /// Positions into `subset` (1-based) in the order of each group's key
+    /// values. `subset` must hold ascending group numbers.
+    pub(super) fn order_subset(
+        &self,
+        by: &[Grouping<'_>],
+        rollup: &Rollup,
+        subset: &[u32],
+    ) -> Vec<u32> {
+        let count = u32::try_from(subset.len()).expect("fewer groups than cells");
+        if subset.len() <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
+            return (1..=count).collect();
+        }
+        let key_count = by.len();
+        let mut subset_numbers = Vec::with_capacity(subset.len() * key_count);
+        for &group in subset {
+            let start = (group as usize - 1) * key_count;
+            subset_numbers.extend_from_slice(&self.made_numbers[start..start + key_count]);
+        }
+        let ranks = ranks_for(by, rollup, &subset_numbers, subset.len());
+        order_groups(&subset_numbers, &ranks, count)
+    }
+}
+
+/// Builds one rank table for each by key across `group_count` groups.
+fn ranks_for(
+    by: &[Grouping<'_>],
+    rollup: &Rollup,
+    numbers: &[u32],
+    group_count: usize,
+) -> Vec<Ranks> {
+    let mut ranks = Vec::with_capacity(by.len());
+    for (position, grouping) in by.iter().enumerate() {
+        let key_ranks = match grouping {
+            Grouping::Time { bucket_starts, .. } => Ranks {
+                by_number: RankIndex::Time,
+                count: u32::try_from(bucket_starts.len()).expect("codes are u32"),
+            },
+            Grouping::Lookup { lookup, .. } => {
+                let met = met_in(numbers, group_count, by.len(), position);
+                lookup_ranks(lookup, rollup, &met)
             }
-            if number >= seen.len() {
-                seen.resize(number + 1, false);
-            }
-            if !seen[number] {
-                seen[number] = true;
+        };
+        ranks.push(key_ranks);
+    }
+    ranks
+}
+
+/// Per number of a lookup key, the place of its value among those
+/// `met` has.
+fn lookup_ranks(lookup: &Lookup<'_>, rollup: &Rollup, met: &[u32]) -> Ranks {
+    let mut sorted = met.to_vec();
+    sorted.sort_unstable_by(|left, right| {
+        lookup
+            .value(rollup, *left)
+            .cmp(lookup.value(rollup, *right))
+    });
+    Ranks::sorted(&sorted)
+}
+
+/// The numbers the `group_count` groups have for by key `position`, each
+/// once.
+fn met_in(made_numbers: &[u32], group_count: usize, key_count: usize, position: usize) -> Vec<u32> {
+    let mut met = Vec::new();
+    let mut seen = Vec::new();
+    let mut sparse = FastSet::default();
+    let dense_bound = group_count.saturating_mul(SORT_DENSITY);
+    for numbers in made_numbers.chunks_exact(key_count) {
+        let number = numbers[position] as usize;
+        // Large codes cost one set entry, not every code below them.
+        if number >= dense_bound {
+            if sparse.insert(numbers[position]) {
                 met.push(numbers[position]);
             }
+            continue;
         }
-        met
+        if number >= seen.len() {
+            seen.resize(number + 1, false);
+        }
+        if !seen[number] {
+            seen[number] = true;
+            met.push(numbers[position]);
+        }
     }
+    met
 }
 
 /// Returns groups 1 to `made` in the order of their key ranks.
@@ -587,10 +649,9 @@ fn assign_known(
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupIndex, Groups, RankIndex, Ranks, bits_for, in_place_order, order_groups,
-        packed_order_u64, packed_order_u128,
+        DENSE, DENSE_FLOOR, GroupIndex, Grouping, Groups, Lookup, RankIndex, Ranks, Width,
+        bits_for, in_place_order, met_in, order_groups, packed_order_u64, packed_order_u128,
     };
-    use crate::hash::FastMap;
     use crate::test_rng::Rng;
 
     /// Returns a key count whose bit width equals `width`.
@@ -685,24 +746,16 @@ mod tests {
         ranks
     }
 
-    fn check_met(numbers: Vec<u32>, key_count: usize) {
-        let groups = Groups {
-            made: numbers.len() / key_count,
-            made_numbers: numbers,
-            index: GroupIndex::Sparse(FastMap::default()),
-            strides: Vec::new(),
-            before: 0,
-            numbers: Vec::new(),
-            at: Vec::new(),
-        };
+    fn check_met(numbers: &[u32], key_count: usize) {
+        let group_count = numbers.len() / key_count;
         for position in 0..key_count {
             let mut expected = Vec::new();
-            for group in groups.made_numbers.chunks_exact(key_count) {
+            for group in numbers.chunks_exact(key_count) {
                 if !expected.contains(&group[position]) {
                     expected.push(group[position]);
                 }
             }
-            assert_eq!(groups.met(key_count, position), expected);
+            assert_eq!(met_in(numbers, group_count, key_count, position), expected);
         }
     }
 
@@ -734,7 +787,7 @@ mod tests {
                             expected,
                             "seed {seed}, widths {widths:?}, made {made}, spread {spread}"
                         );
-                        check_met(spread_numbers, widths.len());
+                        check_met(&spread_numbers, widths.len());
                     }
                 }
             }
@@ -833,5 +886,105 @@ mod tests {
 
         // Empty input returns an empty order.
         assert_eq!(order_groups(&[], &ranks_64, 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn dense_cap_gates_small_range_asks_on_high_cardinality() {
+        use crate::rollup::PartIndex;
+
+        let high = [Grouping::Lookup {
+            lookup: Lookup::KeyPart(PartIndex(0)),
+            bound: 50_000,
+        }];
+        assert!(matches!(
+            Groups::new(&high, 100).index,
+            GroupIndex::Sparse(_)
+        ));
+        assert!(matches!(
+            Groups::new(&high, 50_000).index,
+            GroupIndex::Dense(_)
+        ));
+
+        let floor = [Grouping::Lookup {
+            lookup: Lookup::KeyPart(PartIndex(0)),
+            bound: DENSE_FLOOR,
+        }];
+        assert!(matches!(
+            Groups::new(&floor, 10).index,
+            GroupIndex::Dense(_)
+        ));
+
+        let huge = [Grouping::Lookup {
+            lookup: Lookup::KeyPart(PartIndex(0)),
+            bound: DENSE + 1,
+        }];
+        assert!(matches!(
+            Groups::new(&huge, DENSE * 2).index,
+            GroupIndex::Sparse(_)
+        ));
+
+        let overflow = [
+            Grouping::Lookup {
+                lookup: Lookup::KeyPart(PartIndex(0)),
+                bound: usize::MAX / 2,
+            },
+            Grouping::Lookup {
+                lookup: Lookup::KeyPart(PartIndex(1)),
+                bound: 4,
+            },
+            Grouping::Lookup {
+                lookup: Lookup::KeyPart(PartIndex(2)),
+                bound: 2,
+            },
+            Grouping::Time {
+                width: Width { seconds: 60 },
+                bucket_starts: Vec::new(),
+            },
+        ];
+        assert!(matches!(
+            Groups::new(&overflow, DENSE * 2).index,
+            GroupIndex::Sparse(_)
+        ));
+    }
+
+    #[test]
+    fn sparse_clears_across_time_buckets_without_colliding() {
+        use crate::rollup::PartIndex;
+
+        let mut by = [
+            Grouping::Time {
+                width: Width { seconds: 60 },
+                bucket_starts: Vec::new(),
+            },
+            Grouping::Lookup {
+                lookup: Lookup::KeyPart(PartIndex(0)),
+                bound: 50_000,
+            },
+        ];
+        let mut groups = Groups::new(&by, 10);
+        assert!(matches!(groups.index, GroupIndex::Sparse(_)));
+
+        groups.enter(&mut by, 60);
+        groups.numbers = vec![0, 7];
+        assert_eq!(groups.insert(), 1);
+        groups.numbers = vec![0, 7];
+        assert_eq!(groups.insert(), 1);
+        groups.numbers = vec![0, 9];
+        assert_eq!(groups.insert(), 2);
+
+        // Same 60-second bucket keeps the map intact.
+        groups.enter(&mut by, 90);
+        groups.numbers = vec![0, 7];
+        assert_eq!(groups.insert(), 1);
+
+        // A new time bucket clears the sparse map so identical non-time
+        // keys start fresh groups instead of colliding with earlier time.
+        groups.enter(&mut by, 120);
+        groups.numbers = vec![1, 7];
+        assert_eq!(groups.insert(), 3);
+        groups.numbers = vec![1, 9];
+        assert_eq!(groups.insert(), 4);
+        groups.numbers = vec![1, 7];
+        assert_eq!(groups.insert(), 3);
     }
 }
