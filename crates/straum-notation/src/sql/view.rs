@@ -465,6 +465,9 @@ impl Walker {
 /// Whether the last token of `text` is `AS`, comments and blanks left
 /// out.
 fn ends_in_as(text: &str) -> bool {
+    if text.trim().eq_ignore_ascii_case("as") {
+        return true;
+    }
     let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize() else {
         return false;
     };
@@ -510,5 +513,34 @@ fn cast_columns(scope: &mut Scope) -> Vec<Identifier> {
 pub(super) fn push_once(columns: &mut Vec<Identifier>, column: &Identifier) {
     if !columns.contains(column) {
         columns.push(column.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ends_in_as_handles_plain_as_comments_and_missing_as() {
+        for valid in [
+            " AS ",
+            " as\n",
+            "\tAs\t",
+            " /* note */ AS ",
+            " AS /* note */ ",
+            " -- note\nAS ",
+        ] {
+            assert!(ends_in_as(valid), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            " /* only comment */ ",
+            " AS extra ",
+            " not_as ",
+            " 'unterminated ",
+        ] {
+            assert!(!ends_in_as(invalid), "{invalid:?}");
+        }
     }
 }

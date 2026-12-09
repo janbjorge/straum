@@ -43,11 +43,11 @@ pub(crate) fn statement_texts(text: &str) -> Vec<String> {
                 line_ends = 0;
             }
             Token::Whitespace(_) => {
-                start.get_or_insert(offsets.offset(token.span.start));
+                start.get_or_insert_with(|| offsets.offset(token.span.start));
                 line_ends = 0;
             }
             _ => {
-                start.get_or_insert(offsets.offset(token.span.start));
+                start.get_or_insert_with(|| offsets.offset(token.span.start));
                 has_code = true;
                 line_ends = 0;
             }

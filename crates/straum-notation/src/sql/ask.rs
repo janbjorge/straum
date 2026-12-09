@@ -19,21 +19,23 @@
 //! bucket held, one without `hour < $n` to the last, and one with no
 //! `WHERE` reads them all.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use jiff::Timestamp;
 use sqlparser::ast as sql;
 use sqlparser::ast::Spanned;
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::keywords::ALL_KEYWORDS;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Whitespace};
 use straum_domain::{
     Ask, AskKey, BoundZone, Comparison, Condition, Identifier, Literal, MeasureCondition, decimal,
 };
 
 use super::calls::{BUCKETS, is_call, other_bucket_call};
 use super::{
-    NOT_IN_STRAUM_SQL, Names, Offsets, PARENTHESES, Reported, SqlError, Walker, and_parts, line,
-    statements, without_leading_zeros, written_between,
+    MAX_OPERATORS, NOT_IN_STRAUM_SQL, Names, Offsets, PARENTHESES, Reported, SqlError, Walker,
+    and_parts, check_spelling_token, is_operator, line, parse_tokens, tokenize,
+    too_many_operators_error, without_leading_zeros, written_between,
 };
 use crate::ask_error::comparison_text;
 
@@ -42,13 +44,14 @@ const MEASURE_CONDITION: &str =
 
 /// An ask, its values taken from `parameters` by `$n`.
 pub fn parse_ask(query: &str, parameters: &[Literal]) -> Result<Ask, Vec<SqlError>> {
-    if let Some(error) = extra_tokens(query) {
+    let tokens = tokenize(query)?;
+    if let Some(error) = check_ask_tokens(&tokens) {
         return Err(vec![error]);
     }
-    let statements = statements(query)?;
+    let statements = parse_tokens(tokens)?;
     let mut walker = Walker::default();
     let mut parameters = Parameters {
-        values: parameters.to_vec(),
+        values: parameters,
         used: vec![false; parameters.len()],
         text_bytes: 0,
     };
@@ -86,8 +89,9 @@ const MAX_TEXT_BYTES: usize = 1 << 20;
 
 /// The values an ask's `$n` stand for, which of them it used, and the
 /// bytes of text its uses came to.
-pub(super) struct Parameters {
-    values: Vec<Literal>,
+// Borrows the caller's parameter slice for the duration of the ask walk.
+pub(super) struct Parameters<'params> {
+    values: &'params [Literal],
     used: Vec<bool>,
     text_bytes: usize,
 }
@@ -196,7 +200,7 @@ impl Walker {
         &mut self,
         query: &sql::Query,
         text: &str,
-        parameters: &mut Parameters,
+        parameters: &mut Parameters<'_>,
     ) -> Result<Ask, Reported> {
         let select = self.one_select(query, "ask")?;
         let at = self.select_clauses(select);
@@ -347,7 +351,6 @@ impl Walker {
     /// must keep, as the view's own `buckets` item lists it. The spec says
     /// whether `name` is the view's time.
     fn wider_bucket(&mut self, function: &sql::Function) -> Result<AskKey, Reported> {
-        let at = line(function);
         let arguments = self.buckets_arguments(function)?;
         let [
             sql::FunctionArg::Unnamed(sql::FunctionArgExpr::Expr(column)),
@@ -355,7 +358,7 @@ impl Walker {
         ] = arguments
         else {
             self.refuse(
-                at,
+                line(function),
                 "buckets arguments in an ask, write buckets(<time>, '<width>'),",
                 function,
             );
@@ -381,7 +384,11 @@ impl Walker {
     /// bound not written leaving its end open. Conditions take `=` and
     /// `IN`, so `>=` and `<` always bound the range; the spec says whether
     /// the name is the view's time.
-    fn ask_where(&mut self, selection: Option<&sql::Expr>, parameters: &mut Parameters) -> Where {
+    fn ask_where(
+        &mut self,
+        selection: Option<&sql::Expr>,
+        parameters: &mut Parameters<'_>,
+    ) -> Where {
         let mut parts = Vec::new();
         if let Some(expression) = selection {
             and_parts(expression, &mut parts);
@@ -436,13 +443,14 @@ impl Walker {
         &mut self,
         having: Option<&sql::Expr>,
         text: &str,
-        parameters: &mut Parameters,
+        parameters: &mut Parameters<'_>,
     ) -> Vec<MeasureCondition> {
+        let Some(expression) = having else {
+            return Vec::new();
+        };
         let mut parts = Vec::new();
-        if let Some(expression) = having {
-            and_parts(expression, &mut parts);
-        }
-        let offsets = Offsets::of(text);
+        and_parts(expression, &mut parts);
+        let mut offsets: Option<Offsets> = None;
         let mut conditions = Vec::with_capacity(parts.len());
         for part in self.without_repeats(parts) {
             let sql::Expr::BinaryOp { left, op, right } = part else {
@@ -462,16 +470,14 @@ impl Walker {
             let measure = self.ask_name(left);
             let value = self.parameter(right, parameters);
             // sqlparser reads != as <>, and prints it so; the text tells.
-            if comparison == Comparison::NotEqual
-                && spelled_with_bang(written_between(
-                    text,
-                    &offsets,
-                    left.span().end,
-                    right.span().start,
-                ))
-            {
-                self.error(line(part), "write <> for not equal, not !=".into());
-                continue;
+            // Comments are already forbidden in asks, so plain trimming finds `!=`.
+            if comparison == Comparison::NotEqual {
+                let offsets = offsets.get_or_insert_with(|| Offsets::of(text));
+                let between = written_between(text, offsets, left.span().end, right.span().start);
+                if between.trim() == "!=" {
+                    self.error(line(part), "write <> for not equal, not !=".into());
+                    continue;
+                }
             }
             if let Ok(measure) = measure
                 && let Ok(value) = value
@@ -501,13 +507,15 @@ impl Walker {
         }
     }
 
-    /// `$n`, the n-th parameter. Values written into the query are
-    /// rejected, so callers never build a query out of their values.
-    pub(super) fn parameter(
+    /// `$n`, the n-th parameter, borrowed from `parameters`. Values
+    /// written into the query are rejected, so callers never build a
+    /// query out of their values.
+    // Borrows the literal from the caller's parameter slice.
+    fn parameter_ref<'params>(
         &mut self,
         expression: &sql::Expr,
-        parameters: &mut Parameters,
-    ) -> Result<Literal, Reported> {
+        parameters: &mut Parameters<'params>,
+    ) -> Result<&'params Literal, Reported> {
         let sql::Expr::Value(sql::ValueWithSpan {
             value: sql::Value::Placeholder(name),
             span: _,
@@ -551,27 +559,36 @@ impl Walker {
                 return Err(Reported);
             }
         }
-        Ok(value.clone())
+        Ok(value)
+    }
+
+    /// `$n`, the n-th parameter.
+    pub(super) fn parameter(
+        &mut self,
+        expression: &sql::Expr,
+        parameters: &mut Parameters<'_>,
+    ) -> Result<Literal, Reported> {
+        Ok(self.parameter_ref(expression, parameters)?.clone())
     }
 
     /// A bound in Unix seconds, from an integer parameter or an RFC 3339
     /// one; `Bad` once reported.
-    fn instant(&mut self, expression: &sql::Expr, parameters: &mut Parameters) -> Bound {
-        let Ok(value) = self.parameter(expression, parameters) else {
+    fn instant(&mut self, expression: &sql::Expr, parameters: &mut Parameters<'_>) -> Bound {
+        let Ok(value) = self.parameter_ref(expression, parameters) else {
             return Bound::Bad;
         };
         // RFC 3339 here ends in `Z` or an offset; `rfc3339_seconds`
         // refuses a zero offset, so any other ending is a nonzero one.
-        let zone = match &value {
+        let zone = match value {
             Literal::Text(text) if !text.ends_with('Z') => BoundZone::Offset,
             _ => BoundZone::Utc,
         };
         let instant = match value {
-            Literal::Int(seconds) => Ok(seconds),
-            Literal::Text(text) => rfc3339_seconds(&text),
+            Literal::Int(seconds) => Ok(*seconds),
+            Literal::Text(text) => rfc3339_seconds(text),
             Literal::Bool(_) => Err(InstantError::Boolean),
             Literal::Decimal { units, scale } => Err(InstantError::NotWholeSecond {
-                text: decimal(units, scale),
+                text: decimal(*units, *scale),
             }),
         };
         match instant {
@@ -678,16 +695,17 @@ fn comparison(operator: &sql::BinaryOperator) -> Option<Comparison> {
     }
 }
 
-/// A comment, or a `;` before or after an ask: it is one statement,
-/// written one way, so none has a place in it. A `;` between statements is
-/// left to the parse, which says an ask is one `SELECT`. `None` when it
-/// holds none, or when the tokenizer fails, which the parse reports.
-fn extra_tokens(query: &str) -> Option<SqlError> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, query)
-        .tokenize_with_location()
-        .ok()?;
+/// Checks an ask's tokens in one pass for comments, leading or trailing
+/// semicolons, operator count, and `==` or `NOTNULL`. Error precedence is:
+/// comments and leading semicolons first, then trailing semicolon, then
+/// operator count, then `==` or `NOTNULL`.
+fn check_ask_tokens(tokens: &[TokenWithSpan]) -> Option<SqlError> {
     let mut trailing = None;
     let mut leading = true;
+    let mut operators = 0;
+    let mut too_many = None;
+    let mut bad_spelling = None;
+    let mut names_next = false;
     for token in tokens {
         match token.token {
             Token::Whitespace(
@@ -695,19 +713,35 @@ fn extra_tokens(query: &str) -> Option<SqlError> {
             ) => {
                 return Some(refused_token(token.span.start.line, "a comment"));
             }
-            Token::Whitespace(_) => {}
+            Token::Whitespace(_) => continue,
             Token::SemiColon if leading => {
                 return Some(refused_token(token.span.start.line, "a ;"));
             }
-            Token::SemiColon => trailing = Some(token.span.start.line),
+            Token::SemiColon => {
+                trailing = Some(token.span.start.line);
+                operators = 0;
+                names_next = false;
+                continue;
+            }
             _ => {
                 trailing = None;
                 leading = false;
             }
         }
+        if too_many.is_none() && is_operator(&token.token) {
+            operators += 1;
+            if operators > MAX_OPERATORS {
+                too_many = Some(too_many_operators_error(token.span.start.line));
+            }
+        }
+        if bad_spelling.is_none() {
+            bad_spelling = check_spelling_token(token, &mut names_next);
+        }
     }
-    let line = trailing?;
-    Some(refused_token(line, "a ;"))
+    if let Some(line) = trailing {
+        return Some(refused_token(line, "a ;"));
+    }
+    too_many.or(bad_spelling)
 }
 
 /// `what`, at `line`, refused from an ask.
@@ -718,36 +752,46 @@ fn refused_token(line: u64, what: &str) -> SqlError {
     }
 }
 
-/// Whether the not-equal operator in `between`, the text between a
-/// comparison's sides, is written `!=`, which sqlparser reads as `<>`.
-fn spelled_with_bang(between: &str) -> bool {
-    let tokenized = Tokenizer::new(&PostgreSqlDialect {}, between).tokenize_with_location();
-    let Ok(tokens) = tokenized else {
-        return false;
-    };
-    for token in tokens {
-        if token.token == Token::Neq {
-            let offsets = Offsets::of(between);
-            return written_between(between, &offsets, token.span.start, token.span.end) == "!=";
-        }
-    }
-    false
-}
-
 /// Whether an ask can say `name` in each place it names a key or a
 /// measure: `SELECT`, `WHERE`, `GROUP BY` and `HAVING`. A word SQL
 /// reserves, such as `user` or `all`, reads as SQL's own there.
 pub(super) fn askable(name: &Identifier) -> bool {
+    if !is_sql_keyword(name.as_str()) {
+        return true;
+    }
+    askable_by_parse(name)
+}
+
+/// Full parse check for a name that matches an SQL keyword.
+fn askable_by_parse(name: &Identifier) -> bool {
     let ask = format!("SELECT {name} FROM v WHERE {name} = $1 GROUP BY {name} HAVING {name} > $1");
     let Ok(parsed) = parse_ask(&ask, &[Literal::Int(1)]) else {
         return false;
     };
-    let name = name.clone();
-    parsed.keys == [AskKey::Key(name.clone())]
+    parsed.keys.as_slice() == [AskKey::Key(name.clone())]
         && parsed.filter.len() == 1
-        && parsed.filter[0].key == name
+        && parsed.filter[0].key == *name
         && parsed.having.len() == 1
-        && parsed.having[0].measure == name
+        && parsed.having[0].measure == *name
+}
+
+/// Whether `name` matches any keyword in `sqlparser`'s sorted uppercase table.
+fn is_sql_keyword(name: &str) -> bool {
+    ALL_KEYWORDS
+        .binary_search_by(|keyword| cmp_ascii_upper(keyword.as_bytes(), name.as_bytes()))
+        .is_ok()
+}
+
+/// Compares an uppercase ASCII keyword against a lowercase identifier.
+fn cmp_ascii_upper(keyword: &[u8], name: &[u8]) -> Ordering {
+    let shared = keyword.len().min(name.len());
+    for index in 0..shared {
+        let order = keyword[index].cmp(&name[index].to_ascii_uppercase());
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    keyword.len().cmp(&name.len())
 }
 
 /// `name >= value` or `name < value`; `None` for any other condition.
@@ -768,4 +812,102 @@ fn bucket_bound(expression: &sql::Expr) -> Option<BucketBound<'_>> {
         end,
         value: right,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_ask_tokens_preserves_error_precedence() {
+        let many_ops = "1 + ".repeat(MAX_OPERATORS + 2) + "1";
+        // Comment beats operator limit and trailing semicolon.
+        let with_comment = format!("SELECT {many_ops} FROM v -- note\n;");
+        let errors = parse_ask(&with_comment, &[]).unwrap_err();
+        assert!(errors[0].message.starts_with("a comment,"), "{errors:?}");
+
+        // Trailing semicolon beats operator limit.
+        let with_semi = format!("SELECT {many_ops} FROM v;");
+        let errors = parse_ask(&with_semi, &[]).unwrap_err();
+        assert!(errors[0].message.starts_with("a ;,"), "{errors:?}");
+
+        // Leading semicolon before comment reports leading semicolon first.
+        let leading = parse_ask("; SELECT trips FROM v -- note", &[]).unwrap_err();
+        assert!(leading[0].message.starts_with("a ;,"), "{leading:?}");
+
+        // Comment before leading semicolon reports comment first.
+        let comment_first = parse_ask("-- note\n; SELECT trips FROM v", &[]).unwrap_err();
+        assert!(
+            comment_first[0].message.starts_with("a comment,"),
+            "{comment_first:?}"
+        );
+
+        // Operator limit beats == spelling even when == appears first.
+        let op_vs_eq = format!("SELECT trips FROM v WHERE kind == $1 AND {many_ops}");
+        let errors = parse_ask(&op_vs_eq, &[Literal::Int(1)]).unwrap_err();
+        assert!(errors[0].message.starts_with("more than"), "{errors:?}");
+
+        // Semicolon between statements resets operator count and still checks ==.
+        let two_stmts = "SELECT trips FROM v; SELECT trips FROM v WHERE kind == $1";
+        let errors = parse_ask(two_stmts, &[Literal::Int(1)]).unwrap_err();
+        assert_eq!(errors[0].message, "write = for equal, not ==");
+    }
+
+    #[test]
+    fn having_not_equal_distinguishes_angle_brackets_from_bang_with_whitespace() {
+        for valid in [
+            "SELECT trips FROM v HAVING trips <> $1",
+            "SELECT trips FROM v HAVING trips \t\n <> \n\t $1",
+            "SELECT trips FROM v HAVING trips > $1 AND fare <> $2",
+        ] {
+            let params = if valid.contains("$2") {
+                vec![Literal::Int(1), Literal::Int(2)]
+            } else {
+                vec![Literal::Int(1)]
+            };
+            assert!(parse_ask(valid, &params).is_ok(), "{valid}");
+        }
+        for rejected in [
+            "SELECT trips FROM v HAVING trips != $1",
+            "SELECT trips FROM v HAVING trips \t\n != \n\t $1",
+            "SELECT trips FROM v HAVING trips > $1 AND fare != $2",
+        ] {
+            let params = if rejected.contains("$2") {
+                vec![Literal::Int(1), Literal::Int(2)]
+            } else {
+                vec![Literal::Int(1)]
+            };
+            let errors = parse_ask(rejected, &params).unwrap_err();
+            assert_eq!(
+                errors[0].message, "write <> for not equal, not !=",
+                "{rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn askable_fast_path_matches_parse_ask_for_every_keyword_and_plain_names() {
+        for keyword in ALL_KEYWORDS {
+            let lowered = keyword.to_ascii_lowercase();
+            let Some(name) = Identifier::new(&lowered) else {
+                continue;
+            };
+            assert!(is_sql_keyword(name.as_str()), "{keyword}");
+            assert_eq!(askable(&name), askable_by_parse(&name), "{keyword}");
+        }
+        for regular in [
+            "trips",
+            "fare",
+            "borough",
+            "bucket_1",
+            "_count",
+            "pickup_zone",
+            "z_99",
+        ] {
+            let name = Identifier::new(regular).unwrap();
+            assert!(!is_sql_keyword(name.as_str()), "{regular}");
+            assert!(askable(&name), "{regular}");
+            assert!(askable_by_parse(&name), "{regular}");
+        }
+    }
 }

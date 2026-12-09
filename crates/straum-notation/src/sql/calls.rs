@@ -11,7 +11,7 @@
 use sqlparser::ast as sql;
 use straum_domain::{Retention, UNITS, Width};
 
-use super::{Reported, Walker, all_digits, line};
+use super::{Reported, Walker, all_digits, has_ascii_uppercase, line};
 
 /// The function a view's time is written with, and an ask's wider width.
 pub(super) const BUCKETS: &str = "buckets";
@@ -62,15 +62,18 @@ impl Walker {
         function: &'tree sql::Function,
         name: &str,
     ) -> Result<&'tree [sql::FunctionArg], Reported> {
-        let at = line(function);
-        self.reject_if_present(at, function.filter.is_some(), &format!("FILTER on {name}"));
+        if function.filter.is_some() {
+            self.not_in_subset(line(function), &format!("FILTER on {name}"));
+        }
         let Call {
             arguments,
             distinct,
             ..
         } = self.call(function)?;
         self.require_lowercase_name(function);
-        self.reject_if_present(at, distinct, &format!("DISTINCT on {name}"));
+        if distinct {
+            self.not_in_subset(line(function), &format!("DISTINCT on {name}"));
+        }
         Ok(arguments)
     }
 
@@ -136,8 +139,8 @@ impl Walker {
         let Some(written) = function_name(function) else {
             return;
         };
-        let lower = written.to_ascii_lowercase();
-        if written != lower {
+        if has_ascii_uppercase(written) {
+            let lower = written.to_ascii_lowercase();
             self.error(
                 line(function),
                 format!("{written}: write names in lowercase, {lower}"),
@@ -153,11 +156,7 @@ impl Walker {
         function: &'tree sql::Function,
     ) -> Result<Call<'tree>, Reported> {
         let call = self.ordered_call(function)?;
-        self.reject_if_present(
-            line(function),
-            !call.within_group.is_empty(),
-            "WITHIN GROUP",
-        );
+        self.reject_node_if_present(function, !call.within_group.is_empty(), "WITHIN GROUP");
         Ok(call)
     }
 
@@ -178,30 +177,37 @@ impl Walker {
             null_treatment,
             over,
         } = function;
-        let at = line(function);
-        self.reject_if_present(at, *uses_odbc_syntax, "ODBC call syntax");
-        self.reject_if_present(
-            at,
+        self.reject_node_if_present(function, *uses_odbc_syntax, "ODBC call syntax");
+        self.reject_node_if_present(
+            function,
             !matches!(parameters, sql::FunctionArguments::None),
             "function parameters",
         );
-        self.reject_if_present(at, null_treatment.is_some(), "IGNORE or RESPECT NULLS");
-        self.reject_if_present(at, over.is_some(), "a window function (OVER)");
+        self.reject_node_if_present(
+            function,
+            null_treatment.is_some(),
+            "IGNORE or RESPECT NULLS",
+        );
+        self.reject_node_if_present(function, over.is_some(), "a window function (OVER)");
         let sql::FunctionArguments::List(sql::FunctionArgumentList {
             duplicate_treatment,
             args,
             clauses,
         }) = args
         else {
-            self.refuse(at, "function call", function);
+            self.refuse(line(function), "function call", function);
             return Err(Reported);
         };
-        self.reject_if_present(at, !clauses.is_empty(), "ORDER BY or LIMIT inside a call");
+        self.reject_node_if_present(
+            function,
+            !clauses.is_empty(),
+            "ORDER BY or LIMIT inside a call",
+        );
         let distinct = match duplicate_treatment {
             None => false,
             Some(sql::DuplicateTreatment::Distinct) => true,
             Some(sql::DuplicateTreatment::All) => {
-                self.not_in_subset(at, "ALL inside a call");
+                self.not_in_subset(line(function), "ALL inside a call");
                 false
             }
         };
@@ -258,20 +264,23 @@ fn width_literal(width: &sql::Expr) -> Result<Width, String> {
 /// largest unit that divides it, singular for one. `Err` says what to
 /// write instead.
 fn parse_width(text: &str) -> Result<Width, String> {
-    let [count, unit] = text.split_whitespace().collect::<Vec<_>>()[..] else {
+    let mut parts = text.split_whitespace();
+    let (Some(count_text), Some(unit_text), None) = (parts.next(), parts.next(), parts.next())
+    else {
         return Err(WIDTH_FORM.into());
     };
-    let name = unit.strip_suffix('s').unwrap_or(unit);
+    let name = unit_text.strip_suffix('s').unwrap_or(unit_text);
     let mut scale = None;
     for candidate in UNITS {
         if candidate.name == name {
             scale = Some(candidate.seconds);
+            break;
         }
     }
-    let (Some(scale), true) = (scale, !count.is_empty() && all_digits(count)) else {
+    let (Some(scale), true) = (scale, !count_text.is_empty() && all_digits(count_text)) else {
         return Err(WIDTH_FORM.into());
     };
-    let Ok(count) = count.parse::<u32>() else {
+    let Ok(count) = count_text.parse::<u32>() else {
         return Err(WIDTH_FORM.into());
     };
     // No spelling of a zero width is kept, so none is offered.
@@ -282,9 +291,86 @@ fn parse_width(text: &str) -> Result<Width, String> {
         return Err(WIDTH_FORM.into());
     };
     let width = Width { seconds };
-    let written = width.to_string();
-    if text != written {
-        return Err(format!("write '{written}'"));
+    if !is_canonical_width(text, count_text, unit_text, name, count, scale, seconds) {
+        return Err(format!("write '{width}'"));
     }
     Ok(width)
+}
+
+/// Whether `text` is already written in the canonical `Width::fmt` form.
+fn is_canonical_width(
+    text: &str,
+    count_text: &str,
+    unit_text: &str,
+    name: &str,
+    count: u32,
+    scale: u32,
+    seconds: u32,
+) -> bool {
+    let one_space = text.len() == count_text.len() + 1 + unit_text.len()
+        && text.as_bytes()[count_text.len()] == b' ';
+    let plural_fits = (count == 1) == (unit_text.len() == name.len());
+    if !one_space || !plural_fits || count_text.starts_with('0') {
+        return false;
+    }
+    let mut largest = scale;
+    for candidate in UNITS {
+        if seconds.is_multiple_of(candidate.seconds) {
+            largest = candidate.seconds;
+            break;
+        }
+    }
+    largest == scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_width_accepts_canonical_and_refuses_non_canonical_forms() {
+        let canonical = [
+            ("1 second", 1),
+            ("30 seconds", 30),
+            ("1 minute", 60),
+            ("15 minutes", 900),
+            ("1 hour", 3_600),
+            ("2 hours", 7_200),
+            ("1 day", 86_400),
+            ("7 days", 604_800),
+        ];
+        for (text, seconds) in canonical {
+            assert_eq!(parse_width(text), Ok(Width { seconds }), "{text}");
+        }
+        let non_canonical = [
+            ("60 seconds", "write '1 minute'"),
+            ("60 minutes", "write '1 hour'"),
+            ("24 hours", "write '1 day'"),
+            ("1 hours", "write '1 hour'"),
+            ("2 hour", "write '2 hours'"),
+            ("01 hour", "write '1 hour'"),
+            (" 1 hour", "write '1 hour'"),
+            ("1 hour ", "write '1 hour'"),
+            ("1  hour", "write '1 hour'"),
+            ("1\thour", "write '1 hour'"),
+        ];
+        for (text, expected) in non_canonical {
+            assert_eq!(parse_width(text), Err(expected.to_owned()), "{text:?}");
+        }
+        for invalid in [
+            "",
+            "1",
+            "1 hour extra",
+            "0 hours",
+            "-1 hour",
+            "1 week",
+            "999999999 days",
+        ] {
+            assert_eq!(
+                parse_width(invalid),
+                Err(WIDTH_FORM.to_owned()),
+                "{invalid:?}"
+            );
+        }
+    }
 }

@@ -63,21 +63,16 @@ struct Reported;
 /// aborted Straum. No view or ask needs near this many.
 const MAX_OPERATORS: usize = 512;
 
-fn statements(text: &str) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
+fn tokenize(text: &str) -> Result<Vec<TokenWithSpan>, Vec<SqlError>> {
     let dialect = PostgreSqlDialect {};
-    let tokenized = Tokenizer::new(&dialect, text)
+    Tokenizer::new(&dialect, text)
         .with_unescape(true)
-        .tokenize_with_location();
-    let tokens = match tokenized {
-        Ok(tokens) => tokens,
-        Err(error) => return Err(parser_error(&ParserError::from(error))),
-    };
-    if let Some(error) = too_many_operators(&tokens) {
-        return Err(vec![error]);
-    }
-    if let Some(error) = other_operator_spelling(&tokens) {
-        return Err(vec![error]);
-    }
+        .tokenize_with_location()
+        .map_err(|error| parser_error(&ParserError::from(error)))
+}
+
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
+    let dialect = PostgreSqlDialect {};
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let statements = parser
         .parse_statements()
@@ -91,6 +86,17 @@ fn statements(text: &str) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
         }]);
     }
     Ok(statements)
+}
+
+fn statements(text: &str) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
+    let tokens = tokenize(text)?;
+    if let Some(error) = too_many_operators(&tokens) {
+        return Err(vec![error]);
+    }
+    if let Some(error) = other_operator_spelling(&tokens) {
+        return Err(vec![error]);
+    }
+    parse_tokens(tokens)
 }
 
 /// `sqlparser`'s error, which knows no line of its own. It quotes the
@@ -119,6 +125,17 @@ fn cut(text: &str) -> String {
     }
 }
 
+/// The error when a statement has more than [`MAX_OPERATORS`] operators.
+fn too_many_operators_error(line: u64) -> SqlError {
+    SqlError {
+        line: Some(line),
+        message: format!(
+            "more than {MAX_OPERATORS} operators in one statement; \
+             Straum SQL takes fewer"
+        ),
+    }
+}
+
 /// The error for the first statement of `tokens` with more than
 /// [`MAX_OPERATORS`] operators, at the line of the one past it.
 fn too_many_operators(tokens: &[TokenWithSpan]) -> Option<SqlError> {
@@ -130,16 +147,34 @@ fn too_many_operators(tokens: &[TokenWithSpan]) -> Option<SqlError> {
             operators += 1;
         }
         if operators > MAX_OPERATORS {
-            return Some(SqlError {
-                line: Some(token.span.start.line),
-                message: format!(
-                    "more than {MAX_OPERATORS} operators in one statement; \
-                     Straum SQL takes fewer"
-                ),
-            });
+            return Some(too_many_operators_error(token.span.start.line));
         }
     }
     None
+}
+
+/// Checks one token for `==` or `NOTNULL` and updates whether the next
+/// token is a name (after `.` or `AS`).
+fn check_spelling_token(token: &TokenWithSpan, names_next: &mut bool) -> Option<SqlError> {
+    let message = match &token.token {
+        Token::Whitespace(_) => return None,
+        Token::DoubleEq => "write = for equal, not ==",
+        Token::Word(word) if word.keyword == Keyword::NOTNULL && !*names_next => {
+            "write IS NOT NULL, not NOTNULL"
+        }
+        Token::Word(word) => {
+            *names_next = word.keyword == Keyword::AS;
+            return None;
+        }
+        other => {
+            *names_next = *other == Token::Period;
+            return None;
+        }
+    };
+    Some(SqlError {
+        line: Some(token.span.start.line),
+        message: message.into(),
+    })
 }
 
 /// The error for the first `==` or `NOTNULL` of `tokens`, naming the one
@@ -149,25 +184,9 @@ fn other_operator_spelling(tokens: &[TokenWithSpan]) -> Option<SqlError> {
     // After a `.` or `AS`, PostgreSQL reads `notnull` as a name.
     let mut names_next = false;
     for token in tokens {
-        let message = match &token.token {
-            Token::Whitespace(_) => continue,
-            Token::DoubleEq => "write = for equal, not ==",
-            Token::Word(word) if word.keyword == Keyword::NOTNULL && !names_next => {
-                "write IS NOT NULL, not NOTNULL"
-            }
-            Token::Word(word) => {
-                names_next = word.keyword == Keyword::AS;
-                continue;
-            }
-            other => {
-                names_next = *other == Token::Period;
-                continue;
-            }
-        };
-        return Some(SqlError {
-            line: Some(token.span.start.line),
-            message: message.into(),
-        });
+        if let Some(error) = check_spelling_token(token, &mut names_next) {
+            return Some(error);
+        }
     }
     None
 }
@@ -252,9 +271,9 @@ struct Walker {
 /// the keys named outright.
 // Borrows the scope or the parameters for one condition, so it needs a
 // lifetime; they belong to the walk that holds them.
-enum Names<'walk> {
+enum Names<'walk, 'params> {
     View(&'walk Scope, Clause),
-    Ask(&'walk mut Parameters),
+    Ask(&'walk mut Parameters<'params>),
 }
 
 /// Which clause of a view a condition is in, so an error names it.
@@ -343,6 +362,15 @@ impl Walker {
         }
     }
 
+    /// Rejects `clause` when the statement writes it, walking `node`'s span
+    /// only when present.
+    // Any node of the tree: each kind knows where it was written.
+    fn reject_node_if_present(&mut self, node: &impl Spanned, present: bool, clause: &str) {
+        if present {
+            self.not_in_subset(line(node), clause);
+        }
+    }
+
     /// Every rejection says Straum SQL is Straum's own subset, so no one
     /// takes it for PostgreSQL's error.
     fn not_in_subset(&mut self, line: u64, what: &str) {
@@ -361,19 +389,19 @@ impl Walker {
             self.refuse(span.start.line, "quoted identifier", identifier);
             return Err(Reported);
         }
-        let lower = value.to_ascii_lowercase();
-        if *value != lower {
+        if let Some(read) = Identifier::new(value) {
+            return Ok(read);
+        }
+        if has_ascii_uppercase(value) {
+            let lower = value.to_ascii_lowercase();
             self.error(
                 span.start.line,
                 format!("{}: write names in lowercase, {}", cut(value), cut(&lower)),
             );
             return Err(Reported);
         }
-        let Some(read) = Identifier::new(value) else {
-            self.error(span.start.line, format!("bad identifier {}", cut(value)));
-            return Err(Reported);
-        };
-        Ok(read)
+        self.error(span.start.line, format!("bad identifier {}", cut(value)));
+        Err(Reported)
     }
 
     /// A key's or measure's name, `AS name`, which asks must be able to
@@ -440,16 +468,15 @@ impl Walker {
             self.refuse(line(factor), "table", factor);
             return Err(Reported);
         };
-        let at = line(factor);
-        self.reject_if_present(at, args.is_some(), "a table function");
-        self.reject_if_present(at, !with_hints.is_empty(), "a table hint");
-        self.reject_if_present(at, version.is_some(), "a table version");
-        self.reject_if_present(at, *with_ordinality, "WITH ORDINALITY");
-        self.reject_if_present(at, !partitions.is_empty(), "PARTITION");
-        self.reject_if_present(at, json_path.is_some(), "a JSON path");
-        self.reject_if_present(at, sample.is_some(), "TABLESAMPLE");
-        self.reject_if_present(at, !index_directives.is_empty(), "an index directive");
-        self.reject_if_present(at, inheritance.is_some(), "ONLY or *");
+        self.reject_node_if_present(factor, args.is_some(), "a table function");
+        self.reject_node_if_present(factor, !with_hints.is_empty(), "a table hint");
+        self.reject_node_if_present(factor, version.is_some(), "a table version");
+        self.reject_node_if_present(factor, *with_ordinality, "WITH ORDINALITY");
+        self.reject_node_if_present(factor, !partitions.is_empty(), "PARTITION");
+        self.reject_node_if_present(factor, json_path.is_some(), "a JSON path");
+        self.reject_node_if_present(factor, sample.is_some(), "TABLESAMPLE");
+        self.reject_node_if_present(factor, !index_directives.is_empty(), "an index directive");
+        self.reject_node_if_present(factor, inheritance.is_some(), "ONLY or *");
         Ok(NamedTable {
             name,
             alias: alias.as_ref(),
@@ -475,20 +502,19 @@ impl Walker {
             format_clause,
             pipe_operators,
         } = query;
-        let at = line(query);
-        self.reject_if_present(at, with.is_some(), "WITH (a CTE)");
-        self.reject_if_present(at, order_by.is_some(), "ORDER BY");
-        self.reject_if_present(at, limit_clause.is_some(), "LIMIT or OFFSET");
-        self.reject_if_present(at, fetch.is_some(), "FETCH");
-        self.reject_if_present(at, !locks.is_empty(), "FOR UPDATE or FOR SHARE");
-        self.reject_if_present(at, for_clause.is_some(), "FOR");
-        self.reject_if_present(at, settings.is_some(), "SETTINGS");
-        self.reject_if_present(at, format_clause.is_some(), "FORMAT");
-        self.reject_if_present(at, !pipe_operators.is_empty(), "a pipe operator");
+        self.reject_node_if_present(query, with.is_some(), "WITH (a CTE)");
+        self.reject_node_if_present(query, order_by.is_some(), "ORDER BY");
+        self.reject_node_if_present(query, limit_clause.is_some(), "LIMIT or OFFSET");
+        self.reject_node_if_present(query, fetch.is_some(), "FETCH");
+        self.reject_node_if_present(query, !locks.is_empty(), "FOR UPDATE or FOR SHARE");
+        self.reject_node_if_present(query, for_clause.is_some(), "FOR");
+        self.reject_node_if_present(query, settings.is_some(), "SETTINGS");
+        self.reject_node_if_present(query, format_clause.is_some(), "FORMAT");
+        self.reject_node_if_present(query, !pipe_operators.is_empty(), "a pipe operator");
         match body.as_ref() {
             sql::SetExpr::Select(select) => Ok(select),
             other => {
-                self.refuse(at, &format!("{what}, use one SELECT,"), other);
+                self.refuse(line(query), &format!("{what}, use one SELECT,"), other);
                 Err(Reported)
             }
         }
@@ -563,7 +589,7 @@ impl Walker {
         &mut self,
         expression: &sql::Expr,
         conditions: &mut Vec<Condition>,
-        names: &mut Names,
+        names: &mut Names<'_, '_>,
     ) {
         let mut parts = Vec::new();
         and_parts(expression, &mut parts);
@@ -630,6 +656,9 @@ impl Walker {
     /// same key, operator and value twice is one condition spelled twice.
     // Borrows the parts from the tree, which outlives the walk.
     fn without_repeats<'tree>(&mut self, parts: Vec<&'tree sql::Expr>) -> Vec<&'tree sql::Expr> {
+        if parts.len() <= 1 {
+            return parts;
+        }
         let mut seen: HashSet<String> = HashSet::with_capacity(parts.len());
         let mut kept = Vec::with_capacity(parts.len());
         for part in parts {
@@ -650,12 +679,12 @@ impl Walker {
     /// dropped, the one-value IN names its own spelling.
     fn in_list(
         &mut self,
-        names: &mut Names,
+        names: &mut Names<'_, '_>,
         key: &sql::Expr,
         list: &[sql::Expr],
     ) -> Result<Condition, Reported> {
         let key = self.condition_key(names, key);
-        let mut values: Vec<Literal> = Vec::new();
+        let mut values: Vec<Literal> = Vec::with_capacity(list.len());
         let mut seen: HashSet<String> = HashSet::with_capacity(list.len());
         let mut failed = false;
         for item in list {
@@ -680,7 +709,7 @@ impl Walker {
 
     fn condition_key(
         &mut self,
-        names: &mut Names,
+        names: &mut Names<'_, '_>,
         expression: &sql::Expr,
     ) -> Result<Identifier, Reported> {
         match names {
@@ -691,7 +720,7 @@ impl Walker {
 
     fn condition_value(
         &mut self,
-        names: &mut Names,
+        names: &mut Names<'_, '_>,
         expression: &sql::Expr,
     ) -> Result<Literal, Reported> {
         match names {
@@ -752,6 +781,16 @@ fn all_digits(text: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether `text` holds any ASCII uppercase letter.
+pub(super) fn has_ascii_uppercase(text: &str) -> bool {
+    for byte in text.bytes() {
+        if byte.is_ascii_uppercase() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The byte offset of each `sqlparser` location in a text. Lines and
@@ -865,5 +904,52 @@ fn and_parts<'tree>(expression: &'tree sql::Expr, parts: &mut Vec<&'tree sql::Ex
             and_parts(right, parts);
         }
         other => parts.push(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::tokenizer::Span;
+
+    use super::*;
+
+    fn ident(value: &str) -> sql::Ident {
+        sql::Ident::with_span(Span::empty(), value)
+    }
+
+    #[test]
+    fn read_identifier_checks_lowercase_and_validity() {
+        let mut walker = Walker::default();
+        assert_eq!(
+            walker.read_identifier(&ident("trips_1")).unwrap().as_str(),
+            "trips_1"
+        );
+        assert!(walker.read_identifier(&ident("Trips")).is_err());
+        assert!(walker.read_identifier(&ident("Bad-Name")).is_err());
+        assert!(walker.read_identifier(&ident("bad-name")).is_err());
+        assert_eq!(walker.errors.len(), 3);
+        assert_eq!(
+            walker.errors[0].message,
+            "Trips: write names in lowercase, trips"
+        );
+        assert_eq!(
+            walker.errors[1].message,
+            "Bad-Name: write names in lowercase, bad-name"
+        );
+        assert_eq!(walker.errors[2].message, "bad identifier bad-name");
+    }
+
+    #[test]
+    fn without_repeats_handles_empty_single_and_duplicate_parts() {
+        let first = sql::Expr::Identifier(ident("borough"));
+        let second = sql::Expr::Identifier(ident("kind"));
+        let mut walker = Walker::default();
+        assert_eq!(walker.without_repeats(Vec::new()), Vec::<&sql::Expr>::new());
+        assert_eq!(walker.without_repeats(vec![&first]).len(), 1);
+        assert_eq!(walker.errors, Vec::new());
+        let kept = walker.without_repeats(vec![&first, &second, &first]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(walker.errors.len(), 1);
+        assert_eq!(walker.errors[0].message, "borough given twice");
     }
 }
