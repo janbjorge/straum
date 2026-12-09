@@ -69,15 +69,15 @@ pub struct Header {
 
 impl Header {
     /// The payload: each field in order, little-endian.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(100);
-        bytes.extend_from_slice(&self.lsn.to_le_bytes());
-        bytes.extend_from_slice(&self.redo.to_le_bytes());
-        bytes.extend_from_slice(&self.timeline.to_le_bytes());
-        bytes.extend_from_slice(&self.system_identifier.to_le_bytes());
-        bytes.extend_from_slice(&self.spec_hash);
-        bytes.extend_from_slice(&self.schema_hash);
-        bytes.extend_from_slice(&self.format_fingerprint.to_le_bytes());
+    pub(crate) fn encode(&self) -> [u8; 100] {
+        let mut bytes = [0; 100];
+        bytes[0..8].copy_from_slice(&self.lsn.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.redo.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.timeline.to_le_bytes());
+        bytes[20..28].copy_from_slice(&self.system_identifier.to_le_bytes());
+        bytes[28..60].copy_from_slice(&self.spec_hash);
+        bytes[60..92].copy_from_slice(&self.schema_hash);
+        bytes[92..100].copy_from_slice(&self.format_fingerprint.to_le_bytes());
         bytes
     }
 
@@ -113,10 +113,9 @@ pub(crate) fn section_seed(file_id: &FileId, section: u32) -> Crc32c {
     crc
 }
 
-/// The CRC of a frame starts with the file id, the section index and the
-/// frame index.
-pub(crate) fn frame_seed(file_id: &FileId, section: u32, frame: u64) -> Crc32c {
-    let mut crc = section_seed(file_id, section);
+/// The CRC of a frame starts with the section seed and the frame index.
+pub(crate) fn frame_seed(seed: &Crc32c, frame: u64) -> Crc32c {
+    let mut crc = seed.clone();
     crc.update(&frame.to_le_bytes());
     crc
 }

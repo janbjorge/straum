@@ -85,6 +85,31 @@ fn a_saved_file_reads_back() {
     fs::remove_dir_all(&path).expect("cleans up");
 }
 
+/// A file written through `TempFile` with seekable sections matches the
+/// fixed-length writer byte for byte and reads back whole.
+#[test]
+fn a_seekable_saved_file_matches_and_reads_back() {
+    let path = directory("seekable");
+    let directory = Directory::lock(&path).expect("locks");
+    let temp = directory.create_temp().expect("a temp file");
+    let mut writer = FileWriter::new(temp, ID, &header()).expect("writes");
+    for section in sections() {
+        writer
+            .begin_section_seekable(section.tag, section.criticality)
+            .expect("begins");
+        for frame in &section.frames {
+            writer.write_frame(frame).expect("writes");
+        }
+        writer.end_section_seekable().expect("ends");
+    }
+    let temp = writer.finish().expect("finishes");
+    directory.publish(temp, "state").expect("publishes");
+    let bytes = fs::read(path.join("state")).expect("the save");
+    assert_eq!(bytes, write(ID, &header(), &sections()));
+    assert_eq!(read(&bytes, &[2]).expect("reads").file_id, ID);
+    fs::remove_dir_all(&path).expect("cleans up");
+}
+
 /// A second saver cannot take the lock while the first holds it. Once
 /// the first drops, the second can.
 #[test]

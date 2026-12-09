@@ -7,9 +7,9 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
-use crate::crc::Crc32c;
+use crate::crc::{Crc32c, combine_payload};
 use crate::format::{
     CRITICAL, END, FRAME_MAX, FileId, HEADER, HEADER_LENGTH, Header, MAGIC, VERSION, end_seed,
     frame_seed, section_seed,
@@ -56,6 +56,14 @@ pub enum WriteError {
         tag: u32,
         left: u64,
     },
+    /// A seekable section was not closed with `end_section_seekable`.
+    SeekableSectionOpen {
+        tag: u32,
+    },
+    /// `end_section_seekable` was called on a fixed-length section.
+    SectionNotSeekable {
+        tag: u32,
+    },
     /// A frame came before the first section.
     NoSection,
     /// END counts the sections in a u32.
@@ -83,6 +91,12 @@ impl fmt::Display for WriteError {
             WriteError::SectionShort { tag, left } => {
                 write!(formatter, "section {tag} needs {left} more bytes of frames")
             }
+            WriteError::SeekableSectionOpen { tag } => {
+                write!(formatter, "seekable section {tag} is still open")
+            }
+            WriteError::SectionNotSeekable { tag } => {
+                write!(formatter, "section {tag} is not seekable")
+            }
             WriteError::NoSection => write!(formatter, "a frame has no section"),
             WriteError::TooManySections => write!(formatter, "the file has too many sections"),
         }
@@ -97,13 +111,43 @@ impl From<io::Error> for WriteError {
     }
 }
 
+/// Whether the section has a declared length or patches its head on close.
+enum SectionMode {
+    Fixed { left: u64 },
+    Seekable { head_offset: u64, written: u64 },
+}
+
 /// The section that takes frames now.
 struct OpenSection {
-    index: u32,
     entry: EndEntry,
-    left: u64,
+    mode: SectionMode,
     frame: u64,
+    seed: Crc32c,
     crc: Crc32c,
+}
+
+/// Encodes one 20-byte section head with its CRC.
+fn section_head(seed: &Crc32c, tag: u32, flags: u32, length: u64) -> [u8; 20] {
+    let mut head = [0; 20];
+    head[0..4].copy_from_slice(&tag.to_le_bytes());
+    head[4..8].copy_from_slice(&flags.to_le_bytes());
+    head[8..16].copy_from_slice(&length.to_le_bytes());
+    let mut crc = seed.clone();
+    crc.update(&head[0..16]);
+    head[16..20].copy_from_slice(&crc.finish().to_le_bytes());
+    head
+}
+
+/// Validates a caller section tag and returns its flag bits.
+fn section_flags(tag: u32, criticality: Criticality) -> Result<u32, WriteError> {
+    if tag == END || tag == HEADER {
+        return Err(WriteError::ReservedTag(tag));
+    }
+    let flags = match criticality {
+        Criticality::Critical => CRITICAL,
+        Criticality::Optional => 0,
+    };
+    Ok(flags)
 }
 
 /// A file as the caller writes it, section by section.
@@ -142,13 +186,7 @@ impl<W: Write> FileWriter<W> {
         criticality: Criticality,
         length: u64,
     ) -> Result<(), WriteError> {
-        if tag == END || tag == HEADER {
-            return Err(WriteError::ReservedTag(tag));
-        }
-        let flags = match criticality {
-            Criticality::Critical => CRITICAL,
-            Criticality::Optional => 0,
-        };
+        let flags = section_flags(tag, criticality)?;
         self.open_section(tag, flags, length)
     }
 
@@ -171,38 +209,34 @@ impl<W: Write> FileWriter<W> {
         Ok(())
     }
 
-    fn open_section(&mut self, tag: u32, flags: u32, length: u64) -> Result<(), WriteError> {
-        self.close_section()?;
+    fn next_section_index(&self, tag: u32) -> Result<u32, WriteError> {
         if self.tags.contains(&tag) {
             return Err(WriteError::DuplicateTag(tag));
         }
         // The count of END must fit a u32 once this section is in it.
         let count =
             u32::try_from(self.written.len() + 1).map_err(|_| WriteError::TooManySections)?;
-        let index = count - 1;
-        let mut crc = section_seed(&self.file_id, index);
-        for bytes in [
-            &tag.to_le_bytes()[..],
-            &flags.to_le_bytes(),
-            &length.to_le_bytes(),
-        ] {
-            crc.update(bytes);
-            self.out.write_all(bytes)?;
-        }
-        self.out.write_all(&crc.finish().to_le_bytes())?;
+        Ok(count - 1)
+    }
+
+    fn open_section(&mut self, tag: u32, flags: u32, length: u64) -> Result<(), WriteError> {
+        self.close_section()?;
+        let index = self.next_section_index(tag)?;
+        let seed = section_seed(&self.file_id, index);
+        let head = section_head(&seed, tag, flags, length);
+        self.out.write_all(&head)?;
         let entry = EndEntry {
             tag,
             flags,
             length,
             crc: 0,
         };
-        let crc = section_seed(&self.file_id, index);
         self.open = Some(OpenSection {
-            index,
             entry,
-            left: length,
+            mode: SectionMode::Fixed { left: length },
             frame: 0,
-            crc,
+            seed: seed.clone(),
+            crc: seed,
         });
         Ok(())
     }
@@ -217,21 +251,27 @@ impl<W: Write> FileWriter<W> {
         if length == 0 || length > FRAME_MAX {
             return Err(WriteError::FrameLength(payload.len()));
         }
-        if u64::from(length) > open.left {
+        if let SectionMode::Fixed { left } = open.mode
+            && u64::from(length) > left
+        {
             return Err(WriteError::FrameOverrun {
                 frame: payload.len(),
-                left: open.left,
+                left,
             });
         }
-        let mut crc = frame_seed(&self.file_id, open.index, open.frame);
-        crc.update(&length.to_le_bytes());
-        crc.update(payload);
-        open.crc.update(payload);
-        open.left -= u64::from(length);
+        let mut frame_crc = frame_seed(&open.seed, open.frame);
+        frame_crc.update(&length.to_le_bytes());
+        let frame_pre = frame_crc.clone();
+        frame_crc.update(payload);
+        open.crc = combine_payload(&open.crc, &frame_pre, &frame_crc, payload.len());
+        match &mut open.mode {
+            SectionMode::Fixed { left } => *left -= u64::from(length),
+            SectionMode::Seekable { written, .. } => *written += u64::from(length),
+        }
         open.frame += 1;
         self.out.write_all(&length.to_le_bytes())?;
         self.out.write_all(payload)?;
-        self.out.write_all(&crc.finish().to_le_bytes())?;
+        self.out.write_all(&frame_crc.finish().to_le_bytes())?;
         Ok(())
     }
 
@@ -240,13 +280,23 @@ impl<W: Write> FileWriter<W> {
         let Some(open) = self.open.take() else {
             return Ok(());
         };
-        if open.left > 0 {
-            let error = WriteError::SectionShort {
-                tag: open.entry.tag,
-                left: open.left,
-            };
-            self.open = Some(open);
-            return Err(error);
+        match open.mode {
+            SectionMode::Fixed { left } if left > 0 => {
+                let error = WriteError::SectionShort {
+                    tag: open.entry.tag,
+                    left,
+                };
+                self.open = Some(open);
+                return Err(error);
+            }
+            SectionMode::Seekable { .. } => {
+                let error = WriteError::SeekableSectionOpen {
+                    tag: open.entry.tag,
+                };
+                self.open = Some(open);
+                return Err(error);
+            }
+            SectionMode::Fixed { .. } => {}
         }
         self.tags.insert(open.entry.tag);
         self.written.push(EndEntry {
@@ -261,7 +311,7 @@ impl<W: Write> FileWriter<W> {
         self.close_section()?;
         let mut crc = end_seed(&self.file_id);
         let count = u32::try_from(self.written.len()).map_err(|_| WriteError::TooManySections)?;
-        let mut end = Vec::new();
+        let mut end = Vec::with_capacity(12 + self.written.len() * 20);
         end.extend_from_slice(&END.to_le_bytes());
         end.extend_from_slice(&count.to_le_bytes());
         for entry in &self.written {
@@ -275,5 +325,68 @@ impl<W: Write> FileWriter<W> {
         self.out.write_all(&end)?;
         self.out.flush()?;
         Ok(self.out)
+    }
+}
+
+impl<W: Write + Seek> FileWriter<W> {
+    /// Starts a section whose length is not known yet. The caller writes
+    /// its frames, then closes it with `end_section_seekable`.
+    pub fn begin_section_seekable(
+        &mut self,
+        tag: u32,
+        criticality: Criticality,
+    ) -> Result<(), WriteError> {
+        let flags = section_flags(tag, criticality)?;
+        self.close_section()?;
+        let index = self.next_section_index(tag)?;
+        let head_offset = self.out.stream_position()?;
+        self.out.write_all(&[0; 20])?;
+        let seed = section_seed(&self.file_id, index);
+        let entry = EndEntry {
+            tag,
+            flags,
+            length: 0,
+            crc: 0,
+        };
+        self.open = Some(OpenSection {
+            entry,
+            mode: SectionMode::Seekable {
+                head_offset,
+                written: 0,
+            },
+            frame: 0,
+            seed: seed.clone(),
+            crc: seed,
+        });
+        Ok(())
+    }
+
+    /// Writes the real head of the open seekable section and moves it to
+    /// the list of END.
+    pub fn end_section_seekable(&mut self) -> Result<(), WriteError> {
+        let Some(open) = self.open.take() else {
+            return Err(WriteError::NoSection);
+        };
+        let SectionMode::Seekable {
+            head_offset,
+            written,
+        } = open.mode
+        else {
+            let tag = open.entry.tag;
+            self.open = Some(open);
+            return Err(WriteError::SectionNotSeekable { tag });
+        };
+        let head = section_head(&open.seed, open.entry.tag, open.entry.flags, written);
+        let end_position = self.out.stream_position()?;
+        self.out.seek(SeekFrom::Start(head_offset))?;
+        self.out.write_all(&head)?;
+        self.out.seek(SeekFrom::Start(end_position))?;
+        self.tags.insert(open.entry.tag);
+        self.written.push(EndEntry {
+            length: written,
+            crc: open.crc.finish(),
+            ..open.entry
+        });
+        Ok(())
     }
 }

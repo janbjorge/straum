@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufReader, Read};
 
-use crate::crc::Crc32c;
+use crate::crc::{Crc32c, combine_payload};
 use crate::format::{
     CRITICAL, END, END_ENTRY_LENGTH, FRAME_MAX, FileId, HEADER, HEADER_LENGTH, Header, MAGIC,
     VERSION, end_seed, frame_seed, section_seed, take,
@@ -207,12 +207,16 @@ pub struct SectionInfo {
     pub length: u64,
 }
 
+const READ_BUFFER_MIN: usize = 8 * 1024;
+const READ_BUFFER_MAX: usize = 256 * 1024;
+
 /// The section whose frames come next.
 struct OpenSection {
     index: u32,
     entry: EndEntry,
     left: u64,
     frame: u64,
+    seed: Crc32c,
     crc: Crc32c,
 }
 
@@ -239,6 +243,7 @@ pub struct FileReader<R: Read> {
     open: Option<OpenSection>,
     place: Place,
     frame: Vec<u8>,
+    frame_len: usize,
     finished: bool,
     /// The first error. Each later call gives it again.
     failed: Option<ReadError>,
@@ -256,8 +261,11 @@ impl<R: Read> FileReader<R> {
     }
 
     pub(crate) fn new(input: R, length: u64, known: &[u32], log: Option<Report>) -> FileReader<R> {
+        let capacity = usize::try_from(length.min(READ_BUFFER_MAX as u64))
+            .unwrap_or(READ_BUFFER_MAX)
+            .max(READ_BUFFER_MIN);
         FileReader {
-            input: BufReader::new(input),
+            input: BufReader::with_capacity(capacity, input),
             length,
             offset: 0,
             known: known.to_vec(),
@@ -271,6 +279,7 @@ impl<R: Read> FileReader<R> {
                 frame: None,
             },
             frame: Vec::new(),
+            frame_len: 0,
             finished: false,
             failed: None,
             log,
@@ -323,7 +332,7 @@ impl<R: Read> FileReader<R> {
         }
         let mut payload = Vec::new();
         while self.step_frame()? {
-            payload.extend_from_slice(&self.frame);
+            payload.extend_from_slice(&self.frame[..self.frame_len]);
         }
         // The length is HEADER_LENGTH, so decode does not fail.
         let header =
@@ -349,7 +358,7 @@ impl<R: Read> FileReader<R> {
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>, ReadError> {
         self.stopped()?;
         let result = self.step_frame();
-        Ok(self.stop(result)?.then_some(self.frame.as_slice()))
+        Ok(self.stop(result)?.then_some(&self.frame[..self.frame_len]))
     }
 
     /// Gives the first error again, if there was one.
@@ -429,15 +438,19 @@ impl<R: Read> FileReader<R> {
         }
         // The bound check comes before the buffer grows.
         self.need(u64::from(length) + 4)?;
-        self.frame.clear();
-        self.frame.resize(length as usize, 0);
-        self.input.read_exact(&mut self.frame)?;
+        let frame_len = length as usize;
+        if frame_len > self.frame.len() {
+            self.frame.resize(frame_len, 0);
+        }
+        self.frame_len = frame_len;
+        self.input.read_exact(&mut self.frame[..frame_len])?;
         self.offset += u64::from(length);
         let stored = u32::from_le_bytes(self.read_array()?);
-        let mut crc = frame_seed(&self.file_id, open.index, open.frame);
-        crc.update(&length.to_le_bytes());
-        crc.update(&self.frame);
-        let matches = crc.finish() == stored;
+        let mut frame_crc = frame_seed(&open.seed, open.frame);
+        frame_crc.update(&length.to_le_bytes());
+        let frame_pre = frame_crc.clone();
+        frame_crc.update(&self.frame[..frame_len]);
+        let matches = frame_crc.finish() == stored;
         if let Some(section) = self.log.as_mut().and_then(|log| log.sections.last_mut()) {
             let frame = FrameReport {
                 index: open.frame,
@@ -451,7 +464,7 @@ impl<R: Read> FileReader<R> {
         if !matches {
             return Err(self.corrupt(Problem::FrameCrc, offset));
         }
-        open.crc.update(&self.frame);
+        open.crc = combine_payload(&open.crc, &frame_pre, &frame_crc, frame_len);
         open.left -= u64::from(length);
         open.frame += 1;
         Ok(open)
@@ -480,10 +493,11 @@ impl<R: Read> FileReader<R> {
         let flags_bytes: [u8; 4] = self.read_array()?;
         let length_bytes: [u8; 8] = self.read_array()?;
         let stored = u32::from_le_bytes(self.read_array()?);
-        let mut crc = section_seed(&self.file_id, index);
-        crc.update(&tag_bytes);
-        crc.update(&flags_bytes);
-        crc.update(&length_bytes);
+        let seed = section_seed(&self.file_id, index);
+        let mut head_crc = seed.clone();
+        head_crc.update(&tag_bytes);
+        head_crc.update(&flags_bytes);
+        head_crc.update(&length_bytes);
         let flags = u32::from_le_bytes(flags_bytes);
         let length = u64::from_le_bytes(length_bytes);
         let info = SectionInfo {
@@ -496,7 +510,7 @@ impl<R: Read> FileReader<R> {
         if let Some(log) = self.log.as_mut() {
             log.sections.push(SectionReport::new(info, &self.known));
         }
-        if crc.finish() != stored {
+        if head_crc.finish() != stored {
             return Err(self.corrupt(Problem::HeadCrc, offset));
         }
         self.need(length)?;
@@ -509,13 +523,13 @@ impl<R: Read> FileReader<R> {
             length,
             crc: 0,
         };
-        let crc = section_seed(&self.file_id, index);
         self.open = Some(OpenSection {
             index,
             entry,
             left: length,
             frame: 0,
-            crc,
+            seed: seed.clone(),
+            crc: seed,
         });
         Ok(Some(info))
     }

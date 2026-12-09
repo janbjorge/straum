@@ -7,7 +7,7 @@
 //! failed directory sync leaves the old or the new file, each one whole.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
@@ -17,6 +17,7 @@ use crate::format::random_bytes;
 pub const LOCK_NAME: &str = "straum.lock";
 /// The written bytes after which a temp file calls `sync_data`: 64 MiB.
 pub const SYNC_STEP: u64 = 64 * 1024 * 1024;
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 const TEMP_PREFIX: &str = "straum-save-";
 const TEMP_SUFFIX: &str = ".tmp";
 
@@ -96,7 +97,7 @@ impl Directory {
             .create_new(true)
             .open(&path)?;
         Ok(TempFile {
-            file: BufWriter::new(file),
+            file: BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
             path,
             unsynced: 0,
             published: false,
@@ -157,6 +158,16 @@ impl Write for TempFile {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+impl Seek for TempFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.file.stream_position()
     }
 }
 

@@ -3,10 +3,10 @@
 //! whole before the next one or END. A broken rule is an error, and the
 //! writer writes nothing for it.
 
-use std::io::{self, Write};
+use std::io::{self, Cursor, Write};
 use std::time::Instant;
 
-use straum_disk::{Criticality, FRAME_MAX, FileWriter, WriteError};
+use straum_disk::{Criticality, FRAME_MAX, FileReader, FileWriter, Problem, ReadError, WriteError};
 
 use crate::{ID, Section, assert_linear, cut, header, read, write};
 
@@ -216,6 +216,14 @@ fn each_error_has_its_own_words() {
             WriteError::SectionShort { tag: 2, left: 1 },
             "section 2 needs 1 more bytes of frames",
         ),
+        (
+            WriteError::SeekableSectionOpen { tag: 2 },
+            "seekable section 2 is still open",
+        ),
+        (
+            WriteError::SectionNotSeekable { tag: 2 },
+            "section 2 is not seekable",
+        ),
         (WriteError::NoSection, "a frame has no section"),
         (
             WriteError::TooManySections,
@@ -225,6 +233,164 @@ fn each_error_has_its_own_words() {
     for (error, words) in errors {
         assert_eq!(error.to_string(), words);
     }
+}
+
+/// Multi-section, multi-frame files written with `begin_section_seekable`
+/// and `end_section_seekable` match `begin_section` byte for byte and read
+/// back through `FileReader`.
+#[test]
+fn seekable_sections_match_fixed_sections_byte_for_byte() {
+    let sections = [
+        Section {
+            tag: 2,
+            criticality: Criticality::Critical,
+            frames: vec![],
+        },
+        Section {
+            tag: 3,
+            criticality: Criticality::Optional,
+            frames: vec![vec![0x11; 17], vec![0x22; 600], vec![0x33; 1_024]],
+        },
+        Section {
+            tag: 7,
+            criticality: Criticality::Critical,
+            frames: vec![vec![0xab; 513], vec![0xcd; 1]],
+        },
+    ];
+    let mut writer =
+        FileWriter::new(Cursor::new(Vec::new()), ID, &header()).expect("writes header");
+    for section in &sections {
+        writer
+            .begin_section_seekable(section.tag, section.criticality)
+            .expect("begins seekable");
+        for frame in &section.frames {
+            writer.write_frame(frame).expect("writes frame");
+        }
+        writer.end_section_seekable().expect("ends seekable");
+    }
+    let seekable_bytes = writer.finish().expect("finishes").into_inner();
+    let fixed_bytes = write(ID, &header(), &sections);
+    assert_eq!(seekable_bytes, fixed_bytes);
+    let parsed = read(&seekable_bytes, &[2, 3, 7]).expect("reads back");
+    assert_eq!(parsed.sections.len(), 3);
+    for (found, expected) in parsed.sections.iter().zip(&sections) {
+        assert_eq!(found.tag, expected.tag);
+        assert_eq!(found.frames, expected.frames);
+    }
+}
+
+/// Misusing seekable sections returns errors without corrupting writer state.
+#[test]
+fn seekable_section_misuse_returns_errors() {
+    let mut writer =
+        FileWriter::new(Cursor::new(Vec::new()), ID, &header()).expect("writes header");
+    assert!(matches!(
+        writer.end_section_seekable(),
+        Err(WriteError::SectionNotSeekable { tag: 1 })
+    ));
+    assert!(matches!(
+        writer.begin_section_seekable(0, Criticality::Critical),
+        Err(WriteError::ReservedTag(0))
+    ));
+    writer
+        .begin_section(2, Criticality::Critical, 4)
+        .expect("begins fixed");
+    assert!(matches!(
+        writer.end_section_seekable(),
+        Err(WriteError::SectionNotSeekable { tag: 2 })
+    ));
+    writer.write_frame(b"abcd").expect("fills fixed");
+    writer
+        .begin_section_seekable(3, Criticality::Critical)
+        .expect("begins seekable");
+    writer.write_frame(b"payload").expect("writes frame");
+    assert!(matches!(
+        writer.begin_section(4, Criticality::Critical, 0),
+        Err(WriteError::SeekableSectionOpen { tag: 3 })
+    ));
+    assert!(matches!(
+        writer.begin_section_seekable(4, Criticality::Critical),
+        Err(WriteError::SeekableSectionOpen { tag: 3 })
+    ));
+    writer.end_section_seekable().expect("closes seekable");
+    assert!(matches!(
+        writer.end_section_seekable(),
+        Err(WriteError::NoSection)
+    ));
+    assert!(matches!(
+        writer.begin_section_seekable(3, Criticality::Critical),
+        Err(WriteError::DuplicateTag(3))
+    ));
+    let mut unfinished =
+        FileWriter::new(Cursor::new(Vec::new()), ID, &header()).expect("writes header");
+    unfinished
+        .begin_section_seekable(5, Criticality::Critical)
+        .expect("begins seekable");
+    assert!(matches!(
+        unfinished.finish(),
+        Err(WriteError::SeekableSectionOpen { tag: 5 })
+    ));
+}
+
+/// Corrupting a frame or patched section head in a seekably-written file
+/// still fails CRC checks.
+#[test]
+fn seekable_section_corruption_fails_crc_checks() {
+    let mut writer =
+        FileWriter::new(Cursor::new(Vec::new()), ID, &header()).expect("writes header");
+    writer
+        .begin_section_seekable(3, Criticality::Critical)
+        .expect("begins seekable");
+    writer.write_frame(b"payload").expect("writes frame");
+    writer.end_section_seekable().expect("closes seekable");
+    let bytes = writer.finish().expect("finishes").into_inner();
+    let payload_offset = bytes
+        .windows(7)
+        .position(|window| window == b"payload")
+        .expect("payload bytes");
+    let mut damaged_frame = bytes.clone();
+    damaged_frame[payload_offset + 2] ^= 1;
+    assert!(matches!(
+        read(&damaged_frame, &[3]),
+        Err(ReadError::Corrupt(corrupt)) if corrupt.problem == Problem::FrameCrc
+    ));
+    let mut damaged_head = bytes.clone();
+    let head_offset = payload_offset - 24;
+    damaged_head[head_offset + 8] ^= 1;
+    assert!(matches!(
+        read(&damaged_head, &[3]),
+        Err(ReadError::Corrupt(corrupt)) if corrupt.problem == Problem::HeadCrc
+    ));
+}
+
+/// `FileReader` reuses its frame buffer across large, small, and larger
+/// frames without exposing stale trailing bytes.
+#[test]
+fn reader_reuses_frame_buffer_without_stale_trailing_bytes() {
+    let frames = vec![
+        vec![0xaa; 2_000],
+        vec![0x55; 13],
+        vec![0xbb; 5_000],
+        vec![0x42; 1],
+    ];
+    let bytes = write(
+        ID,
+        &header(),
+        &[Section {
+            tag: 2,
+            criticality: Criticality::Critical,
+            frames: frames.clone(),
+        }],
+    );
+    let mut reader = FileReader::open(bytes.as_slice(), bytes.len() as u64, &[2]).expect("opens");
+    assert!(reader.next_section().expect("section").is_some());
+    for expected in &frames {
+        let frame = reader.next_frame().expect("frame").expect("present");
+        assert_eq!(frame.len(), expected.len());
+        assert_eq!(frame, expected.as_slice());
+    }
+    assert!(reader.next_frame().expect("done").is_none());
+    assert!(reader.next_section().expect("END").is_none());
 }
 
 /// An output that takes `budget` bytes, then fails.

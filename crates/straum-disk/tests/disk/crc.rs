@@ -78,3 +78,25 @@ fn equals_a_bitwise_crc_at_random() {
         assert_eq!(crc.finish(), expected, "seed {seed}, in parts");
     }
 }
+
+/// Across lengths below and above the four-lane threshold, and with
+/// arbitrary initial seeds, the multi-lane CRC equals the bitwise CRC.
+#[test]
+fn multi_lane_equals_bitwise_across_lengths_and_seeds() {
+    let lengths = [
+        0, 1, 7, 8, 15, 64, 255, 256, 257, 511, 512, 513, 1_023, 4_096, 65_537,
+    ];
+    let mut random = Rng(42);
+    for length in lengths {
+        let bytes = random.bytes(length);
+        let expected = bitwise_crc(&bytes);
+        assert_eq!(crc32c(&bytes), expected, "length {length}");
+        let prefix = random.bytes(13);
+        let mut joined = prefix.clone();
+        joined.extend_from_slice(&bytes);
+        let mut crc = Crc32c::new();
+        crc.update(&prefix);
+        crc.update(&bytes);
+        assert_eq!(crc.finish(), bitwise_crc(&joined), "seeded length {length}");
+    }
+}

@@ -1,6 +1,6 @@
 # ADR-0026: The save file is a container of checked sections
 
-Status: Accepted 2026-12-07; revised 2026-12-08
+Status: Accepted 2026-12-07; revised 2026-12-09
 
 ## Context
 
@@ -89,11 +89,11 @@ confirm the LSN of that save to the server.
 
 The CRC-32C is our own safe code: eight tables, eight bytes in each
 step. The `crc` crate gave 3.222 GB/s, and our code gave 0.696 GB/s on
-one thread (research/PERSISTENCE.md, section 11.4). Each payload byte
-goes through the CRC two times: one time for the frame CRC and one
-time for the section CRC. So our code limits a save to 0.348 GB/s. That
-is 1.2 times the disk limit of 290 MBps of a Standard_D8s_v5. So the
-CRC does not limit a save, and the crate does not use a dependency.
+one thread (research/PERSISTENCE.md, section 11.4). Four parallel
+lanes process large buffers. Each payload byte goes through the CRC
+one time for the frame CRC, and GF(2) matrix shifts combine that
+result into the section CRC. So the CRC does not limit a save, and the
+crate does not use a dependency.
 
 On 2026-12-08, an Apple M2 Pro measured a release build. This machine
 is not the target. One CRC pass gave 1.396 GB/s. `FileWriter` wrote a
