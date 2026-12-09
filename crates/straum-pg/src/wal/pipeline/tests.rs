@@ -4,10 +4,9 @@
 //! may cost.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use straum_app::{Change, Drift};
-use straum_domain::{ColumnType, Datum, Identifier};
+use straum_domain::{ColumnType, Datum, FastMap, Identifier};
 
 use super::*;
 use crate::pgoutput::{Relation, RelationColumn};
@@ -66,7 +65,7 @@ fn reading_t(name: &str) -> Checked {
 fn layouts() -> Layouts {
     Layouts {
         tables: vec![table()],
-        labels: HashMap::new(),
+        labels: FastMap::default(),
     }
 }
 
@@ -194,7 +193,11 @@ fn ids(commits: &[Commit]) -> Vec<i64> {
 }
 
 fn read_one(pipeline: &mut Pipeline, record: &Record) -> Vec<Commit> {
-    pipeline.record(record, no_layouts).unwrap()
+    pipeline
+        .record(record, no_layouts)
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 fn read_all(pipeline: &mut Pipeline, records: &[Record]) -> Result<Vec<Commit>, Error> {
@@ -423,7 +426,7 @@ fn reads_layouts_again_after_ddl() {
         drift: Drift::Altered,
     };
     let mut changes = Vec::new();
-    for commit in &commits {
+    if let Some(commit) = &commits {
         changes.extend(&commit.changes);
     }
     assert_eq!(changes, [&unfit]);
@@ -453,7 +456,7 @@ fn reads_layouts_again_only_after_an_enum_change_in_its_database() {
     };
     let layouts = Layouts {
         tables: vec![layout],
-        labels: HashMap::new(),
+        labels: FastMap::default(),
     };
     let mut pipeline = Pipeline::new(vec![checked], layouts, 18, 2, 1 << 20, 1 << 30);
     let mut wal = Wal {
@@ -489,15 +492,15 @@ fn ddl_not_published_still_lays_out_again() {
     let asked = RefCell::new(Vec::new());
     // Before any RUNNING_XACTS: not whole, yet laid out again.
     let early = ddl(&mut wal, 50);
-    let commits = pipeline.record(&early, |xid| Ok(the_table_for(&asked, xid)));
-    assert_eq!(commits.unwrap(), []);
+    let commit = pipeline.record(&early, |xid| Ok(the_table_for(&asked, xid)));
+    assert_eq!(commit.unwrap(), None);
     assert_eq!(*asked.borrow(), [50]);
     pipeline.record(&wal.running(100, &[]), no_layouts).unwrap();
     see_all(&mut pipeline, "100:102:").unwrap();
     // Seen by the load: dropped, yet laid out again.
     let seen = ddl(&mut wal, 101);
-    let commits = pipeline.record(&seen, |xid| Ok(the_table_for(&asked, xid)));
-    assert_eq!(commits.unwrap(), []);
+    let commit = pipeline.record(&seen, |xid| Ok(the_table_for(&asked, xid)));
+    assert_eq!(commit.unwrap(), None);
     assert_eq!(*asked.borrow(), [50, 101]);
 }
 
@@ -532,14 +535,14 @@ fn a_rewrite_the_load_saw_is_unfit_at_once() {
     after.record(&wal.running(100, &[]), no_layouts).unwrap();
     see_all(&mut after, "100:102:").unwrap();
     let seen = ddl(&mut wal, 101);
-    let commits = after.record(&seen, |xid| Ok(no_tables_for(&asked, xid)));
-    assert_eq!(unfit_tables(&commits.unwrap()), [&unfit]);
+    let commit = after.record(&seen, |xid| Ok(no_tables_for(&asked, xid)));
+    assert_eq!(unfit_tables(commit.unwrap().as_slice()), [&unfit]);
 
     let mut before = pipeline(1 << 20);
     before.record(&wal.running(200, &[]), no_layouts).unwrap();
     let held = ddl(&mut wal, 200);
-    let commits = before.record(&held, |xid| Ok(no_tables_for(&asked, xid)));
-    assert_eq!(commits.unwrap(), []);
+    let commit = before.record(&held, |xid| Ok(no_tables_for(&asked, xid)));
+    assert_eq!(commit.unwrap(), None);
     let released = see_all(&mut before, "201:201:").unwrap();
     assert_eq!(unfit_tables(&released), [&unfit]);
 }
@@ -560,8 +563,8 @@ fn a_table_made_unfit_before_any_running_transactions_is_unfit_at_once() {
     };
     let mut pipeline = pipeline(1 << 20);
     let early = ddl(&mut wal, 50);
-    let commits = pipeline.record(&early, |xid| Ok(no_tables_for(&asked, xid)));
-    assert_eq!(commits.unwrap(), []);
+    let commit = pipeline.record(&early, |xid| Ok(no_tables_for(&asked, xid)));
+    assert_eq!(commit.unwrap(), None);
     pipeline.record(&wal.running(100, &[]), no_layouts).unwrap();
     let released = see_all(&mut pipeline, "100:100:").unwrap();
     assert_eq!(unfit_tables(&released), [&unfit]);
@@ -633,7 +636,7 @@ fn a_snapshot_must_see_what_was_dropped() {
         wal.commit(99),
         wal.commit(100),
     ] {
-        assert_eq!(pipeline.record(&record, no_layouts).unwrap(), []);
+        assert_eq!(pipeline.record(&record, no_layouts).unwrap(), None);
     }
     assert_eq!(pipeline.consistency(), Consistency::Consistent);
     let blind = TransactionSnapshot::parse("99:101:99").unwrap();
@@ -664,7 +667,7 @@ fn a_snapshot_older_than_the_last_running_xacts_must_see_what_was_dropped() {
         wal.commit(99),
         wal.running(101, &[]),
     ] {
-        assert_eq!(pipeline.record(&record, no_layouts).unwrap(), []);
+        assert_eq!(pipeline.record(&record, no_layouts).unwrap(), None);
     }
     let blind = TransactionSnapshot::parse("99:101:99").unwrap();
     assert_eq!(

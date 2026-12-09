@@ -190,7 +190,7 @@ impl Heap {
     /// makes to their rows.
     pub(crate) fn apply(&mut self, record: &Record) -> Result<Vec<HeapChange>, WalError> {
         let mut edit = Edit {
-            restored: Vec::new(),
+            restored: 0,
             changes: std::mem::take(&mut self.spare),
         };
         self.take_images(record, &mut edit)?;
@@ -222,7 +222,7 @@ impl Heap {
                         return Err(at(record.lsn, Problem::UnreadableImage));
                     };
                     self.store(id, page);
-                    edit.restored.push(block.id);
+                    edit.restored |= 1_u64 << block.id;
                 }
                 _ if block.will_init => self.store(id, Page::default()),
                 _ => {}
@@ -259,13 +259,15 @@ impl Heap {
     /// change brings it whole, as a full-page image (`XLogInsert` takes one
     /// when the page LSN is at or before `RedoRecPtr`).
     fn evict(&mut self, redo: u64) {
-        let mut gone = Vec::new();
-        for (id, page) in &self.pages {
+        let bytes = &mut self.bytes;
+        self.pages.retain(|_, page| {
             if page.lsn <= redo {
-                gone.push(*id);
+                *bytes -= page.counted;
+                false
+            } else {
+                true
             }
-        }
-        self.forget(&gone);
+        });
     }
 
     fn store(&mut self, id: PageId, mut page: Page) {
@@ -273,14 +275,6 @@ impl Heap {
         self.bytes += page.counted;
         if let Some(old) = self.pages.insert(id, page) {
             self.bytes -= old.counted;
-        }
-    }
-
-    fn forget(&mut self, gone: &[PageId]) {
-        for id in gone {
-            if let Some(page) = self.pages.remove(id) {
-                self.bytes -= page.counted;
-            }
         }
     }
 

@@ -85,8 +85,8 @@ impl Pipeline {
         }
     }
 
-    /// The commits `record` completes.
-    pub(super) fn record(&mut self, record: &Record) -> Vec<Commit> {
+    /// The commit `record` completes.
+    pub(super) fn record(&mut self, record: &Record) -> Option<Commit> {
         let connection = &mut self.connection;
         let checked = &self.checked;
         let layouts_read = &mut self.layouts_read;

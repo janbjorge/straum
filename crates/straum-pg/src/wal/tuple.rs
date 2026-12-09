@@ -9,7 +9,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::ops::Range;
+use std::sync::Arc;
 
 use straum_domain::{ColumnType, Datum};
 
@@ -98,7 +100,7 @@ pub(crate) enum Kind {
 pub(crate) struct Label {
     /// The type OID of the enum it belongs to.
     pub(crate) enum_type: Oid,
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
 }
 
 /// One column's value in a row.
@@ -116,10 +118,10 @@ pub(crate) enum Value {
 /// The values of `tuple`, one per attribute. `labels` holds the label of
 /// each enum value by its `pg_enum` OID, which is what a row stores.
 #[cfg(test)]
-pub(crate) fn values(
+pub(crate) fn values<S: BuildHasher>(
     tuple: &HeapTuple,
     attributes: &[Attribute],
-    labels: &HashMap<Oid, Label>,
+    labels: &HashMap<Oid, Label, S>,
 ) -> Result<Vec<Value>, Problem> {
     let mut values = Vec::new();
     values_into(tuple, attributes, labels, &mut values)?;
@@ -128,10 +130,10 @@ pub(crate) fn values(
 
 /// The values of `tuple` into `values`, emptied first, as [`values`]
 /// reads them. The caller keeps the list from row to row.
-pub(crate) fn values_into(
+pub(crate) fn values_into<S: BuildHasher>(
     tuple: &HeapTuple,
     attributes: &[Attribute],
-    labels: &HashMap<Oid, Label>,
+    labels: &HashMap<Oid, Label, S>,
     values: &mut Vec<Value>,
 ) -> Result<(), Problem> {
     values.clear();
@@ -250,10 +252,10 @@ fn detoast(bytes: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Problem> {
 }
 
 /// The value `bytes` hold, read as `attribute` says.
-fn value(
+fn value<S: BuildHasher>(
     attribute: &Attribute,
     bytes: &[u8],
-    labels: &HashMap<Oid, Label>,
+    labels: &HashMap<Oid, Label, S>,
 ) -> Result<Value, Problem> {
     let wrong = Problem::WrongLength;
     let column_type = match attribute.kind {
@@ -265,7 +267,7 @@ fn value(
             };
             let oid = u32::from_le_bytes(oid);
             let label = labels.get(&oid).ok_or(Problem::UnlabelledEnum)?;
-            return Ok(Value::Datum(Datum::Text(label.text.as_str().into())));
+            return Ok(Value::Datum(Datum::Text(Arc::clone(&label.text))));
         }
     };
     let datum = match column_type {
@@ -361,6 +363,7 @@ fn numeric(bytes: &[u8], scale: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::wal::test_support::{attribute, short_varlena};
+    use straum_domain::FastMap;
 
     const INT: Kind = Kind::Read(ColumnType::Int);
     const TEXT: Kind = Kind::Read(ColumnType::Text);
@@ -466,9 +469,9 @@ mod tests {
         ];
         let happy = Label {
             enum_type: MOOD,
-            text: "happy".to_owned(),
+            text: Arc::from("happy"),
         };
-        let labels = HashMap::from([(77, happy)]);
+        let labels = FastMap::from_iter([(77, happy)]);
         let got = values(&row(&attributes, &columns), &attributes, &labels).unwrap();
         assert_eq!(
             got,
@@ -521,7 +524,7 @@ mod tests {
             tuple.body.len() - (usize::from(tuple.hoff) - TUPLE_HEADER),
             28
         );
-        let got = values(&tuple, &attributes, &HashMap::new()).unwrap();
+        let got = values(&tuple, &attributes, &FastMap::default()).unwrap();
         assert_eq!(
             got,
             [
@@ -545,7 +548,12 @@ mod tests {
         pointer.extend([0; EXTERNAL_POINTER]);
         let columns: [Option<&[u8]>; 3] =
             [Some(b"name\0"), Some(&pointer), Some(&5i32.to_le_bytes())];
-        let got = values(&row(&attributes, &columns), &attributes, &HashMap::new()).unwrap();
+        let got = values(
+            &row(&attributes, &columns),
+            &attributes,
+            &FastMap::default(),
+        )
+        .unwrap();
         assert_eq!(got, [NULL, Value::External, int(5)]);
     }
 
@@ -565,7 +573,7 @@ mod tests {
             let got = values(
                 &row(&attributes, &[Some(&bytes)]),
                 &attributes,
-                &HashMap::new(),
+                &FastMap::default(),
             );
             assert_eq!(got, Ok(vec![text("abcabcabcabc")]), "method {method}");
             let mut bad = bytes.clone();
@@ -573,7 +581,7 @@ mod tests {
             let got = values(
                 &row(&attributes, &[Some(&bad)]),
                 &attributes,
-                &HashMap::new(),
+                &FastMap::default(),
             );
             assert_eq!(got, Err(Problem::ValueNotDecompressing));
         }
@@ -584,7 +592,7 @@ mod tests {
         let got = values(
             &row(&attributes, &[Some(&zstd)]),
             &attributes,
-            &HashMap::new(),
+            &FastMap::default(),
         );
         assert_eq!(got, Err(Problem::UnknownCompression));
     }
@@ -598,7 +606,7 @@ mod tests {
     }
 
     fn check(tuple: &HeapTuple, attributes: &[Attribute], problem: Problem) {
-        assert_eq!(values(tuple, attributes, &HashMap::new()), Err(problem));
+        assert_eq!(values(tuple, attributes, &FastMap::default()), Err(problem));
     }
 
     fn four_byte_row() -> HeapTuple {

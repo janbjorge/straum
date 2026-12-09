@@ -6,10 +6,10 @@
 //! old row, as under `REPLICA IDENTITY FULL`, and `Commit`. `tuple.rs`
 //! reads each row's values.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use straum_app::{Commit, Drift};
-use straum_domain::{Datum, FastMap, FastSet};
+use straum_domain::{Datum, FastMap};
 
 use super::heap::{HeapChange, HeapTuple};
 use super::transactions::Committed;
@@ -40,19 +40,37 @@ pub(crate) struct Layout {
 
 /// The tables the physical stream reads, and the labels of the enums
 /// their columns have, by `pg_enum` OID, which is what a row stores.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layouts {
     pub(crate) tables: Vec<Layout>,
-    pub(crate) labels: HashMap<Oid, Label>,
+    pub(crate) labels: FastMap<Oid, Label>,
+}
+
+impl Clone for Layouts {
+    fn clone(&self) -> Layouts {
+        let mut labels = FastMap::default();
+        labels.reserve(self.labels.len());
+        for (&oid, label) in &self.labels {
+            labels.insert(oid, label.clone());
+        }
+        Layouts {
+            tables: self.tables.clone(),
+            labels,
+        }
+    }
+}
+
+/// One published table and whether the decoder has its current `Relation`.
+struct Table {
+    layout: Layout,
+    announced: bool,
 }
 
 /// Turns commits into messages for the tables Straum reads.
 pub(crate) struct Publisher {
-    tables: FastMap<RelationFile, Layout>,
+    tables: FastMap<RelationFile, Table>,
     /// Enum labels by `pg_enum` OID.
-    labels: HashMap<Oid, Label>,
-    /// Tables whose `Relation` the decoder has.
-    announced: FastSet<RelationFile>,
+    labels: FastMap<Oid, Label>,
     /// Tables rewritten or dropped, by OID, for the next commit to say.
     unfit: Vec<Unfit>,
     scratch: Scratch,
@@ -81,13 +99,18 @@ impl Publisher {
     /// A publisher of `layouts`' tables, none announced yet.
     pub(crate) fn new(layouts: Layouts) -> Publisher {
         let mut tables = FastMap::default();
-        for table in layouts.tables {
-            tables.insert(table.file, table);
+        for layout in layouts.tables {
+            tables.insert(
+                layout.file,
+                Table {
+                    layout,
+                    announced: false,
+                },
+            );
         }
         Publisher {
             tables,
             labels: layouts.labels,
-            announced: FastSet::default(),
             unfit: Vec::new(),
             scratch: Scratch::default(),
         }
@@ -102,11 +125,14 @@ impl Publisher {
     /// invalidations may have changed: read them again, for
     /// [`Publisher::relayout`].
     pub(crate) fn stale(&self, invalidated: &[Invalidated]) -> Vec<Oid> {
+        if invalidated.is_empty() {
+            return Vec::new();
+        }
         let mut stale = Vec::new();
-        for table in self.tables.values() {
+        for entry in self.tables.values() {
             for message in invalidated {
-                if invalidates(*message, table) {
-                    stale.push(table.relation.id);
+                if invalidates(*message, &entry.layout) {
+                    stale.push(entry.layout.relation.id);
                     break;
                 }
             }
@@ -134,14 +160,19 @@ impl Publisher {
             };
             match table_with_oid(&fresh.tables, oid) {
                 Some(table) if table.file == file => {
-                    if moved(&self.tables[&file], table) {
+                    if moved(&self.tables[&file].layout, table) {
                         self.unfit.push(Unfit {
                             oid,
                             drift: Drift::Altered,
                         });
                     }
-                    self.tables.insert(file, table.clone());
-                    self.announced.remove(&file);
+                    self.tables.insert(
+                        file,
+                        Table {
+                            layout: table.clone(),
+                            announced: false,
+                        },
+                    );
                 }
                 _ => self.unfit.push(Unfit {
                     oid,
@@ -163,13 +194,13 @@ impl Publisher {
     /// Makes every table with a column read of the enum `enum_type`
     /// unfit.
     fn unfit_reading(&mut self, enum_type: Oid) {
-        for table in self.tables.values() {
-            let oid = table.relation.id;
+        for entry in self.tables.values() {
+            let oid = entry.layout.relation.id;
             let renamed = Unfit {
                 oid,
                 drift: Drift::Renamed,
             };
-            if reads_enum(table, enum_type) && !self.unfit.contains(&renamed) {
+            if reads_enum(&entry.layout, enum_type) && !self.unfit.contains(&renamed) {
                 self.unfit.push(renamed);
             }
         }
@@ -178,11 +209,14 @@ impl Publisher {
     /// Whether a column read of a table in one of `databases` is of an
     /// enum, whose labels a commit there may add to.
     pub(crate) fn reads_enums_in(&self, databases: &[Oid]) -> bool {
-        for table in self.tables.values() {
-            if !databases.contains(&table.file.database) {
+        if databases.is_empty() {
+            return false;
+        }
+        for entry in self.tables.values() {
+            if !databases.contains(&entry.layout.file.database) {
                 continue;
             }
-            for attribute in &table.attributes {
+            for attribute in &entry.layout.attributes {
                 if let Kind::Enum(_) = attribute.kind {
                     return true;
                 }
@@ -199,9 +233,9 @@ impl Publisher {
 
     /// The file of the table Straum reads whose OID is `oid`.
     fn file_with_oid(&self, oid: Oid) -> Option<RelationFile> {
-        for table in self.tables.values() {
-            if table.relation.id == oid {
-                return Some(table.file);
+        for entry in self.tables.values() {
+            if entry.layout.relation.id == oid {
+                return Some(entry.layout.file);
             }
         }
         None
@@ -224,10 +258,11 @@ impl Publisher {
         for Unfit { oid, drift } in std::mem::take(&mut self.unfit) {
             // The decoder knows a table by its Relation.
             if let Some(file) = self.file_with_oid(oid)
-                && let Some(table) = self.tables.get(&file)
-                && self.announced.insert(file)
+                && let Some(entry) = self.tables.get_mut(&file)
+                && !entry.announced
             {
-                decoder.feed(&Message::Relation(table.relation.clone()))?;
+                entry.announced = true;
+                decoder.feed(&Message::Relation(entry.layout.relation.clone()))?;
             }
             decoder.unfit(oid, drift);
         }
@@ -237,12 +272,14 @@ impl Publisher {
                 | HeapChange::Update { file, .. }
                 | HeapChange::Delete { file, .. } => file,
             };
-            let Some(table) = self.tables.get(file) else {
+            let Some(entry) = self.tables.get_mut(file) else {
                 return Err(problem(committed.lsn, Problem::UntrackedTable));
             };
-            if self.announced.insert(*file) {
-                decoder.feed(&Message::Relation(table.relation.clone()))?;
+            if !entry.announced {
+                entry.announced = true;
+                decoder.feed(&Message::Relation(entry.layout.relation.clone()))?;
             }
+            let table = &entry.layout;
             let read = Read {
                 table,
                 labels: &self.labels,
@@ -325,7 +362,7 @@ fn reads_enum(table: &Layout, enum_type: Oid) -> bool {
 /// What reading a row of one table in one commit needs.
 struct Read<'a> {
     table: &'a Layout,
-    labels: &'a HashMap<Oid, Label>,
+    labels: &'a FastMap<Oid, Label>,
     lsn: u64,
 }
 
@@ -395,7 +432,7 @@ fn problem(lsn: u64, problem: Problem) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::sync::Arc;
 
     use straum_app::Change;
     use straum_domain::{ColumnType, Datum, Identifier};
@@ -514,7 +551,7 @@ mod tests {
     fn layouts(tables: Vec<Layout>) -> Layouts {
         Layouts {
             tables,
-            labels: HashMap::new(),
+            labels: FastMap::default(),
         }
     }
 
@@ -772,10 +809,10 @@ mod tests {
     /// The labels `pairs` name, by label OID, `TIDE` of an enum no table
     /// reads.
     fn labels(pairs: &[(Oid, &str)]) -> Layouts {
-        let mut labels = HashMap::new();
+        let mut labels = FastMap::default();
         for &(oid, text) in pairs {
             let enum_type = if oid == TIDE { OTHER_ENUM } else { MOOD };
-            let text = text.to_owned();
+            let text = Arc::from(text);
             labels.insert(oid, Label { enum_type, text });
         }
         Layouts {
@@ -923,5 +960,23 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn empty_slice_fast_paths_and_folded_announced_flag() {
+        let mut publisher = Publisher::new(labels(&[(CALM, "calm")]));
+        assert_eq!(publisher.stale(&[]), Vec::<Oid>::new());
+        assert!(!publisher.reads_enums_in(&[]));
+        assert!(publisher.reads_enums_in(&[FILE.database]));
+        let mut dec = decoder();
+        assert!(!publisher.tables[&FILE].announced);
+        let changes = vec![HeapChange::Insert {
+            file: FILE,
+            new: row(1, &CALM.to_le_bytes()),
+        }];
+        publisher.publish(&committed(changes), &mut dec).unwrap();
+        assert!(publisher.tables[&FILE].announced);
+        publisher.relayout(&[TABLE_OID], labels(&[(CALM, "calm")]));
+        assert!(!publisher.tables[&FILE].announced);
     }
 }

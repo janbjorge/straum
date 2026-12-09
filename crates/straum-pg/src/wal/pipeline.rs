@@ -19,7 +19,10 @@ use super::messages::{Layouts, Publisher};
 use super::redo::{RedoPoints, Safe};
 use super::transactions::{Committed, Consistency, TooBig, TransactionSnapshot, Transactions};
 use super::xact;
-use super::{Problem, Record, RelationFile, TransactionId, at};
+use super::{
+    Problem, RESOURCE_MANAGER_STANDBY, RESOURCE_MANAGER_TRANSACTION, Record, RelationFile,
+    TransactionId, at,
+};
 use crate::catalog::Checked;
 use crate::decode::Decoder;
 use crate::error::Error;
@@ -141,8 +144,8 @@ impl Pipeline {
         &mut self,
         record: &Record,
         layouts: impl FnMut(TransactionId) -> Result<Layouts, Error>,
-    ) -> Result<Vec<Commit>, Error> {
-        let commits = self.read(record, layouts)?;
+    ) -> Result<Option<Commit>, Error> {
+        let commit = self.read(record, layouts)?;
         let held = self.bytes();
         if held > self.max_bytes {
             return Err(Error::Memory {
@@ -150,7 +153,7 @@ impl Pipeline {
                 limit: self.max_bytes,
             });
         }
-        Ok(commits)
+        Ok(commit)
     }
 
     // `impl FnMut`, as for `record`: the caller's closure reads the catalog.
@@ -158,7 +161,7 @@ impl Pipeline {
         &mut self,
         record: &Record,
         mut layouts: impl FnMut(TransactionId) -> Result<Layouts, Error>,
-    ) -> Result<Vec<Commit>, Error> {
+    ) -> Result<Option<Commit>, Error> {
         self.redo.read(record.lsn);
         self.read_to = record.next();
         let mut changes = self.heap.apply(record)?;
@@ -167,8 +170,14 @@ impl Pipeline {
         }
         self.transactions.hold(record.xid, record.lsn, &mut changes);
         self.heap.reuse(changes);
+        if !matches!(
+            record.resource_manager,
+            RESOURCE_MANAGER_TRANSACTION | RESOURCE_MANAGER_STANDBY
+        ) {
+            return Ok(None);
+        }
         let Some(event) = xact::event(record, self.major)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         // DDL changes how the rows after it lie on the pages, whether or
         // not its commit goes on: one before the start, or that the load
@@ -203,26 +212,26 @@ impl Pipeline {
         {
             self.snapshot = Some(TransactionSnapshot::seeing_nothing());
         }
-        let mut commits = self.commits(event, record)?;
+        let mut commit = self.commits(event, record)?;
         let Some(carrier) = carrier else {
-            return Ok(commits);
+            return Ok(commit);
         };
         if self.snapshot.is_none() {
             self.last_before_snapshot = Some(carrier);
-            return Ok(commits);
+            return Ok(commit);
         }
         // A table made unfit by a commit that doesn't go on, as one the
         // load saw, must still stop the stream now: changes to its new
         // file pass by unread, and may never bring a commit of their own.
-        if commits.is_empty() && self.publisher.unfit_pending() && !self.skips(carrier.end) {
-            commits.extend(self.publisher.publish(&carrier, &mut self.decoder)?);
+        if commit.is_none() && self.publisher.unfit_pending() && !self.skips(carrier.end) {
+            commit = self.publisher.publish(&carrier, &mut self.decoder)?;
         }
-        Ok(commits)
+        Ok(commit)
     }
 
-    /// The commits `event` makes: none until the load's snapshot is
-    /// known, then those it doesn't see.
-    fn commits(&mut self, event: xact::Event, record: &Record) -> Result<Vec<Commit>, Error> {
+    /// The commit `event` makes: none until the load's snapshot is
+    /// known, then one if the snapshot does not see it.
+    fn commits(&mut self, event: xact::Event, record: &Record) -> Result<Option<Commit>, Error> {
         let skipped = self.skips(record.next());
         // A resume that reads a commit after the saved LSN that is not
         // whole in its WAL stops: the save was not correct for it.
@@ -235,36 +244,30 @@ impl Pipeline {
         }
         let committed = match self.transactions.event(event, record.lsn, record.next()) {
             Ok(Some(committed)) => committed,
-            Ok(None) => return Ok(Vec::new()),
+            Ok(None) => return Ok(None),
             Err(too_big) => {
                 return match &self.snapshot {
-                    _ if skipped => Ok(Vec::new()),
+                    _ if skipped => Ok(None),
                     None => {
                         self.too_big.push(too_big);
-                        Ok(Vec::new())
+                        Ok(None)
                     }
-                    Some(snapshot) if snapshot.sees(too_big.xid) => Ok(Vec::new()),
+                    Some(snapshot) if snapshot.sees(too_big.xid) => Ok(None),
                     Some(_) => Err(self.too_big(too_big)),
                 };
             }
         };
         match &self.snapshot {
-            _ if skipped => Ok(Vec::new()),
+            _ if skipped => Ok(None),
             None => {
                 for change in &committed.changes {
                     self.held_bytes += change.footprint();
                 }
                 self.held.push(committed);
-                Ok(Vec::new())
+                Ok(None)
             }
-            Some(snapshot) if snapshot.sees(committed.xid) => Ok(Vec::new()),
-            Some(_) => {
-                let mut commits = Vec::new();
-                if let Some(commit) = self.publisher.publish(&committed, &mut self.decoder)? {
-                    commits.push(commit);
-                }
-                Ok(commits)
-            }
+            Some(snapshot) if snapshot.sees(committed.xid) => Ok(None),
+            Some(_) => self.publisher.publish(&committed, &mut self.decoder),
         }
     }
 

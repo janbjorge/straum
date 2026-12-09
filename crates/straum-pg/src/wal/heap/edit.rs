@@ -12,8 +12,10 @@ use std::sync::Arc;
 use super::super::{
     Block, Problem, Record, RelationFile, SlotNumber, WalError, read_u16, read_u32, u16_at,
 };
-use super::page::{HEADER_HOFF, HEAP_HEADER, TUPLE_HEADER, tuple_from_header};
-use super::{Heap, HeapChange, HeapTuple, INIT_PAGE, Page, PageId, page_id};
+use super::page::{
+    HEADER_HOFF, HEADER_INFOMASK, HEADER_INFOMASK2, HEAP_HEADER, TUPLE_HEADER, tuple_from_header,
+};
+use super::{Heap, HeapChange, HeapTuple, INIT_PAGE, Page, page_id};
 use crate::wal::at;
 
 /// `SMGR_TRUNCATE_HEAP` in `xl_smgr_truncate.flags`: the table's own
@@ -121,8 +123,9 @@ pub(super) const OLD_ROW_BLOCK: u8 = 1;
 /// What one record does to the pages: the blocks a full-page image
 /// already set, and the row changes so far.
 pub(super) struct Edit {
-    /// The image is the page after the record, so redo leaves these be.
-    pub(super) restored: Vec<u8>,
+    /// Bit `block.id` is set when a full-page image already set that
+    /// block's page, so redo leaves it be. `block.id` is at most 32.
+    pub(super) restored: u64,
     /// The changes to rows Straum reads, in record order.
     pub(super) changes: Vec<HeapChange>,
 }
@@ -130,7 +133,7 @@ pub(super) struct Edit {
 impl Edit {
     /// Redo changes the block's page: no image already set it.
     fn redoes(&self, block: &Block) -> bool {
-        !self.restored.contains(&block.id)
+        self.restored & (1_u64 << block.id) == 0
     }
 }
 
@@ -329,20 +332,43 @@ impl Heap {
         if !self.is_tracked(block) {
             return Ok(());
         }
-        if edit.redoes(block) {
-            let Some(tuples) = multi_insert_tuples(record.block_data(block), slots.len()) else {
-                return Err(at(record.lsn, Problem::ShortHeapRecord));
-            };
-            for (slot, tuple) in slots.iter().zip(tuples) {
-                self.put(record.lsn, block, *slot, tuple)?;
+        let count = slots.len();
+        let redoes = edit.redoes(block);
+        let page = self.page_mut(record.lsn, block)?;
+        edit.changes.reserve(count);
+        if redoes {
+            let max_slot = slots.max_slot();
+            if max_slot > page.tuples.len() {
+                page.tuples.reserve(max_slot - page.tuples.len());
             }
-        }
-        for slot in slots {
-            let new = self.row(record.lsn, block, slot)?;
-            edit.changes.push(HeapChange::Insert {
-                file: block.file,
-                new,
-            });
+            let data = record.block_data(block);
+            let mut offset: usize = 0;
+            for index in 0..count {
+                let slot = slots.slot(index);
+                let Some(tuple) = next_multi_insert_tuple(data, &mut offset) else {
+                    return Err(at(record.lsn, Problem::ShortHeapRecord));
+                };
+                page.set(slot, tuple.clone())
+                    .ok_or(at(record.lsn, Problem::RowInSlotZero))?;
+                edit.changes.push(HeapChange::Insert {
+                    file: block.file,
+                    new: tuple,
+                });
+            }
+            if offset != data.len() {
+                return Err(at(record.lsn, Problem::ShortHeapRecord));
+            }
+        } else {
+            for index in 0..count {
+                let slot = slots.slot(index);
+                let Some(new) = page.get(slot).cloned() else {
+                    return Err(at(record.lsn, Problem::MissingRow));
+                };
+                edit.changes.push(HeapChange::Insert {
+                    file: block.file,
+                    new,
+                });
+            }
         }
         Ok(())
     }
@@ -387,35 +413,68 @@ impl Heap {
         {
             return Ok(());
         }
-        let mut gone: Vec<PageId> = Vec::new();
-        for id in self.pages.keys() {
+        let bytes = &mut self.bytes;
+        self.pages.retain(|id, page| {
             if id.file == file && id.block >= first_gone {
-                gone.push(*id);
+                *bytes -= page.counted;
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
+    }
+}
+
+/// The slots a bulk insert fills, borrowed from the record without copying.
+// 'a: borrows the listed slot bytes from `main` for one record.
+enum MultiInsertSlots<'a> {
+    Sequential(u16),
+    Listed(&'a [[u8; OFFSET_NUMBER]]),
+}
+
+impl MultiInsertSlots<'_> {
+    fn len(&self) -> usize {
+        match self {
+            MultiInsertSlots::Sequential(count) => usize::from(*count),
+            MultiInsertSlots::Listed(offsets) => offsets.len(),
+        }
+    }
+
+    fn slot(&self, index: usize) -> SlotNumber {
+        match self {
+            MultiInsertSlots::Sequential(_) => {
+                SlotNumber::try_from(index + 1).expect("multi-insert count fits in u16")
+            }
+            MultiInsertSlots::Listed(offsets) => u16::from_le_bytes(offsets[index]),
+        }
+    }
+
+    fn max_slot(&self) -> usize {
+        match self {
+            MultiInsertSlots::Sequential(count) => usize::from(*count),
+            MultiInsertSlots::Listed(offsets) => {
+                let mut highest: usize = 0;
+                for offset in *offsets {
+                    highest = highest.max(usize::from(u16::from_le_bytes(*offset)));
+                }
+                highest
             }
         }
-        self.forget(&gone);
-        Ok(())
     }
 }
 
 /// The slots a bulk insert fills: 1 on for a page it starts afresh, else
 /// the list after `xl_heap_multi_insert`.
-fn multi_insert_slots(record: &Record, main: &[u8]) -> Option<Vec<SlotNumber>> {
+fn multi_insert_slots<'a>(record: &Record, main: &'a [u8]) -> Option<MultiInsertSlots<'a>> {
     let count = read_u16(&main[MULTI_INSERT_COUNT]);
-    let mut slots = Vec::with_capacity(usize::from(count));
     if record.info & INIT_PAGE != 0 {
-        for slot in 1..=count {
-            slots.push(slot);
-        }
-        return Some(slots);
+        return Some(MultiInsertSlots::Sequential(count));
     }
     let end = MULTI_INSERT_SIZE + OFFSET_NUMBER * usize::from(count);
     let listed = main.get(MULTI_INSERT_SIZE..end)?;
     let (offsets, _) = listed.as_chunks::<OFFSET_NUMBER>();
-    for offset in offsets {
-        slots.push(u16::from_le_bytes(*offset));
-    }
-    Some(slots)
+    Some(MultiInsertSlots::Listed(offsets))
 }
 
 /// One list a prune record may carry: there if `flag` is set, each item
@@ -481,60 +540,271 @@ fn header_and_body(data: &[u8]) -> Option<HeapTuple> {
 /// logged bytes, with the prefix and suffix it shares with the old row
 /// taken from that.
 fn updated(data: &[u8], flags: u8, old: &HeapTuple) -> Option<HeapTuple> {
-    let mut at = 0;
+    let mut offset = 0;
     let mut prefix = 0;
     if flags & UPDATE_PREFIX_FROM_OLD != 0 {
-        prefix = count_at(data, at)?;
-        at += UPDATE_SHARED_LENGTH;
+        prefix = count_at(data, offset)?;
+        offset += UPDATE_SHARED_LENGTH;
     }
     let mut suffix = 0;
     if flags & UPDATE_SUFFIX_FROM_OLD != 0 {
-        suffix = count_at(data, at)?;
-        at += UPDATE_SHARED_LENGTH;
+        suffix = count_at(data, offset)?;
+        offset += UPDATE_SHARED_LENGTH;
     }
-    let header = data.get(at..at + HEAP_HEADER)?;
+    let header = data.get(offset..offset + HEAP_HEADER)?;
+    let infomask2 = read_u16(&header[HEADER_INFOMASK2]);
+    let infomask = read_u16(&header[HEADER_INFOMASK]);
     let hoff = header[HEADER_HOFF];
-    let logged = &data[at + HEAP_HEADER..];
-    // The shared prefix goes after the null bitmap, the suffix last.
-    let (bitmap, shared_prefix) = if prefix > 0 {
-        let bitmap = usize::from(hoff).checked_sub(TUPLE_HEADER)?;
-        (bitmap, old.columns()?.get(..prefix)?)
+    let logged = &data[offset + HEAP_HEADER..];
+    let body: Arc<[u8]> = if prefix == 0 && suffix == 0 {
+        Arc::from(logged)
     } else {
-        (0, &[][..])
+        // The shared prefix goes after the null bitmap, the suffix last.
+        let (bitmap, shared_prefix) = if prefix > 0 {
+            let bitmap = usize::from(hoff).checked_sub(TUPLE_HEADER)?;
+            (bitmap, old.columns()?.get(..prefix)?)
+        } else {
+            (0, &[][..])
+        };
+        let (logged_bitmap, logged_rest) = (logged.get(..bitmap)?, &logged[bitmap..]);
+        let shared_suffix = &old.body[old.body.len().checked_sub(suffix)?..];
+        // Collected straight into the `Arc`, one copy: through a `Vec` it was
+        // two (`physical_wal_bench`).
+        logged_bitmap
+            .iter()
+            .chain(shared_prefix)
+            .chain(logged_rest)
+            .chain(shared_suffix)
+            .copied()
+            .collect()
     };
-    let (logged_bitmap, logged_rest) = (logged.get(..bitmap)?, &logged[bitmap..]);
-    let shared_suffix = &old.body[old.body.len().checked_sub(suffix)?..];
-    // Collected straight into the `Arc`, one copy: through a `Vec` it was
-    // two (`physical_wal_bench`).
-    let body: Arc<[u8]> = logged_bitmap
-        .iter()
-        .chain(shared_prefix)
-        .chain(logged_rest)
-        .chain(shared_suffix)
-        .copied()
-        .collect();
     Some(HeapTuple {
+        infomask2,
+        infomask,
+        hoff,
         body,
-        ..tuple_from_header(header, &[])
     })
 }
 
-/// `count` rows, each an `xl_multi_insert_tuple` at a 2-byte boundary
-/// and then its bytes from the null bitmap on.
-fn multi_insert_tuples(data: &[u8], count: usize) -> Option<Vec<HeapTuple>> {
-    let mut at: usize = 0;
-    let mut tuples = Vec::with_capacity(count);
-    for _ in 0..count {
-        at = at.next_multiple_of(MULTI_INSERT_TUPLE_ALIGNMENT);
-        let header = data.get(at..at + MULTI_INSERT_TUPLE)?;
-        let length = usize::from(read_u16(&header[MULTI_INSERT_TUPLE_LENGTH]));
-        at += MULTI_INSERT_TUPLE;
-        let heap_header = &header[MULTI_INSERT_TUPLE_LENGTH.end..];
-        tuples.push(tuple_from_header(heap_header, data.get(at..at + length)?));
-        at += length;
+/// Reads the next row of a bulk insert at a 2-byte boundary, advancing
+/// `offset` past its bytes.
+fn next_multi_insert_tuple(data: &[u8], offset: &mut usize) -> Option<HeapTuple> {
+    *offset = offset.next_multiple_of(MULTI_INSERT_TUPLE_ALIGNMENT);
+    let header = data.get(*offset..*offset + MULTI_INSERT_TUPLE)?;
+    let length = usize::from(read_u16(&header[MULTI_INSERT_TUPLE_LENGTH]));
+    *offset += MULTI_INSERT_TUPLE;
+    let body = data.get(*offset..*offset + length)?;
+    *offset += length;
+    let heap_header = &header[MULTI_INSERT_TUPLE_LENGTH.end..];
+    Some(tuple_from_header(heap_header, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::super::page::TUPLE_HEADER;
+    use super::*;
+    use crate::wal::heap::{HEAP_INSERT, HEAP2_MULTI_INSERT, SMGR_TRUNCATE};
+    use crate::wal::test_support::{
+        BlockSpec, FILE, ROW_HEADER, ROW_PADDING, Spec, TEST_LSN, assemble, decode,
+    };
+    use crate::wal::{RESOURCE_MANAGER_HEAP, RESOURCE_MANAGER_HEAP2, RESOURCE_MANAGER_STORAGE};
+
+    fn record_at(lsn: u64, spec: &Spec) -> Record {
+        let bytes = assemble(spec);
+        let end = lsn + u64::try_from(bytes.len()).unwrap();
+        decode(lsn, end, bytes).unwrap()
     }
-    if at != data.len() {
-        return None;
+
+    fn sample_tuple(columns: &[u8]) -> HeapTuple {
+        let mut body = vec![0; ROW_PADDING];
+        body.extend_from_slice(columns);
+        HeapTuple {
+            infomask2: 1,
+            infomask: 0,
+            hoff: ROW_HEADER,
+            body: body.into(),
+        }
     }
-    Some(tuples)
+
+    fn logged_bytes(tuple: &HeapTuple) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&tuple.infomask2.to_le_bytes());
+        bytes.extend_from_slice(&tuple.infomask.to_le_bytes());
+        bytes.push(tuple.hoff);
+        bytes.extend_from_slice(&tuple.body);
+        bytes
+    }
+
+    #[test]
+    fn updated_handles_plain_and_shared_prefix_suffix() {
+        let old = sample_tuple(b"prefix-middle-suffix");
+        let plain = sample_tuple(b"completely different");
+        // Fast path: prefix == 0 && suffix == 0.
+        assert_eq!(updated(&logged_bytes(&plain), 0, &old), Some(plain.clone()));
+        // Prefix only.
+        let mut data = 7_u16.to_le_bytes().to_vec();
+        data.extend(logged_bytes(&sample_tuple(b"changed")));
+        let expected_prefix = sample_tuple(b"prefix-changed");
+        assert_eq!(
+            updated(&data, UPDATE_PREFIX_FROM_OLD, &old),
+            Some(expected_prefix)
+        );
+        // Suffix only.
+        let mut data = 7_u16.to_le_bytes().to_vec();
+        data.extend(logged_bytes(&sample_tuple(b"head")));
+        let expected_suffix = sample_tuple(b"head-suffix");
+        assert_eq!(
+            updated(&data, UPDATE_SUFFIX_FROM_OLD, &old),
+            Some(expected_suffix)
+        );
+        // Both prefix and suffix.
+        let mut data = 7_u16.to_le_bytes().to_vec();
+        data.extend(7_u16.to_le_bytes());
+        data.extend(logged_bytes(&sample_tuple(b"NEW")));
+        let expected_both = sample_tuple(b"prefix-NEW-suffix");
+        let both_flags = UPDATE_PREFIX_FROM_OLD | UPDATE_SUFFIX_FROM_OLD;
+        assert_eq!(updated(&data, both_flags, &old), Some(expected_both));
+        // Negative cases: short header, suffix past old body, hoff below header.
+        assert_eq!(updated(&[0; HEAP_HEADER - 1], 0, &old), None);
+        let mut bad_suffix = 999_u16.to_le_bytes().to_vec();
+        bad_suffix.extend(logged_bytes(&sample_tuple(b"x")));
+        assert_eq!(updated(&bad_suffix, UPDATE_SUFFIX_FROM_OLD, &old), None);
+        let mut bad_hoff = 1_u16.to_le_bytes().to_vec();
+        let mut broken = sample_tuple(b"x");
+        broken.hoff = u8::try_from(TUPLE_HEADER - 1).unwrap();
+        bad_hoff.extend(logged_bytes(&broken));
+        assert_eq!(updated(&bad_hoff, UPDATE_PREFIX_FROM_OLD, &old), None);
+    }
+
+    #[test]
+    fn evict_and_truncate_keep_bytes_accounting_exact() {
+        let mut heap = Heap::new(HashSet::from([FILE]), 18);
+        let mut lsn = TEST_LSN;
+        for number in 0..5_u32 {
+            let row = sample_tuple(&vec![b'a'; usize::try_from(number + 1).unwrap() * 10]);
+            let block = BlockSpec {
+                id: MAIN_BLOCK,
+                fork: 0,
+                will_init: true,
+                file: FILE,
+                number,
+                image: None,
+                data: logged_bytes(&row),
+            };
+            let mut main = 1_u16.to_le_bytes().to_vec();
+            main.push(0);
+            let record = record_at(
+                lsn,
+                &Spec {
+                    xid: 1,
+                    resource_manager: RESOURCE_MANAGER_HEAP,
+                    info: HEAP_INSERT | INIT_PAGE,
+                    toplevel_xid: None,
+                    origin: false,
+                    blocks: vec![block],
+                    main,
+                },
+            );
+            lsn = record.next();
+            heap.apply(&record).unwrap();
+            assert_eq!(heap.bytes(), heap.recount());
+        }
+        // Truncate pages 3 and 4, keeping 0, 1 and 2.
+        let mut main = Vec::new();
+        main.extend_from_slice(&3_u32.to_le_bytes());
+        main.extend_from_slice(&FILE.tablespace.to_le_bytes());
+        main.extend_from_slice(&FILE.database.to_le_bytes());
+        main.extend_from_slice(&FILE.relation.to_le_bytes());
+        main.extend_from_slice(&SMGR_TRUNCATE_HEAP.to_le_bytes());
+        let truncate = record_at(
+            lsn,
+            &Spec {
+                xid: 0,
+                resource_manager: RESOURCE_MANAGER_STORAGE,
+                info: SMGR_TRUNCATE,
+                toplevel_xid: None,
+                origin: false,
+                blocks: Vec::new(),
+                main,
+            },
+        );
+        heap.apply(&truncate).unwrap();
+        assert_eq!(heap.pages().count(), 3);
+        assert_eq!(heap.bytes(), heap.recount());
+        // Evict pages 0 and 1 via their LSN, keeping page 2.
+        let cutoff = heap
+            .page(super::super::PageId {
+                file: FILE,
+                block: 1,
+            })
+            .unwrap()
+            .lsn;
+        heap.evict(cutoff);
+        assert_eq!(heap.pages().count(), 1);
+        assert_eq!(heap.bytes(), heap.recount());
+    }
+
+    #[test]
+    fn multi_insert_streaming_checks_slot_zero_and_truncation() {
+        let mut heap = Heap::new(HashSet::from([FILE]), 18);
+        let row = sample_tuple(b"bulk");
+        let mut data = Vec::new();
+        data.extend_from_slice(&u16::try_from(row.body.len()).unwrap().to_le_bytes());
+        data.extend_from_slice(&logged_bytes(&row));
+        // Valid init-page multi_insert.
+        let mut main = vec![0_u8; MULTI_INSERT_SIZE];
+        main[MULTI_INSERT_COUNT].copy_from_slice(&1_u16.to_le_bytes());
+        let ok = record_at(
+            TEST_LSN,
+            &Spec {
+                xid: 1,
+                resource_manager: RESOURCE_MANAGER_HEAP2,
+                info: HEAP2_MULTI_INSERT | INIT_PAGE,
+                toplevel_xid: None,
+                origin: false,
+                blocks: vec![BlockSpec {
+                    id: MAIN_BLOCK,
+                    fork: 0,
+                    will_init: true,
+                    file: FILE,
+                    number: 0,
+                    image: None,
+                    data: data.clone(),
+                }],
+                main,
+            },
+        );
+        assert_eq!(heap.apply(&ok).unwrap().len(), 1);
+        assert_eq!(heap.bytes(), heap.recount());
+        // Slot zero in listed slots fails with RowInSlotZero.
+        let mut bad_main = vec![0_u8; MULTI_INSERT_SIZE];
+        bad_main[MULTI_INSERT_COUNT].copy_from_slice(&1_u16.to_le_bytes());
+        bad_main.extend_from_slice(&0_u16.to_le_bytes());
+        let slot_zero = record_at(
+            TEST_LSN + 64,
+            &Spec {
+                xid: 1,
+                resource_manager: RESOURCE_MANAGER_HEAP2,
+                info: HEAP2_MULTI_INSERT,
+                toplevel_xid: None,
+                origin: false,
+                blocks: vec![BlockSpec {
+                    id: MAIN_BLOCK,
+                    fork: 0,
+                    will_init: false,
+                    file: FILE,
+                    number: 0,
+                    image: None,
+                    data,
+                }],
+                main: bad_main,
+            },
+        );
+        assert_eq!(
+            heap.apply(&slot_zero),
+            Err(at(TEST_LSN + 64, Problem::RowInSlotZero))
+        );
+    }
 }

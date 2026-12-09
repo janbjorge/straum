@@ -69,17 +69,12 @@ pub(crate) struct Transactions {
 /// What one xid holds: its changes with the LSN of each one's record.
 #[derive(Default)]
 struct Held {
-    changes: Vec<HeldChange>,
+    changes: Vec<HeapChange>,
+    lsns: Vec<u64>,
     /// The changes' footprints, summed.
     bytes: usize,
     /// It made more changes than the limit; none of them is kept.
     over: bool,
-}
-
-/// A held change and the LSN of the record that made it.
-struct HeldChange {
-    lsn: u64,
-    change: HeapChange,
 }
 
 // Straum starts at a redo point, so a transaction running there may have
@@ -130,19 +125,27 @@ impl Transactions {
             return;
         }
         let held = self.held.entry(xid).or_default();
+        if held.over {
+            changes.clear();
+            return;
+        }
+        if held.changes.len().saturating_add(changes.len()) > self.limit {
+            held.over = true;
+            held.changes = Vec::new();
+            held.lsns = Vec::new();
+            self.bytes -= held.bytes;
+            held.bytes = 0;
+            changes.clear();
+            return;
+        }
+        held.changes.reserve(changes.len());
+        held.lsns.reserve(changes.len());
         for change in changes.drain(..) {
-            if held.changes.len() >= self.limit {
-                held.over = true;
-                held.changes = Vec::new();
-                self.bytes -= held.bytes;
-                held.bytes = 0;
-            }
-            if !held.over {
-                let bytes = change.footprint();
-                held.bytes += bytes;
-                self.bytes += bytes;
-                held.changes.push(HeldChange { lsn, change });
-            }
+            let bytes = change.footprint();
+            held.bytes += bytes;
+            self.bytes += bytes;
+            held.changes.push(change);
+            held.lsns.push(lsn);
         }
     }
 
@@ -179,7 +182,7 @@ impl Transactions {
                 Ok(None)
             }
             Event::Abort(ending) => {
-                self.ended(&ending);
+                self.abort(&ending);
                 Ok(None)
             }
             Event::Commit(ending) => self.commit(&ending, lsn, end),
@@ -190,11 +193,28 @@ impl Transactions {
     /// commit is whole and changed or invalidated a table.
     fn commit(&mut self, ending: &Ending, lsn: u64, end: u64) -> Result<Option<Committed>, TooBig> {
         let whole = self.whole(ending.xid);
-        let held = self.ended(ending);
-        if !whole {
-            if let Some(dropped) = &mut self.dropped {
-                dropped.insert(ending.xid);
+        self.mark_ended(ending.xid);
+        if ending.subxacts.is_empty() {
+            let part = self.take_one(ending.xid);
+            if !whole {
+                self.record_dropped(ending.xid);
+                return Ok(None);
             }
+            let changes = match part {
+                Some(part) if part.over => {
+                    return Err(TooBig {
+                        xid: ending.xid,
+                        lsn,
+                    });
+                }
+                Some(part) => part.changes,
+                None => Vec::new(),
+            };
+            return Ok(finish_commit(ending, lsn, end, changes));
+        }
+        let held = self.take_all(ending);
+        if !whole {
+            self.record_dropped(ending.xid);
             return Ok(None);
         }
         let mut over = false;
@@ -209,9 +229,6 @@ impl Transactions {
                 lsn,
             });
         }
-        // pgoutput sends nothing for a transaction that changed no
-        // published table. One that invalidated a table may have changed
-        // how its rows read, so it still comes.
         if no_changes && ending.invalidated.is_empty() {
             return Ok(None);
         }
@@ -255,16 +272,14 @@ impl Transactions {
         // Every xid before the oldest has ended. One with no ending in
         // the WAL died in a crash.
         let oldest = running.oldest_xid;
-        let mut ended = Vec::new();
-        for (xid, held) in &self.held {
-            if !follows(*xid, oldest) {
-                ended.push(*xid);
-                self.bytes -= held.bytes;
+        let bytes = &mut self.bytes;
+        self.held.retain(|xid, held| {
+            let keep = follows(*xid, oldest);
+            if !keep {
+                *bytes -= held.bytes;
             }
-        }
-        for xid in ended {
-            self.held.remove(&xid);
-        }
+            keep
+        });
         if let Start::From {
             running: waiting, ..
         } = &mut self.start
@@ -303,31 +318,54 @@ impl Transactions {
         self.dropped = None;
     }
 
-    /// Drops what `ending` ends, and gives back what was held for it.
-    fn ended(&mut self, ending: &Ending) -> Vec<Held> {
+    /// Marks `xid` as ended in the consistency tracker.
+    fn mark_ended(&mut self, xid: TransactionId) {
         match &mut self.start {
             Start::Unknown { ended } => {
-                ended.insert(ending.xid);
+                ended.insert(xid);
             }
             Start::From { running, .. } => {
-                running.remove(&ending.xid);
+                running.remove(&xid);
             }
             Start::Whole => {}
         }
-        let mut held = Vec::new();
-        self.take_held(ending.xid, &mut held);
-        for subxact in &ending.subxacts {
-            self.take_held(*subxact, &mut held);
-        }
-        held
     }
 
-    /// Moves what `xid` held into `held`.
-    fn take_held(&mut self, xid: TransactionId, held: &mut Vec<Held>) {
-        if let Some(part) = self.held.remove(&xid) {
-            self.bytes -= part.bytes;
+    /// Records `xid` as a commit dropped before the consistent point.
+    fn record_dropped(&mut self, xid: TransactionId) {
+        if let Some(dropped) = &mut self.dropped {
+            dropped.insert(xid);
+        }
+    }
+
+    /// Removes and returns what `xid` held.
+    fn take_one(&mut self, xid: TransactionId) -> Option<Held> {
+        let part = self.held.remove(&xid)?;
+        self.bytes -= part.bytes;
+        Some(part)
+    }
+
+    /// Drops what `ending` held on abort without allocating a list.
+    fn abort(&mut self, ending: &Ending) {
+        self.mark_ended(ending.xid);
+        let _ = self.take_one(ending.xid);
+        for subxact in &ending.subxacts {
+            let _ = self.take_one(*subxact);
+        }
+    }
+
+    /// Takes what `ending` and its subtransactions held.
+    fn take_all(&mut self, ending: &Ending) -> Vec<Held> {
+        let mut held = Vec::with_capacity(1 + ending.subxacts.len());
+        if let Some(part) = self.take_one(ending.xid) {
             held.push(part);
         }
+        for subxact in &ending.subxacts {
+            if let Some(part) = self.take_one(*subxact) {
+                held.push(part);
+            }
+        }
+        held
     }
 
     #[cfg(test)]
@@ -335,9 +373,10 @@ impl Transactions {
         let mut counted = 0;
         let mut changes = 0;
         for held in self.held.values() {
+            assert_eq!(held.changes.len(), held.lsns.len(), "SoA lengths match");
             changes += held.changes.len();
-            for held_change in &held.changes {
-                counted += held_change.change.footprint();
+            for change in &held.changes {
+                counted += change.footprint();
             }
         }
         assert_eq!(self.bytes, counted, "bytes as counted");
@@ -350,32 +389,55 @@ impl Transactions {
     }
 }
 
+/// Builds a commit when the transaction changed or invalidated a table.
+fn finish_commit(
+    ending: &Ending,
+    lsn: u64,
+    end: u64,
+    changes: Vec<HeapChange>,
+) -> Option<Committed> {
+    // pgoutput sends nothing for a transaction that changed no
+    // published table. One that invalidated a table may have changed
+    // how its rows read, so it still comes.
+    if changes.is_empty() && ending.invalidated.is_empty() {
+        return None;
+    }
+    Some(Committed {
+        xid: ending.xid,
+        lsn,
+        end,
+        time: ending.time,
+        changes,
+    })
+}
+
 /// Each xid's changes, in WAL order, merged by LSN as the reorder buffer
 /// replays them.
 fn merge_by_lsn(mut held: Vec<Held>) -> Vec<HeapChange> {
-    // One xid, no subtransactions: its changes came in WAL order, and the
-    // sort's copies were the cost of most commits.
+    // One xid held changes: they already came in WAL order.
     if let [part] = held.as_mut_slice() {
-        let mut changes = Vec::with_capacity(part.changes.len());
-        for held_change in std::mem::take(&mut part.changes) {
-            changes.push(held_change.change);
-        }
-        return changes;
+        return std::mem::take(&mut part.changes);
     }
-    let mut changes = Vec::new();
+    let mut total = 0;
+    for part in &held {
+        total += part.changes.len();
+    }
+    let mut pairs = Vec::with_capacity(total);
     for part in held {
-        changes.extend(part.changes);
+        for (lsn, change) in part.lsns.into_iter().zip(part.changes) {
+            pairs.push((lsn, change));
+        }
     }
-    changes.sort_by_key(lsn_of);
-    let mut merged = Vec::with_capacity(changes.len());
-    for held_change in changes {
-        merged.push(held_change.change);
+    pairs.sort_by_key(lsn_of);
+    let mut merged = Vec::with_capacity(pairs.len());
+    for (_, change) in pairs {
+        merged.push(change);
     }
     merged
 }
 
-fn lsn_of(held_change: &HeldChange) -> u64 {
-    held_change.lsn
+fn lsn_of(pair: &(u64, HeapChange)) -> u64 {
+    pair.0
 }
 
 /// `xid` is `from` or later, as xids wrap: `TransactionIdFollowsOrEquals`.
@@ -928,5 +990,84 @@ mod tests {
         for xid in [0, 1, 105, 105 + (1 << 31), u32::MAX] {
             assert!(!nothing.sees(xid), "{xid}");
         }
+    }
+
+    #[test]
+    fn single_xid_fast_path_reuses_held_buffer_and_handles_over_and_empty() {
+        let mut transactions = Transactions::new(3);
+        transactions
+            .event(running(10, 10, Vec::new()), 1, 2)
+            .unwrap();
+        // Single-xid commit with changes reuses the exact Vec allocation (O(1) move).
+        let mut batch = vec![change(1), change(2), change(3)];
+        transactions.hold(10, 100, &mut batch);
+        assert_eq!(batch, []);
+        let expected_ptr = transactions.held.get(&10).unwrap().changes.as_ptr();
+        let committed = transactions
+            .event(Event::Commit(ending(10, Vec::new())), 110, 120)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.changes.as_ptr(), expected_ptr);
+        assert_eq!(committed.changes, vec![change(1), change(2), change(3)]);
+        assert_eq!(transactions.bytes(), 0);
+        // Empty single-xid commit without invalidation yields None.
+        assert_eq!(
+            transactions
+                .event(Event::Commit(ending(11, Vec::new())), 120, 130)
+                .unwrap(),
+            None
+        );
+        // Single-xid batch over limit short-circuits and clears input; later hold exits early.
+        let mut big_batch = vec![change(1), change(2), change(3), change(4)];
+        transactions.hold(12, 130, &mut big_batch);
+        assert_eq!(big_batch, []);
+        assert_eq!(transactions.bytes(), 0);
+        let mut after_over = vec![change(5)];
+        transactions.hold(12, 140, &mut after_over);
+        assert_eq!(after_over, []);
+        assert_eq!(transactions.bytes(), 0);
+        assert_eq!(
+            transactions.event(Event::Commit(ending(12, Vec::new())), 150, 160),
+            Err(TooBig { xid: 12, lsn: 150 })
+        );
+    }
+
+    #[test]
+    fn multi_subxact_merges_by_lsn_and_batch_limit_resets_bytes() {
+        let mut transactions = Transactions::new(2);
+        transactions
+            .event(running(20, 20, Vec::new()), 1, 2)
+            .unwrap();
+        // Interleaved LSNs across top xid and two subxacts come out in LSN order.
+        let mut batch = vec![change(10)];
+        transactions.hold(20, 10, &mut batch);
+        batch.push(change(20));
+        transactions.hold(21, 20, &mut batch);
+        batch.push(change(30));
+        transactions.hold(20, 30, &mut batch);
+        batch.push(change(15));
+        transactions.hold(22, 15, &mut batch);
+        assert_eq!(transactions.held_changes(), 4);
+        let committed = transactions
+            .event(Event::Commit(ending(20, vec![21, 22])), 40, 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            committed.changes,
+            vec![change(10), change(15), change(20), change(30)]
+        );
+        assert_eq!(transactions.bytes(), 0);
+        // Partial hold followed by a batch that crosses the limit drops bytes to zero.
+        batch.push(change(1));
+        transactions.hold(23, 60, &mut batch);
+        assert!(transactions.bytes() > 0);
+        batch.extend([change(2), change(3)]);
+        transactions.hold(23, 70, &mut batch);
+        assert_eq!(batch, []);
+        assert_eq!(transactions.bytes(), 0);
+        assert_eq!(
+            transactions.event(Event::Commit(ending(23, Vec::new())), 80, 90),
+            Err(TooBig { xid: 23, lsn: 80 })
+        );
     }
 }

@@ -6,15 +6,15 @@
 //! `pg_attribute`, with the enum labels `catalog/query.rs` reads. After DDL the
 //! query waits for a snapshot that sees the DDL's commit.
 
-use std::collections::HashMap;
 use std::io;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use postgres_protocol::escape::escape_literal;
 use straum_app::{Commit, Lsn};
-use straum_domain::Datum;
+use straum_domain::{Datum, FastMap};
 
 use crate::Dsn;
 use crate::catalog::{self, Checked, VERSION_NUM_PER_MAJOR};
@@ -354,11 +354,11 @@ pub(crate) fn read_layouts(
         let table = tables.last_mut().ok_or_else(unknown_shape)?;
         push_attribute(table, &attribute, spec_use(checked, &attribute))?;
     }
-    let mut labels = HashMap::new();
+    let mut labels = FastMap::default();
     for label in catalog::labels(connection, &names)? {
         let read = Label {
             enum_type: label.type_oid,
-            text: label.label,
+            text: Arc::from(label.label),
         };
         labels.insert(label.oid, read);
     }
