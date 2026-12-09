@@ -11,9 +11,9 @@
 //! the queue holds a few commits ahead of it, at most
 //! `--max-stream-memory` bytes, and the thread waits for room.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -82,6 +82,9 @@ pub(crate) struct Stream {
     /// The last commit handed out. Asking for the next one means it is
     /// applied.
     applied: Lsn,
+    /// Cached once `shared.loading` is cleared, so `next` does not store
+    /// on every commit.
+    loaded: bool,
 }
 
 /// What the writer and the stream's thread both read and write.
@@ -103,6 +106,11 @@ struct Shared {
     queued_changes: AtomicUsize,
     /// The queue's commits' footprints, summed.
     queued_bytes: AtomicUsize,
+    /// Set while the stream thread waits for queue room, so `count_out`
+    /// only locks `room_lock` when the thread may be asleep.
+    room_waiting: AtomicBool,
+    room_lock: Mutex<()>,
+    room_ready: Condvar,
     /// A physical stream's state before its load: how far it is from
     /// where every later commit is whole, the load's snapshot with the WAL
     /// position it was taken at, for the thread to take, and what the
@@ -127,6 +135,9 @@ impl Shared {
             queued_commits: AtomicUsize::new(0),
             queued_changes: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
+            room_waiting: AtomicBool::new(false),
+            room_lock: Mutex::new(()),
+            room_ready: Condvar::new(),
             consistency: Mutex::new(Consistency::Unknown),
             snapshot: Mutex::new(None),
             sight: Mutex::new(None),
@@ -175,6 +186,8 @@ impl Stream {
         let closer = connection.closer()?;
         let (commits, receiver) = mpsc::channel();
         let applied = Lsn(shared.applied.load(Ordering::Acquire));
+        let loading = shared.loading.load(Ordering::Acquire);
+        let before_load = matches!(reader, Reader::Physical(_)) && loading;
         let shared = Arc::new(shared);
         let thread = StreamThread {
             connection,
@@ -189,6 +202,7 @@ impl Stream {
             },
             last_report: Instant::now(),
             max_stream_memory,
+            before_load,
         };
         let thread = thread::Builder::new()
             .name("straum-stream".into())
@@ -200,6 +214,7 @@ impl Stream {
             others: Vec::new(),
             thread: Some(thread),
             applied,
+            loaded: !loading,
         })
     }
 
@@ -246,23 +261,40 @@ impl Stream {
             .queued_changes
             .fetch_sub(size.changes, Ordering::AcqRel);
         shared.queued_bytes.fetch_sub(size.bytes, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if shared.room_waiting.load(Ordering::Relaxed)
+            && let Ok(guard) = shared.room_lock.lock()
+        {
+            shared.room_ready.notify_one();
+            drop(guard);
+        }
     }
 
     /// The next commit, waiting at most `wait` for one. The first call
     /// ends the load, and the queue's bounds hold from then on.
     pub(crate) fn next(&mut self, wait: Duration) -> Result<Option<Commit>, Error> {
-        self.shared.loading.store(false, Ordering::Release);
-        self.shared.applied.store(self.applied.0, Ordering::Release);
-        match self.commits.recv_timeout(wait) {
-            Ok(Ok(queued)) => {
-                self.applied = queued.commit.lsn;
-                self.count_out(queued.size);
-                Ok(Some(queued.commit))
-            }
-            Ok(Err(error)) => Err(error),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(Error::Stopped),
+        if !self.loaded {
+            self.shared.loading.store(false, Ordering::Release);
+            self.loaded = true;
         }
+        self.shared.applied.store(self.applied.0, Ordering::Release);
+        let item = if wait.is_zero() {
+            match self.commits.try_recv() {
+                Ok(item) => item,
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => return Err(Error::Stopped),
+            }
+        } else {
+            match self.commits.recv_timeout(wait) {
+                Ok(item) => item,
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::Stopped),
+            }
+        };
+        let queued = item?;
+        self.applied = queued.commit.lsn;
+        self.count_out(queued.size);
+        Ok(Some(queued.commit))
     }
 
     /// Every commit up to here is applied, as of the thread's last report:
@@ -322,7 +354,11 @@ impl Stream {
 impl Drop for Stream {
     /// Stops the thread and closes the connection, which drops the slot.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.shared.room_lock.lock() {
+            self.shared.room_ready.notify_one();
+            drop(guard);
+        }
         self.closer.close();
         for other in &self.others {
             other.close();
@@ -351,6 +387,9 @@ struct StreamThread {
     /// What the last report told the server, and what it knew applied.
     reported: Reported,
     last_report: Instant,
+    /// Set for a non-resumed physical stream until the load's snapshot is
+    /// accepted.
+    before_load: bool,
 }
 
 impl StreamThread {
@@ -373,7 +412,7 @@ impl StreamThread {
 
     fn serve(&mut self) -> Result<(), Error> {
         while !self.shared.stop.load(Ordering::Acquire) {
-            if !self.before_load()? {
+            if self.before_load && !self.before_load()? {
                 return Ok(());
             }
             // libpq takes the notices and settings a walsender may send at
@@ -412,6 +451,9 @@ impl StreamThread {
             return Ok(true);
         };
         let (sight, commits) = replay.pipeline.see(snapshot, at)?;
+        if matches!(sight, Sight::Through(_)) {
+            self.before_load = false;
+        }
         *self.shared.sight.lock().map_err(|_| Error::Stopped)? = Some(sight);
         self.deliver_commits(commits)
     }
@@ -419,32 +461,31 @@ impl StreamThread {
     /// `false` once the writer is gone.
     fn copy_data(&mut self, data: &[u8]) -> Result<bool, Error> {
         match pgoutput::copy_message(data)? {
-            CopyMessage::XLogData { start, bytes } => {
-                let commits = match &mut self.reader {
-                    Reader::Logical(decoder) => decoder
-                        .feed(&pgoutput::decode(bytes)?)?
-                        .into_iter()
-                        .collect(),
-                    // The wait after DDL holds this thread, so it answers
-                    // the server there too.
-                    Reader::Physical(replay) => replay.feed(start, bytes, &mut || {
+            CopyMessage::XLogData { start, bytes } => match &mut self.reader {
+                Reader::Logical(decoder) => {
+                    if let Some(commit) = decoder.feed(&pgoutput::decode(bytes)?)? {
+                        return self.deliver_commit(commit);
+                    }
+                }
+                // The wait after DDL holds this thread, so it answers
+                // the server there too.
+                Reader::Physical(replay) => {
+                    let commits = replay.feed(start, bytes, &mut || {
                         if self.last_report.elapsed() >= REPORT_INTERVAL {
                             let position = self.reported.position.0;
                             self.connection.send_copy_data(&status_update(position))?;
                             self.last_report = Instant::now();
                         }
                         Ok(())
-                    })?,
-                };
-                if let Reader::Physical(replay) = &mut self.reader {
+                    })?;
                     let found = replay.pipeline.take_safe();
                     if !found.is_empty() {
                         let mut safe = self.shared.safe.lock().map_err(|_| Error::Stopped)?;
                         safe.extend(found);
                     }
+                    return self.deliver_commits(commits);
                 }
-                return self.deliver_commits(commits);
-            }
+            },
             CopyMessage::Keepalive { end, reply } => {
                 if !self.reader.in_transaction() {
                     self.idle = self.idle.max(Lsn(end));
@@ -457,12 +498,18 @@ impl StreamThread {
         Ok(true)
     }
 
+    /// Queues one commit. `false` once the writer is gone or the stream
+    /// is stopping.
+    fn deliver_commit(&mut self, commit: Commit) -> Result<bool, Error> {
+        self.sent = commit.lsn;
+        self.deliver(Ok(commit))
+    }
+
     /// Queues each commit in order. `false` once the writer is gone or the
     /// stream is stopping.
     fn deliver_commits(&mut self, commits: Vec<Commit>) -> Result<bool, Error> {
         for commit in commits {
-            self.sent = commit.lsn;
-            if !self.deliver(Ok(commit))? {
+            if !self.deliver_commit(commit)? {
                 return Ok(false);
             }
         }
@@ -477,16 +524,8 @@ impl StreamThread {
             Ok(commit) => Size::of(commit),
             Err(_) => Size::NOTHING,
         };
-        while self.room(size)? == Room::Full {
-            if self.shared.stop.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            // An error waits without a report: a report that fails would
-            // drop the error, and the writer would see only a stop.
-            if item.is_ok() && self.last_report.elapsed() >= REPORT_INTERVAL {
-                self.report()?;
-            }
-            thread::sleep(WAIT);
+        if !self.wait_for_room(size, item.is_ok())? {
+            return Ok(false);
         }
         // Counted before it is sent: the writer may take it and count it
         // out at once.
@@ -498,6 +537,36 @@ impl StreamThread {
         shared.queued_bytes.fetch_add(size.bytes, Ordering::AcqRel);
         let item = item.map(|commit| Queued { commit, size });
         Ok(self.commits.send(item).is_ok())
+    }
+
+    /// Waits on the queue's condition variable until `size` fits or the
+    /// stream stops, reporting to the server when `send_reports` is set.
+    fn wait_for_room(&mut self, size: Size, send_reports: bool) -> Result<bool, Error> {
+        while self.room(size)? == Room::Full {
+            if self.shared.stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            // An error waits without a report: a report that fails would
+            // drop the error, and the writer would see only a stop.
+            let wait = if send_reports {
+                let elapsed = self.last_report.elapsed();
+                if elapsed >= REPORT_INTERVAL {
+                    self.report()?;
+                    continue;
+                }
+                REPORT_INTERVAL.saturating_sub(elapsed)
+            } else {
+                REPORT_INTERVAL
+            };
+            let guard = self.shared.room_lock.lock().map_err(|_| Error::Stopped)?;
+            self.shared.room_waiting.store(true, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            if !self.shared.stop.load(Ordering::Acquire) && self.room(size)? == Room::Full {
+                let _ = self.shared.room_ready.wait_timeout(guard, wait);
+            }
+            self.shared.room_waiting.store(false, Ordering::Relaxed);
+        }
+        Ok(true)
     }
 
     /// Whether an item of `size` may be queued now. While the tables load
@@ -606,17 +675,19 @@ fn has_room(queued: usize, added: usize, bound: usize) -> bool {
 
 /// A standby status update saying the server may recycle the WAL before
 /// `done`.
-pub(crate) fn status_update(done: u64) -> Vec<u8> {
+pub(crate) fn status_update(done: u64) -> [u8; STATUS_UPDATE_SIZE] {
     let now = value::timestamp_micros(SystemTime::now());
-    let mut message = Vec::with_capacity(STATUS_UPDATE_SIZE);
-    message.push(b'r');
+    let done = done.to_be_bytes();
+    let mut message = [0_u8; STATUS_UPDATE_SIZE];
+    message[0] = b'r';
     // Written, flushed and applied are one point for straum.
-    for _ in 0..STATUS_UPDATE_POSITIONS {
-        message.extend(done.to_be_bytes());
+    for position in 0..STATUS_UPDATE_POSITIONS {
+        let start = 1 + 8 * position;
+        message[start..start + 8].copy_from_slice(&done);
     }
-    message.extend(now.to_be_bytes());
-    // Asks for no reply.
-    message.push(0);
+    let clock = 1 + 8 * STATUS_UPDATE_POSITIONS;
+    message[clock..clock + 8].copy_from_slice(&now.to_be_bytes());
+    // The final byte stays 0: asks for no reply.
     message
 }
 
@@ -625,7 +696,7 @@ pub(crate) fn status_update(done: u64) -> Vec<u8> {
 const STATUS_UPDATE_POSITIONS: usize = 3;
 /// The tag, eight bytes for each position and for the clock, and the
 /// reply flag.
-const STATUS_UPDATE_SIZE: usize = 1 + 8 * STATUS_UPDATE_POSITIONS + 8 + 1;
+pub(crate) const STATUS_UPDATE_SIZE: usize = 1 + 8 * STATUS_UPDATE_POSITIONS + 8 + 1;
 
 #[cfg(test)]
 mod tests;

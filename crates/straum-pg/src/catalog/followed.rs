@@ -56,9 +56,9 @@ pub(crate) fn still_followed(
     altered(connection, followed, &mut later)?;
     standby_named(connection, &mut later)?;
     let changed = publication_changed(connection, followed, publication)?;
-    // `pg_publication_tables` locks each table it reads: past the lock
-    // timeout, the problems found above still stop the stream.
-    let rows = match publication_rows(connection, followed, publication) {
+    // `pg_publication_tables` locks each table it reads on logical streams:
+    // past the lock timeout, the problems found above still stop the stream.
+    let rows = match publication_rows(connection, followed, publication, replication) {
         Ok(rows) => rows,
         Err(error) => {
             let found: Vec<Problem> = changed.into_iter().chain(later).collect();
@@ -75,15 +75,16 @@ pub(crate) fn still_followed(
     let mut problems = Vec::new();
     let mut some_actions = false;
     for (table, row) in followed.tables.iter().zip(rows) {
-        let [oid, published, row_filter, all_actions, children] =
-            row.try_into().map_err(|_| shape("followed tables"))?;
-        if let Some(all_actions) = &all_actions
-            && !is_true(all_actions)
+        let unpacked = unpack_followed_row(row, logical)?;
+        if unpacked
+            .all_actions
+            .as_deref()
+            .is_some_and(|flag| !is_true(flag))
         {
             some_actions = true;
         }
         let names = table.names();
-        let Some(oid) = oid else {
+        let Some(oid) = unpacked.oid else {
             problems.push(names.table_problem(TableProblem::Missing));
             continue;
         };
@@ -93,12 +94,12 @@ pub(crate) fn still_followed(
             oid if oid != table.oid => TableProblem::Replaced,
             // A query of the table counts a child's rows, but their changes
             // come under the child's name, on both streams.
-            _ if children.as_deref().is_some_and(is_true) => TableProblem::Children,
+            _ if unpacked.children.as_deref().is_some_and(is_true) => TableProblem::Children,
             _ if !logical => continue,
-            _ if !published.as_deref().is_some_and(is_true) => {
+            _ if !unpacked.published.as_deref().is_some_and(is_true) => {
                 TableProblem::NotPublished { publication }
             }
-            _ if row_filter.as_deref().is_some_and(is_true) => {
+            _ if unpacked.row_filter.as_deref().is_some_and(is_true) => {
                 TableProblem::RowFilter { publication }
             }
             _ => continue,
@@ -120,14 +121,57 @@ pub(crate) fn still_followed(
     Err(Error::Setup(problems))
 }
 
-/// Per table followed, in order: its oid, whether the publication sends
-/// it, whether it filters its rows, whether the publication sends all
-/// four actions, and whether a table inherits from it.
+struct FollowedRow {
+    oid: Option<String>,
+    published: Option<String>,
+    row_filter: Option<String>,
+    all_actions: Option<String>,
+    children: Option<String>,
+}
+
+fn unpack_followed_row(row: Row, logical: bool) -> Result<FollowedRow, Error> {
+    if logical {
+        let [oid, published, row_filter, all_actions, children] =
+            row.try_into().map_err(|_| shape("followed tables"))?;
+        return Ok(FollowedRow {
+            oid,
+            published,
+            row_filter,
+            all_actions,
+            children,
+        });
+    }
+    let [oid, children] = row.try_into().map_err(|_| shape("followed tables"))?;
+    Ok(FollowedRow {
+        oid,
+        published: None,
+        row_filter: None,
+        all_actions: None,
+        children,
+    })
+}
+
+/// Per table followed, in order: on logical streams its oid, publication
+/// state and whether a table inherits from it; on physical streams only its
+/// oid and whether a table inherits from it.
 fn publication_rows(
     connection: &mut Connection,
     followed: &Followed,
     publication: &str,
+    replication: Replication,
 ) -> Result<Vec<Row>, Error> {
+    let sql = publication_rows_sql(followed, publication, replication);
+    connection.rows(&sql)
+}
+
+/// Builds the SQL query for [`publication_rows`]. Physical streams omit the
+/// publication views so they read only `pg_class` and `pg_inherits` without
+/// taking table locks.
+fn publication_rows_sql(
+    followed: &Followed,
+    publication: &str,
+    replication: Replication,
+) -> String {
     let mut values = Vec::new();
     for (index, table) in followed.tables.iter().enumerate() {
         values.push(format!(
@@ -136,21 +180,30 @@ fn publication_rows(
             escape_literal(table.table_name.as_str())
         ));
     }
-    let rows = connection.rows(&format!(
-        "SELECT c.oid, p.tablename IS NOT NULL, p.rowfilter IS NOT NULL,
-                pub.pubinsert AND pub.pubupdate AND pub.pubdelete AND pub.pubtruncate,
+    let values = values.join(", ");
+    if replication == Replication::Logical {
+        let publication = escape_literal(publication);
+        return format!(
+            "SELECT c.oid, p.tablename IS NOT NULL, p.rowfilter IS NOT NULL,
+                    pub.pubinsert AND pub.pubupdate AND pub.pubdelete AND pub.pubtruncate,
+                    EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid)
+               FROM (VALUES {values}) AS t(at, schema, name)
+               LEFT JOIN pg_namespace n ON n.nspname = t.schema
+               LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.name
+               LEFT JOIN pg_publication_tables p
+                      ON p.pubname = {publication} AND p.schemaname = t.schema AND p.tablename = t.name
+               LEFT JOIN pg_publication pub ON pub.pubname = {publication}
+              ORDER BY t.at"
+        );
+    }
+    format!(
+        "SELECT c.oid,
                 EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid)
-           FROM (VALUES {}) AS t(at, schema, name)
+           FROM (VALUES {values}) AS t(at, schema, name)
            LEFT JOIN pg_namespace n ON n.nspname = t.schema
            LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.name
-           LEFT JOIN pg_publication_tables p
-                  ON p.pubname = {publication} AND p.schemaname = t.schema AND p.tablename = t.name
-           LEFT JOIN pg_publication pub ON pub.pubname = {publication}
-          ORDER BY t.at",
-        values.join(", "),
-        publication = escape_literal(publication)
-    ))?;
-    Ok(rows)
+          ORDER BY t.at"
+    )
 }
 
 /// A problem when `publication` has another version than the one loaded:
@@ -387,4 +440,40 @@ fn versions_of(all: &[ColumnVersions], oid: Oid) -> Option<&ColumnVersions> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use straum_domain::ColumnType;
+
+    use super::*;
+
+    #[test]
+    fn physical_publication_rows_sql_omits_publication_joins() {
+        let followed = Followed {
+            tables: vec![Checked::public(
+                "orders",
+                "orders",
+                &["id"],
+                vec![ColumnType::Int],
+            )],
+            ..Followed::default()
+        };
+        let physical = publication_rows_sql(
+            &followed,
+            "my_pub",
+            Replication::Physical {
+                max_page_memory: 1 << 20,
+            },
+        );
+        assert!(physical.contains("pg_class"));
+        assert!(physical.contains("pg_inherits"));
+        assert!(!physical.contains("pg_publication_tables"));
+        assert!(!physical.contains("pg_publication"));
+
+        let logical = publication_rows_sql(&followed, "my_pub", Replication::Logical);
+        assert!(logical.contains("pg_publication_tables"));
+        assert!(logical.contains("pg_publication"));
+        assert!(logical.contains("'my_pub'"));
+    }
 }

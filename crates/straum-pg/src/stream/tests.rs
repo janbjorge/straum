@@ -58,6 +58,7 @@ fn ends(max_stream_memory: usize) -> (Stream, StreamThread) {
         idle: Lsn(0),
         reported: Reported::at(Lsn(0)),
         last_report: Instant::now(),
+        before_load: false,
     };
     let stream = Stream {
         commits: receiver,
@@ -66,6 +67,7 @@ fn ends(max_stream_memory: usize) -> (Stream, StreamThread) {
         others: Vec::new(),
         thread: None,
         applied: Lsn(0),
+        loaded: false,
     };
     (stream, thread)
 }
@@ -476,4 +478,64 @@ fn queue_counts_follow_a_random_reference() {
     for count in seen {
         assert!(count > 0);
     }
+}
+
+/// A thread waiting on a full queue wakes at once when the writer takes a
+/// commit, without sleeping through `WAIT`, and also wakes at once when
+/// the stream drops.
+#[test]
+fn full_queue_wakes_immediately_on_count_out_and_drop() {
+    let (mut stream, mut thread) = ends(STREAM_MEMORY);
+    stream.shared.loading.store(false, Ordering::Release);
+    stream.loaded = true;
+    for _ in 0..QUEUE {
+        assert!(thread.deliver(Ok(commit_of(1))).unwrap());
+    }
+    let shared = Arc::clone(&stream.shared);
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        assert!(thread.deliver(Ok(commit_of(1))).unwrap());
+        done_tx.send(Instant::now()).unwrap();
+        // Second full-queue block, woken by Stream::drop.
+        assert!(!thread.deliver(Ok(commit_of(1))).unwrap());
+    });
+    // Wait until the producer enters the condition variable wait.
+    while !shared.room_waiting.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    let freed_at = Instant::now();
+    assert!(stream.next(Duration::ZERO).unwrap().is_some());
+    let woke_at = done_rx.recv_timeout(STALL).unwrap();
+    let latency = woke_at.saturating_duration_since(freed_at);
+    assert!(
+        latency < WAIT,
+        "producer woke after {latency:?}, expected under {WAIT:?}"
+    );
+    while !shared.room_waiting.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    let dropped_at = Instant::now();
+    drop(stream);
+    handle.join().unwrap();
+    let drop_latency = dropped_at.elapsed();
+    assert!(
+        drop_latency < Duration::from_millis(500),
+        "drop took {drop_latency:?}"
+    );
+}
+
+/// Zero-wait `next` uses non-blocking receive, caches `loaded`, and
+/// reports a disconnected channel as `Error::Stopped`.
+#[test]
+fn zero_wait_next_drains_and_caches_loaded() {
+    let (mut stream, mut thread) = ends(STREAM_MEMORY);
+    assert!(!stream.loaded);
+    assert_eq!(stream.next(Duration::ZERO).unwrap(), None);
+    assert!(stream.loaded);
+    assert!(!stream.shared.loading.load(Ordering::Acquire));
+    assert!(thread.deliver(Ok(commit_of(1))).unwrap());
+    assert!(stream.next(Duration::ZERO).unwrap().is_some());
+    assert_eq!(stream.next(Duration::ZERO).unwrap(), None);
+    drop(thread);
+    assert!(matches!(stream.next(Duration::ZERO), Err(Error::Stopped)));
 }
