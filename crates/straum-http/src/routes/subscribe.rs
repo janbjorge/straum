@@ -367,6 +367,7 @@ fn send_part(
             hash: hash_of(&upserts[start..]),
         });
     }
+    upserts_bytes.trim_to(upserts.len());
     let new = spliced(oldest(subscribers), rows, time, spans, part.applied);
     within_answer_rows(Cut::whole(new.rows.len()), max_rows)?;
     let patch_part = PartPatch {
@@ -506,7 +507,7 @@ fn run(
 ) -> Result<Arc<State>, Unwritten> {
     let since = oldest(subscribers).id;
     let shares = &served.subscriptions;
-    let budget = Budget::new(&shares.bytes, &served.answer_bytes);
+    let budget = Budget::new(&shares.bytes, &served.answer_bytes, shares.max_bytes);
     match served.app.ask_since(ask, answer_window(max_rows), since)? {
         Since::Same(applied) => Ok(send_same(applied, subscribers)),
         Since::Part { part, spans } => send_part(
@@ -540,21 +541,19 @@ fn send_as_of(status: &Status, subscribers: &[Subscriber]) {
     }
 }
 
-/// The clients that stay. A client that hung up leaves, and a client at
-/// the deadline of its connection receives `end`.
-fn prune(subscribers: Vec<Subscriber>, now: Instant) -> Vec<Subscriber> {
-    let mut open = Vec::with_capacity(subscribers.len());
-    for subscriber in subscribers {
-        if subscriber.sender.is_closed() {
-            continue;
+/// Drops clients that hung up, and ends clients at their connection
+/// deadline in place.
+fn prune(subscribers: &mut Vec<Subscriber>, now: Instant) {
+    subscribers.retain(|subscriber| !subscriber.sender.is_closed());
+    let mut index = 0;
+    while index < subscribers.len() {
+        if now >= subscribers[index].deadline {
+            let expired = subscribers.swap_remove(index);
+            expired.finish("end", "{}");
+        } else {
+            index += 1;
         }
-        if now >= subscriber.deadline {
-            subscriber.finish("end", "{}");
-            continue;
-        }
-        open.push(subscriber);
     }
-    open
 }
 
 /// `POST /subscribe`: the first ask before the reply, which refuses as
@@ -591,7 +590,7 @@ pub(super) async fn post(
         _share: share,
         _ask: turn,
     };
-    let budget = Budget::new(&shares.bytes, &served.answer_bytes);
+    let budget = Budget::new(&shares.bytes, &served.answer_bytes, shares.max_bytes);
     let max_bytes = shares.max_bytes;
     let app = served.app.clone();
     let started = tokio::task::spawn_blocking(move || -> Result<First, Unwritten> {
@@ -653,7 +652,7 @@ async fn follow(
             }
             return;
         }
-        subscribers = prune(subscribers, Instant::now());
+        prune(&mut subscribers, Instant::now());
         if subscribers.is_empty() && listed.leave_unless_joined() {
             return;
         }

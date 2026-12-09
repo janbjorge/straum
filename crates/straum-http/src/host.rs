@@ -16,6 +16,28 @@ const LOOPBACK_NAMES: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 /// The port a `Host` without one means.
 const HTTP_PORT: u16 = 80;
 
+/// A loopback listen address with its precomputed `Host` name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoopbackHost {
+    address: SocketAddr,
+    listen_name: String,
+}
+
+/// One configured `Host` entry parsed into its name and port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AllowedHost {
+    name: String,
+    port: u16,
+}
+
+/// Configured `Host` entries: original strings for refusals and parsed
+/// `(name, port)` pairs for fast matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedHosts {
+    raw: Vec<String>,
+    parsed: Vec<AllowedHost>,
+}
+
 /// Which `Host` a request may name, from the names told or where Straum
 /// listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,18 +46,31 @@ pub(crate) enum Hosts {
     Any,
     /// Listening on loopback at this address: the names of this machine
     /// with its port.
-    Loopback(SocketAddr),
+    Loopback(LoopbackHost),
     /// Told which: these names, each `NAME[:PORT]` as a `Host` writes it.
-    Named(Vec<String>),
+    Named(NamedHosts),
 }
 
 impl Hosts {
     /// What a request to `address` may name: `named` when it holds any.
     pub(crate) fn of(address: SocketAddr, named: Vec<String>) -> Hosts {
         if !named.is_empty() {
-            Hosts::Named(named)
+            let mut parsed = Vec::with_capacity(named.len());
+            for entry in &named {
+                let (name, port) = name_and_port(entry);
+                if let Some(port) = port {
+                    parsed.push(AllowedHost {
+                        name: name.to_owned(),
+                        port,
+                    });
+                }
+            }
+            Hosts::Named(NamedHosts { raw: named, parsed })
         } else if address.ip().is_loopback() {
-            Hosts::Loopback(address)
+            Hosts::Loopback(LoopbackHost {
+                address,
+                listen_name: listen_name(address),
+            })
         } else {
             Hosts::Any
         }
@@ -44,23 +79,25 @@ impl Hosts {
     /// What the reply to a request naming `host` says, if it is not
     /// answered.
     pub(crate) fn refusal(&self, host: Option<&[u8]>) -> Option<String> {
-        let shown = String::from_utf8_lossy(host.unwrap_or_default());
         match self {
             Hosts::Any => None,
-            Hosts::Loopback(address) => {
-                if allows(*address, host) {
+            Hosts::Loopback(loopback) => {
+                if allows(loopback, host) {
                     return None;
                 }
-                let answered = answered_names(*address);
+                let shown = String::from_utf8_lossy(host.unwrap_or_default());
+                let answered = answered_names(loopback);
                 Some(format!(
-                    "Straum on {address} answers Host {answered}, not {shown:?}\n"
+                    "Straum on {} answers Host {answered}, not {shown:?}\n",
+                    loopback.address
                 ))
             }
-            Hosts::Named(names) => {
-                if allows_named(names, host) {
+            Hosts::Named(named) => {
+                if allows_named(&named.parsed, host) {
                     return None;
                 }
-                let answered = listed(names);
+                let shown = String::from_utf8_lossy(host.unwrap_or_default());
+                let answered = listed(&named.raw);
                 Some(format!("Straum answers Host {answered}, not {shown:?}\n"))
             }
         }
@@ -78,35 +115,36 @@ pub fn is_host(text: &str) -> bool {
     !name.is_empty() && port.is_some() && text.bytes().all(in_host)
 }
 
-/// Whether a request naming `host` is one of `names`, the port of each
+/// Whether a request naming `host` is one of `parsed`, the port of each
 /// 80 when it writes none. One with no `Host` is, as on loopback.
-fn allows_named(names: &[String], host: Option<&[u8]>) -> bool {
+fn allows_named(parsed: &[AllowedHost], host: Option<&[u8]>) -> bool {
     let Some(host) = host else {
         return true;
     };
     let Ok(host) = std::str::from_utf8(host) else {
         return false;
     };
-    let (name, port) = name_and_port(host);
-    for allowed in names {
-        let (allowed_name, allowed_port) = name_and_port(allowed);
-        if port.is_some() && port == allowed_port && name.eq_ignore_ascii_case(allowed_name) {
+    let (name, Some(port)) = name_and_port(host) else {
+        return false;
+    };
+    for allowed in parsed {
+        if port == allowed.port && name.eq_ignore_ascii_case(&allowed.name) {
             return true;
         }
     }
     false
 }
 
-/// The names Straum on loopback at `address` answers, each with its
+/// The names Straum on loopback at `loopback` answers, each with its
 /// port, listed as "a, b or c": those of `LOOPBACK_NAMES`, then the
 /// address it listens on when that is none of them.
-fn answered_names(address: SocketAddr) -> String {
-    let port = address.port();
+fn answered_names(loopback: &LoopbackHost) -> String {
+    let port = loopback.address.port();
     let mut names = Vec::new();
-    for loopback in LOOPBACK_NAMES {
-        names.push(format!("{loopback}:{port}"));
+    for name in LOOPBACK_NAMES {
+        names.push(format!("{name}:{port}"));
     }
-    let listen = format!("{}:{port}", listen_name(address));
+    let listen = format!("{}:{port}", loopback.listen_name);
     if !names.contains(&listen) {
         names.push(listen);
     }
@@ -126,10 +164,10 @@ fn listed(names: &[String]) -> String {
     answered
 }
 
-/// Whether Straum on loopback at `address` answers a request naming
+/// Whether Straum on loopback at `loopback` answers a request naming
 /// `host`. One with no `Host` at all is: a browser always sends one, so
 /// it is no rebound page.
-fn allows(address: SocketAddr, host: Option<&[u8]>) -> bool {
+fn allows(loopback: &LoopbackHost, host: Option<&[u8]>) -> bool {
     let Some(host) = host else {
         return true;
     };
@@ -137,14 +175,14 @@ fn allows(address: SocketAddr, host: Option<&[u8]>) -> bool {
         return false;
     };
     let (name, port) = name_and_port(host);
-    if port != Some(address.port()) {
+    if port != Some(loopback.address.port()) {
         return false;
     }
-    if name.eq_ignore_ascii_case(&listen_name(address)) {
+    if name.eq_ignore_ascii_case(&loopback.listen_name) {
         return true;
     }
-    for loopback in LOOPBACK_NAMES {
-        if name.eq_ignore_ascii_case(loopback) {
+    for allowed in LOOPBACK_NAMES {
+        if name.eq_ignore_ascii_case(allowed) {
             return true;
         }
     }
@@ -317,5 +355,29 @@ mod tests {
             "Straum on [::1]:8080 answers Host localhost:8080, 127.0.0.1:8080 or \
              [::1]:8080, not \"evil.example:8080\"\n"
         );
+    }
+
+    #[test]
+    fn precomputed_hosts_handle_ipv6_default_ports_and_invalid_entries() {
+        let hosts = named(
+            "0.0.0.0:8080",
+            &["[::1]:8080", "api.example", "bad:port", "mixed.Case:8443"],
+        );
+        for allowed in [
+            "[::1]:8080",
+            "API.EXAMPLE",
+            "api.example:80",
+            "MIXED.case:8443",
+        ] {
+            assert!(answers(&hosts, Some(allowed.as_bytes())), "{allowed}");
+        }
+        for refused in ["[::1]:80", "api.example:8080", "bad:port", "mixed.Case"] {
+            assert!(!answers(&hosts, Some(refused.as_bytes())), "{refused}");
+        }
+        let invalid_utf8 = hosts.refusal(Some(b"bad\xff:8080")).unwrap();
+        assert!(invalid_utf8.contains("api.example"), "{invalid_utf8}");
+        let v6_loopback = loopback("[::1]:9000");
+        assert!(answers(&v6_loopback, Some(b"[::1]:9000")));
+        assert!(!answers(&v6_loopback, Some(b"[::1]:80")));
     }
 }

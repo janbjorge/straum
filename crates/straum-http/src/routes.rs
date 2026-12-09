@@ -10,7 +10,7 @@
 //! view's definition as the spec wrote it, or with `openapi.json`.
 
 use std::convert::Infallible;
-use std::fmt::{self, Display};
+use std::fmt::{self, Display, Write as _};
 use std::panic;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -187,20 +187,24 @@ pub(crate) async fn handle(
     } else {
         &parts.method
     };
-    let writing = Writing {
-        format: Format::of(accept, Format::Json),
-        max_rows: *max_answer_rows,
-    };
     let sent_as = parts.headers.get(CONTENT_TYPE);
     let reply = match (method, parts.uri.path()) {
-        (&Method::POST, "/ask") => post_ask(body, sent_as, &served, writing).await,
+        (&Method::POST, "/ask") => {
+            let writing = Writing::for_ask(accept, *max_answer_rows);
+            post_ask(body, sent_as, &served, writing).await
+        }
         (&Method::POST, "/subscribe") => {
+            let writing = Writing::for_ask(accept, *max_answer_rows);
             subscribe::post(body, sent_as, &served, writing, ends).await
         }
         (_, "/") => llms::root(method, accept, app, turns).await,
-        (&Method::GET, "/livez") => text(StatusCode::OK, "live\n".into()),
+        (&Method::GET, "/livez") => {
+            respond_bytes(StatusCode::OK, TEXT, Bytes::from_static(b"live\n"))
+        }
         (&Method::GET, "/llms.txt") => llms::get(app, turns).await,
-        (&Method::GET, "/openapi.json") => respond(StatusCode::OK, JSON, OPENAPI.into()),
+        (&Method::GET, "/openapi.json") => {
+            respond_bytes(StatusCode::OK, JSON, Bytes::from_static(OPENAPI.as_bytes()))
+        }
         (&Method::GET, "/readyz") => get_readyz(app),
         (&Method::GET, "/status") => get_status(app, Format::of(accept, Format::Text)),
         (&Method::GET, "/views") => {
@@ -252,42 +256,96 @@ fn take_bytes(answer_bytes: &Arc<Semaphore>, count: usize) -> Option<OwnedSemaph
     Arc::clone(answer_bytes).try_acquire_many_owned(count).ok()
 }
 
-/// The bytes of the budget that one answer holds: the writer takes more as
-/// the body grows, so no answer builds beyond the bytes it holds, and
-/// `trim_to` gives back what the finished body does not need.
+/// How many bytes `Reservation::hold` takes at once to reduce semaphore ops.
+const RESERVATION_CHUNK: usize = 64 * 1024;
+
+/// The bytes of the budget that one answer holds: the writer takes more in
+/// chunks as the body grows, so no answer builds beyond the bytes it holds,
+/// and `trim_to` gives back what the finished body does not need.
 struct Reservation {
-    permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     answer_bytes: Arc<Semaphore>,
+    max_bytes: usize,
 }
 
 impl Reservation {
-    /// A reservation of no bytes.
-    fn new(answer_bytes: &Arc<Semaphore>) -> Reservation {
+    /// A reservation of no bytes, capped at `max_bytes`.
+    fn new(answer_bytes: &Arc<Semaphore>, max_bytes: usize) -> Reservation {
         Reservation {
-            permit: take_bytes(answer_bytes, 0).expect("no bytes are always free"),
+            permit: None,
             answer_bytes: Arc::clone(answer_bytes),
+            max_bytes,
         }
     }
 
-    /// Holds `total` bytes in all, taking the ones it lacks; `false` when
-    /// they are not free. A reservation never gives back here.
+    fn held(&self) -> usize {
+        self.permit
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits)
+    }
+
+    fn merge(&mut self, more: OwnedSemaphorePermit) {
+        match &mut self.permit {
+            Some(permit) => permit.merge(more),
+            None => self.permit = Some(more),
+        }
+    }
+
+    /// Holds `total` bytes in all, taking in 64 KiB chunks up to `max_bytes`
+    /// and falling back to the exact bytes needed; `false` when they are not
+    /// free or past `max_bytes`. A reservation never gives back here.
     fn hold(&mut self, total: usize) -> bool {
-        let held = self.permit.num_permits();
+        let held = self.held();
         if total <= held {
             return true;
+        }
+        if total > self.max_bytes {
+            return false;
+        }
+        let need = total - held;
+        let chunk = need.max(RESERVATION_CHUNK.min(self.max_bytes - held));
+        let taken = take_bytes(&self.answer_bytes, chunk).or_else(|| {
+            if chunk > need {
+                take_bytes(&self.answer_bytes, need)
+            } else {
+                None
+            }
+        });
+        let Some(more) = taken else {
+            return false;
+        };
+        self.merge(more);
+        true
+    }
+
+    /// Holds exact `total` bytes without speculative chunk headroom.
+    fn hold_exact(&mut self, total: usize) -> bool {
+        let held = self.held();
+        if total <= held {
+            return true;
+        }
+        if total > self.max_bytes {
+            return false;
         }
         let Some(more) = take_bytes(&self.answer_bytes, total - held) else {
             return false;
         };
-        self.permit.merge(more);
+        self.merge(more);
         true
     }
 
     /// Gives back all but `total` bytes.
     fn trim_to(&mut self, total: usize) {
-        let held = self.permit.num_permits();
+        if total == 0 {
+            self.permit = None;
+            return;
+        }
+        let Some(permit) = &mut self.permit else {
+            return;
+        };
+        let held = permit.num_permits();
         if held > total {
-            drop(self.permit.split(held - total));
+            drop(permit.split(held - total));
         }
     }
 }
@@ -296,7 +354,7 @@ impl Reservation {
 /// drops the last of the body.
 struct Unread {
     body: Vec<u8>,
-    _bytes: OwnedSemaphorePermit,
+    _bytes: Option<OwnedSemaphorePermit>,
 }
 
 impl AsRef<[u8]> for Unread {
@@ -372,58 +430,135 @@ pub(crate) fn weight(range: &str) -> f64 {
     1.0
 }
 
+/// Outcome of parsing and answering `POST /ask` on one blocking thread.
+enum PostOutcome {
+    Answered {
+        timed: Timed,
+        permit: Option<OwnedSemaphorePermit>,
+        parse_time: Duration,
+    },
+    BadRequest(Vec<String>),
+    Unwritten(Unwritten),
+}
+
 async fn post_ask(
     body: Incoming,
     sent_as: Option<&HeaderValue>,
     served: &Served,
     writing: Writing,
 ) -> Reply {
-    let parsed = match read_ask(body, sent_as, served, writing.format).await {
-        Ok(parsed) => parsed,
+    let Received {
+        body,
+        bytes,
+        turn,
+        start,
+    } = match receive_ask(body, sent_as, served, writing.format).await {
+        Ok(received) => received,
         Err(refused) => return refused,
     };
-    let Parsed {
-        asked,
-        turn,
-        parse_time,
-        start,
-    } = parsed;
-    answer(served, asked, writing, parse_time, start, turn).await
+    let syntax = served.syntax;
+    let app = served.app.clone();
+    let answer_bytes = Arc::clone(&served.answer_bytes);
+    let max_bytes = served.max_answer_bytes;
+    // Parse, validate range, read the store, and write the answer in one
+    // blocking dispatch so `POST /ask` pays one pool hop and shortens `turn`.
+    let done = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        run_post_ask(body, bytes, syntax, &app, &answer_bytes, max_bytes, writing)
+    })
+    .await;
+    match done {
+        Ok(PostOutcome::Answered {
+            timed,
+            permit,
+            parse_time,
+        }) => answered_reply(timed, permit, writing.format, parse_time, start),
+        Ok(PostOutcome::BadRequest(errors)) => {
+            writing.format.errors(StatusCode::BAD_REQUEST, &errors)
+        }
+        Ok(PostOutcome::Unwritten(error)) => {
+            answer_error(&error, served.syntax.describe, writing.format)
+        }
+        // A panic is not the ask's error: pass it on, and send no reply.
+        Err(error) => panic::resume_unwind(error.into_panic()),
+    }
 }
 
-/// An ask read from its body, with a turn to answer it.
-struct Parsed {
-    asked: Ask,
+/// Parses and answers one `POST /ask` inside the blocking pool.
+fn run_post_ask(
+    body: Bytes,
+    bytes: Reservation,
+    syntax: AskSyntax,
+    app: &App,
+    answer_bytes: &Arc<Semaphore>,
+    max_bytes: usize,
+    writing: Writing,
+) -> PostOutcome {
+    let parsing = Instant::now();
+    let parsed = read_body(&body, syntax);
+    // Free the ask body and its byte permits before building the answer.
+    drop(body);
+    drop(bytes);
+    let asked = match parsed {
+        Ok(asked) => asked,
+        Err(errors) => return PostOutcome::BadRequest(errors),
+    };
+    let range_errors = answer::range_errors(&asked);
+    if !range_errors.is_empty() {
+        return PostOutcome::BadRequest(lines(&range_errors));
+    }
+    let parse_time = parsing.elapsed();
+    let mut reservation = Reservation::new(answer_bytes, max_bytes);
+    let timed = answer_timed(
+        app,
+        |store| every_row(store, &asked, writing.max_rows),
+        writing.format,
+        max_bytes,
+        &mut reservation,
+    );
+    match timed {
+        Ok(timed) => {
+            reservation.trim_to(timed.body.len());
+            PostOutcome::Answered {
+                timed,
+                permit: reservation.permit,
+                parse_time,
+            }
+        }
+        Err(error) => PostOutcome::Unwritten(error),
+    }
+}
+
+/// An ask body collected from the socket, with its byte reservation and a turn.
+struct Received {
+    body: Bytes,
+    bytes: Reservation,
     turn: OwnedSemaphorePermit,
-    parse_time: Duration,
-    /// When the request came.
     start: Instant,
 }
 
-/// The ask that `body` holds, parsed on a blocking thread, with a turn to
-/// answer it; else the reply that refuses it. `sent_as` is the
-/// `Content-Type` of the body.
+/// Collects an ask body and acquires a turn to read it; else returns the
+/// refusal reply.
 #[expect(
     clippy::result_large_err,
     reason = "the error is the reply, made once for a request and not passed on"
 )]
-async fn read_ask(
+async fn receive_ask(
     body: Incoming,
     sent_as: Option<&HeaderValue>,
     served: &Served,
     format: Format,
-) -> Result<Parsed, Reply> {
+) -> Result<Received, Reply> {
     if !is_json(sent_as) {
         let error = format!("an ask is JSON, sent with Content-Type: {JSON}");
         return Err(format.errors(StatusCode::UNSUPPORTED_MEDIA_TYPE, &[error]));
     }
-    let syntax = served.syntax;
     let start = Instant::now();
     // A body sits in memory as an answer does, so it holds its bytes of
     // the same budget till it is read: else slow bodies fill the pod. It
     // holds the bytes that have come, not the length it declared: a
     // client that declares 1 MiB and sends nothing holds nothing.
-    let mut bytes = Reservation::new(&served.answer_bytes);
+    let mut bytes = Reservation::new(&served.answer_bytes, served.max_answer_bytes);
     let collected = read_ask_body(body, &mut bytes);
     let Ok(collected) = tokio::time::timeout(BODY_TIMEOUT, collected).await else {
         let error = format!(
@@ -447,7 +582,37 @@ async fn read_ask(
     let Some(turn) = take_turn(&served.turns) else {
         return Err(busy(format));
     };
-    let parsing = Instant::now();
+    Ok(Received {
+        body,
+        bytes,
+        turn,
+        start,
+    })
+}
+
+/// An ask read from its body, with a turn to answer it.
+struct Parsed {
+    asked: Ask,
+    turn: OwnedSemaphorePermit,
+}
+
+/// The ask that `body` holds, parsed on a blocking thread, with a turn to
+/// answer it; else the reply that refuses it. `sent_as` is the
+/// `Content-Type` of the body.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the reply, made once for a request and not passed on"
+)]
+async fn read_ask(
+    body: Incoming,
+    sent_as: Option<&HeaderValue>,
+    served: &Served,
+    format: Format,
+) -> Result<Parsed, Reply> {
+    let Received {
+        body, bytes, turn, ..
+    } = receive_ask(body, sent_as, served, format).await?;
+    let syntax = served.syntax;
     // Reading a 1 MiB ask takes time an async thread can't spare: the
     // health routes queue behind it. The turn goes along, so a client
     // that hangs up frees it only once the read is done.
@@ -462,15 +627,11 @@ async fn read_ask(
         // A panic is not the ask's error: pass it on, and send no reply.
         Err(error) => panic::resume_unwind(error.into_panic()),
     };
-    Ok(Parsed {
-        asked,
-        turn,
-        parse_time: parsing.elapsed(),
-        start,
-    })
+    Ok(Parsed { asked, turn })
 }
 
 /// Why an ask's body was not read whole.
+#[derive(Debug)]
 enum BodyStopped {
     /// It is past [`MAX_ASK_BYTES`].
     TooBig,
@@ -482,23 +643,51 @@ enum BodyStopped {
 
 /// An ask's body, whole. `bytes` holds one byte of the budget for each
 /// byte that has come, so it holds no more than the client sent.
-async fn read_ask_body(mut body: Incoming, bytes: &mut Reservation) -> Result<Bytes, BodyStopped> {
-    let mut read = Vec::new();
+async fn read_ask_body(body: Incoming, bytes: &mut Reservation) -> Result<Bytes, BodyStopped> {
+    collect_ask_body(body, bytes).await
+}
+
+/// Collects an ask body, keeping a single non-empty frame without copying.
+// Generic: production passes `hyper::body::Incoming` and tests pass framed bodies.
+async fn collect_ask_body<Input>(
+    mut body: Input,
+    bytes: &mut Reservation,
+) -> Result<Bytes, BodyStopped>
+where
+    Input: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Unpin,
+{
+    let mut single: Option<Bytes> = None;
+    let mut multi: Vec<u8> = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(BodyStopped::Failed)?;
-        let Some(data) = frame.data_ref() else {
+        let Ok(data) = frame.into_data() else {
             continue;
         };
-        let total = read.len() + data.len();
+        if data.is_empty() {
+            continue;
+        }
+        let current = single.as_ref().map_or(multi.len(), Bytes::len);
+        let total = current.saturating_add(data.len());
         if total > MAX_ASK_BYTES {
             return Err(BodyStopped::TooBig);
         }
-        if !bytes.hold(total) {
+        if !bytes.hold_exact(total) {
             return Err(BodyStopped::NoBytes(total));
         }
-        read.extend_from_slice(data);
+        if !multi.is_empty() {
+            multi.extend_from_slice(&data);
+        } else if let Some(first) = single.take() {
+            multi = Vec::with_capacity(total);
+            multi.extend_from_slice(&first);
+            multi.extend_from_slice(&data);
+        } else {
+            single = Some(data);
+        }
     }
-    Ok(Bytes::from(read))
+    if let Some(first) = single {
+        return Ok(first);
+    }
+    Ok(Bytes::from(multi))
 }
 
 /// The ask a body holds, or every error in it.
@@ -623,6 +812,15 @@ struct Writing {
     max_rows: usize,
 }
 
+impl Writing {
+    fn for_ask(accept: Option<&HeaderValue>, max_rows: usize) -> Writing {
+        Writing {
+            format: Format::of(accept, Format::Json),
+            max_rows,
+        }
+    }
+}
+
 /// Why an answer was not written.
 #[derive(Debug, PartialEq, Eq)]
 enum Unwritten {
@@ -694,23 +892,6 @@ fn within_answer_rows(cut: Cut, max_rows: usize) -> Result<(), Unwritten> {
     Ok(())
 }
 
-/// The answer to `asked`, of every row, as [`reply`] gives it.
-async fn answer(
-    served: &Served,
-    asked: Ask,
-    writing: Writing,
-    parse_time: Duration,
-    start: Instant,
-    turn: OwnedSemaphorePermit,
-) -> Reply {
-    let Writing { format, max_rows } = writing;
-    if let Some(refused) = range_refusal(&asked, format) {
-        return refused;
-    }
-    let read = move |app: &App| every_row(app, &asked, max_rows);
-    reply(served, read, format, parse_time, start, turn).await
-}
-
 /// The reply that refuses an ask whose range jiff cannot write, if any.
 fn range_refusal(asked: &Ask, format: Format) -> Option<Reply> {
     let range_errors = answer::range_errors(asked);
@@ -743,7 +924,7 @@ async fn reply(
 ) -> Reply {
     let app = served.app.clone();
     let max_bytes = served.max_answer_bytes;
-    let mut reservation = Reservation::new(&served.answer_bytes);
+    let mut reservation = Reservation::new(&served.answer_bytes, max_bytes);
     // A big ask reads every cell of a fact, so it runs off the async
     // threads.
     let answered = tokio::task::spawn_blocking(move || {
@@ -806,21 +987,23 @@ struct Phase {
 
 fn answered_reply(
     timed: Timed,
-    bytes: OwnedSemaphorePermit,
+    bytes: Option<OwnedSemaphorePermit>,
     format: Format,
     parse_time: Duration,
     start: Instant,
 ) -> Reply {
-    let mut reply = respond(StatusCode::OK, format.content_type(), Vec::new());
     // The permit goes in the Bytes, not the body: hyper 1.12 drops the body
     // once it queues the last frame (proto/h1/dispatch.rs), before it sends it.
     let unread = Unread {
         body: timed.body,
         _bytes: bytes,
     };
-    *reply.body_mut() = Either::Left(Full::new(Bytes::from_owner(unread)));
-    let lsn = HeaderValue::try_from(timed.applied.to_string()).expect("an LSN is ASCII");
-    reply.headers_mut().insert(LSN, lsn);
+    let mut reply = respond_bytes(
+        StatusCode::OK,
+        format.content_type(),
+        Bytes::from_owner(unread),
+    );
+    reply.headers_mut().insert(LSN, lsn_header(timed.applied));
     // total also holds reading the body and the hops to and from the
     // blocking thread, which no phase covers.
     let phases = [
@@ -890,17 +1073,58 @@ fn invalid_ask(invalid: &[AskError], describe: DescribeAskError) -> Refusal {
     }
 }
 
+/// Fixed-capacity ASCII buffer on the stack for formatting header values.
+struct StackBuf<const CAP: usize> {
+    bytes: [u8; CAP],
+    len: usize,
+}
+
+impl<const CAP: usize> StackBuf<CAP> {
+    fn new() -> StackBuf<CAP> {
+        StackBuf {
+            bytes: [0; CAP],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl<const CAP: usize> fmt::Write for StackBuf<CAP> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let raw = text.as_bytes();
+        let end = self.len.checked_add(raw.len()).ok_or(fmt::Error)?;
+        if end > CAP {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(raw);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Formats `applied` into a stack buffer for the `Straum-LSN` header.
+fn lsn_header(applied: Lsn) -> HeaderValue {
+    let mut buf = StackBuf::<32>::new();
+    write!(buf, "{applied}").expect("an LSN fits in 32 bytes");
+    HeaderValue::from_bytes(buf.as_bytes()).expect("an LSN is ASCII")
+}
+
 /// `name;dur=ms, ...`: the spec counts in milliseconds, and asks take
 /// microseconds.
 fn server_timing(phases: &[Phase]) -> HeaderValue {
-    let entries: Vec<String> = phases.iter().map(timing_entry).collect();
-    HeaderValue::try_from(entries.join(", ")).expect("names and numbers are ASCII")
-}
-
-fn timing_entry(phase: &Phase) -> String {
     const MILLISECONDS_PER_SECOND: f64 = 1e3;
-    let took_ms = phase.took.as_secs_f64() * MILLISECONDS_PER_SECOND;
-    format!("{};dur={took_ms:.3}", phase.name)
+    let mut buf = StackBuf::<192>::new();
+    for (index, phase) in phases.iter().enumerate() {
+        if index > 0 {
+            write!(buf, ", ").expect("timing fits in 192 bytes");
+        }
+        let took_ms = phase.took.as_secs_f64() * MILLISECONDS_PER_SECOND;
+        write!(buf, "{};dur={took_ms:.3}", phase.name).expect("timing fits in 192 bytes");
+    }
+    HeaderValue::from_bytes(buf.as_bytes()).expect("names and numbers are ASCII")
 }
 
 fn get_status(app: &App, format: Format) -> Reply {
@@ -918,7 +1142,7 @@ fn get_status(app: &App, format: Format) -> Reply {
 
 fn get_readyz(app: &App) -> Reply {
     match status::why_not(&app.status()) {
-        None => text(StatusCode::OK, "ready\n".into()),
+        None => respond_bytes(StatusCode::OK, TEXT, Bytes::from_static(b"ready\n")),
         Some(why) => Format::Text.errors(StatusCode::SERVICE_UNAVAILABLE, &[not_ready(&why)]),
     }
 }
@@ -971,7 +1195,11 @@ fn text(status: StatusCode, body: String) -> Reply {
 }
 
 pub(crate) fn respond(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Reply {
-    let mut reply = Response::new(Either::Left(Full::new(Bytes::from(body))));
+    respond_bytes(status, content_type, Bytes::from(body))
+}
+
+fn respond_bytes(status: StatusCode, content_type: &'static str, body: Bytes) -> Reply {
+    let mut reply = Response::new(Either::Left(Full::new(body)));
     *reply.status_mut() = status;
     let headers = reply.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));

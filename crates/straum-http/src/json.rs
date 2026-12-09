@@ -200,16 +200,23 @@ pub(crate) fn push_quoted(out: &mut String, text: &str) {
     let bytes = text.as_bytes();
     let mut start = 0;
     for (index, &byte) in bytes.iter().enumerate() {
-        let escape = match byte {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            0x08 => "\\b",
-            0x0c => "\\f",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x00..=0x1f => {
-                out.push_str(&text[start..index]);
+        // UTF-8 multi-byte sequences have bytes >= 0x80, so one range check
+        // skips both plain ASCII and non-ASCII text.
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        if start < index {
+            out.push_str(&text[start..index]);
+        }
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
                 let encoded = [
                     b'\\',
                     b'u',
@@ -219,16 +226,13 @@ pub(crate) fn push_quoted(out: &mut String, text: &str) {
                     HEX[(byte & 0x0f) as usize],
                 ];
                 out.push_str(std::str::from_utf8(&encoded).expect("ASCII hex escape"));
-                start = index + 1;
-                continue;
             }
-            _ => continue,
-        };
-        out.push_str(&text[start..index]);
-        out.push_str(escape);
+        }
         start = index + 1;
     }
-    out.push_str(&text[start..]);
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
     out.push('"');
 }
 
@@ -375,10 +379,14 @@ mod tests {
             "",
             "plain ASCII 0123456789",
             "\"quotes\" and \\backslashes\\",
+            "\"\"\\\\\n\r\t",
+            "\"leading quote",
+            "trailing slash\\",
             "\x08\x0c\n\r\t",
             &all_controls,
             "\x7f",
             "café ø 日本語 🚀",
+            "café\"ø\\日本語\n🚀",
             "prefix\nmiddle\"quote\\slash\x00\x1fsuffix",
         ];
         for sample in samples {

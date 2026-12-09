@@ -5,10 +5,13 @@
 //! write the `rows` and `patch` events while checking `max_bytes` and
 //! the byte budget after each row or deleted key.
 
+use std::cmp::Ordering;
 use std::hash::{BuildHasher, RandomState};
+use std::iter::Peekable;
 use std::mem::{size_of, size_of_val};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use std::vec::IntoIter;
 
 use hyper::body::Bytes;
 use straum_app::{Answered, Lsn};
@@ -27,21 +30,31 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    pub(super) fn new(share: &Arc<Semaphore>, all: &Arc<Semaphore>) -> Budget {
+    pub(super) fn new(share: &Arc<Semaphore>, all: &Arc<Semaphore>, max_bytes: usize) -> Budget {
         Budget {
-            share: Reservation::new(share),
-            all: Reservation::new(all),
+            share: Reservation::new(share, max_bytes),
+            all: Reservation::new(all, max_bytes),
         }
     }
 
     /// A budget of no bytes, of the same semaphores.
     pub(super) fn empty(&self) -> Budget {
-        Budget::new(&self.share.answer_bytes, &self.all.answer_bytes)
+        Budget::new(
+            &self.share.answer_bytes,
+            &self.all.answer_bytes,
+            self.share.max_bytes,
+        )
     }
 
     /// Holds `total` bytes in all; `false` when they are not free.
     pub(super) fn hold(&mut self, total: usize) -> bool {
         self.share.hold(total) && self.all.hold(total)
+    }
+
+    /// Gives back all but `total` bytes.
+    pub(super) fn trim_to(&mut self, total: usize) {
+        self.share.trim_to(total);
+        self.all.trim_to(total);
     }
 }
 
@@ -105,7 +118,9 @@ pub(super) fn event(name: &str, id: Lsn, data: &str) -> Bytes {
     Bytes::from(text)
 }
 
-/// The closing bytes of a `patch` event, after the `delete` array.
+/// The opening and closing text of a `patch` event.
+const UPSERT_OPEN: &str = "{\"upsert\":[";
+const DELETE_OPEN: &str = "],\"delete\":[";
 const PATCH_CLOSE: &str = "]}\n\n";
 
 /// Refuses an event of `written` bytes past `max_bytes`, or past the bytes
@@ -131,7 +146,8 @@ fn fits_open(written: usize, max_bytes: usize, event: &mut Budget) -> Result<(),
 /// The event whose text is `out`. Each client receives a clone of the
 /// same bytes, which hold their bytes of the budget until the last clone
 /// is sent.
-fn written(out: String, bytes: Budget) -> Bytes {
+fn written(out: String, mut bytes: Budget) -> Bytes {
+    bytes.trim_to(out.len());
     let written = Written {
         text: out.into_bytes(),
         _bytes: bytes,
@@ -216,6 +232,7 @@ impl BuiltRows {
         if !budget.hold(self.bytes) {
             return Err(Unwritten::NoBytes { needs: self.bytes });
         }
+        budget.trim_to(self.bytes);
         Ok(State {
             id: self.id,
             rows: Arc::new(HeldRows {
@@ -267,17 +284,16 @@ pub(super) fn first(
     }
     out.push_str("]}\n\n");
     fits(out.len(), max_bytes, &mut event)?;
+    // Trim the event reservation before holding state bytes so chunk
+    // headroom does not block the state under a tight budget.
+    let event = written(out, event);
     let built = BuiltRows {
         id: answered.applied,
         rows,
         bytes,
     };
     let state = built.hold(budget)?;
-    Ok(First {
-        ask,
-        state,
-        event: written(out, event),
-    })
+    Ok(First { ask, state, event })
 }
 
 /// The `patch` event from `has`, the rows that a client has, to `new`,
@@ -292,17 +308,26 @@ pub(super) fn patch(
 ) -> Result<Bytes, Unwritten> {
     let mut writer = RowWriter::new(&answered.answer.columns);
     let mut out = head("patch", new.id);
-    out.push_str("{\"upsert\":[");
+    out.push_str(UPSERT_OPEN);
     let mut gone = Vec::new();
     let mut upserts = 0;
     // The first row that the client has and that this pass has not met.
     let mut next = 0;
     for (row, held) in answered.answer.rows.iter().zip(new.rows.iter()) {
-        while next < has.len() && has[next].key < held.key {
-            gone.push(&has[next].key);
-            next += 1;
+        let mut same_key = false;
+        while next < has.len() {
+            match has[next].key.cmp(&held.key) {
+                Ordering::Less => {
+                    gone.push(&has[next].key);
+                    next += 1;
+                }
+                Ordering::Equal => {
+                    same_key = true;
+                    break;
+                }
+                Ordering::Greater => break,
+            }
         }
-        let same_key = next < has.len() && has[next].key == held.key;
         let changed = !same_key || has[next].hash != held.hash;
         if same_key {
             next += 1;
@@ -319,7 +344,7 @@ pub(super) fn patch(
     for after in &has[next..] {
         gone.push(&after.key);
     }
-    out.push_str("],\"delete\":[");
+    out.push_str(DELETE_OPEN);
     for (index, key) in gone.iter().enumerate() {
         if index > 0 {
             out.push(',');
@@ -335,6 +360,76 @@ pub(super) fn patch(
 /// The rows of `base` after a part at `id`: its rows outside `spans`,
 /// and `part`, the rows of the part, in the order of the row key.
 pub(super) fn spliced(
+    base: &State,
+    part: Vec<Held>,
+    time: usize,
+    spans: &[Range<i64>],
+    id: Lsn,
+) -> BuiltRows {
+    if time == 0 && spans_sorted(spans) {
+        return spliced_by_time(base, part, spans, id);
+    }
+    spliced_linear(base, part, time, spans, id)
+}
+
+/// Splices `part` into `base` using binary search on the leading time key.
+fn spliced_by_time(base: &State, part: Vec<Held>, spans: &[Range<i64>], id: Lsn) -> BuiltRows {
+    let base_rows = base.rows();
+    let mut rows = Vec::with_capacity(base_rows.len() + part.len());
+    let mut bytes = base.bytes();
+    let mut part = part.into_iter().peekable();
+    let mut cursor = 0;
+    for span in spans {
+        if span.is_empty() {
+            continue;
+        }
+        let start = Datum::Int(span.start);
+        let end = Datum::Int(span.end);
+        let first = cursor + base_rows[cursor..].partition_point(|row| row.key[0] < start);
+        let after = first + base_rows[first..].partition_point(|row| row.key[0] < end);
+        push_kept(&base_rows[cursor..first], &mut part, &mut rows, &mut bytes);
+        for dropped in &base_rows[first..after] {
+            bytes -= held_bytes(&dropped.key);
+        }
+        cursor = after;
+    }
+    push_kept(&base_rows[cursor..], &mut part, &mut rows, &mut bytes);
+    for next in part {
+        bytes += held_bytes(&next.key);
+        rows.push(next);
+    }
+    BuiltRows { id, rows, bytes }
+}
+
+/// Appends `kept` rows in key order, merging any earlier rows from `part`.
+fn push_kept(
+    kept: &[Held],
+    part: &mut Peekable<IntoIter<Held>>,
+    rows: &mut Vec<Held>,
+    bytes: &mut usize,
+) {
+    let Some(last) = kept.last() else {
+        return;
+    };
+    if part.peek().is_none_or(|next| last.key < next.key) {
+        rows.extend_from_slice(kept);
+        return;
+    }
+    for (index, row) in kept.iter().enumerate() {
+        while let Some(next) = part.next_if(|next| next.key < row.key) {
+            *bytes += held_bytes(&next.key);
+            rows.push(next);
+        }
+        if part.peek().is_none_or(|next| last.key < next.key) {
+            rows.extend_from_slice(&kept[index..]);
+            return;
+        }
+        rows.push(row.clone());
+    }
+}
+
+/// Linear splice fallback when the time key is not the first sort column.
+fn spliced_linear(
     base: &State,
     part: Vec<Held>,
     time: usize,
@@ -383,13 +478,14 @@ pub(super) fn part_patch(
     mut event: Budget,
 ) -> Result<Bytes, Unwritten> {
     let mut out = head("patch", part.id);
-    out.push_str("{\"upsert\":[");
-    // Check before copying `upserts`, so `out` does not grow past the
-    // byte limit or budget before deletes start.
-    let prefix = out.len() + part.upserts.len() + "],\"delete\":[".len();
+    let prefix = out.len() + UPSERT_OPEN.len() + part.upserts.len() + DELETE_OPEN.len();
+    // Check before reserving or copying `upserts`, so `out` does not grow
+    // past the byte limit or budget before deletes start.
     fits_open(prefix, part.max_bytes, &mut event)?;
+    out.reserve(UPSERT_OPEN.len() + part.upserts.len() + DELETE_OPEN.len() + PATCH_CLOSE.len());
+    out.push_str(UPSERT_OPEN);
     out.push_str(part.upserts);
-    out.push_str("],\"delete\":[");
+    out.push_str(DELETE_OPEN);
     push_gone(&mut out, writer, has, part, &mut event)?;
     out.push_str(PATCH_CLOSE);
     fits(out.len(), part.max_bytes, &mut event)?;
@@ -409,24 +505,77 @@ fn push_gone(
     let mut gone = 0;
     // The first row of the part that this pass has not met.
     let mut next = 0;
+    if part.time == 0 && spans_sorted(part.spans) {
+        let mut cursor = 0;
+        for span in part.spans {
+            if span.is_empty() {
+                continue;
+            }
+            let start = Datum::Int(span.start);
+            let end = Datum::Int(span.end);
+            let first = cursor + has[cursor..].partition_point(|row| row.key[0] < start);
+            let after = first + has[first..].partition_point(|row| row.key[0] < end);
+            cursor = after;
+            for held in &has[first..after] {
+                push_gone_row(out, writer, held, part, &mut next, &mut gone, event)?;
+            }
+        }
+        return Ok(());
+    }
     for held in has {
         if !in_spans(&held.key, part.time, part.spans) {
             continue;
         }
-        while next < part.part_rows.len() && *part.part_rows[next].keys < *held.key {
-            next += 1;
-        }
-        if next < part.part_rows.len() && *part.part_rows[next].keys == *held.key {
-            continue;
-        }
-        if gone > 0 {
-            out.push(',');
-        }
-        writer.push_key(out, &held.key);
-        gone += 1;
-        fits_open(out.len(), part.max_bytes, event)?;
+        push_gone_row(out, writer, held, part, &mut next, &mut gone, event)?;
     }
     Ok(())
+}
+
+/// Appends `held`'s key to the delete list if `part.part_rows` lacks it.
+fn push_gone_row(
+    out: &mut String,
+    writer: &mut RowWriter,
+    held: &Held,
+    part: &PartPatch<'_>,
+    next: &mut usize,
+    gone: &mut usize,
+    event: &mut Budget,
+) -> Result<(), Unwritten> {
+    let mut present = false;
+    while *next < part.part_rows.len() {
+        match part.part_rows[*next].keys.as_slice().cmp(&held.key) {
+            Ordering::Less => *next += 1,
+            Ordering::Equal => {
+                present = true;
+                *next += 1;
+                break;
+            }
+            Ordering::Greater => break,
+        }
+    }
+    if present {
+        return Ok(());
+    }
+    if *gone > 0 {
+        out.push(',');
+    }
+    writer.push_key(out, &held.key);
+    *gone += 1;
+    fits_open(out.len(), part.max_bytes, event)
+}
+
+/// Whether `spans` has non-decreasing start bounds.
+fn spans_sorted(spans: &[Range<i64>]) -> bool {
+    let mut previous = None;
+    for span in spans {
+        if let Some(prev) = previous
+            && span.start < prev
+        {
+            return false;
+        }
+        previous = Some(span.start);
+    }
+    true
 }
 
 /// Whether the time of a row with `key`, at `time` in it, is in one of

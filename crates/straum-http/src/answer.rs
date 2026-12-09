@@ -215,7 +215,9 @@ pub(crate) fn write_open(
             // by doubling copies the answer written so far each time. At
             // most `MAX_RESERVE`: one long first row is no measure of the
             // rest, and a 200 MB key times a million rows aborted.
-            let rows_to_come = (out.len() - start + 1).saturating_mul(answer.rows.len() - 1);
+            let rows_to_come = (out.len() - start + 1)
+                .saturating_mul(answer.rows.len() - 1)
+                .saturating_add(3);
             out.reserve(rows_to_come.min(MAX_RESERVE).min(max_bytes));
         }
         // The bytes written, not the capacity: the system gives a page only
@@ -230,36 +232,40 @@ pub(crate) fn write_open(
 /// value under the quoted name of its column.
 pub(crate) struct RowWriter {
     columns: Vec<AnswerColumn>,
-    names: Vec<String>,
+    /// Pre-baked `"col":` for column 0 and `,"col":` for later columns.
+    prefixes: Vec<String>,
     last_time: LastTime,
 }
 
 impl RowWriter {
     pub(crate) fn new(columns: &[AnswerColumn]) -> RowWriter {
-        let mut names = Vec::with_capacity(columns.len());
-        for column in columns {
-            names.push(quoted(&column.name));
+        let mut prefixes = Vec::with_capacity(columns.len());
+        for (index, column) in columns.iter().enumerate() {
+            let mut prefix = String::with_capacity(column.name.len() + 4);
+            if index > 0 {
+                prefix.push(',');
+            }
+            push_quoted(&mut prefix, &column.name);
+            prefix.push(':');
+            prefixes.push(prefix);
         }
         RowWriter {
             columns: columns.to_vec(),
-            names,
+            prefixes,
             last_time: LastTime::default(),
         }
     }
 
     /// One row as an object, as an answer writes it.
     pub(crate) fn push_row(&mut self, out: &mut String, row: &AnswerRow) {
-        push_row_json(out, &self.names, &self.columns, row, &mut self.last_time);
+        push_row_json(out, &self.prefixes, &self.columns, row, &mut self.last_time);
     }
 
     /// The row key of a row as an object: its key values alone.
     pub(crate) fn push_key(&mut self, out: &mut String, keys: &[Datum]) {
         out.push('{');
         for (index, key) in keys.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            push_name(out, &self.names[index]);
+            out.push_str(&self.prefixes[index]);
             push_key_json(out, &self.columns[index], key, &mut self.last_time);
         }
         out.push('}');
@@ -278,34 +284,23 @@ struct LastTime {
 /// its column's quoted name.
 fn push_row_json(
     out: &mut String,
-    names: &[String],
+    prefixes: &[String],
     columns: &[AnswerColumn],
     row: &AnswerRow,
     last_time: &mut LastTime,
 ) {
     out.push('{');
     for (index, key) in row.keys.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        push_name(out, &names[index]);
+        out.push_str(&prefixes[index]);
         push_key_json(out, &columns[index], key, last_time);
     }
     let key_count = row.keys.len();
     for (offset, value) in row.values.iter().enumerate() {
         let index = key_count + offset;
-        if index > 0 {
-            out.push(',');
-        }
-        push_name(out, &names[index]);
+        out.push_str(&prefixes[index]);
         push_value_json(out, value, columns[index].scale);
     }
     out.push('}');
-}
-
-fn push_name(out: &mut String, name: &str) {
-    out.push_str(name);
-    out.push(':');
 }
 
 fn push_key_json(out: &mut String, column: &AnswerColumn, key: &Datum, last_time: &mut LastTime) {
@@ -591,8 +586,29 @@ fn push_value_json(out: &mut String, value: &Value, scale: u32) {
 /// even. The whole part is an average of `i64`s, so it fits with room for
 /// the places.
 fn avg(sum: i128, count: u64) -> i128 {
+    const SHIFT_U64: u64 = 10u64.pow(AVG_PLACES);
+    // Bounds every intermediate u64 operation (`r * SHIFT`, `q * SHIFT + tail + 1`,
+    // and `rest * 2`) strictly below `u64::MAX`.
+    const FAST_MAX: u64 = (u64::MAX - SHIFT_U64) / SHIFT_U64;
+
     let negative = sum < 0;
-    let sum = sum.unsigned_abs();
+    let abs_sum = sum.unsigned_abs();
+    if abs_sum <= u128::from(FAST_MAX) && count <= FAST_MAX {
+        let fast_sum = u64::try_from(abs_sum).expect("bounded by FAST_MAX");
+        let tail = fast_sum % count * SHIFT_U64;
+        let mut units = fast_sum / count * SHIFT_U64 + tail / count;
+        let twice_rest = tail % count * 2;
+        if twice_rest > count || (twice_rest == count && units % 2 == 1) {
+            units += 1;
+        }
+        let units = i128::from(units);
+        return if negative { -units } else { units };
+    }
+    avg_wide(abs_sum, count, negative)
+}
+
+/// `u128` fallback for sums or counts past the `u64` fast path.
+fn avg_wide(sum: u128, count: u64, negative: bool) -> i128 {
     let count = u128::from(count);
     let shift = 10u128.pow(AVG_PLACES);
     let tail = sum % count * shift;
@@ -1203,5 +1219,36 @@ bucket | shared | fare
         let max = i128::from(i64::MAX);
         assert_eq!(avg(max * 3, 3), max * 10_000);
         assert_eq!(avg(-max * 3, 3), -max * 10_000);
+    }
+
+    #[test]
+    fn avg_fast_path_matches_u128_across_boundary_and_overflow() {
+        let shift = 10u64.pow(AVG_PLACES);
+        let boundary = (u64::MAX - shift) / shift;
+        let boundary_sum = i128::from(boundary);
+        let cases = [
+            (0i128, 1u64),
+            (1, 20_000),
+            (3, 20_000),
+            (-3, 20_000),
+            (boundary_sum, 1),
+            (-boundary_sum, 1),
+            (boundary_sum, 3),
+            (boundary_sum, boundary),
+            (boundary_sum - 1, boundary),
+            (boundary_sum + 1, 1),
+            (-(boundary_sum + 1), 3),
+            (boundary_sum, boundary + 1),
+            (1, u64::MAX),
+            (i128::from(u64::MAX) * 7 + 3, u64::MAX),
+            (-(i128::from(u64::MAX) * 7 + 3), u64::MAX),
+        ];
+        for (sum, count) in cases {
+            assert_eq!(
+                avg(sum, count),
+                avg_wide(sum.unsigned_abs(), count, sum < 0),
+                "sum={sum} count={count}"
+            );
+        }
     }
 }

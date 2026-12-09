@@ -98,7 +98,7 @@ fn an_answer_takes_its_bytes_while_they_are_free() {
     // The bytes come back with the last of the body.
     let body = Bytes::from_owner(Unread {
         body: b"abc".to_vec(),
-        _bytes: taken,
+        _bytes: Some(taken),
     });
     let copy = body.clone();
     drop(body);
@@ -114,12 +114,12 @@ fn an_answer_takes_its_bytes_while_they_are_free() {
 #[test]
 fn a_reservation_grows_with_its_body_and_is_trimmed_at_the_end() {
     let answer_bytes = Arc::new(Semaphore::new(10));
-    let mut reservation = Reservation::new(&answer_bytes);
-    assert!(reservation.hold(4));
+    let mut reservation = Reservation::new(&answer_bytes, 10);
+    assert!(reservation.hold_exact(4));
     assert_eq!(answer_bytes.available_permits(), 6);
-    assert!(reservation.hold(3), "a smaller total takes no more");
+    assert!(reservation.hold_exact(3), "a smaller total takes no more");
     assert_eq!(answer_bytes.available_permits(), 6);
-    assert!(reservation.hold(10));
+    assert!(reservation.hold_exact(10));
     assert_eq!(answer_bytes.available_permits(), 0);
     reservation.trim_to(2);
     assert_eq!(answer_bytes.available_permits(), 8);
@@ -134,16 +134,16 @@ fn a_reservation_grows_with_its_body_and_is_trimmed_at_the_end() {
 #[test]
 fn a_reservation_refuses_bytes_that_others_hold() {
     let answer_bytes = Arc::new(Semaphore::new(10));
-    let mut first = Reservation::new(&answer_bytes);
-    let mut second = Reservation::new(&answer_bytes);
-    assert!(first.hold(6));
-    assert!(!second.hold(5));
-    assert!(second.hold(4));
+    let mut first = Reservation::new(&answer_bytes, 10);
+    let mut second = Reservation::new(&answer_bytes, 10);
+    assert!(first.hold_exact(6));
+    assert!(!second.hold_exact(5));
+    assert!(second.hold_exact(4));
     assert_eq!(answer_bytes.available_permits(), 0);
-    assert!(!first.hold(7));
+    assert!(!first.hold_exact(7));
     assert_eq!(answer_bytes.available_permits(), 0);
     drop(second);
-    assert!(first.hold(10));
+    assert!(first.hold_exact(10));
 }
 
 /// An answer of many rows, `need` bytes of JSON in all.
@@ -194,17 +194,19 @@ fn answers_built_at_once_never_hold_more_than_the_budget() {
             Arc::clone(&start),
         );
         builders.push(std::thread::spawn(move || {
-            let mut reservation = Reservation::new(&answer_bytes);
+            let mut reservation = Reservation::new(&answer_bytes, budget);
             start.wait();
             let body = answer::write(&answered, budget, &mut |bytes| reservation.hold(bytes));
             // An answer that stops gives its bytes back at once, as
-            // the reply does; one that is built keeps them till all
-            // are built, as an answer that waits for its client does.
-            if body.is_err() {
+            // the reply does; one that is built trims its chunk headroom
+            // and keeps its bytes till all are built.
+            if let Ok(written) = &body {
+                reservation.trim_to(written.len());
+                (body, Some(reservation))
+            } else {
                 drop(reservation);
-                return (body, None);
+                (body, None)
             }
-            (body, Some(reservation))
         }));
     }
     let built: Vec<_> = builders
@@ -315,4 +317,172 @@ fn accept_picks_the_format_with_the_highest_weight() {
             "default text: {accept}"
         );
     }
+}
+
+#[test]
+fn reservation_hold_batches_chunks_caps_at_max_and_falls_back_on_tight_budget() {
+    let max_bytes = 2 * RESERVATION_CHUNK + 17;
+    let total_permits = max_bytes + 1_000;
+    let answer_bytes = Arc::new(Semaphore::new(total_permits));
+    let mut reservation = Reservation::new(&answer_bytes, max_bytes);
+    assert_eq!(answer_bytes.available_permits(), total_permits);
+    reservation.trim_to(10);
+    assert_eq!(answer_bytes.available_permits(), total_permits);
+
+    assert!(reservation.hold(1));
+    assert_eq!(
+        answer_bytes.available_permits(),
+        total_permits - RESERVATION_CHUNK
+    );
+    assert!(reservation.hold(RESERVATION_CHUNK));
+    assert_eq!(
+        answer_bytes.available_permits(),
+        total_permits - RESERVATION_CHUNK
+    );
+    assert!(reservation.hold(RESERVATION_CHUNK + 1));
+    assert_eq!(
+        answer_bytes.available_permits(),
+        total_permits - 2 * RESERVATION_CHUNK
+    );
+    assert!(reservation.hold(max_bytes));
+    assert_eq!(answer_bytes.available_permits(), 1_000);
+    assert!(!reservation.hold(max_bytes + 1));
+    assert_eq!(answer_bytes.available_permits(), 1_000);
+
+    reservation.trim_to(100);
+    assert_eq!(answer_bytes.available_permits(), total_permits - 100);
+    reservation.trim_to(0);
+    assert_eq!(answer_bytes.available_permits(), total_permits);
+
+    let tight = Arc::new(Semaphore::new(1_000));
+    let mut exact = Reservation::new(&tight, 200_000);
+    assert!(exact.hold(600));
+    assert_eq!(tight.available_permits(), 400);
+    assert!(exact.hold(1_000));
+    assert_eq!(tight.available_permits(), 0);
+    assert!(!exact.hold(1_001));
+    exact.trim_to(250);
+    assert_eq!(tight.available_permits(), 750);
+}
+
+struct FramedBody {
+    frames: std::collections::VecDeque<hyper::body::Frame<Bytes>>,
+}
+
+impl FramedBody {
+    fn from_chunks(chunks: impl IntoIterator<Item = Bytes>) -> FramedBody {
+        let mut frames = std::collections::VecDeque::new();
+        for chunk in chunks {
+            frames.push_back(hyper::body::Frame::data(chunk));
+        }
+        FramedBody { frames }
+    }
+}
+
+impl hyper::body::Body for FramedBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.frames.pop_front().map(Ok))
+    }
+}
+
+#[test]
+fn collect_ask_body_avoids_copy_for_single_frame_and_joins_multiple_frames() {
+    let runtime = crate::runtime().unwrap();
+    let sem = Arc::new(Semaphore::new(MAX_ASK_BYTES));
+
+    let mut empty_res = Reservation::new(&sem, MAX_ASK_BYTES);
+    let empty = runtime
+        .block_on(collect_ask_body(
+            FramedBody::from_chunks([Bytes::new()]),
+            &mut empty_res,
+        ))
+        .unwrap();
+    assert_eq!(empty.len(), 0);
+    assert_eq!(sem.available_permits(), MAX_ASK_BYTES);
+
+    let original = Bytes::from(b"{\"query\":\"SELECT 1\"}".to_vec());
+    let original_ptr = original.as_ptr();
+    let mut single_res = Reservation::new(&sem, MAX_ASK_BYTES);
+    let single = runtime
+        .block_on(collect_ask_body(
+            FramedBody::from_chunks([Bytes::new(), original, Bytes::new()]),
+            &mut single_res,
+        ))
+        .unwrap();
+    assert_eq!(single.as_ptr(), original_ptr);
+    assert_eq!(sem.available_permits(), MAX_ASK_BYTES - single.len());
+    drop(single_res);
+
+    let mut multi_res = Reservation::new(&sem, MAX_ASK_BYTES);
+    let joined = runtime
+        .block_on(collect_ask_body(
+            FramedBody::from_chunks([
+                Bytes::from_static(b"{\"query\":"),
+                Bytes::from_static(b"\"SELECT"),
+                Bytes::from_static(b" 1\"}"),
+            ]),
+            &mut multi_res,
+        ))
+        .unwrap();
+    assert_eq!(&joined[..], br#"{"query":"SELECT 1"}"#);
+    assert_eq!(sem.available_permits(), MAX_ASK_BYTES - joined.len());
+    drop(multi_res);
+
+    let mut big_res = Reservation::new(&sem, MAX_ASK_BYTES);
+    let big = FramedBody::from_chunks([
+        Bytes::from(vec![b'a'; MAX_ASK_BYTES]),
+        Bytes::from_static(b"b"),
+    ]);
+    assert!(matches!(
+        runtime.block_on(collect_ask_body(big, &mut big_res)),
+        Err(BodyStopped::TooBig)
+    ));
+
+    let tiny = Arc::new(Semaphore::new(4));
+    let mut tiny_res = Reservation::new(&tiny, 4);
+    let tight = FramedBody::from_chunks([Bytes::from_static(b"abc"), Bytes::from_static(b"de")]);
+    assert!(matches!(
+        runtime.block_on(collect_ask_body(tight, &mut tiny_res)),
+        Err(BodyStopped::NoBytes(5))
+    ));
+}
+
+#[test]
+fn stack_headers_format_lsn_and_server_timing() {
+    for value in [0u64, 1, 0x1234_5678_9abc_def0, u64::MAX] {
+        let lsn = Lsn(value);
+        assert_eq!(lsn_header(lsn).to_str().unwrap(), lsn.to_string());
+    }
+    let phases = [
+        Phase {
+            name: "parse",
+            took: Duration::from_micros(125),
+        },
+        Phase {
+            name: "answer",
+            took: Duration::from_millis(2),
+        },
+        Phase {
+            name: "json",
+            took: Duration::from_micros(500),
+        },
+        Phase {
+            name: "total",
+            took: Duration::from_millis(3),
+        },
+    ];
+    assert_eq!(
+        server_timing(&phases).to_str().unwrap(),
+        "parse;dur=0.125, answer;dur=2.000, json;dur=0.500, total;dur=3.000"
+    );
+    let mut small = StackBuf::<4>::new();
+    assert!(write!(small, "abcd").is_ok());
+    assert_eq!(small.as_bytes(), b"abcd");
+    assert!(write!(small, "e").is_err());
 }

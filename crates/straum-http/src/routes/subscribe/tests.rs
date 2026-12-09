@@ -20,7 +20,7 @@ use super::*;
 fn budget() -> Budget {
     let share = Arc::new(Semaphore::new(1 << 30));
     let all = Arc::new(Semaphore::new(1 << 30));
-    Budget::new(&share, &all)
+    Budget::new(&share, &all, 1 << 30)
 }
 
 /// An ask by bucket and kind. Only its keys count here.
@@ -429,7 +429,7 @@ fn a_state_holds_its_bytes_of_the_share_and_of_the_budget() {
     let share = Arc::new(Semaphore::new(10_000));
     let all = Arc::new(Semaphore::new(20_000));
     let first = answered(1, vec![row(0, Datum::Text("Bronx".into()), 1, 1, 1)]);
-    let budget = Budget::new(&share, &all);
+    let budget = Budget::new(&share, &all, 10_000);
     let First { state, event, .. } = super::first(ask(), &first, budget.empty(), 10_000).unwrap();
     let held = held_bytes(&first.answer.rows[0].keys);
     assert_eq!(held, size_of::<Held>() + 2 * size_of::<Datum>() + 5);
@@ -1019,7 +1019,7 @@ fn a_patch_stops_at_the_first_deleted_key_past_the_byte_limit() {
     let free_bytes = 10_000;
     let share = Arc::new(Semaphore::new(free_bytes));
     let all = Arc::new(Semaphore::new(free_bytes));
-    let small = Budget::new(&share, &all);
+    let small = Budget::new(&share, &all, usize::MAX);
     let Err(Unwritten::NoBytes { needs }) = patch(state.rows(), &new, &empty, usize::MAX, small)
     else {
         panic!("patch did not stop past the free bytes");
@@ -1052,7 +1052,7 @@ fn a_part_stops_at_the_first_deleted_key_past_the_byte_limit() {
     let free_bytes = 10_000;
     let share = Arc::new(Semaphore::new(free_bytes));
     let all = Arc::new(Semaphore::new(free_bytes));
-    let small = Budget::new(&share, &all);
+    let small = Budget::new(&share, &all, usize::MAX);
     let Err(Unwritten::NoBytes { needs }) =
         send_part(&part, &spans, &mut subscribers, &small, usize::MAX, 2_000)
     else {
@@ -1138,7 +1138,7 @@ fn a_run_that_no_commit_touched_takes_no_new_bytes_of_the_budget() {
 
     let share = Arc::new(Semaphore::new(total));
     let all = Arc::new(Semaphore::new(total));
-    let budget = Budget::new(&share, &all);
+    let budget = Budget::new(&share, &all, total);
     let First { state, event, .. } =
         super::first(ask(), &first_answer, budget.empty(), total).unwrap();
     let shared = Arc::new(state);
@@ -1178,4 +1178,181 @@ fn a_run_that_no_commit_touched_takes_no_new_bytes_of_the_budget() {
     subscribers.clear();
     assert_eq!(share.available_permits(), total);
     assert_eq!(all.available_permits(), total);
+}
+
+/// Builds a row with keys ordered `(kind, bucket)` so `time == 1`.
+fn kind_first_row(kind: i64, hour: i64, trips: i128) -> AnswerRow {
+    AnswerRow {
+        keys: vec![Datum::Int(kind), Datum::Int(hour * 3_600)],
+        values: vec![Value::Int(trips), Value::Avg { sum: 100, count: 1 }],
+    }
+}
+
+fn kind_first_answered(lsn: u64, rows: Vec<AnswerRow>) -> Answered {
+    let total = rows.len();
+    Answered {
+        answer: Answer {
+            columns: vec![
+                column("kind", 0),
+                column("bucket", 0),
+                column("trips", 0),
+                column("fare_avg", 2),
+            ],
+            rows,
+        },
+        cut: Cut::whole(total),
+        applied: Lsn(lsn),
+        as_of: as_of_at(lsn),
+    }
+}
+
+fn spliced_keys(built: &BuiltRows) -> Vec<Vec<Datum>> {
+    let mut keys = Vec::with_capacity(built.rows.len());
+    for held in &built.rows {
+        keys.push(held.key.to_vec());
+    }
+    keys
+}
+
+/// Checks `spliced` and `part_patch` for `time == 0` (binary search) across
+/// empty, boundary, disjoint, overlapping, and unsorted spans.
+#[test]
+fn spliced_and_part_patch_handle_time_first_spans_and_boundaries() {
+    let base_rows = vec![
+        row(0, Datum::Int(1), 1, 100, 1),
+        row(1, Datum::Int(1), 1, 100, 1),
+        row(1, Datum::Int(2), 1, 100, 1),
+        row(2, Datum::Int(1), 1, 100, 1),
+        row(3, Datum::Int(1), 1, 100, 1),
+        row(4, Datum::Int(1), 1, 100, 1),
+    ];
+    let base_answer = answered(1, base_rows);
+    let base = BuiltRows::of(&base_answer).hold(budget()).unwrap();
+    let replacement = vec![
+        row(1, Datum::Int(1), 9, 100, 1),
+        row(3, Datum::Int(2), 5, 100, 1),
+    ];
+    let part_answer = answered(2, replacement);
+    let part_held = BuiltRows::of(&part_answer).rows;
+    let mut writer = RowWriter::new(&part_answer.answer.columns);
+    let mut upserts = String::new();
+    for (index, item) in part_answer.answer.rows.iter().enumerate() {
+        if index > 0 {
+            upserts.push(',');
+        }
+        writer.push_row(&mut upserts, item);
+    }
+
+    // Empty span, boundary span [3600, 7200), overlapping span [10800, 14400).
+    let sorted_spans = [
+        3_600..3_600,
+        3_600..7_200,
+        10_800..14_400,
+        10_800..14_400,
+        28_800..32_400,
+    ];
+    let unsorted_spans = [10_800..14_400, 3_600..7_200];
+
+    let fast = spliced(&base, part_held.clone(), 0, &sorted_spans, Lsn(2));
+    let linear = spliced(&base, part_held, 0, &unsorted_spans, Lsn(2));
+    assert_eq!(spliced_keys(&fast), spliced_keys(&linear));
+    assert_eq!(fast.rows.len(), 5);
+
+    let fast_patch = PartPatch {
+        id: Lsn(2),
+        upserts: &upserts,
+        part_rows: &part_answer.answer.rows,
+        time: 0,
+        spans: &sorted_spans,
+        max_bytes: usize::MAX,
+    };
+    let linear_patch = PartPatch {
+        spans: &unsorted_spans,
+        ..fast_patch
+    };
+    let fast_event = part_patch(&fast_patch, &mut writer, base.rows(), budget()).unwrap();
+    let linear_event = part_patch(&linear_patch, &mut writer, base.rows(), budget()).unwrap();
+    assert_eq!(fast_event, linear_event);
+    let text = std::str::from_utf8(&fast_event).unwrap();
+    assert!(
+        text.contains(
+            r#""delete":[{"bucket":"1970-01-01T01:00:00Z","kind":2},{"bucket":"1970-01-01T03:00:00Z","kind":1}]}"#
+        ),
+        "{text}"
+    );
+}
+
+/// Checks `spliced` and `part_patch` when the time column is not first (`time == 1`).
+#[test]
+fn spliced_and_part_patch_handle_non_zero_time_index() {
+    let base_rows = vec![
+        kind_first_row(1, 0, 1),
+        kind_first_row(1, 1, 2),
+        kind_first_row(2, 1, 3),
+        kind_first_row(2, 2, 4),
+    ];
+    let base = BuiltRows::of(&kind_first_answered(1, base_rows))
+        .hold(budget())
+        .unwrap();
+    let part_answer = kind_first_answered(2, vec![kind_first_row(1, 1, 9)]);
+    let part_held = BuiltRows::of(&part_answer).rows;
+    let spans = [Range {
+        start: 3_600,
+        end: 7_200,
+    }];
+    let built = spliced(&base, part_held, 1, &spans, Lsn(2));
+    assert_eq!(
+        spliced_keys(&built),
+        vec![
+            vec![Datum::Int(1), Datum::Int(0)],
+            vec![Datum::Int(1), Datum::Int(3_600)],
+            vec![Datum::Int(2), Datum::Int(7_200)],
+        ]
+    );
+    let mut writer = RowWriter::new(&part_answer.answer.columns);
+    let mut upserts = String::new();
+    writer.push_row(&mut upserts, &part_answer.answer.rows[0]);
+    let patch_part = PartPatch {
+        id: Lsn(2),
+        upserts: &upserts,
+        part_rows: &part_answer.answer.rows,
+        time: 1,
+        spans: &spans,
+        max_bytes: usize::MAX,
+    };
+    let event = part_patch(&patch_part, &mut writer, base.rows(), budget()).unwrap();
+    let text = std::str::from_utf8(&event).unwrap();
+    assert!(
+        text.contains(r#""delete":[{"kind":2,"bucket":"1970-01-01T01:00:00Z"}]}"#),
+        "{text}"
+    );
+}
+
+#[test]
+fn prune_drops_closed_and_finishes_expired_subscribers_in_place() {
+    let runtime = crate::runtime().unwrap();
+    let _entered = runtime.enter();
+    let base = answered(1, vec![row(0, Datum::Int(1), 1, 100, 1)]);
+    let (mut closed, closed_events) = subscriber(&base);
+    drop(closed_events);
+    let (mut expired, mut expired_events) = subscriber(&base);
+    next_chunk(&mut expired_events).unwrap();
+    let (mut kept, _kept_events) = subscriber(&base);
+    let now = Instant::now();
+    closed.deadline = now + Duration::from_secs(60);
+    expired.deadline = now;
+    kept.deadline = now + Duration::from_secs(60);
+
+    let mut subscribers = vec![closed, expired, kept];
+    prune(&mut subscribers, now);
+    assert_eq!(subscribers.len(), 1);
+    assert!(subscribers[0].deadline > now);
+    let end = runtime
+        .block_on(expired_events.collect())
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        std::str::from_utf8(&end).unwrap(),
+        "id: 0/1\nevent: end\ndata: {}\n\n"
+    );
 }
