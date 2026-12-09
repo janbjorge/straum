@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use straum_domain::{Identifier, RowError, Spec, Store};
 
-use crate::app::{App, Following, Progress, State};
+use crate::app::{App, Following, Progress, State, Touches};
 use crate::lag::Lag;
 use crate::loading::{Load, Loading, loaded, loads, planned};
 use crate::rate::Applying;
@@ -34,6 +34,9 @@ const SAVING: &str = "the writer resumes only with a save file";
 /// How long after a reading of the server's WAL ends the writer reads it
 /// again. The lag can look up to this much longer than it is.
 const WAL_EVERY: Duration = Duration::from_secs(1);
+
+/// Maximum time one exclusive write-lock batch runs before yielding.
+const APPLY_BUDGET: Duration = Duration::from_millis(10);
 
 const BYTES_PER_MIB: u32 = 1 << 20;
 
@@ -112,9 +115,10 @@ impl Progress {
 
 impl State {
     /// Applies the commit to every fact and dim, or names the first table
-    /// it no longer fits, and why.
-    fn apply(&mut self, commit: &Commit) -> Result<(), Error> {
-        if let Err(error) = apply_commit(&mut self.store, commit) {
+    /// it no longer fits, and why. Returns any evicted `Touches` so the
+    /// caller can drop it outside the store's write lock.
+    fn apply(&mut self, commit: &Commit) -> Result<Option<Touches>, Error> {
+        if let Err(error) = apply_commit(&mut self.store, &mut self.last_advanced, commit) {
             // The earlier changes of this commit are in the store. Clear
             // the stream before the write guard drops, so an ask waiting
             // on it cannot read them.
@@ -122,17 +126,25 @@ impl State {
             return Err(error);
         }
         self.applied = Some(commit.lsn);
-        self.remember(commit.lsn);
-        Ok(())
+        Ok(self.remember(commit.lsn))
     }
 }
 
 /// Applies the commit to every fact and dim of `store`, or names the
-/// first table it no longer fits, and why.
-fn apply_commit(store: &mut Store, commit: &Commit) -> Result<(), Error> {
+/// first table it no longer fits, and why. Skips `store.advance` when
+/// the commit's second does not move past `last_advanced`.
+fn apply_commit(
+    store: &mut Store,
+    last_advanced: &mut Option<i64>,
+    commit: &Commit,
+) -> Result<(), Error> {
     // Before the changes, so a row older than the horizon makes no
     // narrow cell that the next advance would drop.
-    store.advance(unix_seconds(commit.committed));
+    let second = unix_seconds(commit.committed);
+    if !last_advanced.is_some_and(|previous| second <= previous) {
+        store.advance(second);
+        *last_advanced = Some(second);
+    }
     for change in &commit.changes {
         let table = change.table();
         let spec = store.spec();
@@ -268,7 +280,9 @@ impl<S: Source> Writer<S> {
         if step.is_err() {
             self.phase = Phase::Failed;
             // No state of a failed run is answered from.
-            self.app.write().applied = None;
+            let mut state = self.app.write();
+            state.applied = None;
+            self.app.clear_live();
             let mut progress = self.app.progress();
             progress.following = None;
             progress.loading = None;
@@ -343,23 +357,28 @@ impl<S: Source> Writer<S> {
         self.source.resume(spec, from, skip_through)?;
         let target = self.read_wal()?.written;
         let mut applied = skip_through;
+        let mut last_advanced = None;
         // The first reading after the queue is empty is due at once.
         self.wal_due_at = Instant::now();
         loop {
             while let Some(commit) = self.source.next_commit(Duration::ZERO)? {
-                apply_commit(&mut store, &commit)?;
+                apply_commit(&mut store, &mut last_advanced, &commit)?;
                 applied = commit.lsn;
             }
-            if Instant::now() >= self.wal_due_at && self.read_wal()?.applied >= target {
+            // Check WAL right away once `applied` reaches `target` so the
+            // resume does not wait out `WAL_EVERY`.
+            if (applied >= target || Instant::now() >= self.wal_due_at)
+                && self.read_wal()?.applied >= target
+            {
                 break;
             }
             let wait = self.wal_due_at.saturating_duration_since(Instant::now());
             if let Some(commit) = self.source.next_commit(wait)? {
-                apply_commit(&mut store, &commit)?;
+                apply_commit(&mut store, &mut last_advanced, &commit)?;
                 applied = commit.lsn;
             }
         }
-        self.follow(store, applied, opened)?;
+        self.follow(store, applied, opened, last_advanced)?;
         Ok(applied)
     }
 
@@ -379,7 +398,8 @@ impl<S: Source> Writer<S> {
         let mut store = Store::new(spec.clone());
         // Before the load, so no row older than the horizon makes a
         // narrow cell, and the load holds only what the store keeps.
-        store.advance(unix_seconds(at));
+        let advanced = unix_seconds(at);
+        store.advance(advanced);
         for (index, (load, estimate)) in loads.iter().zip(estimates).enumerate() {
             let loading = Loading {
                 table: load.table.clone(),
@@ -392,14 +412,20 @@ impl<S: Source> Writer<S> {
             };
             self.load(load, loading, &mut store)?;
         }
-        self.follow(store, start, opened)?;
+        self.follow(store, start, opened, Some(advanced))?;
         Ok(start)
     }
 
     /// Swaps `store` in, which holds each commit up to `start` and
     /// nothing written after `opened` that the stream has not given,
     /// and follows the stream from there.
-    fn follow(&mut self, mut store: Store, start: Lsn, opened: Instant) -> Result<(), Error> {
+    fn follow(
+        &mut self,
+        mut store: Store,
+        start: Lsn,
+        opened: Instant,
+        last_advanced: Option<i64>,
+    ) -> Result<(), Error> {
         let wal = self.read_wal()?;
         let mut lag = Lag::new(opened);
         lag.read(&wal, self.wal_read_at);
@@ -410,6 +436,9 @@ impl<S: Source> Writer<S> {
         state.applied = Some(start);
         state.touched.clear();
         state.floor = start;
+        state.last_advanced = last_advanced;
+        self.app.publish_applied(start);
+        self.app.publish_caught_up(&lag);
         let mut progress = self.app.progress();
         progress.loading = None;
         progress.following = Some(Following {
@@ -452,32 +481,60 @@ impl<S: Source> Writer<S> {
             }
             self.save_if_due();
             let wait = self.wal_due_at.saturating_duration_since(Instant::now());
-            if let Some(mut commit) = self.source.next_commit(wait)? {
-                // One wait for the lock applies every commit queued, so a
-                // long ask delays a batch and not each commit.
-                let asked = Instant::now();
-                let mut state = self.app.write();
-                // The wait for the lock is the time of an ask, not of the batch.
-                let due_at = self.wal_due_at + asked.elapsed();
-                loop {
-                    state.apply(&commit)?;
-                    let mut progress = self.app.progress();
-                    let following = progress.following();
-                    following.applied = commit.lsn;
-                    following.committed = Some(commit.committed);
-                    following.applying.count(commit.changes.len());
-                    drop(progress);
-                    // The reading of the WAL never runs under the lock.
-                    if Instant::now() >= due_at {
-                        return Ok(Step::Applied(commit.lsn));
-                    }
-                    match self.source.next_commit(Duration::ZERO)? {
-                        Some(next) => commit = next,
-                        None => return Ok(Step::Applied(commit.lsn)),
-                    }
-                }
+            if let Some(first) = self.source.next_commit(wait)? {
+                return self.apply_batch(first).map(Step::Applied);
             }
         }
+    }
+
+    /// Applies `first` and any queued commits under one write lock, up to
+    /// [`APPLY_BUDGET`], the next WAL reading, or a waiting reader. Updates
+    /// progress once for the batch and drops evicted touch records after
+    /// releasing the store lock.
+    fn apply_batch(&mut self, first: Commit) -> Result<Lsn, Error> {
+        // One wait for the lock applies a batch of queued commits, so a
+        // long ask delays a batch and not each commit.
+        let asked = Instant::now();
+        let mut evicted = Vec::new();
+        let mut state = self.app.write();
+        // The wait for the lock is the time of an ask, not of the batch.
+        let due_at = self.wal_due_at + asked.elapsed();
+        let batch_deadline = Instant::now() + APPLY_BUDGET;
+        let mut commit = first;
+        let mut commits: u64 = 0;
+        let mut changes: u64 = 0;
+        let mut last_lsn;
+        let mut last_committed;
+        loop {
+            if let Some(oldest) = state.apply(&commit)? {
+                evicted.push(oldest);
+            }
+            commits = commits.saturating_add(1);
+            let change_count = u64::try_from(commit.changes.len()).unwrap_or(u64::MAX);
+            changes = changes.saturating_add(change_count);
+            last_lsn = commit.lsn;
+            last_committed = commit.committed;
+            self.app.publish_applied(last_lsn);
+            let now = Instant::now();
+            // Yield to a waiting reader, once the batch budget ends, or
+            // when a reading of the WAL falls due.
+            if self.app.has_waiting_readers() || now >= batch_deadline || now >= due_at {
+                break;
+            }
+            match self.source.next_commit(Duration::ZERO)? {
+                Some(next) => commit = next,
+                None => break,
+            }
+        }
+        let mut progress = self.app.progress();
+        let following = progress.following();
+        following.applied = last_lsn;
+        following.committed = Some(last_committed);
+        following.applying.count_batch(commits, changes);
+        drop(progress);
+        drop(state);
+        drop(evicted);
+        Ok(last_lsn)
     }
 
     /// Saves the store once the interval has passed since the last save
@@ -530,6 +587,7 @@ impl<S: Source> Writer<S> {
         let mut progress = self.app.progress();
         let following = progress.following();
         following.lag.read(&wal, self.wal_read_at);
+        self.app.publish_caught_up(&following.lag);
         following.wal = wal;
         following.applying.close(self.wal_read_at);
         Ok(())
@@ -632,11 +690,13 @@ mod tests {
     use std::mem;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     use straum_domain::{Datum, Identifier, Spec, Store, Value};
 
-    use super::{Change, Commit, Drift, Lsn, Step, WAL_EVERY, Wal, Writer, unix_seconds};
+    use super::{
+        App, Change, Commit, Drift, Lsn, Step, WAL_EVERY, Wal, Writer, apply_commit, unix_seconds,
+    };
     use crate::app::AnswerError;
     use crate::app::tests::{WAITING, app, count, follow, id};
     use crate::resume::{Origin, Save};
@@ -845,9 +905,14 @@ mod tests {
         }
 
         fn next_commit(&mut self, wait: Duration) -> Result<Option<Commit>, SourceError> {
-            if wait.is_zero() || self.given == Lsn(300) {
+            if wait.is_zero() {
                 return Ok(None);
             }
+            assert_ne!(
+                self.given,
+                Lsn(300),
+                "resume waited {wait:?} after reaching target"
+            );
             self.given = Lsn(300);
             Ok(Some(Commit {
                 lsn: self.given,
@@ -936,6 +1001,10 @@ mod tests {
         empty: usize,
         /// How long the next ask with a wait takes before its commit.
         pause: Duration,
+        /// Delay on each zero-wait batch pull.
+        per_commit: Duration,
+        /// Fires once on the first zero-wait pull so a reader can wait on the lock.
+        watch: Option<(App, mpsc::Sender<()>)>,
         asked: Vec<Duration>,
         readings: usize,
         /// How long each reading of the WAL takes.
@@ -959,6 +1028,8 @@ mod tests {
                 commits,
                 empty: 0,
                 pause: Duration::ZERO,
+                per_commit: Duration::ZERO,
+                watch: None,
                 asked: Vec::new(),
                 readings: 0,
                 reading: Duration::ZERO,
@@ -990,7 +1061,18 @@ mod tests {
                 self.empty -= 1;
                 return Ok(None);
             }
-            if !wait.is_zero() {
+            if wait.is_zero() {
+                if let Some((app, entered)) = self.watch.take() {
+                    entered.send(()).unwrap();
+                    let limit = Instant::now() + WAITING;
+                    while !app.has_waiting_readers() && Instant::now() < limit {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                if !self.per_commit.is_zero() {
+                    thread::sleep(self.per_commit);
+                }
+            } else {
                 thread::sleep(mem::take(&mut self.pause));
             }
             Ok(self.commits.pop_front())
@@ -1161,5 +1243,124 @@ mod tests {
         let mut writer = reader.join().unwrap();
         assert_eq!(writer.step().unwrap(), Step::Applied(Lsn(2)));
         assert_eq!(app.status().applied, Some(Lsn(2)));
+    }
+
+    /// A reader calling `ask` during a stream of queued commits does not wait
+    /// for `WAL_EVERY`: the writer yields its batch once a reader waits.
+    #[test]
+    fn a_waiting_reader_cuts_a_batch_short() {
+        const QUEUED: u64 = 200;
+        let app = app();
+        let (entered, in_batch) = mpsc::channel();
+        let mut source = Queued::of(QUEUED);
+        source.per_commit = Duration::from_millis(5);
+        source.watch = Some((app.clone(), entered));
+        let mut writer = Writer::new(app.clone(), source);
+        writer.step().unwrap();
+
+        let reader_app = app.clone();
+        let reader = thread::spawn(move || {
+            in_batch.recv().unwrap();
+            let started = Instant::now();
+            let answered = reader_app.ask(&count()).unwrap();
+            (answered.applied, started.elapsed())
+        });
+
+        let step = writer.step().unwrap();
+        let (reader_applied, elapsed) = reader.join().unwrap();
+        assert!(elapsed < WAL_EVERY / 2, "reader waited {elapsed:?}");
+        assert!(
+            matches!(step, Step::Applied(end) if end < Lsn(QUEUED + 1) && reader_applied >= end),
+            "expected early yield before {}, got {step:?} (reader saw {reader_applied})",
+            Lsn(QUEUED + 1),
+        );
+    }
+
+    /// Without a waiting reader, a long batch still applies multiple commits
+    /// and yields once `APPLY_BUDGET` expires rather than running for `WAL_EVERY`.
+    #[test]
+    fn a_long_batch_yields_after_the_apply_budget() {
+        const QUEUED: u64 = 40;
+        let mut source = Queued::of(QUEUED);
+        source.per_commit = Duration::from_millis(2);
+        let mut writer = Writer::new(app(), source);
+        writer.step().unwrap();
+        let step = writer.step().unwrap();
+        assert!(
+            matches!(step, Step::Applied(end) if end > Lsn(2) && end < Lsn(QUEUED + 1)),
+            "expected batch > 1 commit and yield after APPLY_BUDGET, got {step:?}",
+        );
+    }
+
+    fn retention_spec() -> Spec {
+        straum_notation::parse(
+            "CREATE VIEW trips AS
+             SELECT buckets(t.at, keep('1 hour', '1 day'), '1 day') AS bucket,
+                    count(*) AS trips
+             FROM public.trips AS t
+             GROUP BY 1;",
+        )
+        .unwrap()
+    }
+
+    fn commit_at(lsn: u64, seconds: u64) -> Commit {
+        Commit {
+            lsn: Lsn(lsn),
+            committed: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+            changes: Vec::new(),
+        }
+    }
+
+    /// `apply_commit` skips `store.advance` on duplicate or earlier timestamps
+    /// and advances only when a commit moves past `last_advanced`.
+    #[test]
+    fn apply_commit_skips_redundant_advance_and_advances_on_newer_timestamp() {
+        const DAY: u64 = 86_400;
+        let mut store = Store::new(retention_spec());
+        // Seed `last_advanced` ahead of the store to prove <= skips `store.advance`.
+        let mut last_advanced = Some(100 * i64::try_from(DAY).unwrap());
+        apply_commit(&mut store, &mut last_advanced, &commit_at(1, 10 * DAY)).unwrap();
+        assert_eq!(store.horizons("trips").unwrap()[0].kept_from, None);
+        apply_commit(&mut store, &mut last_advanced, &commit_at(2, 100 * DAY)).unwrap();
+        assert_eq!(store.horizons("trips").unwrap()[0].kept_from, None);
+        // Newer timestamp advances the horizon and updates `last_advanced`.
+        apply_commit(&mut store, &mut last_advanced, &commit_at(3, 101 * DAY)).unwrap();
+        assert_eq!(last_advanced, Some(101 * i64::try_from(DAY).unwrap()));
+        assert_eq!(
+            store.horizons("trips").unwrap()[0].kept_from,
+            Some(100 * i64::try_from(DAY).unwrap())
+        );
+
+        // Normal monotonic sequence from None.
+        let mut fresh = Store::new(retention_spec());
+        let mut fresh_advanced = None;
+        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(1, 10 * DAY)).unwrap();
+        assert_eq!(fresh_advanced, Some(10 * i64::try_from(DAY).unwrap()));
+        assert_eq!(
+            fresh.horizons("trips").unwrap()[0].kept_from,
+            Some(9 * i64::try_from(DAY).unwrap())
+        );
+        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(2, 10 * DAY)).unwrap();
+        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(3, 5 * DAY)).unwrap();
+        assert_eq!(fresh_advanced, Some(10 * i64::try_from(DAY).unwrap()));
+        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(4, 12 * DAY)).unwrap();
+        assert_eq!(fresh_advanced, Some(12 * i64::try_from(DAY).unwrap()));
+        assert_eq!(
+            fresh.horizons("trips").unwrap()[0].kept_from,
+            Some(11 * i64::try_from(DAY).unwrap())
+        );
+    }
+
+    /// `Writer::resume` becomes ready promptly once `applied >= target`
+    /// without waiting out a full `WAL_EVERY` interval.
+    #[test]
+    fn a_resume_finishes_promptly_once_applied_reaches_target() {
+        let source = Behind { given: Lsn(200) };
+        let mut writer = Writer::new(app(), source).saving(Box::new(Kept), Duration::ZERO);
+        let started = Instant::now();
+        assert_eq!(writer.step().unwrap(), Step::Resumed(Lsn(300)));
+        let elapsed = started.elapsed();
+        assert!(elapsed < WAL_EVERY / 2, "resume stalled for {elapsed:?}");
+        assert_eq!(writer.app().applied(), Some(Lsn(300)));
     }
 }

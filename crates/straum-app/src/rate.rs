@@ -36,10 +36,9 @@ impl Applying {
         }
     }
 
-    /// Counts one commit applied, of `changes` changes.
-    pub(crate) fn count(&mut self, changes: usize) {
-        let changes = u64::try_from(changes).unwrap_or(u64::MAX);
-        self.commits = self.commits.saturating_add(1);
+    /// Counts `commits` commits applied, of `changes` changes in total.
+    pub(crate) fn count_batch(&mut self, commits: u64, changes: u64) {
+        self.commits = self.commits.saturating_add(commits);
         self.changes = self.changes.saturating_add(changes);
     }
 
@@ -80,7 +79,7 @@ mod tests {
         let start = Instant::now();
         let mut applying = Applying::starting(start);
         for changes in [10, 20, 30, 40] {
-            applying.count(changes);
+            applying.count_batch(1, changes);
         }
         applying.close(start + Duration::from_secs(2));
         let rate = Rate {
@@ -99,10 +98,23 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_counts_all_its_commits_and_changes_at_once() {
+        let start = Instant::now();
+        let mut applying = Applying::starting(start);
+        applying.count_batch(4, 100);
+        applying.close(start + Duration::from_secs(2));
+        let rate = Rate {
+            commits_per_second: 2,
+            changes_per_second: 50,
+        };
+        assert_eq!(applying.rate, Some(rate));
+    }
+
+    #[test]
     fn a_rate_rounds_to_the_nearest() {
         let start = Instant::now();
         let mut applying = Applying::starting(start);
-        applying.count(3);
+        applying.count_batch(1, 3);
         applying.close(start + Duration::from_millis(1_100));
         let rate = Rate {
             commits_per_second: 1,
@@ -115,7 +127,7 @@ mod tests {
     fn no_rate_before_an_interval_closes_or_over_no_time() {
         let start = Instant::now();
         let mut applying = Applying::starting(start);
-        applying.count(5);
+        applying.count_batch(1, 5);
         assert_eq!(applying.rate, None);
         applying.close(start);
         assert_eq!(applying.rate, None);

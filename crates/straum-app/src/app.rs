@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -48,6 +48,82 @@ pub struct Limits {
     pub max_stream_memory: usize,
 }
 
+/// Values that asks and status checks read without taking the store or
+/// progress lock.
+struct Live {
+    /// Readers waiting for the store's read lock, so the writer can yield
+    /// between commits instead of holding a long batch.
+    waiting_readers: AtomicUsize,
+    /// `true` while a stream is applied.
+    has_applied: AtomicBool,
+    /// Last applied LSN, valid when `has_applied` is `true`.
+    applied_lsn: AtomicU64,
+    /// Reference point for `caught_up_nanos`.
+    epoch: Instant,
+    /// `true` while a stream has a lag bound.
+    has_caught_up: AtomicBool,
+    /// Nanoseconds after `epoch` when Straum was last known to be caught up.
+    caught_up_nanos: AtomicU64,
+}
+
+impl Live {
+    fn new() -> Live {
+        Live {
+            waiting_readers: AtomicUsize::new(0),
+            has_applied: AtomicBool::new(false),
+            applied_lsn: AtomicU64::new(0),
+            epoch: Instant::now(),
+            has_caught_up: AtomicBool::new(false),
+            caught_up_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn applied(&self) -> Option<Lsn> {
+        if !self.has_applied.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Lsn(self.applied_lsn.load(Ordering::Acquire)))
+    }
+
+    fn caught_up(&self) -> Option<Instant> {
+        if !self.has_caught_up.load(Ordering::Acquire) {
+            return None;
+        }
+        let offset = Duration::from_nanos(self.caught_up_nanos.load(Ordering::Acquire));
+        Some(self.epoch + offset)
+    }
+
+    fn set_applied(&self, lsn: Lsn) {
+        self.applied_lsn.store(lsn.0, Ordering::Release);
+        self.has_applied.store(true, Ordering::Release);
+    }
+
+    fn set_caught_up(&self, lag: &Lag) {
+        let now = Instant::now();
+        let behind = lag.behind(now);
+        let since_epoch = now.saturating_duration_since(self.epoch);
+        let offset = since_epoch.saturating_sub(behind);
+        let nanos = u64::try_from(offset.as_nanos()).unwrap_or(u64::MAX);
+        self.caught_up_nanos.store(nanos, Ordering::Release);
+        self.has_caught_up.store(true, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.has_applied.store(false, Ordering::Release);
+        self.has_caught_up.store(false, Ordering::Release);
+    }
+}
+
+/// Decrements `waiting_readers` once the read lock is acquired or on unwind.
+// Borrows the counter so each read avoids an `Arc` clone.
+struct WaitingReader<'a>(&'a AtomicUsize);
+
+impl Drop for WaitingReader<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The store as the writer last left it, for asks. Clones share it.
 #[derive(Clone)]
 pub struct App {
@@ -56,6 +132,8 @@ pub struct App {
     /// of the WAL never wait on the store's: a long ask holds it for
     /// reading, and a writer waiting for it holds back every new reader.
     progress: Arc<Mutex<Progress>>,
+    /// Lock-free mirror of applied LSN, caught-up time, and waiting readers.
+    live: Arc<Live>,
     /// What the table loading now has read, counted by the source while
     /// the writer waits on it, so read without a lock.
     pub(crate) counts: Arc<LoadCounts>,
@@ -77,25 +155,34 @@ pub(crate) struct State {
     pub(crate) touched: VecDeque<Touches>,
     /// `touched` holds every commit after this one, up to `applied`.
     pub(crate) floor: Lsn,
+    /// Last Unix second passed to [`Store::advance`], so duplicate or
+    /// earlier commit timestamps skip redundant horizon checks.
+    pub(crate) last_advanced: Option<i64>,
 }
 
 /// What one commit touched of each view.
+#[derive(Debug)]
 pub(crate) struct Touches {
     lsn: Lsn,
     views: Vec<Touched>,
 }
 
 impl State {
-    /// Keeps what the commit at `lsn` touched, and forgets the oldest
-    /// commit past [`TOUCHED_COMMITS`].
-    pub(crate) fn remember(&mut self, lsn: Lsn) {
-        if self.touched.len() == TOUCHED_COMMITS
-            && let Some(oldest) = self.touched.pop_front()
-        {
+    /// Keeps what the commit at `lsn` touched, and returns the oldest
+    /// commit forgotten past [`TOUCHED_COMMITS`] so the caller can drop it
+    /// outside the store's write lock.
+    pub(crate) fn remember(&mut self, lsn: Lsn) -> Option<Touches> {
+        let evicted = if self.touched.len() == TOUCHED_COMMITS {
+            self.touched.pop_front()
+        } else {
+            None
+        };
+        if let Some(oldest) = &evicted {
             self.floor = oldest.lsn;
         }
         let views = self.store.take_touched();
         self.touched.push_back(Touches { lsn, views });
+        evicted
     }
 
     /// The spans of `ask` that commits after `since`, up to `applied`,
@@ -105,11 +192,13 @@ impl State {
         if since < self.floor || since > applied {
             return None;
         }
-        let mut commits = Vec::new();
-        for commit in &self.touched {
-            if commit.lsn > since {
-                commits.push(commit.views.as_slice());
-            }
+        if since == applied {
+            return self.store.spans(&[], ask);
+        }
+        let start = self.touched.partition_point(|entry| entry.lsn <= since);
+        let mut commits = Vec::with_capacity(self.touched.len() - start);
+        for commit in self.touched.range(start..) {
+            commits.push(commit.views.as_slice());
         }
         self.store.spans(&commits, ask)
     }
@@ -213,13 +302,15 @@ impl App {
             state: Arc::new(RwLock::new(State {
                 store: Store::new(spec),
                 applied: None,
-                touched: VecDeque::new(),
+                touched: VecDeque::with_capacity(TOUCHED_COMMITS),
                 floor: Lsn(0),
+                last_advanced: None,
             })),
             progress: Arc::new(Mutex::new(Progress {
                 following: None,
                 loading: None,
             })),
+            live: Arc::new(Live::new()),
             counts: Arc::new(LoadCounts::default()),
             limits,
             memory: MemoryReadings::default(),
@@ -249,6 +340,7 @@ impl App {
     /// lock holds the store, the applied LSN and what each commit
     /// touched, so they agree.
     pub fn ask_since(&self, ask: &Ask, window: Window, since: Lsn) -> Result<Since, AnswerError> {
+        self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
         let state = self.read();
         let applied = state.applied.ok_or(AnswerError::NotReady)?;
         if let Some(spans) = state.spans(ask, since, applied) {
@@ -262,11 +354,16 @@ impl App {
                 return Ok(Since::Part { part, spans });
             }
         }
-        self.answer_in(&state, ask, Some(window)).map(Since::Whole)
+        self.answer_checked(&state, ask, Some(window))
+            .map(Since::Whole)
     }
 
     fn answer(&self, ask: &Ask, window: Option<Window>) -> Result<Answered, AnswerError> {
-        self.answer_in(&self.read(), ask, window)
+        // An ask the spec refuses is refused without taking the store's
+        // lock, and even while loading; only a load knows the types the
+        // store checks.
+        self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
+        self.answer_checked(&self.read(), ask, window)
     }
 
     /// As [`App::answer`], from the store that `state` holds.
@@ -276,9 +373,17 @@ impl App {
         ask: &Ask,
         window: Option<Window>,
     ) -> Result<Answered, AnswerError> {
-        // An ask the spec refuses is refused even while loading; only a
-        // load knows the types the store checks.
-        (state.store.spec().check_ask(ask)).map_err(AnswerError::Invalid)?;
+        self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
+        self.answer_checked(state, ask, window)
+    }
+
+    /// Answers `ask` from `state` once the spec has accepted it.
+    fn answer_checked(
+        &self,
+        state: &State,
+        ask: &Ask,
+        window: Option<Window>,
+    ) -> Result<Answered, AnswerError> {
         let applied = state.applied.ok_or(AnswerError::NotReady)?;
         let read = (state.store.ask_window(ask, window)).map_err(AnswerError::Invalid)?;
         Ok(self.answered(read, applied))
@@ -288,7 +393,11 @@ impl App {
     fn answered(&self, read: WindowAnswer, applied: Lsn) -> Answered {
         // Straum never counts as applied what the store lacks, so the time
         // the progress was last caught up is never ahead of the answer.
-        let as_of = self.progress().following.as_ref().expect(FOLLOWING).as_of();
+        let caught_up = self.live.caught_up().expect(FOLLOWING);
+        let since = Instant::now().saturating_duration_since(caught_up);
+        // A clock set before 1970 gets the earliest time there is, which is
+        // still true.
+        let as_of = (SystemTime::now().checked_sub(since)).unwrap_or(SystemTime::UNIX_EPOCH);
         Answered {
             answer: read.answer,
             cut: read.cut,
@@ -330,10 +439,9 @@ impl App {
     }
 
     /// Every commit up to here is applied, as [`Status::applied`]. It
-    /// takes the lock of the progress and not the store's lock, which a
-    /// long ask holds.
+    /// takes no lock, so neither an ask nor a progress update delays it.
     pub fn applied(&self) -> Option<Lsn> {
-        Some(self.progress().following.as_ref()?.applied)
+        self.live.applied()
     }
 
     /// `loading` with what the source has counted of it so far.
@@ -348,7 +456,28 @@ impl App {
     }
 
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.state.read().expect(POISONED)
+        self.live.waiting_readers.fetch_add(1, Ordering::AcqRel);
+        let waiting = WaitingReader(&self.live.waiting_readers);
+        let guard = self.state.read().expect(POISONED);
+        drop(waiting);
+        guard
+    }
+
+    /// Whether at least one reader is waiting for the store's read lock.
+    pub(crate) fn has_waiting_readers(&self) -> bool {
+        self.live.waiting_readers.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn publish_applied(&self, lsn: Lsn) {
+        self.live.set_applied(lsn);
+    }
+
+    pub(crate) fn publish_caught_up(&self, lag: &Lag) {
+        self.live.set_caught_up(lag);
+    }
+
+    pub(crate) fn clear_live(&self) {
+        self.live.clear();
     }
 
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, State> {
@@ -397,7 +526,7 @@ impl std::error::Error for AnswerError {}
 pub(crate) mod tests {
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use straum_domain::{Ask, Cut, Identifier, Start, Window};
 
@@ -436,10 +565,13 @@ pub(crate) mod tests {
     pub(crate) fn follow(app: &App) {
         let mut state = app.write();
         state.applied = Some(Lsn(1));
+        let lag = Lag::new(Instant::now());
+        app.publish_applied(Lsn(1));
+        app.publish_caught_up(&lag);
         app.progress().following = Some(Following {
             applied: Lsn(1),
             committed: None,
-            lag: Lag::new(Instant::now()),
+            lag,
             wal: Wal {
                 written: Lsn(1),
                 applied: Lsn(1),
@@ -479,9 +611,11 @@ pub(crate) mod tests {
             done.send(asking.ask(&count()).is_ok()).unwrap();
         });
         assert!(finished.recv_timeout(WAITING).is_err());
+        assert!(app.has_waiting_readers());
         drop(held);
         assert_eq!(finished.recv_timeout(WAITING * 4), Ok(true));
         reader.join().unwrap();
+        assert!(!app.has_waiting_readers());
     }
 
     /// The applied LSN does not wait for the store's lock, and is none
@@ -520,5 +654,169 @@ pub(crate) mod tests {
         };
         assert_eq!(answered.cut, cut);
         assert_eq!(app.ask(&count()).unwrap().cut, Cut::whole(1));
+    }
+
+    fn time_apart(first: SystemTime, second: SystemTime) -> Duration {
+        (first.duration_since(second)).unwrap_or_else(|earlier| earlier.duration())
+    }
+
+    fn one_span(start: i64, end: i64) -> Vec<super::Range<i64>> {
+        vec![super::Range { start, end }]
+    }
+
+    fn follow_at(app: &App, lsn: Lsn) {
+        let mut state = app.write();
+        state.applied = Some(lsn);
+        let lag = Lag::new(Instant::now());
+        app.publish_applied(lsn);
+        app.publish_caught_up(&lag);
+        app.progress().following = Some(Following {
+            applied: lsn,
+            committed: None,
+            lag,
+            wal: Wal {
+                written: lsn,
+                applied: lsn,
+                restart: lsn,
+            },
+            applying: Applying::starting(Instant::now()),
+        });
+    }
+
+    /// `App::applied()` and `App::answered()` take zero mutexes, handle LSN 0,
+    /// and match `status()` before and after lag updates and clear.
+    #[test]
+    fn lock_free_applied_and_answered_match_status_without_taking_progress_lock() {
+        let app = app();
+        assert_eq!(app.applied(), None);
+        assert_eq!(app.live.caught_up(), None);
+
+        // LSN 0 is valid and must not be confused with None.
+        follow_at(&app, Lsn(0));
+        assert_eq!(app.applied(), Some(Lsn(0)));
+
+        // Holding the progress mutex must not block applied() or ask()/answered().
+        let progress_guard = app.progress();
+        assert_eq!(app.applied(), Some(Lsn(0)));
+        let answered = app.ask(&count()).unwrap();
+        assert_eq!(answered.applied, Lsn(0));
+        drop(progress_guard);
+
+        let status = app.status();
+        assert_eq!(status.applied, Some(Lsn(0)));
+        assert!(time_apart(answered.as_of, status.as_of.unwrap()) < Duration::from_millis(20));
+
+        // Advance WAL caught-up time and applied LSN, verify parity again.
+        thread::sleep(Duration::from_millis(30));
+        {
+            let mut state = app.write();
+            state.applied = Some(Lsn(42));
+            app.publish_applied(Lsn(42));
+            let mut progress = app.progress();
+            let following = progress.following.as_mut().unwrap();
+            let wal = Wal {
+                written: Lsn(42),
+                applied: Lsn(42),
+                restart: Lsn(42),
+            };
+            following.applied = Lsn(42);
+            following.lag.read(&wal, Instant::now());
+            app.publish_caught_up(&following.lag);
+        }
+        let after = app.ask(&count()).unwrap();
+        let status_after = app.status();
+        assert_eq!(app.applied(), Some(Lsn(42)));
+        assert_eq!(after.applied, Lsn(42));
+        assert!(after.as_of >= answered.as_of);
+        assert!(time_apart(after.as_of, status_after.as_of.unwrap()) < Duration::from_millis(20));
+
+        app.clear_live();
+        assert_eq!(app.applied(), None);
+        assert_eq!(app.live.caught_up(), None);
+    }
+
+    /// An ask rejected by the spec fails before acquiring the store's lock.
+    #[test]
+    fn invalid_ask_fails_without_taking_the_store_lock() {
+        let app = app();
+        follow(&app);
+        let bad = Ask {
+            view: id("missing_view"),
+            ..count()
+        };
+        let window = Window {
+            start: Start::FromFirst(0),
+            count: 10,
+        };
+        let held = app.write();
+        assert!(matches!(app.ask(&bad), Err(super::AnswerError::Invalid(_))));
+        assert!(matches!(
+            app.ask_window(&bad, window),
+            Err(super::AnswerError::Invalid(_))
+        ));
+        assert!(matches!(
+            app.ask_since(&bad, window, Lsn(1)),
+            Err(super::AnswerError::Invalid(_))
+        ));
+        drop(held);
+    }
+
+    /// `State::spans` handles `since == applied`, exact `partition_point`
+    /// boundaries, and `State::remember` returns evicted touches.
+    #[test]
+    fn state_spans_handles_all_boundaries_and_remember_evicts() {
+        use straum_domain::{AskKey, Datum};
+
+        let app = app();
+        let by_bucket = Ask {
+            view: id("trips"),
+            measures: vec![id("trips")],
+            keys: vec![AskKey::Key(id("bucket"))],
+            filter: Vec::new(),
+            having: Vec::new(),
+            from: Some(0),
+            to: Some(20_000),
+            bounded: None,
+            bound_zone: straum_domain::BoundZone::Utc,
+        };
+        let mut state = app.write();
+        state.floor = Lsn(5);
+        for (index, lsn) in [10_u64, 20, 30, 40].into_iter().enumerate() {
+            let hour = i64::try_from(index + 1).unwrap() * 3_600;
+            state.store.add_row("trips", &[Datum::Int(hour)]).unwrap();
+            assert!(state.remember(Lsn(lsn)).is_none());
+        }
+        let applied = Lsn(40);
+        state.applied = Some(applied);
+
+        let empty_range = Ask {
+            from: Some(3_600),
+            to: Some(3_600),
+            ..by_bucket.clone()
+        };
+        assert_eq!(state.spans(&empty_range, Lsn(40), applied), None);
+
+        let cases = [
+            (Lsn(4), None),
+            (Lsn(41), None),
+            (Lsn(5), Some(one_span(3_600, 18_000))),
+            (Lsn(10), Some(one_span(7_200, 18_000))),
+            (Lsn(15), Some(one_span(7_200, 18_000))),
+            (Lsn(20), Some(one_span(10_800, 18_000))),
+            (Lsn(25), Some(one_span(10_800, 18_000))),
+            (Lsn(30), Some(one_span(14_400, 18_000))),
+            (Lsn(35), Some(one_span(14_400, 18_000))),
+            (Lsn(40), Some(Vec::new())),
+        ];
+        for (since, expected) in cases {
+            assert_eq!(state.spans(&by_bucket, since, applied), expected, "{since}");
+        }
+
+        for extra in 4..super::TOUCHED_COMMITS {
+            let lsn = Lsn(100 + u64::try_from(extra).unwrap());
+            assert!(state.remember(lsn).is_none());
+        }
+        assert!(state.remember(Lsn(10_000)).is_some());
+        assert_eq!(state.floor, Lsn(10));
     }
 }

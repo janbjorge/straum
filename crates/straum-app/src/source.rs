@@ -7,6 +7,7 @@
 
 use std::error;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::{Duration, SystemTime};
 
@@ -103,14 +104,31 @@ pub struct Estimate {
     pub bytes: u64,
 }
 
+/// Pads a value to its own 64-byte cache line, so concurrent updates
+/// from different threads do not share a line.
+// Generic over the atomic counter type so `LoadCounts` wraps both widths
+// with one definition.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub struct CacheLine<T>(T);
+
+impl<T> Deref for CacheLine<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// What a load has read so far. The source counts as it reads; the status
-/// reads it from another thread meanwhile.
+/// reads it from another thread meanwhile. Each counter sits on its own
+/// cache line to prevent false sharing.
 #[derive(Debug, Default)]
 pub struct LoadCounts {
     /// Rows read of the table loading now.
-    pub rows: AtomicU64,
+    pub rows: CacheLine<AtomicU64>,
     /// Bytes of commits the stream holds while the tables load.
-    pub held_bytes: AtomicUsize,
+    pub held_bytes: CacheLine<AtomicUsize>,
 }
 
 /// The server's WAL and the stream's slot, read at one moment.
@@ -227,5 +245,33 @@ impl fmt::Display for Drift {
 impl fmt::Display for Lsn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:X}/{:X}", self.0 >> 32, self.0 & 0xFFFF_FFFF)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+    use std::sync::atomic::Ordering;
+
+    use super::LoadCounts;
+
+    #[test]
+    fn load_counts_sits_on_separate_cache_lines_and_counts_accurately() {
+        assert!(size_of::<LoadCounts>() >= 128);
+        assert!(align_of::<LoadCounts>() >= 64);
+        assert!(offset_of!(LoadCounts, held_bytes).abs_diff(offset_of!(LoadCounts, rows)) >= 64);
+
+        let counts = LoadCounts::default();
+        assert_eq!(counts.rows.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 0);
+
+        counts.rows.fetch_add(42, Ordering::Relaxed);
+        counts.held_bytes.store(1_024, Ordering::Relaxed);
+        assert_eq!(counts.rows.load(Ordering::Relaxed), 42);
+        assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 1_024);
+
+        counts.rows.store(0, Ordering::Relaxed);
+        assert_eq!(counts.rows.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 1_024);
     }
 }
