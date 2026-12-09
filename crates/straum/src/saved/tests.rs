@@ -61,22 +61,30 @@ fn bytes(store: &Store) -> Vec<u8> {
     bytes
 }
 
-/// A write reads back as the same save and the same store, and
-/// `straum inspect` finds the file whole.
+/// A write reads back as the same save and the same store, records the
+/// exact encoded length on the STORE section, and `straum inspect` finds
+/// the file whole.
 #[test]
 fn a_written_file_reads_back() {
     let path = directory("round-trip");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
+    let expected = bytes(&store(&spec));
     assert!(saved.read(&spec).unwrap().is_none());
     saved.write(&save(), &store(&spec)).unwrap();
     let (read, decoded) = saved.read(&spec).unwrap().unwrap();
     assert_eq!(read, save());
-    assert_eq!(bytes(&decoded), bytes(&store(&spec)));
+    assert_eq!(bytes(&decoded), expected);
     let file = fs::File::open(path.join(NAME)).unwrap();
     let length = file.metadata().unwrap().len();
     let report = straum_disk::inspect(file, length, KNOWN_TAGS);
     assert!(report.problem.is_none(), "{:?}", report.problem);
+    let store_section = report
+        .sections
+        .iter()
+        .find(|section| section.tag == STORE)
+        .expect("a STORE section");
+    assert_eq!(store_section.length, expected.len() as u64);
     fs::remove_dir_all(path).unwrap();
 }
 

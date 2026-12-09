@@ -1,10 +1,9 @@
 //! The save file in a directory: the adapter of the `Saved` port over
 //! `straum-disk` (ADR-0026, ADR-0027). The file holds HEADER and one
-//! critical section, the encoding of the store. A write encodes the store
-//! two times: first to count its bytes for the section head, then into
-//! the temp file. Thus no copy of the store is in memory.
+//! critical section, the encoding of the store. A write streams the store
+//! into the temp file in one pass, then writes the section length into
+//! the section head. Thus no copy of the store is in memory.
 
-use std::convert::Infallible;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -110,21 +109,18 @@ fn read(file: File, spec: &Spec) -> Result<(Save, Store), String> {
 
 /// Writes a new file through a temp file, and puts it in place.
 fn write(directory: &Directory, save: &Save, store: &Store) -> Result<(), String> {
-    let mut length = 0;
-    let counted = store.encode(piece_max(), |piece| {
-        length += piece.len() as u64;
-        Ok::<(), Infallible>(())
-    });
-    counted.map_err(|error| error.to_string())?;
     let temp = directory.create_temp().map_err(|error| error.to_string())?;
     let file_id = FileId::random().map_err(|error| error.to_string())?;
     let mut writer =
         FileWriter::new(temp, file_id, &header_of(save)).map_err(|error| error.to_string())?;
     writer
-        .begin_section(STORE, Criticality::Critical, length)
+        .begin_section_seekable(STORE, Criticality::Critical)
         .map_err(|error| error.to_string())?;
     let written = store.encode(piece_max(), |piece| writer.write_frame(piece));
     written.map_err(|error| error.to_string())?;
+    writer
+        .end_section_seekable()
+        .map_err(|error| error.to_string())?;
     let temp = writer.finish().map_err(|error| error.to_string())?;
     directory
         .publish(temp, NAME)
