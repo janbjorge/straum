@@ -85,14 +85,9 @@ impl Fraction {
     /// `total`. PostgreSQL takes `ceil(fraction * total)` in float8, which
     /// differs from exact math where the product falls near a whole number:
     /// 0.07 of 100 is rank 8 there, not 7.
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "PostgreSQL rounds in float8 too, and the product lies in 0..=total"
-    )]
+    #[cfg(test)]
     pub(crate) fn rank(self, total: u64) -> u64 {
-        ((self.to_f64() * total as f64).ceil() as u64).clamp(1, total)
+        rank_of(self.to_f64(), total)
     }
 
     /// The f64 nearest the fraction, as PostgreSQL reads its text.
@@ -101,7 +96,7 @@ impl Fraction {
         clippy::cast_possible_wrap,
         reason = "the units are below 2^53 and the places at most 22 there"
     )]
-    fn to_f64(self) -> f64 {
+    pub(crate) fn to_f64(self) -> f64 {
         // Below 2^53 the units are exact in f64, and so is 10^22 at most.
         // The quotient then rounds once, as the parse of the text does.
         if self.units < 1 << 53 && self.places <= 22 {
@@ -113,9 +108,20 @@ impl Fraction {
     }
 }
 
+/// The 1-based position of a preconverted `fraction` among `total`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "PostgreSQL rounds in float8 too, and the product lies in 0..=total"
+)]
+pub(crate) fn rank_of(fraction: f64, total: u64) -> u64 {
+    ((fraction * total as f64).ceil() as u64).clamp(1, total)
+}
+
 #[cfg(test)]
 mod fraction_tests {
-    use super::Fraction;
+    use super::{Fraction, rank_of};
     use crate::test_rng::Rng;
 
     fn parsed(units: u64, places: u32) -> f64 {
@@ -150,6 +156,7 @@ mod fraction_tests {
         let fraction = Fraction::new(UNITS, 17).unwrap();
         let text = parsed(UNITS, 17);
         assert_eq!(fraction.to_f64().to_bits(), text.to_bits());
+        assert_eq!(fraction.rank(100), rank_of(fraction.to_f64(), 100));
         #[expect(clippy::cast_precision_loss, reason = "the loss is the point")]
         let divided = UNITS as f64 / 1e17;
         assert_ne!(divided.to_bits(), text.to_bits());
@@ -323,14 +330,63 @@ fn merge_squares(squares: &mut [U256], at: usize, cell_squares: Option<&Squares>
     }
 }
 
-/// Whether any count is above zero.
-fn any_counted(counts: &[u64]) -> bool {
-    for &count in counts {
+/// Bits in one group's boolean partial: bit 0 is a true seen, bit 1 a false.
+const SEEN_TRUE: u8 = 1;
+const SEEN_FALSE: u8 = 2;
+
+/// Marks `bit` in `flags` for each cell whose count in `counts` is above zero.
+fn mark_seen(flags: &mut [u8], groups: &[u32], counts: &Counts, bit: u8) {
+    counts.each(groups, |_cell, group, count| {
         if count > 0 {
-            return true;
+            flags[group as usize] |= bit;
         }
+    });
+}
+
+/// Folds `mins` into `value` in a local register, checking `maxs` only when
+/// `value` stays at `i64::MAX` and no value was seen yet.
+fn merge_min_into(value: &mut i64, seen: &mut bool, mins: &[i64], maxs: &[i64]) {
+    let mut best = *value;
+    for &min in mins {
+        best = best.min(min);
     }
-    false
+    *value = best;
+    if !*seen {
+        *seen = best < i64::MAX || any_value(mins, maxs);
+    }
+}
+
+/// Folds `maxs` into `value` in a local register, checking `mins` only when
+/// `value` stays at `i64::MIN` and no value was seen yet.
+fn merge_max_into(value: &mut i64, seen: &mut bool, mins: &[i64], maxs: &[i64]) {
+    let mut best = *value;
+    for &max in maxs {
+        best = best.max(max);
+    }
+    *value = best;
+    if !*seen {
+        *seen = best > i64::MIN || any_value(mins, maxs);
+    }
+}
+
+/// Marks true/false bits in `flag` for a single cell.
+fn merge_bool_cell(flag: &mut u8, cell: usize, cell_trues: &Counts, cell_falses: &Counts) {
+    if cell_trues.get(cell) > 0 {
+        *flag |= SEEN_TRUE;
+    }
+    if cell_falses.get(cell) > 0 {
+        *flag |= SEEN_FALSE;
+    }
+}
+
+/// Marks true/false bits in `flag` for all cells of one bucket.
+fn merge_bools_into(flag: &mut u8, cell_trues: &Counts, cell_falses: &Counts) {
+    if *flag & SEEN_TRUE == 0 && cell_trues.any() {
+        *flag |= SEEN_TRUE;
+    }
+    if *flag & SEEN_FALSE == 0 && cell_falses.any() {
+        *flag |= SEEN_FALSE;
+    }
 }
 
 /// One measure merged over cells, per group: entries `group * LANES..`
@@ -373,9 +429,9 @@ pub(crate) enum Partials<'s> {
         values: Vec<Gathered<'s>>,
     },
     /// A `bool_and` and a `bool_or` merge alike and part only when finished.
+    /// One byte per group: bit 0 for true seen, bit 1 for false seen.
     Bools {
-        trues: Vec<u64>,
-        falses: Vec<u64>,
+        flags: Vec<u8>,
         all: bool,
     },
 }
@@ -415,7 +471,7 @@ impl<'s> Partials<'s> {
             Aggregate::SumDistinct(_) => Partials::distinct(DistinctFinish::Sum),
             Aggregate::AvgDistinct(_) => Partials::distinct(DistinctFinish::Avg),
             &Aggregate::PercentileDisc { fraction, .. } => Partials::Percentile {
-                pick: Pick::Rank(fraction),
+                pick: Pick::Rank(fraction.to_f64()),
                 values: Vec::new(),
             },
             Aggregate::Mode(_) => Partials::Percentile {
@@ -423,8 +479,7 @@ impl<'s> Partials<'s> {
                 values: Vec::new(),
             },
             Aggregate::BoolAnd(_) | Aggregate::BoolOr(_) => Partials::Bools {
-                trues: Vec::new(),
-                falses: Vec::new(),
+                flags: Vec::new(),
                 all: matches!(aggregate, Aggregate::BoolAnd(_)),
             },
             Aggregate::VarSamp(_)
@@ -486,10 +541,7 @@ impl<'s> Partials<'s> {
                 tallies.resize(groups, None);
             }
             Partials::Percentile { values, .. } => values.resize_with(groups, gathered_none),
-            Partials::Bools { trues, falses, .. } => {
-                trues.resize(lanes, 0);
-                falses.resize(lanes, 0);
-            }
+            Partials::Bools { flags, .. } => flags.resize(groups, 0),
         }
     }
 
@@ -582,14 +634,14 @@ impl<'s> Partials<'s> {
                 }
             }
             (
-                Partials::Bools { trues, falses, .. },
+                Partials::Bools { flags, .. },
                 Some(State::Bools {
                     trues: cell_trues,
                     falses: cell_falses,
                 }),
             ) => {
-                add_counts(trues, groups, cell_trues);
-                add_counts(falses, groups, cell_falses);
+                mark_seen(flags, groups, cell_trues, SEEN_TRUE);
+                mark_seen(flags, groups, cell_falses, SEEN_FALSE);
             }
             _ => unreachable!("Aggregate::state_kind names the state the measure reads"),
         }
@@ -654,15 +706,12 @@ impl<'s> Partials<'s> {
             (Partials::Distinct { .. }, Some(State::Distinct(_) | State::Extent { .. }))
             | (Partials::Percentile { .. }, Some(State::Extent { .. })) => {}
             (
-                Partials::Bools { trues, falses, .. },
+                Partials::Bools { flags, .. },
                 Some(State::Bools {
                     trues: cell_trues,
                     falses: cell_falses,
                 }),
-            ) => {
-                trues[at] += cell_trues.get(cell);
-                falses[at] += cell_falses.get(cell);
-            }
+            ) => merge_bool_cell(&mut flags[group as usize], cell, cell_trues, cell_falses),
             _ => unreachable!("Aggregate::state_kind names the state the measure reads"),
         }
     }
@@ -698,16 +747,10 @@ impl<'s> Partials<'s> {
                 merge_squares(squares, at, cell_squares.as_ref());
             }
             (Partials::Min { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                for &min in mins {
-                    values[at] = values[at].min(min);
-                }
-                seen[at] |= any_value(mins, maxs);
+                merge_min_into(&mut values[at], &mut seen[at], mins, maxs);
             }
             (Partials::Max { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                for &max in maxs {
-                    values[at] = values[at].max(max);
-                }
-                seen[at] |= any_value(mins, maxs);
+                merge_max_into(&mut values[at], &mut seen[at], mins, maxs);
             }
             (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) => {
                 for cell in 0..cells.len() {
@@ -725,15 +768,12 @@ impl<'s> Partials<'s> {
                 }
             }
             (
-                Partials::Bools { trues, falses, .. },
+                Partials::Bools { flags, .. },
                 Some(State::Bools {
                     trues: cell_trues,
                     falses: cell_falses,
                 }),
-            ) => {
-                trues[at] += cell_trues.total();
-                falses[at] += cell_falses.total();
-            }
+            ) => merge_bools_into(&mut flags[group], cell_trues, cell_falses),
             _ => unreachable!("Aggregate::state_kind names the state the measure reads"),
         }
     }
@@ -785,9 +825,10 @@ impl<'s> Partials<'s> {
                 self.finish_as(group, finish)
             }
             Partials::Percentile { pick, values } => values[group].answer(*pick),
-            Partials::Bools { trues, falses, all } => {
-                let any_true = any_counted(&trues[lanes.clone()]);
-                let any_false = any_counted(&falses[lanes]);
+            Partials::Bools { flags, all } => {
+                let seen = flags[group];
+                let any_true = seen & SEEN_TRUE != 0;
+                let any_false = seen & SEEN_FALSE != 0;
                 match (any_true, any_false) {
                     (false, false) => Value::Null,
                     _ if *all => Value::Bool(!any_false),
@@ -1067,5 +1108,73 @@ mod tests {
         bool_and.merge(&[0, 0], &rows, Some(&drop_bool));
         bool_and.merge(&[1, 1], &rows, Some(&kept_bool));
         assert_eq!(bool_and.finish(1), Value::Bool(true));
+    }
+
+    #[test]
+    fn bool_partials_cover_none_true_false_both_across_merge_paths() {
+        let col = Identifier::new("b").unwrap();
+        let rows = two_rows();
+        let empty = State::Bools {
+            trues: Counts::Zero(2),
+            falses: Counts::Zero(2),
+        };
+        let all_true = bool_state([true, true]);
+        let all_false = bool_state([false, false]);
+        let mixed = bool_state([true, false]);
+
+        for aggregate in [Aggregate::BoolAnd(col.clone()), Aggregate::BoolOr(col)] {
+            let is_and = matches!(aggregate, Aggregate::BoolAnd(_));
+            let mut partials = Partials::new(&aggregate);
+            partials.grow(5);
+            // Group 1: empty only -> Null
+            partials.merge(&[1, 1], &rows, Some(&empty));
+            // Group 2: true-only across merge_into and merge_cell -> Bool(true)
+            partials.merge(&[2, 2], &rows, Some(&all_true));
+            partials.merge_cell(2, 0, &rows, Some(&all_true));
+            // Group 3: false-only across merge_into and merge_cell -> Bool(false)
+            partials.merge(&[3, 3], &rows, Some(&all_false));
+            partials.merge_cell(3, 1, &rows, Some(&all_false));
+            // Group 4: true from one bucket, false from mixed bucket -> Bool(!is_and)
+            partials.merge(&[4, 4], &rows, Some(&all_true));
+            partials.merge(&[0, 4], &rows, Some(&mixed));
+
+            assert_eq!(partials.finish(1), Value::Null);
+            assert_eq!(partials.finish(2), Value::Bool(true));
+            assert_eq!(partials.finish(3), Value::Bool(false));
+            assert_eq!(partials.finish(4), Value::Bool(!is_and));
+        }
+    }
+
+    #[test]
+    fn min_and_max_merge_into_handles_all_null_and_i64_extremes() {
+        let col = Identifier::new("x").unwrap();
+        let rows = two_rows();
+        let all_null = State::Extent {
+            mins: vec![i64::MAX, i64::MAX],
+            maxs: vec![i64::MIN, i64::MIN],
+            counts: vec![ValueCounts::EMPTY, ValueCounts::EMPTY],
+        };
+        let max_extreme = extent_state([i64::MAX, i64::MAX]);
+        let min_extreme = extent_state([i64::MIN, i64::MIN]);
+
+        let mut min = Partials::new(&Aggregate::Min(col.clone()));
+        min.grow(4);
+        min.merge(&[1, 1], &rows, Some(&all_null));
+        min.merge(&[2, 2], &rows, Some(&all_null));
+        min.merge(&[2, 2], &rows, Some(&max_extreme));
+        min.merge(&[3, 3], &rows, Some(&min_extreme));
+        assert_eq!(min.finish(1), Value::Null);
+        assert_eq!(min.finish(2), Value::Int(i64::MAX.into()));
+        assert_eq!(min.finish(3), Value::Int(i64::MIN.into()));
+
+        let mut max = Partials::new(&Aggregate::Max(col));
+        max.grow(4);
+        max.merge(&[1, 1], &rows, Some(&all_null));
+        max.merge(&[2, 2], &rows, Some(&all_null));
+        max.merge(&[2, 2], &rows, Some(&min_extreme));
+        max.merge(&[3, 3], &rows, Some(&max_extreme));
+        assert_eq!(max.finish(1), Value::Null);
+        assert_eq!(max.finish(2), Value::Int(i64::MIN.into()));
+        assert_eq!(max.finish(3), Value::Int(i64::MAX.into()));
     }
 }
