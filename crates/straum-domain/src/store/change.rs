@@ -262,15 +262,22 @@ impl Store {
         let Some(bound) = &mut self.bound[fact.0] else {
             return Ok(());
         };
-        let mut bound_rows = Vec::new();
+        let mut bound_rows = std::mem::take(&mut bound.scratch);
         bound.rows(&self.projections, row, &mut bound_rows);
+        let mut result = Ok(());
         for row in bound_rows.chunks_exact(bound.width) {
-            match direction {
-                Direction::Add => bound.rollup.add(row)?,
-                Direction::Remove => bound.rollup.remove(row)?,
+            result = match direction {
+                Direction::Add => bound.rollup.add(row),
+                Direction::Remove => bound.rollup.remove(row),
+            };
+            if result.is_err() {
+                break;
             }
         }
-        Ok(())
+        // Clear it, so that no dim value stays held until the next row.
+        bound_rows.clear();
+        bound.scratch = bound_rows;
+        result
     }
 
     /// The facts whose bound cells read `dim`.
