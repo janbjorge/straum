@@ -445,6 +445,7 @@ impl Sums {
     }
 
     /// Cells summed.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self {
             Sums::I32(column) => column.len(),
@@ -588,6 +589,7 @@ impl Squares {
         Squares::Narrow(Sums::with_room(cells))
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self {
             Squares::Narrow(sums) => sums.len(),
@@ -600,6 +602,48 @@ impl Squares {
         match self {
             Squares::Narrow(sums) => wrapped(sums.get(cell)),
             Squares::Wide(column) => column[cell],
+        }
+    }
+
+    /// Every cell's sum of squares added up, modulo 2^256.
+    pub(crate) fn total(&self) -> U256 {
+        match self {
+            // Up to 2^64 cells of an `i64` or less sum within an `i128`.
+            Squares::Narrow(Sums::I128(column)) => {
+                // Cells of an `i128` can sum past it, so each wraps first.
+                let mut sum = U256::ZERO;
+                for &square in column {
+                    sum = sum.wrapping_add(wrapped(square));
+                }
+                sum
+            }
+            Squares::Narrow(sums) => wrapped(sums.total()),
+            Squares::Wide(column) => {
+                let mut sum = U256::ZERO;
+                for &square in column {
+                    sum = sum.wrapping_add(square);
+                }
+                sum
+            }
+        }
+    }
+
+    /// Calls `visit` with each cell's place, its entry of `beside` and its
+    /// sum of squares. One match for the column, not one for each cell.
+    pub(crate) fn each<Beside: Copy>(
+        &self,
+        beside: &[Beside],
+        mut visit: impl FnMut(usize, Beside, U256),
+    ) {
+        match self {
+            Squares::Narrow(Sums::I32(column)) => walk_squares(column, beside, visit),
+            Squares::Narrow(Sums::I64(column)) => walk_squares(column, beside, visit),
+            Squares::Narrow(Sums::I128(column)) => walk_squares(column, beside, visit),
+            Squares::Wide(column) => {
+                for (cell, (&square, &next)) in column.iter().zip(beside).enumerate() {
+                    visit(cell, next, square);
+                }
+            }
         }
     }
 
@@ -687,6 +731,17 @@ where
 /// `square` as an `i128`, if it fits one.
 fn narrow(square: U256) -> Option<i128> {
     i128::try_from(square.to_u128()?).ok()
+}
+
+/// `visit` for each sum of a narrow column of squares, as 256 bits.
+fn walk_squares<Entry: Copy + Into<i128>, Beside: Copy>(
+    column: &[Entry],
+    beside: &[Beside],
+    mut visit: impl FnMut(usize, Beside, U256),
+) {
+    for (cell, (&sum, &next)) in column.iter().zip(beside).enumerate() {
+        visit(cell, next, wrapped(sum.into()));
+    }
 }
 
 /// `sum` modulo 2^256. A sum of squares is below zero only for a cell
@@ -986,6 +1041,55 @@ mod tests {
             }
             assert!(matches!(squares, Squares::Wide(_)), "seed {seed} widened");
         }
+    }
+
+    /// `Squares::total` and `Squares::each` give what `get` gives for each
+    /// cell, in each column type: sums that pass an `i128` together, sums
+    /// below zero, and the 256-bit column.
+    #[test]
+    fn squares_total_and_each_match_get() {
+        let mut rng = Rng::new(3);
+        let mut small: Vec<i32> = Vec::new();
+        let mut mid: Vec<i64> = Vec::new();
+        let mut wide: Vec<i128> = vec![i128::MAX, i128::MAX, i128::MIN, 5, -3];
+        let mut huge: Vec<U256> = Vec::new();
+        for _ in 0..300 {
+            small.push(rng.below(1_000_000).cast_signed().try_into().unwrap_or(0) - 500_000);
+            mid.push(rng.next().cast_signed() >> rng.below(40));
+            wide.push(i128::from(rng.next().cast_signed()) * i128::from(rng.next()));
+            huge.push(U256::product(
+                u128::from(rng.next()),
+                u128::from(rng.next()),
+            ));
+        }
+        let columns = [
+            Squares::Narrow(Sums::I32(Vec::new())),
+            Squares::Narrow(Sums::I32(small)),
+            Squares::Narrow(Sums::I64(mid)),
+            Squares::Narrow(Sums::I128(wide)),
+            Squares::Wide(huge),
+        ];
+        for (index, squares) in columns.iter().enumerate() {
+            let mut total = U256::ZERO;
+            for cell in 0..squares.len() {
+                total = total.wrapping_add(squares.get(cell));
+            }
+            assert_eq!(squares.total(), total, "column {index}: total");
+            let beside: Vec<usize> = (0..squares.len()).map(|cell| cell * 7).collect();
+            let mut seen = 0;
+            squares.each(&beside, |cell, next, square| {
+                assert_eq!(cell, seen, "column {index}: in cell order");
+                assert_eq!(next, cell * 7, "column {index}: beside");
+                assert_eq!(square, squares.get(cell), "column {index}, cell {cell}");
+                seen += 1;
+            });
+            assert_eq!(seen, squares.len(), "column {index}: every cell");
+        }
+        // The two `i128` extremes alone sum past it, and the total stays exact.
+        let past = Squares::Narrow(Sums::I128(vec![i128::MAX, i128::MAX]));
+        assert_eq!(past.total(), U256::from(u128::MAX - 1));
+        let below = Squares::Narrow(Sums::I64(vec![-4, 1]));
+        assert_eq!(below.total(), U256::ZERO.wrapping_sub(U256::from(3_u128)));
     }
 
     /// Squares taken out of a cell that never held them run below the

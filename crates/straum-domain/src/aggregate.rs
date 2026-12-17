@@ -325,9 +325,7 @@ fn merge_squares(squares: &mut [U256], at: usize, cell_squares: Option<&Squares>
     if squares.is_empty() {
         return;
     }
-    for cell in 0..cell_squares.len() {
-        squares[at] = squares[at].wrapping_add(cell_squares.get(cell));
-    }
+    squares[at] = squares[at].wrapping_add(cell_squares.total());
 }
 
 /// Bits in one group's boolean partial: bit 0 is a true seen, bit 1 a false.
@@ -581,10 +579,10 @@ impl<'s> Partials<'s> {
                 if let Some(cell_squares) = cell_squares
                     && !squares.is_empty()
                 {
-                    for (cell, &group) in groups.iter().enumerate() {
+                    cell_squares.each(groups, |cell, group, square| {
                         let at = lane(cell, group);
-                        squares[at] = squares[at].wrapping_add(cell_squares.get(cell));
-                    }
+                        squares[at] = squares[at].wrapping_add(square);
+                    });
                 }
             }
             (Partials::Min { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
