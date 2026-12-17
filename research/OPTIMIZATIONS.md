@@ -20,7 +20,7 @@ and after each change.
 | 5 | Zero-copy and scratch-buffer FPI restore | `straum-pg` | Small | Medium-High | `just wal-bench` |
 | 6 | Visitor dispatch for `Squares` ✅ done (aa430f5b) | `straum-domain` | Small | Medium | `just cost-bench` |
 | 7 | Export and use `push_date` in JSON output | `straum-domain`, `straum-http` | Trivial | Low-Medium | `just taxi` |
-| 8 | LSD radix sort for packed group keys ⚠️ blocked (3599828) | `straum-domain` | Small-Medium | Medium-High | `just cost-bench` |
+| 8 | LSD radix sort for packed group keys ↩️ reverted (f9bda0c0) | `straum-domain` | Small-Medium | Medium-High | `just cost-bench` |
 | 9 | Linear merge for `ValueCounts::add_counts` and `covers` ✅ done (f1fbb0d3) | `straum-domain` | Small | Medium | `just cost-bench` |
 | 10 | Scratch buffer for WAL `updated()` | `straum-pg` | Trivial | Low-Medium | `just wal-bench` |
 | 11 | Stop `tuple::values_into` after the last read column ✅ done (549b242a) | `straum-pg` | Small | Medium | `just wal-bench` |
@@ -374,7 +374,7 @@ and after each change.
 
 ## 8. LSD radix sort for packed group keys
 
-**Status:** blocked in 3599828. It makes `a_windowed_ask_holds_partials_for_its_rows_not_its_groups` fail (1820 bytes, not 368). Fix or revert it. Before/after: ad hoc timing of `order_groups` over 500000 groups (`just cost-bench` has no such ask): 16-bit key 11.3 ms to 4.1 ms; 32-bit key 10.0 ms to 7.7 ms; 44-bit key (u128 path, 6 passes) 14.0 ms to 13.9 ms, so no gain there. Tests: `store::groups::tests::many_groups_are_ordered_as_the_reference_orders_them` (key widths 0 to 96 bits, 4095 to 10000 groups).
+**Status:** reverted in f9bda0c0. The radix scratch vector raised the peak of the sort by 8 bytes a group, so `a_windowed_ask_holds_partials_for_its_rows_not_its_groups` failed (1820 bytes, not 368). The gain was 7.2 ms for a 16-bit key and 2.3 ms for a 32-bit key over 500000 groups. A window shows few rows. Next plan: select the rows of the window, not a sort of all groups. Before/after: ad hoc timing of `order_groups` over 500000 groups (`just cost-bench` has no such ask): 16-bit key 11.3 ms to 4.1 ms; 32-bit key 10.0 ms to 7.7 ms; 44-bit key (u128 path, 6 passes) 14.0 ms to 13.9 ms, so no gain there. Tests: `store::groups::tests::many_groups_are_ordered_as_the_reference_orders_them` (key widths 0 to 96 bits, 4095 to 10000 groups).
 
 - **Files:** `crates/straum-domain/src/store/groups.rs`
 - **Problem:** `packed_order_u64` and `packed_order_u128` (`groups.rs:547-584`)
