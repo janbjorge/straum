@@ -3,12 +3,15 @@
 //! notices a value its cell lacks, and every kind of cell state refusing a
 //! row it never saw.
 
-use crate::common::{Rng, id, measure, text};
+use crate::common::{Rng, condition, id, measure, percentile, text};
 use crate::random::trip;
 use crate::rows::base_trip_with;
 use crate::views::{percentile_spec, spec, trips_by_pay, typed};
 use crate::{AT, FARE, HOUR, PU, RIDER, START, TIP, TOLLED, WIDTH, first_values, trips_ask};
-use straum_domain::{Aggregate, Answer, Ask, AskKey, Datum, RowError, Spec, Store, Value, Width};
+use straum_domain::{
+    Aggregate, Answer, Ask, AskKey, Comparison, Datum, Literal, Measure, MeasureCondition,
+    RowError, Spec, Store, Value, Width,
+};
 
 /// The values of each row of an answer, the keys left out.
 fn values_of(answer: Answer) -> Vec<Vec<Value>> {
@@ -67,6 +70,80 @@ fn a_percentile_picks_the_value_at_its_rank() {
             vec![Value::Null, Value::Null, Value::Null, Value::Null],
         ]
     );
+}
+
+/// Percentiles and modes of one column under one `FILTER` gather its
+/// values once. Each gives what it gives alone, beside the others, and
+/// under a HAVING on one of them; a measure with a `FILTER` of its own
+/// gathers its own values.
+#[test]
+fn percentiles_and_modes_of_one_column_give_what_each_gives_alone() {
+    let mut measures = Vec::new();
+    for (name, aggregate) in [
+        ("m50", percentile(5, 1, "fare")),
+        ("m90", percentile(9, 1, "fare")),
+        ("m99", percentile(99, 2, "fare")),
+        ("mode_a", Aggregate::Mode(id("fare"))),
+        ("mode_b", Aggregate::Mode(id("fare"))),
+    ] {
+        measures.push(measure(name, aggregate));
+    }
+    measures.push(Measure {
+        name: id("m50_paid"),
+        aggregate: percentile(5, 1, "fare"),
+        filter: vec![condition("pay", vec![Literal::Int(1)])],
+    });
+    let names = ["m50", "m90", "m99", "mode_a", "mode_b", "m50_paid"];
+    let mut store = Store::new(Spec::new(vec![], vec![trips_by_pay(measures)]).unwrap());
+    // Pay 1 has close fares, pay 2 far apart ones, pay 3 both, so the
+    // groups gather by a histogram and by entries; some fares are null.
+    let mut rng = Rng(5);
+    let width = i64::from(WIDTH);
+    for pay in 1..=3 {
+        for bucket in 0..4 {
+            for _ in 0..=rng.below(40) {
+                let fare = match (pay, rng.below(10)) {
+                    (_, 0) => Datum::Null,
+                    (1, _) | (3, 1..=5) => Datum::Int(rng.int(0, 50)),
+                    _ => Datum::Int(rng.int(0, 1_000_000_000)),
+                };
+                let row = [Datum::Int(START + bucket * width), Datum::Int(pay), fare];
+                store.add_row("trips", &row).unwrap();
+            }
+        }
+    }
+    let by_pay = vec![AskKey::Key(id("pay"))];
+    let together = store.ask(&trips_ask(&names, by_pay.clone())).unwrap().rows;
+    assert_eq!(together.len(), 3);
+    for (index, name) in names.iter().enumerate() {
+        let alone = store.ask(&trips_ask(&[name], by_pay.clone())).unwrap().rows;
+        for (row, one) in together.iter().zip(&alone) {
+            assert_eq!(row.keys, one.keys, "{name}");
+            assert_eq!(row.values[index], one.values[0], "{name} of {:?}", row.keys);
+        }
+    }
+    // Under a HAVING on m90, the groups it keeps give the same values.
+    let having = MeasureCondition {
+        measure: id("m90"),
+        comparison: Comparison::Greater,
+        value: Literal::Int(1_000),
+    };
+    let kept = store
+        .ask(&Ask {
+            having: vec![having],
+            ..trips_ask(&names, by_pay)
+        })
+        .unwrap()
+        .rows;
+    let expected: Vec<_> = together
+        .iter()
+        .filter(|row| matches!(row.values[1], Value::Int(fare) if fare > 1_000))
+        .collect();
+    assert!(!expected.is_empty() && expected.len() < together.len());
+    assert_eq!(kept.len(), expected.len());
+    for (row, want) in kept.iter().zip(expected) {
+        assert_eq!(row, want);
+    }
 }
 
 /// PostgreSQL ranks in float8: 0.07 of 100 is 7.000000000000001 there,

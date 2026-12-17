@@ -13,6 +13,13 @@ use crate::value_counts::{ValueCount, ValueCounts};
 /// Entry count past which `mode()` aggregates in a map rather than sorting.
 const MODE_MAP_THRESHOLD: usize = 256;
 
+/// Most counters a histogram holds: 2 MiB of `u64`.
+const HISTOGRAM_MAX: u128 = 1 << 18;
+
+/// A histogram has at most this many counters for each entry it counts, or
+/// else the entries are fewer than its counters are worth.
+const HISTOGRAM_SPARSITY: u128 = 4;
+
 /// What a group's gathered values answer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Pick {
@@ -28,41 +35,141 @@ pub(crate) enum Gathered<'s> {
     None,
     /// The counts of the one cell met, read in place and in order.
     OneCell(&'s ValueCounts),
+    /// The counts of several cells, read in place, and what the first
+    /// answer made of them, kept for the next.
+    Cells {
+        cells: Vec<&'s ValueCounts>,
+        built: Option<Built>,
+    },
+}
+
+/// The values of several cells in one piece.
+pub(crate) enum Built {
+    /// The count of each value from `least` up: the values lie close
+    /// enough for a counter each to cost less than a sort.
+    Histogram {
+        least: i64,
+        counts: Vec<u64>,
+        total: u64,
+    },
     /// One entry per cell a value is in, in no order.
-    Cells(Vec<ValueCount>),
+    Entries(Vec<ValueCount>),
 }
 
 impl<'s> Gathered<'s> {
-    /// Gathers the counts of one more cell.
+    /// Gathers the counts of one more cell. A cell with no value adds none.
     pub(crate) fn meet(&mut self, counts: &'s ValueCounts) {
+        if counts.is_empty() {
+            return;
+        }
         match self {
             Gathered::None => *self = Gathered::OneCell(counts),
             Gathered::OneCell(first) => {
-                let mut values = Vec::with_capacity(first.len() + counts.len());
-                values.extend(first.iter());
-                values.extend(counts.iter());
-                *self = Gathered::Cells(values);
+                *self = Gathered::Cells {
+                    cells: vec![*first, counts],
+                    built: None,
+                };
             }
-            Gathered::Cells(values) => {
-                values.reserve(counts.len());
-                values.extend(counts.iter());
+            Gathered::Cells { cells, built } => {
+                cells.push(counts);
+                *built = None;
             }
         }
     }
 
-    /// The value `pick` names; null with no value gathered.
+    /// The value `pick` names; null with no value gathered. Several
+    /// cells are put in one piece on the first answer, and that piece
+    /// answers the next `pick` too.
     pub(crate) fn answer(&mut self, pick: Pick) -> Value {
         match (self, pick) {
             (Gathered::None, _) => Value::Null,
             (Gathered::OneCell(counts), Pick::Rank(fraction)) => {
                 percentile_in_order(fraction, counts)
             }
-            (Gathered::Cells(values), Pick::Rank(fraction)) => percentile(fraction, values),
             (Gathered::OneCell(counts), Pick::Mode) => mode_in_order(counts.iter()),
-            (Gathered::Cells(values), Pick::Mode) if values.len() > MODE_MAP_THRESHOLD => {
+            (Gathered::Cells { cells, built }, pick) => {
+                built.get_or_insert_with(|| Built::of(cells)).answer(pick)
+            }
+        }
+    }
+}
+
+impl Built {
+    /// The values of `cells`, which hold one value at least each, in a
+    /// histogram if they lie close, else as entries.
+    fn of(cells: &[&ValueCounts]) -> Built {
+        let mut least = i64::MAX;
+        let mut greatest = i64::MIN;
+        let mut entries = 0;
+        for counts in cells {
+            let ends = counts.ends();
+            least = least.min(ends.least);
+            greatest = greatest.max(ends.greatest);
+            entries += counts.len();
+        }
+        // In 128 bits: the span from the least to the greatest `i64` is 2^64.
+        let span = u128::from(greatest.abs_diff(least)) + 1;
+        if span <= HISTOGRAM_MAX && span <= entries as u128 * HISTOGRAM_SPARSITY {
+            let mut counts = vec![0_u64; usize::try_from(span).expect("at most the histogram")];
+            let mut total = 0;
+            for cell in cells {
+                for entry in cell.iter() {
+                    let at = usize::try_from(entry.value.abs_diff(least)).expect("within the span");
+                    counts[at] += entry.count;
+                    total += entry.count;
+                }
+            }
+            return Built::Histogram {
+                least,
+                counts,
+                total,
+            };
+        }
+        let mut values = Vec::with_capacity(entries);
+        for cell in cells {
+            values.extend(cell.iter());
+        }
+        Built::Entries(values)
+    }
+
+    fn answer(&mut self, pick: Pick) -> Value {
+        match (self, pick) {
+            (Built::Histogram { total: 0, .. }, _) => Value::Null,
+            (
+                Built::Histogram {
+                    least,
+                    counts,
+                    total,
+                },
+                Pick::Rank(fraction),
+            ) => {
+                let rank = rank_of(fraction, *total);
+                let mut reached = 0;
+                for (offset, &count) in (0_i64..).zip(counts.iter()) {
+                    reached += count;
+                    if reached >= rank {
+                        return Value::Int(least.wrapping_add(offset).into());
+                    }
+                }
+                unreachable!("the rank is at most the count of the entries")
+            }
+            // The first of those tied is the least value.
+            (Built::Histogram { least, counts, .. }, Pick::Mode) => {
+                let mut best = 0;
+                let mut best_count = 0;
+                for (offset, &count) in (0_i64..).zip(counts.iter()) {
+                    if count > best_count {
+                        best = offset;
+                        best_count = count;
+                    }
+                }
+                Value::Int(least.wrapping_add(best).into())
+            }
+            (Built::Entries(values), Pick::Rank(fraction)) => percentile(fraction, values),
+            (Built::Entries(values), Pick::Mode) if values.len() > MODE_MAP_THRESHOLD => {
                 mode_by_map(values)
             }
-            (Gathered::Cells(values), Pick::Mode) => {
+            (Built::Entries(values), Pick::Mode) => {
                 values.sort_unstable_by_key(value_of);
                 mode_in_order(values.iter().copied())
             }
@@ -463,11 +570,98 @@ mod tests {
         ];
         let mut values = tied.to_vec();
         assert_eq!(
-            Gathered::Cells(values.clone()).answer(Pick::Mode),
+            Built::Entries(values.clone()).answer(Pick::Mode),
             Value::Int(3)
         );
         values.clear();
-        assert_eq!(Gathered::Cells(values).answer(Pick::Mode), Value::Null);
+        assert_eq!(Built::Entries(values).answer(Pick::Mode), Value::Null);
+    }
+
+    /// Cells in the shapes a histogram suits and those it does not: every pick
+    /// gives what a sorted reference gives, asked in either order, and the
+    /// piece the first answer made gives the same the second time.
+    #[test]
+    fn several_cells_answer_as_their_entries_do() {
+        // The least value, the gap between values, how many values to draw
+        // from, and whether the values lie close enough for a histogram.
+        let shapes: [(&str, i64, i64, u64, bool); 7] = [
+            ("dense", 0, 1, 150, true),
+            ("negative", -500, 3, 100, true),
+            ("sparse", 0, 1_000_000, 200, false),
+            ("skewed", 7, 1, 3, true),
+            ("least end", i64::MIN, 1, 60, true),
+            ("greatest end", i64::MAX - 59, 1, 60, true),
+            ("both ends", i64::MIN, i64::MAX / 40, 81, false),
+        ];
+        let mut rng = Rng::new(21);
+        for (name, base, step, draws, histogram) in shapes {
+            let mut hits = 0;
+            for round in 0..40 {
+                let mut cells = Vec::new();
+                let mut all = Vec::new();
+                for _ in 0..2 + rng.below(5) {
+                    let mut held = std::collections::BTreeMap::new();
+                    for _ in 0..=rng.below(60) {
+                        let value =
+                            base.wrapping_add(step.wrapping_mul(rng.below(draws).cast_signed()));
+                        let count = if name == "skewed" {
+                            1 + rng.below(1_000)
+                        } else {
+                            1 + rng.below(4)
+                        };
+                        *held.entry(value).or_insert(0) += count;
+                    }
+                    let entries: Vec<ValueCount> = held
+                        .into_iter()
+                        .map(|(value, count)| ValueCount { value, count })
+                        .collect();
+                    all.extend(entries.iter().copied());
+                    cells.push(ValueCounts::from_ascending(&entries));
+                }
+                let refs: Vec<&ValueCounts> = cells.iter().collect();
+                if matches!(Built::of(&refs), Built::Histogram { .. }) {
+                    hits += 1;
+                }
+                let mut gathered = gathered_none();
+                for cell in &cells {
+                    gathered.meet(cell);
+                }
+                for units in [0, 1, 25, 50, 75, 90, 99, 100, 50] {
+                    let fraction = Fraction::new(units, 2).unwrap();
+                    assert_eq!(
+                        gathered.answer(Pick::Rank(fraction.to_f64())),
+                        percentile_reference(fraction, &all),
+                        "{name}, round {round}, rank {units}"
+                    );
+                    assert_eq!(
+                        gathered.answer(Pick::Mode),
+                        mode_by_counting(&all),
+                        "{name}, round {round}, mode after rank {units}"
+                    );
+                }
+            }
+            assert_eq!(hits > 0, histogram, "{name}: rounds on a histogram");
+        }
+    }
+
+    /// A cell that holds no value adds none, and a cell met after an answer
+    /// is in the next answer.
+    #[test]
+    fn an_empty_cell_adds_nothing_and_a_late_cell_counts() {
+        let empty = ValueCounts::from_ascending(&[]);
+        let low = ValueCounts::from_ascending(&[ValueCount { value: 1, count: 2 }]);
+        let high = ValueCounts::from_ascending(&[ValueCount { value: 9, count: 3 }]);
+        let mut gathered = gathered_none();
+        gathered.meet(&empty);
+        assert_eq!(gathered.answer(Pick::Mode), Value::Null);
+        gathered.meet(&low);
+        gathered.meet(&empty);
+        gathered.meet(&high);
+        assert_eq!(gathered.answer(Pick::Mode), Value::Int(9));
+        assert_eq!(gathered.answer(Pick::Rank(0.0)), Value::Int(1));
+        let more = ValueCounts::from_ascending(&[ValueCount { value: 1, count: 5 }]);
+        gathered.meet(&more);
+        assert_eq!(gathered.answer(Pick::Mode), Value::Int(1));
     }
 
     /// Past [`MODE_MAP_THRESHOLD`], `mode()` aggregates via map and still
@@ -496,6 +690,6 @@ mod tests {
         assert!(entries.len() > MODE_MAP_THRESHOLD);
         let expected = mode_by_counting(&entries);
         assert_eq!(expected, Value::Int(-50));
-        assert_eq!(Gathered::Cells(entries).answer(Pick::Mode), expected);
+        assert_eq!(Built::Entries(entries).answer(Pick::Mode), expected);
     }
 }

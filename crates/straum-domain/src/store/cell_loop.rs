@@ -92,24 +92,34 @@ pub(super) struct AskedIndex(pub(super) usize);
 
 impl<'s> Asked<'s> {
     /// Points this measure, `asked[position]`, at the first of `measures`
-    /// that tallies the same distinct values: the same column's state
-    /// under the same `FILTER`.
+    /// that tallies the same distinct values, or gathers the same values
+    /// for a percentile or a mode: the same column's state under the same
+    /// `FILTER`.
     pub(super) fn share_tally(
         &mut self,
         measures: &mut [Asked<'s>],
         asked: &[&Measure],
         position: usize,
     ) {
-        let Some(finish) = self.partials.distinct_finish() else {
+        let finish = self.partials.distinct_finish();
+        let gathers = self.partials.percentile_pick().is_some();
+        if finish.is_none() && !gathers {
             return;
-        };
+        }
         for (earlier, measure) in measures.iter_mut().enumerate() {
+            let same_kind = if finish.is_some() {
+                measure.partials.distinct_finish().is_some()
+            } else {
+                measure.partials.percentile_pick().is_some()
+            };
             let alike = measure.shares.is_none()
                 && measure.state == self.state
-                && measure.partials.distinct_finish().is_some()
+                && same_kind
                 && asked[earlier].filter == asked[position].filter;
             if alike {
-                measure.partials.share(finish);
+                if let Some(finish) = finish {
+                    measure.partials.share(finish);
+                }
                 self.shares = Some(AskedIndex(earlier));
                 return;
             }
@@ -618,9 +628,13 @@ fn finish_where(
         }
         values[position] = match measures[position].shares {
             Some(AskedIndex(source)) => {
-                let finish = measures[position].partials.distinct_finish();
-                let finish = finish.expect("only a distinct measure shares");
-                measures[source].partials.finish_as(group, finish)
+                if let Some(pick) = measures[position].partials.percentile_pick() {
+                    measures[source].partials.answer_as(group, pick)
+                } else {
+                    let finish = measures[position].partials.distinct_finish();
+                    let finish = finish.expect("only a distinct or a gathering measure shares");
+                    measures[source].partials.finish_as(group, finish)
+                }
             }
             None => measures[position].partials.finish(group),
         };

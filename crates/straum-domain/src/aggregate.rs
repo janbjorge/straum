@@ -883,6 +883,24 @@ impl DistinctFinish {
 }
 
 impl Partials<'_> {
+    /// The pick a percentile or a mode measure makes, when this is one.
+    pub(crate) fn percentile_pick(&self) -> Option<Pick> {
+        match self {
+            Partials::Percentile { pick, .. } => Some(*pick),
+            _ => None,
+        }
+    }
+
+    /// Group `group`'s gathered values as `pick` names them. Measures
+    /// that gather alike ask one `Partials`, which keeps what its first
+    /// answer made of the values for the next.
+    pub(crate) fn answer_as(&mut self, group: usize, pick: Pick) -> Value {
+        let Partials::Percentile { values, .. } = self else {
+            unreachable!("only percentile partials are shared");
+        };
+        values[group].answer(pick)
+    }
+
     /// The answer a distinct measure gives, when this is one.
     pub(crate) fn distinct_finish(&self) -> Option<DistinctFinish> {
         match self {
