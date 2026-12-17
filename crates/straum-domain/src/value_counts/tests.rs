@@ -263,6 +263,58 @@ fn counts_fold_in_and_come_out_again() {
     }
 }
 
+/// Folding in and covering give what a map gives, on each side of the
+/// size where a merge takes over from a search for each value.
+#[test]
+fn merge_and_scan_match_the_map() {
+    for (ours, theirs) in [
+        (30, 5),
+        (30, 9),
+        (30, 30),
+        (500, 500),
+        (9_000, 40),
+        (40, 9_000),
+        (9_000, 9_000),
+    ] {
+        let mut rng = Rng::new(17);
+        let (our_held, mut their_held) = (draw(&mut rng, ours), draw(&mut rng, theirs));
+        // The ends of the range, counted wide, and a value both hold.
+        their_held.insert(i64::MIN, 1 << 40);
+        their_held.insert(i64::MAX, 3);
+        let value = *our_held.keys().next().unwrap();
+        their_held.insert(value, 4);
+        let mut counts = ValueCounts::from_ascending(&entries_of(&our_held));
+        let other = ValueCounts::from_ascending(&entries_of(&their_held));
+        let at = format!("{ours} and {theirs} values");
+        let mut both = our_held.clone();
+        for (&value, &count) in &their_held {
+            *both.entry(value).or_default() += count;
+        }
+        assert!(!counts.covers(&other), "{at}: ends not held yet");
+        counts.add_counts(&other);
+        check(&counts, &both, &at);
+        assert!(counts.covers(&other), "{at}");
+        // Each value held covers, and one more of any, or a value not held, does not.
+        let mut asked = both.clone();
+        assert!(counts.covers(&ValueCounts::from_ascending(&entries_of(&asked))));
+        for position in [0, asked.len() / 2, asked.len() - 1] {
+            let (&value, &count) = asked.iter().nth(position).unwrap();
+            asked.insert(value, count + 1);
+            let more = ValueCounts::from_ascending(&entries_of(&asked));
+            assert!(!counts.covers(&more), "{at}: one more of {value}");
+            asked.insert(value, count);
+        }
+        let mut stray = asked.clone();
+        stray.insert(35, 1);
+        assert!(
+            !counts.covers(&ValueCounts::from_ascending(&entries_of(&stray))),
+            "{at}: stray"
+        );
+        assert!(!ValueCounts::EMPTY.covers(&other), "{at}: empty holds none");
+        assert!(counts.covers(&ValueCounts::EMPTY), "{at}: none asked");
+    }
+}
+
 /// Nothing leaves a cell that holds less, whichever form it has, and
 /// the cell is as it was.
 #[test]

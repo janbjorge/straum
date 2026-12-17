@@ -32,6 +32,9 @@ const RUN_HEADER: usize = 12;
 /// which at this many costs about what finding the run among others does.
 const RUN_MAX_BYTES: usize = 4 << 10;
 
+/// Most values of a cell folded in or checked one at a time, not by a merge.
+const MERGE_MIN: usize = 8;
+
 /// One value a min or max column holds, and how many rows hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ValueCount {
@@ -194,9 +197,43 @@ impl ValueCounts {
             *self = other.clone();
             return;
         }
-        for entry in other.iter() {
-            self.add(entry.value, entry.count);
+        if other.len() <= MERGE_MIN {
+            for entry in other.iter() {
+                self.add(entry.value, entry.count);
+            }
+            return;
         }
+        // One pass over both cells and one encode, not a search and a shift for each value.
+        let mut merged = Vec::with_capacity(self.len() + other.len());
+        let (mut ours, mut theirs) = (self.iter().peekable(), other.iter().peekable());
+        loop {
+            let (our, their) = (ours.peek().copied(), theirs.peek().copied());
+            let entry = match (our, their) {
+                (Some(our), Some(their)) if our.value == their.value => {
+                    ours.next();
+                    theirs.next();
+                    ValueCount {
+                        value: our.value,
+                        count: our.count + their.count,
+                    }
+                }
+                (Some(our), Some(their)) if our.value < their.value => {
+                    ours.next();
+                    our
+                }
+                (Some(our), None) => {
+                    ours.next();
+                    our
+                }
+                (_, Some(their)) => {
+                    theirs.next();
+                    their
+                }
+                (None, None) => break,
+            };
+            merged.push(entry);
+        }
+        *self = ValueCounts::from_ascending(&merged);
     }
 
     /// Takes out what [`ValueCounts::covers`] found held.
@@ -209,9 +246,26 @@ impl ValueCounts {
 
     /// Whether this cell holds each value of `other` at least as often.
     pub(crate) fn covers(&self, other: &ValueCounts) -> bool {
-        for entry in other.iter() {
-            if !self.has(entry.value, entry.count) {
-                return false;
+        // A search for each value is quicker while `other` is small next to `self`.
+        if other.len() <= MERGE_MIN || other.len() * 8 < self.len() {
+            for entry in other.iter() {
+                if !self.has(entry.value, entry.count) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let mut ours = self.iter();
+        for their in other.iter() {
+            let held = loop {
+                match ours.next() {
+                    Some(our) if our.value < their.value => {}
+                    other => break other,
+                }
+            };
+            match held {
+                Some(our) if our.value == their.value && our.count >= their.count => {}
+                _ => return false,
             }
         }
         true
