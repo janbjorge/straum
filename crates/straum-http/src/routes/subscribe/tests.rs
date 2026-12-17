@@ -1215,7 +1215,7 @@ fn spliced_keys(built: &BuiltRows) -> Vec<Vec<Datum>> {
 }
 
 /// Checks `spliced` and `part_patch` for `time == 0` (binary search) across
-/// empty, boundary, disjoint, overlapping, and unsorted spans.
+/// empty, boundary, disjoint, and overlapping spans.
 #[test]
 fn spliced_and_part_patch_handle_time_first_spans_and_boundaries() {
     let base_rows = vec![
@@ -1244,36 +1244,31 @@ fn spliced_and_part_patch_handle_time_first_spans_and_boundaries() {
     }
 
     // Empty span, boundary span [3600, 7200), overlapping span [10800, 14400).
-    let sorted_spans = [
+    let spans = [
         3_600..3_600,
         3_600..7_200,
         10_800..14_400,
         10_800..14_400,
         28_800..32_400,
     ];
-    let unsorted_spans = [10_800..14_400, 3_600..7_200];
 
-    let fast = spliced(&base, part_held.clone(), 0, &sorted_spans, Lsn(2));
-    let linear = spliced(&base, part_held, 0, &unsorted_spans, Lsn(2));
-    assert_eq!(spliced_keys(&fast), spliced_keys(&linear));
-    assert_eq!(fast.rows.len(), 5);
+    let built = spliced(&base, part_held, 0, &spans, Lsn(2));
+    let expected: Vec<Vec<Datum>> = [(0, 1), (1, 1), (2, 1), (3, 2), (4, 1)]
+        .into_iter()
+        .map(|(hour, kind)| vec![Datum::Int(hour * 3_600), Datum::Int(kind)])
+        .collect();
+    assert_eq!(spliced_keys(&built), expected);
 
-    let fast_patch = PartPatch {
+    let patch = PartPatch {
         id: Lsn(2),
         upserts: &upserts,
         part_rows: &part_answer.answer.rows,
         time: 0,
-        spans: &sorted_spans,
+        spans: &spans,
         max_bytes: usize::MAX,
     };
-    let linear_patch = PartPatch {
-        spans: &unsorted_spans,
-        ..fast_patch
-    };
-    let fast_event = part_patch(&fast_patch, &mut writer, base.rows(), budget()).unwrap();
-    let linear_event = part_patch(&linear_patch, &mut writer, base.rows(), budget()).unwrap();
-    assert_eq!(fast_event, linear_event);
-    let text = std::str::from_utf8(&fast_event).unwrap();
+    let event = part_patch(&patch, &mut writer, base.rows(), budget()).unwrap();
+    let text = std::str::from_utf8(&event).unwrap();
     assert!(
         text.contains(
             r#""delete":[{"bucket":"1970-01-01T01:00:00Z","kind":2},{"bucket":"1970-01-01T03:00:00Z","kind":1}]}"#

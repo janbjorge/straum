@@ -6,6 +6,7 @@
 //! the byte budget after each row or deleted key.
 
 use std::cmp::Ordering;
+use std::convert::Infallible;
 use std::hash::{BuildHasher, RandomState};
 use std::iter::Peekable;
 use std::mem::{size_of, size_of_val};
@@ -366,33 +367,24 @@ pub(super) fn spliced(
     spans: &[Range<i64>],
     id: Lsn,
 ) -> BuiltRows {
-    if time == 0 && spans_sorted(spans) {
-        return spliced_by_time(base, part, spans, id);
-    }
-    spliced_linear(base, part, time, spans, id)
-}
-
-/// Splices `part` into `base` using binary search on the leading time key.
-fn spliced_by_time(base: &State, part: Vec<Held>, spans: &[Range<i64>], id: Lsn) -> BuiltRows {
     let base_rows = base.rows();
     let mut rows = Vec::with_capacity(base_rows.len() + part.len());
     let mut bytes = base.bytes();
     let mut part = part.into_iter().peekable();
     let mut cursor = 0;
-    for span in spans {
-        if span.is_empty() {
-            continue;
-        }
-        let start = Datum::Int(span.start);
-        let end = Datum::Int(span.end);
-        let first = cursor + base_rows[cursor..].partition_point(|row| row.key[0] < start);
-        let after = first + base_rows[first..].partition_point(|row| row.key[0] < end);
-        push_kept(&base_rows[cursor..first], &mut part, &mut rows, &mut bytes);
-        for dropped in &base_rows[first..after] {
+    let Ok(()) = each_run::<Infallible>(base_rows, time, spans, |run| {
+        push_kept(
+            &base_rows[cursor..run.start],
+            &mut part,
+            &mut rows,
+            &mut bytes,
+        );
+        for dropped in &base_rows[run.clone()] {
             bytes -= held_bytes(&dropped.key);
         }
-        cursor = after;
-    }
+        cursor = run.end;
+        Ok(())
+    });
     push_kept(&base_rows[cursor..], &mut part, &mut rows, &mut bytes);
     for next in part {
         bytes += held_bytes(&next.key);
@@ -428,33 +420,55 @@ fn push_kept(
     }
 }
 
-/// Linear splice fallback when the time key is not the first sort column.
-fn spliced_linear(
-    base: &State,
-    part: Vec<Held>,
+/// Calls `each` with each run of `rows` whose time, at `time` in the row
+/// key, is in `spans`, in order, and stops at its first error. `rows` is
+/// sorted by row key. `spans` is in order, as [`Store::spans`] gives it. When
+/// the time is the first key, the rows are sorted by time too, so a binary
+/// search finds each run. Else one pass over the rows finds the runs.
+///
+/// [`Store::spans`]: straum_domain::Store::spans
+fn each_run<E>(
+    rows: &[Held],
     time: usize,
     spans: &[Range<i64>],
-    id: Lsn,
-) -> BuiltRows {
-    let mut rows = Vec::with_capacity(base.rows().len() + part.len());
-    let mut bytes = base.bytes();
-    let mut part = part.into_iter().peekable();
-    for row in base.rows() {
-        if in_spans(&row.key, time, spans) {
-            bytes -= held_bytes(&row.key);
-            continue;
+    mut each: impl FnMut(Range<usize>) -> Result<(), E>,
+) -> Result<(), E> {
+    debug_assert!(
+        spans.is_sorted_by_key(|span| span.start),
+        "Store::spans gives the spans in order"
+    );
+    if time == 0 {
+        let mut cursor = 0;
+        for span in spans {
+            if span.is_empty() {
+                continue;
+            }
+            let start = Datum::Int(span.start);
+            let end = Datum::Int(span.end);
+            let first = cursor + rows[cursor..].partition_point(|row| row.key[0] < start);
+            let after = first + rows[first..].partition_point(|row| row.key[0] < end);
+            cursor = after;
+            if first < after {
+                each(first..after)?;
+            }
         }
-        while let Some(next) = part.next_if(|next| next.key < row.key) {
-            bytes += held_bytes(&next.key);
-            rows.push(next);
+        return Ok(());
+    }
+    let mut run_start = None;
+    for (index, row) in rows.iter().enumerate() {
+        match (in_spans(&row.key, time, spans), run_start) {
+            (true, None) => run_start = Some(index),
+            (false, Some(start)) => {
+                run_start = None;
+                each(start..index)?;
+            }
+            _ => {}
         }
-        rows.push(row.clone());
     }
-    for next in part {
-        bytes += held_bytes(&next.key);
-        rows.push(next);
+    if let Some(start) = run_start {
+        each(start..rows.len())?;
     }
-    BuiltRows { id, rows, bytes }
+    Ok(())
 }
 
 /// The shared inputs of a `patch` event built from a part.
@@ -505,30 +519,12 @@ fn push_gone(
     let mut gone = 0;
     // The first row of the part that this pass has not met.
     let mut next = 0;
-    if part.time == 0 && spans_sorted(part.spans) {
-        let mut cursor = 0;
-        for span in part.spans {
-            if span.is_empty() {
-                continue;
-            }
-            let start = Datum::Int(span.start);
-            let end = Datum::Int(span.end);
-            let first = cursor + has[cursor..].partition_point(|row| row.key[0] < start);
-            let after = first + has[first..].partition_point(|row| row.key[0] < end);
-            cursor = after;
-            for held in &has[first..after] {
-                push_gone_row(out, writer, held, part, &mut next, &mut gone, event)?;
-            }
+    each_run(has, part.time, part.spans, |run| {
+        for held in &has[run] {
+            push_gone_row(out, writer, held, part, &mut next, &mut gone, event)?;
         }
-        return Ok(());
-    }
-    for held in has {
-        if !in_spans(&held.key, part.time, part.spans) {
-            continue;
-        }
-        push_gone_row(out, writer, held, part, &mut next, &mut gone, event)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Appends `held`'s key to the delete list if `part.part_rows` lacks it.
@@ -562,20 +558,6 @@ fn push_gone_row(
     writer.push_key(out, &held.key);
     *gone += 1;
     fits_open(out.len(), part.max_bytes, event)
-}
-
-/// Whether `spans` has non-decreasing start bounds.
-fn spans_sorted(spans: &[Range<i64>]) -> bool {
-    let mut previous = None;
-    for span in spans {
-        if let Some(prev) = previous
-            && span.start < prev
-        {
-            return false;
-        }
-        previous = Some(span.start);
-    }
-    true
 }
 
 /// Whether the time of a row with `key`, at `time` in it, is in one of
