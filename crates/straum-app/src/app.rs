@@ -192,9 +192,6 @@ impl State {
         if since < self.floor || since > applied {
             return None;
         }
-        if since == applied {
-            return self.store.spans(&[], ask);
-        }
         let start = self.touched.partition_point(|entry| entry.lsn <= since);
         let mut commits = Vec::with_capacity(self.touched.len() - start);
         for commit in self.touched.range(start..) {
@@ -395,9 +392,7 @@ impl App {
         // the progress was last caught up is never ahead of the answer.
         let caught_up = self.live.caught_up().expect(FOLLOWING);
         let since = Instant::now().saturating_duration_since(caught_up);
-        // A clock set before 1970 gets the earliest time there is, which is
-        // still true.
-        let as_of = (SystemTime::now().checked_sub(since)).unwrap_or(SystemTime::UNIX_EPOCH);
+        let as_of = time_ago(since);
         Answered {
             answer: read.answer,
             cut: read.cut,
@@ -489,13 +484,19 @@ impl App {
     }
 }
 
+/// The time `since` ago. A clock set before 1970 gets the earliest time
+/// there is, which is still true.
+fn time_ago(since: Duration) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(since)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 impl Following {
     /// As [`Answered::as_of`].
     fn as_of(&self) -> SystemTime {
         let since = self.lag.behind(Instant::now());
-        // A clock set before 1970 gets the earliest time there is, which is
-        // still true.
-        (SystemTime::now().checked_sub(since)).unwrap_or(SystemTime::UNIX_EPOCH)
+        time_ago(since)
     }
 }
 
