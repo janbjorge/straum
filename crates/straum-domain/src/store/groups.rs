@@ -183,6 +183,50 @@ impl Ranks {
 /// Bits a group number takes in a packed sort key.
 const GROUP_BITS: u32 = 32;
 
+/// Groups from this many up are sorted by radix, which beats comparing once
+/// the sort has more than a few thousand entries.
+const RADIX_MIN: usize = 4_096;
+
+/// Sorts packed keys, each a key in its high bits above a group number in
+/// the low `GROUP_BITS`, by their `key_bits` of key. The entries come
+/// in group order, so a stable sort by the key alone keeps ties in group
+/// order, and the group bits need no pass.
+fn sort_packed<T: Copy + Ord + Default>(
+    mut packed: Vec<T>,
+    key_bits: u32,
+    byte_at: impl Fn(T, u32) -> u8,
+) -> Vec<T> {
+    if packed.len() < RADIX_MIN {
+        packed.sort_unstable();
+        return packed;
+    }
+    let mut target = vec![T::default(); packed.len()];
+    for pass in 0..key_bits.div_ceil(8) {
+        let shift = GROUP_BITS + 8 * pass;
+        let mut starts = [0_usize; 256];
+        for &entry in &packed {
+            starts[usize::from(byte_at(entry, shift))] += 1;
+        }
+        // Every entry has this byte: the pass would change no order.
+        if starts.contains(&packed.len()) {
+            continue;
+        }
+        let mut next = 0;
+        for start in &mut starts {
+            let count = *start;
+            *start = next;
+            next += count;
+        }
+        for &entry in &packed {
+            let slot = &mut starts[usize::from(byte_at(entry, shift))];
+            target[*slot] = entry;
+            *slot += 1;
+        }
+        std::mem::swap(&mut packed, &mut target);
+    }
+    packed
+}
+
 /// Bits that hold every place below `count`.
 fn bits_for(count: u32) -> u32 {
     count.saturating_sub(1).bit_width()
@@ -573,7 +617,9 @@ fn packed_order_u64(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made:
         let group = u32::try_from(index + 1).expect("fewer groups than cells");
         packed.push((key << GROUP_BITS) | u64::from(group));
     }
-    packed.sort_unstable();
+    let packed = sort_packed(packed, widths.iter().sum(), |entry: u64, shift| {
+        (entry >> shift).to_le_bytes()[0]
+    });
     let mut order = Vec::with_capacity(packed.len());
     for key in packed {
         order.push(u32::try_from(key & u64::from(u32::MAX)).expect("masked to u32"));
@@ -593,7 +639,9 @@ fn packed_order_u128(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made
         let group = u32::try_from(index + 1).expect("fewer groups than cells");
         packed.push((key << GROUP_BITS) | u128::from(group));
     }
-    packed.sort_unstable();
+    let packed = sort_packed(packed, widths.iter().sum(), |entry: u128, shift| {
+        (entry >> shift).to_le_bytes()[0]
+    });
     let mut order = Vec::with_capacity(packed.len());
     for key in packed {
         order.push(u32::try_from(key & u128::from(u32::MAX)).expect("masked to u32"));
@@ -1083,5 +1131,60 @@ mod tests {
             found.push(groups.insert());
         }
         assert_eq!(found, vec![1, 2, 3, 4, 1]);
+    }
+
+    /// Random places of up to `width` bits for 512 numbers each of
+    /// `widths`, with enough groups to take the radix sort, and ties.
+    fn wide_case(rng: &mut Rng, widths: &[u32], made: u32) -> (Vec<u32>, Vec<Ranks>) {
+        let mut ranks = Vec::new();
+        for &width in widths {
+            let places = 1_u64 << width;
+            let mut by_number = Vec::new();
+            for _ in 0..512 {
+                by_number.push(u32::try_from(rng.below(places)).unwrap());
+            }
+            let count = count_for_width(width);
+            ranks.push(Ranks {
+                by_number: RankIndex::Dense(by_number),
+                count,
+            });
+        }
+        let mut made_numbers = Vec::new();
+        for _ in 0..made {
+            for _ in widths {
+                made_numbers.push(u32::try_from(rng.below(512)).unwrap());
+            }
+        }
+        (made_numbers, ranks)
+    }
+
+    /// Orders of many groups, by keys from 0 to 96 bits wide, equal the
+    /// sorted reference, ties by group, around the size where the radix
+    /// sort starts.
+    #[test]
+    fn many_groups_are_ordered_as_the_reference_orders_them() {
+        let cases: [&[u32]; 10] = [
+            &[0],
+            &[1],
+            &[8],
+            &[9],
+            &[16],
+            &[24],
+            &[32],
+            &[32, 1],
+            &[32, 32],
+            &[32, 32, 32],
+        ];
+        let mut rng = Rng::new(11);
+        for widths in cases {
+            for made in [4_095, 4_096, 10_000] {
+                let (numbers, ranks) = wide_case(&mut rng, widths, made);
+                assert_eq!(
+                    order_groups(&numbers, &ranks, made),
+                    reference(&numbers, &ranks, made),
+                    "widths {widths:?}, made {made}"
+                );
+            }
+        }
     }
 }
