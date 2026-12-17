@@ -11,12 +11,12 @@ use crate::ask::{Ask, AskError, BoundZone, Comparison};
 use crate::hash::FastMap;
 use crate::identifier::Identifier;
 use crate::rollup::{Cover, CoveredBucket, Rollup};
-use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex, RefKind, Via};
+use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex, Via};
 
 use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, ViaFrom};
 use super::groups::{Grouping, Groups};
 use super::lookup::{
-    AttributeLookup, ConditionCheck, JoinCheck, JoinKeeps, Joined, Lookup, Memo, UNKNOWN, Wanted,
+    AttributeLookup, ConditionCheck, JoinCheck, Joined, Lookup, Memo, UNKNOWN, Wanted,
 };
 use crate::value::{ColumnType, Threshold, Value};
 
@@ -315,12 +315,12 @@ impl Store {
     fn join_checks<'s>(&'s self, fact: &Fact, rollup: &Rollup, cells: usize) -> Vec<JoinCheck<'s>> {
         let mut checks = Vec::new();
         for reference in &fact.refs {
-            if reference.kind == RefKind::Left {
+            if reference.kind.keeps_every_row() {
                 continue;
             }
             checks.push(JoinCheck {
                 joined: self.joined(fact, reference, rollup, cells, false),
-                keeps: JoinKeeps::of(reference.kind),
+                kind: reference.kind,
             });
         }
         checks

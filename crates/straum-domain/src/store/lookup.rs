@@ -11,7 +11,7 @@ use crate::date::parse_date;
 use crate::hash::{FastMap, FastSet};
 use crate::projection::{AttributeIndex, NULL, Projection};
 use crate::rollup::{Cells, PartIndex, Rollup};
-use crate::spec::{Literal, RefIndex, RefKind};
+use crate::spec::{JoinRows, Literal, RefIndex, RefKind};
 use crate::uuid::parse_uuid;
 use crate::value::{ColumnType, Datum};
 
@@ -59,37 +59,18 @@ pub(super) enum Memo {
     Sparse(FastMap<Box<[u32]>, u32>),
 }
 
-/// Which cells a join keeps: those whose key finds a dim row (an inner
-/// or semi join), or those whose key finds none (an anti join).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum JoinKeeps {
-    Found,
-    NotFound,
-}
-
-impl JoinKeeps {
-    /// What a join of `kind` keeps.
-    pub(super) fn of(kind: RefKind) -> JoinKeeps {
-        match kind {
-            RefKind::Anti => JoinKeeps::NotFound,
-            RefKind::Left | RefKind::Inner | RefKind::Semi => JoinKeeps::Found,
-        }
-    }
-}
-
 /// What [`Joined::read`] makes of the dim rows under a cell's key.
 #[derive(Debug, Clone, Copy)]
 enum JoinRead {
     /// 1 when the join keeps the cell, 0 when it drops it.
-    Kept(JoinKeeps),
+    Kept(RefKind),
     /// The code of an attribute of the first row, or [`NULL`].
     Attribute(AttributeIndex),
 }
 
 fn read_rows(read: JoinRead, rows: &[Box<[u32]>]) -> u32 {
     match read {
-        JoinRead::Kept(JoinKeeps::Found) => u32::from(!rows.is_empty()),
-        JoinRead::Kept(JoinKeeps::NotFound) => u32::from(rows.is_empty()),
+        JoinRead::Kept(kind) => u32::from(kind.rows(!rows.is_empty()) != JoinRows::Dropped),
         JoinRead::Attribute(attribute) => match rows.first() {
             Some(row) => row[attribute.0],
             None => NULL,
@@ -148,14 +129,14 @@ impl Joined<'_> {
 /// cell once.
 pub(super) struct JoinCheck<'s> {
     pub(super) joined: Joined<'s>,
-    pub(super) keeps: JoinKeeps,
+    pub(super) kind: RefKind,
 }
 
 impl JoinCheck<'_> {
     /// Zeroes the group of each cell the join drops; returns whether any
     /// cell stays kept.
     pub(super) fn pass(&mut self, rollup: &Rollup, cells: &Cells, groups: &mut [u32]) -> bool {
-        let read = JoinRead::Kept(self.keeps);
+        let read = JoinRead::Kept(self.kind);
         let mut any_kept = false;
         for (cell, group) in groups.iter_mut().enumerate() {
             if *group == 0 {
@@ -172,7 +153,7 @@ impl JoinCheck<'_> {
 
     /// Whether `cell` passes this join check.
     pub(super) fn holds_cell(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> bool {
-        let read = JoinRead::Kept(self.keeps);
+        let read = JoinRead::Kept(self.kind);
         self.joined.read(rollup, cells.key(cell), read) == 1
     }
 }

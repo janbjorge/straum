@@ -668,11 +668,7 @@ impl RefPlan<'_> {
     /// finds one row at most, or its join keeps no row, and its key comes
     /// from the cell alone.
     pub(super) fn counts_once(&self) -> bool {
-        let repeats = match self.kind {
-            RefKind::Left | RefKind::Inner => !self.projection.is_unique(),
-            RefKind::Semi | RefKind::Anti => false,
-        };
-        if repeats {
+        if self.kind.repeats() && !self.projection.is_unique() {
             return false;
         }
         for via in &self.via {

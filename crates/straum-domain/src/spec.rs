@@ -179,6 +179,42 @@ pub enum RefKind {
     Anti,
 }
 
+/// What a join makes of one fact row, given whether its key finds a dim row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinRows {
+    /// No row.
+    Dropped,
+    /// One row, with no dim row.
+    Once,
+    /// One row for each dim row found.
+    Each,
+}
+
+impl RefKind {
+    /// What a join of this kind makes of a row whose key finds a dim row
+    /// when `found`, and none when not.
+    #[inline]
+    pub(crate) fn rows(self, found: bool) -> JoinRows {
+        match (self, found) {
+            (RefKind::Left | RefKind::Anti, false) | (RefKind::Semi, true) => JoinRows::Once,
+            (RefKind::Left | RefKind::Inner, true) => JoinRows::Each,
+            (RefKind::Inner | RefKind::Semi, false) | (RefKind::Anti, true) => JoinRows::Dropped,
+        }
+    }
+
+    /// Whether a row can stay once per dim row it finds, so more than once.
+    #[inline]
+    pub(crate) fn repeats(self) -> bool {
+        matches!(self, RefKind::Left | RefKind::Inner)
+    }
+
+    /// Whether the join keeps each row, whatever its key finds.
+    #[inline]
+    pub(crate) fn keeps_every_row(self) -> bool {
+        matches!(self, RefKind::Left)
+    }
+}
+
 /// A column a join reads its key from: the fact's, or a column of a dim
 /// joined before, which that dim's projection then carries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

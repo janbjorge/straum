@@ -7,7 +7,7 @@
 use crate::identifier::Identifier;
 use crate::projection::{AttributeIndex, Projection};
 use crate::rollup::{Cells, ColumnIndex, Direction, LevelBucket, PartIndex, Rollup, RowError};
-use crate::spec::{Fact, Ref, RefKind, Spec, Via};
+use crate::spec::{Fact, JoinRows, Ref, RefKind, Spec, Via};
 use crate::value::Datum;
 
 use super::{CHECKED, DimIndex, dim_index, position_of};
@@ -221,15 +221,17 @@ impl Bound {
                 }
                 projection.matches(&composite)
             };
-            let found = match (reference.kind, matches) {
-                (_, [_, _, ..]) => return false,
+            if let [_, _, ..] = matches {
+                return false;
+            }
+            let found = match (reference.kind.rows(!matches.is_empty()), matches) {
                 // A join that keeps no row for this key: the row has no bound row.
-                (RefKind::Inner | RefKind::Semi, []) | (RefKind::Anti, [_]) => {
+                (JoinRows::Dropped, _) => {
                     out.truncate(mark);
                     return true;
                 }
-                (RefKind::Left | RefKind::Inner, [one]) => Some(&**one),
-                (RefKind::Left, []) | (RefKind::Semi | RefKind::Anti, _) => None,
+                (JoinRows::Each, [one]) => Some(&**one),
+                _ => None,
             };
             for &attribute in &reference.attributes {
                 out.push(projection.value_in(attribute, found).clone());
@@ -393,18 +395,12 @@ pub(super) fn keep<'s>(
     row: &JoinRow<'s>,
     next: &mut Vec<JoinRow<'s>>,
 ) {
-    match kind {
-        RefKind::Left if matches.is_empty() => next.push(extended(row, None)),
-        RefKind::Left | RefKind::Inner => {
+    match kind.rows(!matches.is_empty()) {
+        JoinRows::Dropped => {}
+        JoinRows::Once => next.push(extended(row, None)),
+        JoinRows::Each => {
             for found in matches {
                 next.push(extended(row, Some(found)));
-            }
-        }
-        // A semi join keeps the row when the key finds one, an anti join
-        // when it finds none.
-        RefKind::Semi | RefKind::Anti => {
-            if matches.is_empty() == (kind == RefKind::Anti) {
-                next.push(extended(row, None));
             }
         }
     }
