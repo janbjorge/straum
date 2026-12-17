@@ -13,7 +13,7 @@ use hyper::body::Body;
 use serde_json::Value as Json;
 use straum_domain::{Answer, AnswerColumn, AnswerRow, BoundZone, Cut, Datum, Identifier, Value};
 
-use super::patch::held_bytes;
+use super::patch::{hash_of, held_bytes};
 use super::*;
 
 /// A budget with room for all that a test writes.

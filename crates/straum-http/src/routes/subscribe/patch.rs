@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 
 use crate::answer::{self, RowWriter};
 use crate::json::quoted;
-use crate::routes::{Reservation, Unwritten};
+use crate::routes::{RESERVATION_CHUNK, Reservation, Unwritten};
 
 /// Bytes that a subscription state or an event holds, of the
 /// subscriptions' share and of the whole answer byte budget at once.
@@ -49,7 +49,7 @@ impl Budget {
 
     /// Holds `total` bytes in all; `false` when they are not free.
     pub(super) fn hold(&mut self, total: usize) -> bool {
-        self.share.hold(total) && self.all.hold(total)
+        self.share.hold(total, RESERVATION_CHUNK) && self.all.hold(total, RESERVATION_CHUNK)
     }
 
     /// Gives back all but `total` bytes.
@@ -79,6 +79,16 @@ pub(super) struct Held {
     pub(super) key: Arc<[Datum]>,
     /// The hash of the row's JSON, as an event writes it.
     pub(super) hash: [u64; 2],
+}
+
+impl Held {
+    /// What a subscription keeps of `row`, whose JSON is `json`.
+    pub(super) fn new(row: &AnswerRow, json: &str) -> Held {
+        Held {
+            key: Arc::from(row.keys.as_slice()),
+            hash: hash_of(json),
+        }
+    }
 }
 
 /// The bytes in memory of the `Held` of a row with `key`. Text counts
@@ -124,20 +134,17 @@ const UPSERT_OPEN: &str = "{\"upsert\":[";
 const DELETE_OPEN: &str = "],\"delete\":[";
 const PATCH_CLOSE: &str = "]}\n\n";
 
-/// Refuses an event of `written` bytes past `max_bytes`, or past the bytes
-/// that `event` can hold.
-pub(super) fn fits(written: usize, max_bytes: usize, event: &mut Budget) -> Result<(), Unwritten> {
-    answer::within(written, max_bytes).map_err(Unwritten::TooBig)?;
-    if !event.hold(written) {
-        return Err(Unwritten::NoBytes { needs: written });
-    }
-    Ok(())
-}
-
-/// Refuses an open `patch` event whose closed length passes `max_bytes`,
-/// or whose written length passes the bytes that `event` can hold.
-fn fits_open(written: usize, max_bytes: usize, event: &mut Budget) -> Result<(), Unwritten> {
-    answer::within(written + PATCH_CLOSE.len(), max_bytes).map_err(Unwritten::TooBig)?;
+/// Refuses an event of `written` bytes. Its length with `closing` more
+/// bytes must not pass `max_bytes`. Its `written` bytes must not pass the
+/// bytes that `event` can hold. An open `patch` event has [`PATCH_CLOSE`]
+/// still to write, so it gives that length as `closing`.
+pub(super) fn fits(
+    written: usize,
+    closing: usize,
+    max_bytes: usize,
+    event: &mut Budget,
+) -> Result<(), Unwritten> {
+    answer::within(written + closing, max_bytes).map_err(Unwritten::TooBig)?;
     if !event.hold(written) {
         return Err(Unwritten::NoBytes { needs: written });
     }
@@ -215,11 +222,9 @@ impl BuiltRows {
         for row in &answered.answer.rows {
             json.clear();
             writer.push_row(&mut json, row);
-            bytes += held_bytes(&row.keys);
-            rows.push(Held {
-                key: Arc::from(row.keys.as_slice()),
-                hash: hash_of(&json),
-            });
+            let held = Held::new(row, &json);
+            bytes += held_bytes(&held.key);
+            rows.push(held);
         }
         BuiltRows {
             id: answered.applied,
@@ -267,11 +272,9 @@ pub(super) fn first(
     let mut rows = Vec::with_capacity(answered.answer.rows.len());
     let mut bytes = 0;
     let mut keep = |row: &AnswerRow, json: &str| {
-        bytes += held_bytes(&row.keys);
-        rows.push(Held {
-            key: Arc::from(row.keys.as_slice()),
-            hash: hash_of(json),
-        });
+        let held = Held::new(row, json);
+        bytes += held_bytes(&held.key);
+        rows.push(held);
     };
     let mut hold = |total: usize| event.hold(total);
     answer::write_open(&mut out, answered, max_bytes, &mut hold, &mut keep)?;
@@ -284,7 +287,7 @@ pub(super) fn first(
         out.push_str(&quoted(&column.name));
     }
     out.push_str("]}\n\n");
-    fits(out.len(), max_bytes, &mut event)?;
+    fits(out.len(), 0, max_bytes, &mut event)?;
     // Trim the event reservation before holding state bytes so chunk
     // headroom does not block the state under a tight budget.
     let event = written(out, event);
@@ -339,7 +342,7 @@ pub(super) fn patch(
             }
             writer.push_row(&mut out, row);
             upserts += 1;
-            fits(out.len(), max_bytes, &mut event)?;
+            fits(out.len(), 0, max_bytes, &mut event)?;
         }
     }
     for after in &has[next..] {
@@ -351,10 +354,10 @@ pub(super) fn patch(
             out.push(',');
         }
         writer.push_key(&mut out, key);
-        fits(out.len(), max_bytes, &mut event)?;
+        fits(out.len(), 0, max_bytes, &mut event)?;
     }
     out.push_str(PATCH_CLOSE);
-    fits(out.len(), max_bytes, &mut event)?;
+    fits(out.len(), 0, max_bytes, &mut event)?;
     Ok(written(out, event))
 }
 
@@ -495,14 +498,14 @@ pub(super) fn part_patch(
     let prefix = out.len() + UPSERT_OPEN.len() + part.upserts.len() + DELETE_OPEN.len();
     // Check before reserving or copying `upserts`, so `out` does not grow
     // past the byte limit or budget before deletes start.
-    fits_open(prefix, part.max_bytes, &mut event)?;
+    fits(prefix, PATCH_CLOSE.len(), part.max_bytes, &mut event)?;
     out.reserve(UPSERT_OPEN.len() + part.upserts.len() + DELETE_OPEN.len() + PATCH_CLOSE.len());
     out.push_str(UPSERT_OPEN);
     out.push_str(part.upserts);
     out.push_str(DELETE_OPEN);
     push_gone(&mut out, writer, has, part, &mut event)?;
     out.push_str(PATCH_CLOSE);
-    fits(out.len(), part.max_bytes, &mut event)?;
+    fits(out.len(), 0, part.max_bytes, &mut event)?;
     Ok(written(out, event))
 }
 
@@ -557,7 +560,7 @@ fn push_gone_row(
     }
     writer.push_key(out, &held.key);
     *gone += 1;
-    fits_open(out.len(), part.max_bytes, event)
+    fits(out.len(), PATCH_CLOSE.len(), part.max_bytes, event)
 }
 
 /// Whether the time of a row with `key`, at `time` in it, is in one of

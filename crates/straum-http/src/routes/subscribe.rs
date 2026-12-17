@@ -60,8 +60,8 @@ use crate::{Ends, Served, is_true};
 mod patch;
 
 use patch::{
-    Budget, BuiltRows, First, Held, PartPatch, State, event, first, fits, hash_of, part_patch,
-    patch, spliced,
+    Budget, BuiltRows, First, Held, PartPatch, State, event, first, fits, part_patch, patch,
+    spliced,
 };
 
 /// How long the task waits before it reads the applied LSN again. A bench
@@ -361,11 +361,8 @@ fn send_part(
         }
         let start = upserts.len();
         writer.push_row(&mut upserts, row);
-        fits(upserts.len(), max_bytes, &mut upserts_bytes)?;
-        rows.push(Held {
-            key: Arc::from(row.keys.as_slice()),
-            hash: hash_of(&upserts[start..]),
-        });
+        fits(upserts.len(), 0, max_bytes, &mut upserts_bytes)?;
+        rows.push(Held::new(row, &upserts[start..]));
     }
     upserts_bytes.trim_to(upserts.len());
     let new = spliced(oldest(subscribers), rows, time, spans, part.applied);

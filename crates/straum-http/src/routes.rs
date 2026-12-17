@@ -257,7 +257,7 @@ fn take_bytes(answer_bytes: &Arc<Semaphore>, count: usize) -> Option<OwnedSemaph
 }
 
 /// How many bytes `Reservation::hold` takes at once to reduce semaphore ops.
-const RESERVATION_CHUNK: usize = 64 * 1024;
+pub(crate) const RESERVATION_CHUNK: usize = 64 * 1024;
 
 /// The bytes of the budget that one answer holds: the writer takes more in
 /// chunks as the body grows, so no answer builds beyond the bytes it holds,
@@ -291,10 +291,11 @@ impl Reservation {
         }
     }
 
-    /// Holds `total` bytes in all, taking in 64 KiB chunks up to `max_bytes`
-    /// and falling back to the exact bytes needed; `false` when they are not
-    /// free or past `max_bytes`. A reservation never gives back here.
-    fn hold(&mut self, total: usize) -> bool {
+    /// Holds `total` bytes in all, taking in chunks of `chunk` bytes up to
+    /// `max_bytes` and falling back to the exact bytes needed; a `chunk` of 0
+    /// takes the exact bytes. `false` when they are not free or past
+    /// `max_bytes`. A reservation never gives back here.
+    fn hold(&mut self, total: usize, chunk: usize) -> bool {
         let held = self.held();
         if total <= held {
             return true;
@@ -303,7 +304,7 @@ impl Reservation {
             return false;
         }
         let need = total - held;
-        let chunk = need.max(RESERVATION_CHUNK.min(self.max_bytes - held));
+        let chunk = need.max(chunk.min(self.max_bytes - held));
         let taken = take_bytes(&self.answer_bytes, chunk).or_else(|| {
             if chunk > need {
                 take_bytes(&self.answer_bytes, need)
@@ -312,22 +313,6 @@ impl Reservation {
             }
         });
         let Some(more) = taken else {
-            return false;
-        };
-        self.merge(more);
-        true
-    }
-
-    /// Holds exact `total` bytes without speculative chunk headroom.
-    fn hold_exact(&mut self, total: usize) -> bool {
-        let held = self.held();
-        if total <= held {
-            return true;
-        }
-        if total > self.max_bytes {
-            return false;
-        }
-        let Some(more) = take_bytes(&self.answer_bytes, total - held) else {
             return false;
         };
         self.merge(more);
@@ -559,7 +544,7 @@ async fn receive_ask(
     // holds the bytes that have come, not the length it declared: a
     // client that declares 1 MiB and sends nothing holds nothing.
     let mut bytes = Reservation::new(&served.answer_bytes, served.max_answer_bytes);
-    let collected = read_ask_body(body, &mut bytes);
+    let collected = collect_ask_body(body, &mut bytes);
     let Ok(collected) = tokio::time::timeout(BODY_TIMEOUT, collected).await else {
         let error = format!(
             "the ask's body did not come whole within {} s",
@@ -642,12 +627,8 @@ enum BodyStopped {
 }
 
 /// An ask's body, whole. `bytes` holds one byte of the budget for each
-/// byte that has come, so it holds no more than the client sent.
-async fn read_ask_body(body: Incoming, bytes: &mut Reservation) -> Result<Bytes, BodyStopped> {
-    collect_ask_body(body, bytes).await
-}
-
-/// Collects an ask body, keeping a single non-empty frame without copying.
+/// byte that has come, so it holds no more than the client sent. A single
+/// non-empty frame stays as it came, without a copy.
 // Generic: production passes `hyper::body::Incoming` and tests pass framed bodies.
 async fn collect_ask_body<Input>(
     mut body: Input,
@@ -671,7 +652,7 @@ where
         if total > MAX_ASK_BYTES {
             return Err(BodyStopped::TooBig);
         }
-        if !bytes.hold_exact(total) {
+        if !bytes.hold(total, 0) {
             return Err(BodyStopped::NoBytes(total));
         }
         if !multi.is_empty() {
@@ -966,10 +947,13 @@ fn answer_timed(
     let answered = read(app)?;
     let written_from = Instant::now();
     let body = match format {
-        Format::Json => answer::write(&answered, max_bytes, &mut |bytes| reservation.hold(bytes))?,
-        Format::Text => {
-            answer::table(&answered, max_bytes, &mut |bytes| reservation.hold(bytes))?.into_bytes()
-        }
+        Format::Json => answer::write(&answered, max_bytes, &mut |bytes| {
+            reservation.hold(bytes, RESERVATION_CHUNK)
+        })?,
+        Format::Text => answer::table(&answered, max_bytes, &mut |bytes| {
+            reservation.hold(bytes, RESERVATION_CHUNK)
+        })?
+        .into_bytes(),
     };
     Ok(Timed {
         applied: answered.applied,
