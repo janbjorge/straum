@@ -125,6 +125,7 @@ mod tests {
     use straum_domain::{ColumnType, Datum};
 
     use super::*;
+    use crate::major::Major;
     use crate::wal::heap::Heap;
     use crate::wal::test_support::{attribute, decode};
     use crate::wal::tuple::{Kind, Value, values};
@@ -139,7 +140,7 @@ mod tests {
     /// The rows `fixture`'s records leave on its table's pages, read as
     /// `t (id int, body text)`.
     fn replayed(fixture: &Fixture) -> Vec<FixtureRow> {
-        let mut heap = Heap::new([fixture.file].into(), fixture.major);
+        let mut heap = Heap::new([fixture.file].into(), Major::new(fixture.major));
         for logged in &fixture.records {
             let record = decode(logged.lsn, logged.end, logged.bytes.clone()).unwrap();
             heap.apply(&record).unwrap();

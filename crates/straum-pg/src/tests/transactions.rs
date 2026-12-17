@@ -15,6 +15,7 @@ use straum_domain::{ColumnType, Datum};
 use super::references::*;
 use super::streams::*;
 use super::support::*;
+use crate::major::Major;
 use crate::physical::Physical;
 use crate::source::parse_lsn;
 use crate::value::{self, all_digits};
@@ -71,7 +72,7 @@ fn reads_the_endings_pg_waldump_reads() {
 
 /// The endings among the records of `read`, a server at `major` wrote,
 /// of those before where WAL stood at the switch.
-fn endings_before(read: &ReadToSwitch, major: u32) -> Vec<Ending> {
+fn endings_before(read: &ReadToSwitch, major: Major) -> Vec<Ending> {
     let mut endings = Vec::new();
     for record in &read.records {
         if let Some(event) = xact::event(record, major).unwrap()

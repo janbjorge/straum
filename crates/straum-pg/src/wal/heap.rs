@@ -24,6 +24,7 @@ use super::{
     RESOURCE_MANAGER_INFO, RESOURCE_MANAGER_STORAGE, RESOURCE_MANAGER_XLOG, Record, RelationFile,
     WalError, at,
 };
+use crate::major::Major;
 use edit::{Edit, PruneLayout};
 pub(crate) use page::Page;
 pub(in crate::wal) use page::TUPLE_HEADER;
@@ -144,7 +145,7 @@ pub(crate) struct Heap {
 impl Heap {
     /// No pages yet, for the relation files in `tracked`, read as
     /// PostgreSQL `major` writes them.
-    pub(crate) fn new(tracked: HashSet<RelationFile>, major: u32) -> Heap {
+    pub(crate) fn new(tracked: HashSet<RelationFile>, major: Major) -> Heap {
         Heap {
             tracked: tracked.into_iter().collect(),
             pages: FastMap::default(),

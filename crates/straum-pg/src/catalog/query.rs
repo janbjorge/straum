@@ -8,10 +8,7 @@
 use postgres_protocol::escape::escape_literal;
 use straum_domain::Spec;
 
-use super::{
-    Catalog, Class, Column, EnumLabel, OLDEST_VERSION_NUM, PublicationState, ReadScope, is_true,
-    shape,
-};
+use super::{Catalog, Class, Column, EnumLabel, PublicationState, ReadScope, is_true, shape};
 use crate::error::Error;
 use crate::wire::Connection;
 
@@ -27,7 +24,7 @@ pub(crate) fn query(
     let mut catalog = settings(connection, &publication)?;
     // Older servers lack columns the queries below read; the check says
     // the server is too old, and no more.
-    if catalog.server_version < OLDEST_VERSION_NUM {
+    if catalog.major().is_too_old() {
         return Ok(catalog);
     }
     catalog.classes = classes(connection, &publication, &tables)?;

@@ -26,6 +26,7 @@ use super::{
 use crate::catalog::Checked;
 use crate::decode::Decoder;
 use crate::error::Error;
+use crate::major::Major;
 
 /// What the pipeline made of the load's snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +40,7 @@ pub(crate) enum Sight {
 
 /// The pages, held transactions, publisher and decoder of one stream.
 pub(crate) struct Pipeline {
-    major: u32,
+    major: Major,
     limit: usize,
     /// The most bytes of rows held: pages, open transactions' changes and
     /// commits waiting for the snapshot.
@@ -72,7 +73,7 @@ impl Pipeline {
     pub(crate) fn new(
         checked: Vec<Checked>,
         layouts: Layouts,
-        major: u32,
+        major: Major,
         limit: usize,
         max_bytes: usize,
         max_stream_memory: usize,

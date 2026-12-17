@@ -12,6 +12,7 @@ use super::{
     Oid, Problem, RESOURCE_MANAGER_INFO, RESOURCE_MANAGER_STANDBY, RESOURCE_MANAGER_TRANSACTION,
     Record, TransactionId, WalError, u32_at,
 };
+use crate::major::Major;
 
 const XACT_OPERATION: u8 = 0x70;
 /// `XLOG_XACT_HAS_INFO`: an `xl_xact_xinfo` says which parts follow.
@@ -72,8 +73,6 @@ const ENUM_BY_TYPE_AND_LABEL_CACHE: i8 = 24;
 /// bits from 18.
 const DROPPED_STAT_17: usize = 12;
 const DROPPED_STAT_18: usize = 16;
-/// The first major whose `xl_xact_stats_item` object is 64 bits.
-const DROPPED_STAT_WIDENED_MAJOR: u32 = 18;
 /// `xl_running_xacts`: `xcnt`, `subxcnt`, `subxid_overflow`, `nextXid`,
 /// `oldestRunningXid` and `latestCompletedXid`, then the xids.
 const RUNNING_COUNT: usize = 0;
@@ -136,7 +135,7 @@ pub(crate) struct Running {
 }
 
 /// The event `record` is, if any. `major` picks the layout.
-pub(crate) fn event(record: &Record, major: u32) -> Result<Option<Event>, WalError> {
+pub(crate) fn event(record: &Record, major: Major) -> Result<Option<Event>, WalError> {
     let short = WalError::At {
         lsn: record.lsn,
         problem: Problem::ShortTransactionRecord,
@@ -167,7 +166,7 @@ pub(crate) fn event(record: &Record, major: u32) -> Result<Option<Event>, WalErr
 }
 
 /// The transaction a commit or abort record ends, with its parts.
-fn ending(record: &Record, outcome: Outcome, major: u32) -> Option<Ending> {
+fn ending(record: &Record, outcome: Outcome, major: Major) -> Option<Ending> {
     let data = record.main_data();
     let time = i64::from_le_bytes(*data.first_chunk()?);
     let mut at = TIME_SIZE;
@@ -247,8 +246,8 @@ fn read_count(data: &[u8], at: &mut usize) -> Option<usize> {
     Some(count)
 }
 
-fn dropped_stat_size(major: u32) -> usize {
-    if major >= DROPPED_STAT_WIDENED_MAJOR {
+fn dropped_stat_size(major: Major) -> usize {
+    if major.dropped_stat_widened() {
         DROPPED_STAT_18
     } else {
         DROPPED_STAT_17
@@ -458,7 +457,8 @@ pub(crate) mod tests {
 
     #[test]
     fn reads_endings() {
-        for (major, stat) in [(17, DROPPED_STAT_17), (18, DROPPED_STAT_18)] {
+        for (number, stat) in [(17, DROPPED_STAT_17), (18, DROPPED_STAT_18)] {
+            let major = Major::new(number);
             for (operation, outcome) in [
                 (XACT_COMMIT, Outcome::Commit),
                 (XACT_COMMIT_PREPARED, Outcome::Commit),
@@ -476,7 +476,7 @@ pub(crate) mod tests {
         let main = (-5i64).to_le_bytes().to_vec();
         let got = event(
             &record(RESOURCE_MANAGER_TRANSACTION, XACT_COMMIT, 77, main),
-            18,
+            Major::new(18),
         );
         let ending = Ending {
             xid: 77,
@@ -561,7 +561,10 @@ pub(crate) mod tests {
     /// The databases the commit with `main` says an enum of changed.
     fn enums_changed(main: Vec<u8>) -> Vec<Oid> {
         let info = XACT_COMMIT | XACT_HAS_INFO;
-        match event(&record(RESOURCE_MANAGER_TRANSACTION, info, 77, main), 18) {
+        match event(
+            &record(RESOURCE_MANAGER_TRANSACTION, info, 77, main),
+            Major::new(18),
+        ) {
             Ok(Some(Event::Commit(ending))) => ending.enums_changed,
             other => panic!("{other:?}"),
         }
@@ -575,7 +578,7 @@ pub(crate) mod tests {
             .copy_from_slice(&1u32.to_le_bytes());
         let got = event(
             &record(RESOURCE_MANAGER_STANDBY, STANDBY_RUNNING_XACTS, 0, main),
-            18,
+            Major::new(18),
         );
         let running = Running {
             next_xid: 760,
@@ -596,7 +599,10 @@ pub(crate) mod tests {
             (RESOURCE_MANAGER_XLOG, 0x00),
             (RESOURCE_MANAGER_HEAP, 0x00),
         ] {
-            let got = event(&record(resource_manager, info, 1, vec![0; 64]), 18);
+            let got = event(
+                &record(resource_manager, info, 1, vec![0; 64]),
+                Major::new(18),
+            );
             assert_eq!(got, Ok(None), "{resource_manager} {info:#x}");
         }
     }
@@ -609,7 +615,10 @@ pub(crate) mod tests {
         for length in 0..read {
             let main = full[..length].to_vec();
             let info = XACT_COMMIT | XACT_HAS_INFO;
-            let got = event(&record(RESOURCE_MANAGER_TRANSACTION, info, 1, main), 18);
+            let got = event(
+                &record(RESOURCE_MANAGER_TRANSACTION, info, 1, main),
+                Major::new(18),
+            );
             assert_eq!(
                 got,
                 Err(WalError::At {
@@ -623,7 +632,7 @@ pub(crate) mod tests {
         for main in [running_main(3, 760, 0, &[751, 752]), words(&[0, 0])] {
             let got = event(
                 &record(RESOURCE_MANAGER_STANDBY, STANDBY_RUNNING_XACTS, 0, main),
-                18,
+                Major::new(18),
             );
             assert!(matches!(got, Err(WalError::At { .. })), "{got:?}");
         }

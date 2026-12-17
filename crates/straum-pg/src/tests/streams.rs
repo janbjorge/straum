@@ -9,6 +9,7 @@ use straum_domain::Spec;
 use super::references::*;
 use super::support::*;
 use crate::catalog::{self, Checked};
+use crate::major::Major;
 use crate::physical::{self, Physical};
 use crate::source::Postgres;
 use crate::wal::Record;
@@ -61,7 +62,7 @@ impl Pipeline {
         pg: &PostgresContainer,
         spec: &Spec,
         publication: &str,
-        major: u32,
+        major: Major,
     ) -> Pipeline {
         let mut connection = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
         let tables = catalog::read(&mut connection, spec, publication, PHYSICAL).unwrap();

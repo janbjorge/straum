@@ -14,6 +14,7 @@ use straum_domain::{
 };
 
 use crate::error::Error;
+use crate::major::Major;
 use crate::problem::{
     ColumnFix, ColumnProblem, Filter, Problem, ServerProblem, TableKind, TableNames, TableProblem,
     ViewProblem,
@@ -31,22 +32,6 @@ pub(crate) use followed::{
     ColumnVersions, Followed, column_versions, publication_version, still_followed,
 };
 pub(crate) use query::{labels, locked_tables, query};
-
-/// `server_version_num` is the major times 10 000, plus the minor.
-pub(crate) const VERSION_NUM_PER_MAJOR: u32 = 10_000;
-/// The oldest major Straum reads (ADR-0007).
-pub(crate) const OLDEST_MAJOR: u32 = 17;
-const OLDEST_VERSION_NUM: u32 = OLDEST_MAJOR * VERSION_NUM_PER_MAJOR;
-/// The newest major `--wal physical` has been tested on: each major's
-/// records are parsed by its own layout, and a newer one's are unknown.
-pub(crate) const NEWEST_PHYSICAL_MAJOR: u32 = 19;
-const NEWER_THAN_PHYSICAL_VERSION_NUM: u32 = (NEWEST_PHYSICAL_MAJOR + 1) * VERSION_NUM_PER_MAJOR;
-/// The first major in which a logical slot turns logical decoding on
-/// under `replica`.
-const LOGICAL_UNDER_REPLICA_MAJOR: u32 = 19;
-const LOGICAL_UNDER_REPLICA_VERSION_NUM: u32 = LOGICAL_UNDER_REPLICA_MAJOR * VERSION_NUM_PER_MAJOR;
-/// The first major whose pgoutput publishes a stored generated column.
-pub(crate) const PUBLISHED_GENERATED_MAJOR: u32 = 18;
 
 /// A spec table as PostgreSQL has it, ready to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,7 +317,7 @@ pub(crate) fn check(
         }));
     }
     // Its tables weren't read: the server's problems are all there is.
-    if catalog.server_version < OLDEST_VERSION_NUM {
+    if catalog.major().is_too_old() {
         return Err(problems);
     }
     let mut tables = Tables {
@@ -399,17 +384,15 @@ fn check_server(
         problems.push(Problem::Server(ServerProblem::Standby));
     }
     // ADR-0007.
-    if catalog.server_version < OLDEST_VERSION_NUM {
+    if catalog.major().is_too_old() {
         problems.push(Problem::Server(ServerProblem::TooOld {
-            major: catalog.server_version / VERSION_NUM_PER_MAJOR,
+            major: catalog.major(),
         }));
     }
     // From 19, a logical slot turns logical decoding on under replica.
     // The physical WAL holds every change from replica on (ADR-0008).
     let enough: &'static [&'static str] = match replication {
-        Replication::Logical if catalog.server_version < LOGICAL_UNDER_REPLICA_VERSION_NUM => {
-            &["logical"]
-        }
+        Replication::Logical if !catalog.major().slot_turns_decoding_on() => &["logical"],
         _ => &["replica", "logical"],
     };
     if !enough.contains(&catalog.wal_level.as_str()) {
@@ -434,9 +417,9 @@ fn check_server(
             PublicationState::AllActions => {}
         },
         Replication::Physical { .. } => {
-            if catalog.server_version >= NEWER_THAN_PHYSICAL_VERSION_NUM {
+            if catalog.major().is_too_new_for_physical() {
                 problems.push(Problem::Server(ServerProblem::TooNewForPhysical {
-                    major: catalog.server_version / VERSION_NUM_PER_MAJOR,
+                    major: catalog.major(),
                 }));
             }
             // The first change to a page after a checkpoint must bring
@@ -581,7 +564,7 @@ fn check_table(
     };
     let reader = ColumnReader {
         table: &names,
-        major: catalog.server_version / VERSION_NUM_PER_MAJOR,
+        major: catalog.major(),
         replication,
         publication,
         class,
@@ -649,7 +632,7 @@ fn check_reads(
 struct ColumnReader<'a> {
     table: &'a TableNames,
     /// The server's major, which says what may publish a generated column.
-    major: u32,
+    major: Major,
     replication: Replication,
     publication: &'a str,
     class: &'a Class,
@@ -884,6 +867,11 @@ struct EnumLabels {
 }
 
 impl Catalog {
+    /// The server's major.
+    pub(crate) fn major(&self) -> Major {
+        Major::of_version_num(self.server_version)
+    }
+
     /// An enum column's type name and labels; `None` for any other column.
     fn labels(&self, table: &Checked, column: &Identifier) -> Option<EnumLabels> {
         let class = self.class(table.schema.as_str(), table.table_name.as_str())?;

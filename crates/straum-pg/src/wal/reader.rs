@@ -21,6 +21,7 @@ use super::record::{
     decode_into, interest,
 };
 use super::{PAGE_SIZE, Problem, WalError, at, read_u16, read_u32, read_u64};
+use crate::major::Major;
 
 /// `SizeOfXLogShortPHD`, `XLogPageHeaderData`: `xlp_magic`, `xlp_info`,
 /// `xlp_tli`, `xlp_pageaddr`, `xlp_rem_len`, padded to 8 bytes.
@@ -57,8 +58,6 @@ const FIRST_IS_OVERWRITE_UNTIL_18: u16 = 0x0008;
 /// `XLP_FIRST_IS_OVERWRITE_CONTRECORD` from 19 on, moved down to the bit
 /// `XLP_BKP_REMOVABLE` left.
 const FIRST_IS_OVERWRITE_FROM_19: u16 = 0x0004;
-/// The first major without `XLP_BKP_REMOVABLE`.
-const PAGE_FLAGS_RENUMBERED_MAJOR: u32 = 19;
 
 /// The page flags whose bits depend on the major that wrote the WAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +83,8 @@ const PAGE_FLAGS_FROM_19: PageFlags = PageFlags {
 
 impl PageFlags {
     /// The page flags PostgreSQL `major` writes.
-    fn of_major(major: u32) -> PageFlags {
-        if major >= PAGE_FLAGS_RENUMBERED_MAJOR {
+    fn of_major(major: Major) -> PageFlags {
+        if major.page_flags_renumbered() {
             PAGE_FLAGS_FROM_19
         } else {
             PAGE_FLAGS_UNTIL_18
@@ -169,7 +168,7 @@ impl Records {
     /// Records from `start`, which must be where a record begins, such as a
     /// slot's restart LSN, in WAL PostgreSQL `major` wrote. The bytes fed
     /// in start at the page holding it.
-    pub(crate) fn new(start: u64, segment_size: u64, major: u32) -> Records {
+    pub(crate) fn new(start: u64, segment_size: u64, major: Major) -> Records {
         let mut unchecked = None;
         if !start.is_multiple_of(PAGE_SIZE) {
             unchecked = Some(page_start(start));

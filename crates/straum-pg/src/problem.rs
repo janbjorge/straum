@@ -8,7 +8,8 @@ use std::fmt;
 
 use straum_domain::{ColumnType, Identifier};
 
-use crate::catalog::{NEWEST_PHYSICAL_MAJOR, OLDEST_MAJOR, PUBLISHED_GENERATED_MAJOR, Purpose};
+use crate::catalog::Purpose;
+use crate::major::Major;
 use crate::wire::APPLICATION_NAME;
 
 /// A transaction id, as PostgreSQL numbers transactions in its WAL.
@@ -60,9 +61,9 @@ impl TableNames {
 pub(crate) enum ServerProblem {
     /// A standby in recovery, not the primary.
     Standby,
-    /// Older than `OLDEST_MAJOR` (ADR-0007).
+    /// Older than `Major::OLDEST` (ADR-0007).
     TooOld {
-        major: u32,
+        major: Major,
     },
     /// Below what the replication needs; `enough` lists what would do.
     WalLevel {
@@ -86,9 +87,9 @@ pub(crate) enum ServerProblem {
         setting: String,
     },
     /// Newer than the majors the physical stream's layouts were tested
-    /// on, `OLDEST_MAJOR` to `NEWEST_PHYSICAL_MAJOR`.
+    /// on, `Major::OLDEST` to `Major::NEWEST_PHYSICAL`.
     TooNewForPhysical {
-        major: u32,
+        major: Major,
     },
     /// `synchronous_standby_names`, as `setting`, could count Straum as
     /// a synchronous standby, whose word alone a commit then waits for.
@@ -157,10 +158,11 @@ pub(crate) enum ColumnProblem {
         publication: String,
     },
     /// A stored generated column the publication leaves out: pgoutput
-    /// publishes one only from `PUBLISHED_GENERATED_MAJOR`, when asked.
+    /// publishes one only from the major that `Major::publishes_generated`
+    /// names, when asked.
     GeneratedNotPublished {
         publication: String,
-        major: u32,
+        major: Major,
     },
     /// A type the spec can't read the column as. `type_name` is as
     /// `format_type` prints it.
@@ -270,7 +272,8 @@ impl fmt::Display for ServerProblem {
                 .write_str("the server is a standby in recovery; give Straum the primary's DSN"),
             ServerProblem::TooOld { major } => write!(
                 formatter,
-                "PostgreSQL {major} is too old; Straum needs {OLDEST_MAJOR} or newer"
+                "PostgreSQL {major} is too old; Straum needs {} or newer",
+                Major::OLDEST
             ),
             ServerProblem::WalLevel { wal_level, enough } => write!(
                 formatter,
@@ -296,9 +299,11 @@ impl fmt::Display for ServerProblem {
             ),
             ServerProblem::TooNewForPhysical { major } => write!(
                 formatter,
-                "--wal physical reads the WAL of PostgreSQL {OLDEST_MAJOR} to \
-                 {NEWEST_PHYSICAL_MAJOR}, not {major}; \
-                 read it through logical decoding"
+                "--wal physical reads the WAL of PostgreSQL {} to \
+                 {}, not {major}; \
+                 read it through logical decoding",
+                Major::OLDEST,
+                Major::NEWEST_PHYSICAL
             ),
             ServerProblem::SynchronousStandby { setting } => write!(
                 formatter,
@@ -390,9 +395,7 @@ fn write_column(
             formatter,
             "{name}: publication {publication} leaves out column {column} of {qualified}"
         ),
-        ColumnProblem::GeneratedNotPublished { major, .. }
-            if *major < PUBLISHED_GENERATED_MAJOR =>
-        {
+        ColumnProblem::GeneratedNotPublished { major, .. } if !major.publishes_generated() => {
             write!(
                 formatter,
                 "{name}: column {column} of {qualified} is generated, which pgoutput on \

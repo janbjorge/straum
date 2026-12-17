@@ -67,7 +67,7 @@ fn capture_heap_fixture() {
     let major = physical.major();
     let captured = Fixture {
         file: relation,
-        major,
+        major: major.number(),
         records,
         rows,
     };

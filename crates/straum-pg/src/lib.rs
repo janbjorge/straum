@@ -21,6 +21,7 @@ mod copy_scripts;
 mod decode;
 mod error;
 mod load;
+mod major;
 mod origin;
 mod pgoutput;
 mod physical;

@@ -17,8 +17,9 @@ use straum_app::{Commit, Lsn};
 use straum_domain::{Datum, FastMap};
 
 use crate::Dsn;
-use crate::catalog::{self, Checked, VERSION_NUM_PER_MAJOR};
+use crate::catalog::{self, Checked};
 use crate::error::Error;
+use crate::major::Major;
 use crate::pgoutput::{Relation, RelationColumn};
 use crate::problem::WaitProblem;
 use crate::source::{parse_lsn, slot_name, waited_for};
@@ -53,7 +54,7 @@ pub(crate) struct Physical {
     connection: Connection,
     slot: String,
     records: Records,
-    major: u32,
+    major: Major,
     /// The server's WAL position when the slot was made.
     made: Lsn,
 }
@@ -130,7 +131,7 @@ impl Physical {
     }
 
     /// The server's major version, which says how some records read.
-    pub(crate) fn major(&self) -> u32 {
+    pub(crate) fn major(&self) -> Major {
         self.major
     }
 
@@ -175,7 +176,7 @@ struct Reserved {
     /// The redo point, where the slot keeps WAL from.
     start: Lsn,
     segment_size: u64,
-    major: u32,
+    major: Major,
     /// The server's WAL position just after the slot was made.
     made: Lsn,
 }
@@ -202,7 +203,7 @@ fn reserved(connection: &mut Connection, slot: &str) -> Result<Reserved, Error> 
     Ok(Reserved {
         start,
         segment_size,
-        major: version / VERSION_NUM_PER_MAJOR,
+        major: Major::of_version_num(version),
         made,
     })
 }

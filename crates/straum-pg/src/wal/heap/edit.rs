@@ -16,6 +16,7 @@ use super::page::{
     HEADER_HOFF, HEADER_INFOMASK, HEADER_INFOMASK2, HEAP_HEADER, TUPLE_HEADER, tuple_from_header,
 };
 use super::{Heap, HeapChange, HeapTuple, INIT_PAGE, Page, page_id};
+use crate::major::Major;
 use crate::wal::at;
 
 /// `SMGR_TRUNCATE_HEAP` in `xl_smgr_truncate.flags`: the table's own
@@ -58,9 +59,6 @@ pub(super) const PRUNE_FLAGS_AFTER_REASON: usize = 1;
 /// `xl_heap_prune.flags` first, from 19; its second byte is for the
 /// visibility map.
 pub(super) const PRUNE_FLAGS_FIRST: usize = 0;
-/// The first major whose `xl_heap_prune` opens with its flags, dropping
-/// the reason byte.
-pub(super) const PRUNE_FLAGS_FIRST_MAJOR: u32 = 19;
 
 /// `xl_heap_insert`: `offnum`, then `flags`.
 pub(super) const INSERT_SIZE: usize = 3;
@@ -148,8 +146,8 @@ pub(super) enum PruneLayout {
 
 impl PruneLayout {
     /// The layout PostgreSQL `major` writes.
-    pub(super) fn of_major(major: u32) -> PruneLayout {
-        if major >= PRUNE_FLAGS_FIRST_MAJOR {
+    pub(super) fn of_major(major: Major) -> PruneLayout {
+        if major.prune_flags_first() {
             PruneLayout::FlagsFirst
         } else {
             PruneLayout::ReasonThenFlags
@@ -680,7 +678,7 @@ mod tests {
 
     #[test]
     fn evict_and_truncate_keep_bytes_accounting_exact() {
-        let mut heap = Heap::new(HashSet::from([FILE]), 18);
+        let mut heap = Heap::new(HashSet::from([FILE]), Major::new(18));
         let mut lsn = TEST_LSN;
         for number in 0..5_u32 {
             let row = sample_tuple(&vec![b'a'; usize::try_from(number + 1).unwrap() * 10]);
@@ -748,7 +746,7 @@ mod tests {
 
     #[test]
     fn multi_insert_streaming_checks_slot_zero_and_truncation() {
-        let mut heap = Heap::new(HashSet::from([FILE]), 18);
+        let mut heap = Heap::new(HashSet::from([FILE]), Major::new(18));
         let row = sample_tuple(b"bulk");
         let mut data = Vec::new();
         data.extend_from_slice(&u16::try_from(row.body.len()).unwrap().to_le_bytes());

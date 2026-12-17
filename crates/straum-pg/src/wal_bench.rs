@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use straum_app::{Change, Commit, Lsn};
 
-use crate::catalog::{self, Checked, VERSION_NUM_PER_MAJOR};
+use crate::catalog::{self, Checked};
+use crate::major::Major;
 use crate::physical::{Chunk, next_chunk, read_layouts};
 use crate::source::{Replication, parse_lsn, slot_name};
 use crate::stream::POLL;
@@ -70,7 +71,7 @@ struct Wal {
     start: u64,
     segment_size: u64,
     /// The major that wrote it.
-    major: u32,
+    major: Major,
     chunks: Vec<Chunk>,
 }
 
@@ -84,7 +85,7 @@ struct Setup {
     slot: String,
     start: u64,
     segment_size: u64,
-    major: u32,
+    major: Major,
 }
 
 /// The fastest reads of each phase: as records, through the pipeline,
@@ -216,8 +217,7 @@ fn set_up(root: &Path, sql: &mut Connection, stream: &mut Connection) -> Setup {
         "SELECT setting FROM pg_settings WHERE name = 'wal_segment_size'",
     );
     let version = number(sql, "SELECT current_setting('server_version_num')");
-    let major = version / u64::from(VERSION_NUM_PER_MAJOR);
-    let major = u32::try_from(major).unwrap();
+    let major = Major::of_version_num(u32::try_from(version).unwrap());
     let layouts = read_layouts(sql, &checked).unwrap();
     sql.execute("SELECT pg_log_standby_snapshot()").unwrap();
     let snapshot = sql.rows("SELECT pg_current_snapshot()").unwrap()[0][0]
@@ -596,7 +596,7 @@ struct Totals {
 
 /// Prints a table of each phase's fastest reads against PostgreSQL's
 /// writing, in markdown.
-fn report(phases: &[Phase], fastest: &Fastest, major: u32) {
+fn report(phases: &[Phase], fastest: &Fastest, major: Major) {
     eprintln!("\nPostgreSQL {major}, wal_level = replica; the fastest read of each kind:\n");
     eprintln!(
         "| Phase | WAL | Records | Images | Rows | PostgreSQL wrote | Records read | Pipeline read | Rows/s | Against PostgreSQL | Pass-through read |"

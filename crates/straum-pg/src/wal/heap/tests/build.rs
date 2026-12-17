@@ -217,7 +217,7 @@ pub(super) fn multi_insert_data(rows: &[HeapTuple]) -> Vec<u8> {
 /// horizon after it.
 pub(super) fn prune_main(major: u32, flags: u8) -> Vec<u8> {
     let mut main = vec![0; PRUNE_SIZE];
-    if major >= PRUNE_FLAGS_FIRST_MAJOR {
+    if Major::new(major).prune_flags_first() {
         main[PRUNE_FLAGS_FIRST] = flags;
         main[PRUNE_VISIBILITY_FLAGS_AT] = PRUNE_SETS_VISIBILITY;
     } else {
@@ -258,7 +258,7 @@ pub(super) fn prune_list(count: u16, slots: &[SlotNumber]) -> Vec<u8> {
 }
 
 pub(super) fn heap(major: u32) -> Heap {
-    Heap::new([FILE].into(), major)
+    Heap::new([FILE].into(), Major::new(major))
 }
 
 pub(super) fn page_at(heap: &Heap, block: BlockNumber) -> &Page {

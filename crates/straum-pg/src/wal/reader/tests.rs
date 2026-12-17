@@ -13,7 +13,7 @@ use crate::wal::{
 
 /// The major a seeded test lays its WAL out as: each in turn, so the
 /// seeds cover every major without running once per major.
-fn major_of_seed(seed: u64) -> u32 {
+fn major_of_seed(seed: u64) -> Major {
     let index = usize::try_from(seed).unwrap() % MAJORS.len();
     MAJORS[index]
 }
@@ -371,7 +371,7 @@ fn one_record() -> LaidOut {
 }
 
 /// As [`one_record`], laid out as PostgreSQL `major` does.
-fn one_record_of(major: u32) -> LaidOut {
+fn one_record_of(major: Major) -> LaidOut {
     let mut rng = Rng(3);
     let mut spec = random_spec(&mut rng);
     spec.main = rng.bytes(100);
@@ -449,14 +449,17 @@ fn refuses_unknown_page_flags() {
 
 #[test]
 fn refuses_the_overwrite_bit_of_18_on_19() {
-    let LaidOut { mut wal, lsns } = one_record_of(19);
+    let LaidOut { mut wal, lsns } = one_record_of(Major::new(19));
     set_first_page_flag(&mut wal, FIRST_IS_OVERWRITE_UNTIL_18);
-    assert_eq!(first_problem(19, &wal, lsns[0]), Some(Problem::PageFlags));
+    assert_eq!(
+        first_problem(Major::new(19), &wal, lsns[0]),
+        Some(Problem::PageFlags)
+    );
 }
 
 #[test]
 fn reads_past_backup_removable_before_19() {
-    for major in [17, 18] {
+    for major in [Major::new(17), Major::new(18)] {
         let LaidOut { wal, lsns } = one_record_of(major);
         assert_ne!(first_page_flags(&wal) & BACKUP_REMOVABLE, 0, "{major}");
         let mut records = Records::new(lsns[0], SEGMENT, major);
@@ -467,7 +470,7 @@ fn reads_past_backup_removable_before_19() {
 
 #[test]
 fn lays_out_19_without_backup_removable() {
-    let LaidOut { wal, .. } = one_record_of(19);
+    let LaidOut { wal, .. } = one_record_of(Major::new(19));
     assert_eq!(first_page_flags(&wal) & BACKUP_REMOVABLE, 0);
 }
 
@@ -541,7 +544,7 @@ fn refuses_a_start_inside_a_page_header() {
 
 #[test]
 fn refuses_an_overwritten_record() {
-    for major in [17, 18] {
+    for major in [Major::new(17), Major::new(18)] {
         let LaidOut { mut wal, .. } = one_record_of(major);
         set_first_page_flag(&mut wal, FIRST_IS_OVERWRITE_UNTIL_18);
         let problem = first_problem(major, &wal, SEGMENT);
@@ -551,9 +554,12 @@ fn refuses_an_overwritten_record() {
 
 #[test]
 fn refuses_an_overwritten_record_where_19_moved_the_flag() {
-    let LaidOut { mut wal, .. } = one_record_of(19);
+    let LaidOut { mut wal, .. } = one_record_of(Major::new(19));
     set_first_page_flag(&mut wal, FIRST_IS_OVERWRITE_FROM_19);
-    assert_eq!(first_problem(19, &wal, SEGMENT), Some(Problem::Overwritten));
+    assert_eq!(
+        first_problem(Major::new(19), &wal, SEGMENT),
+        Some(Problem::Overwritten)
+    );
 }
 
 /// A crash cut off a record that ran on to the next page, and a new

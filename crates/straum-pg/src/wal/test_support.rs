@@ -30,6 +30,7 @@ use super::{
     RESOURCE_MANAGER_INFO, RESOURCE_MANAGER_XLOG, Record, Records, RelationFile, TransactionId,
     WalError,
 };
+use crate::major::Major;
 
 thread_local! {
     /// Allocations this thread has made.
@@ -71,9 +72,9 @@ pub(crate) fn allocations() -> usize {
 /// segments often.
 pub(crate) const SEGMENT: u64 = 64 * 1024;
 /// The majors whose WAL the physical stream reads.
-pub(crate) const MAJORS: [u32; 3] = [17, 18, 19];
+pub(crate) const MAJORS: [Major; 3] = [Major::new(17), Major::new(18), Major::new(19)];
 /// The major a test lays WAL out as when the major doesn't matter to it.
-pub(crate) const MAJOR: u32 = 18;
+pub(crate) const MAJOR: Major = Major::new(18);
 /// `XLOG_PAGE_MAGIC` of 17.
 const MAGIC_17: u16 = 0xD116;
 /// `XLOG_PAGE_MAGIC` of 18.
@@ -342,7 +343,7 @@ pub(crate) struct LaidOut {
 /// WAL from `start`, a segment start, laid out as `CopyXLogRecordToWAL`
 /// in PostgreSQL `major` does: a header on every page, records 8-aligned
 /// and split across pages, a switch record padding out its segment.
-pub(crate) fn lay_out(major: u32, start: u64, records: &[Vec<u8>]) -> LaidOut {
+pub(crate) fn lay_out(major: Major, start: u64, records: &[Vec<u8>]) -> LaidOut {
     let mut wal = Vec::new();
     let mut lsns = Vec::new();
     let mut position = start;
@@ -393,8 +394,8 @@ struct PageStamp {
 /// The page stamp of PostgreSQL `major`: 17 and 18 set
 /// `XLP_BKP_REMOVABLE` unless a base backup runs, and 19 has no such
 /// flag.
-fn page_stamp(major: u32) -> PageStamp {
-    match major {
+fn page_stamp(major: Major) -> PageStamp {
+    match major.number() {
         17 => PageStamp {
             magic: MAGIC_17,
             flags: BACKUP_REMOVABLE,
@@ -414,7 +415,7 @@ fn page_stamp(major: u32) -> PageStamp {
 /// The page header at `position` of PostgreSQL `major`, with `remaining`
 /// bytes of a record carrying on into the page: where the page's first
 /// record starts.
-fn write_page_header(wal: &mut Vec<u8>, major: u32, position: u64, remaining: usize) -> u64 {
+fn write_page_header(wal: &mut Vec<u8>, major: Major, position: u64, remaining: usize) -> u64 {
     let long = position.is_multiple_of(SEGMENT);
     let PageStamp { magic, mut flags } = page_stamp(major);
     let mut length = SHORT_HEADER;
@@ -595,7 +596,7 @@ fn check_block(record: &Record, block: &Block, want: &BlockSpec) {
 /// size: every record that comes out.
 pub(crate) fn read(
     rng: &mut Rng,
-    major: u32,
+    major: Major,
     wal: &[u8],
     wal_start: u64,
     start: u64,
@@ -607,7 +608,7 @@ pub(crate) fn read(
 /// other than `files`, when it has some.
 pub(crate) fn read_passing_by(
     rng: &mut Rng,
-    major: u32,
+    major: Major,
     wal: &[u8],
     wal_start: u64,
     start: u64,
@@ -632,7 +633,7 @@ pub(crate) fn read_passing_by(
 
 /// The error reading `wal`, a segment from `SEGMENT` that PostgreSQL
 /// `major` wrote, from `start` stops at.
-pub(crate) fn first_error(major: u32, wal: &[u8], start: u64) -> WalError {
+pub(crate) fn first_error(major: Major, wal: &[u8], start: u64) -> WalError {
     let mut records = Records::new(start, SEGMENT, major);
     records.feed(SEGMENT, wal).unwrap();
     records.next_record().unwrap_err()
@@ -640,7 +641,7 @@ pub(crate) fn first_error(major: u32, wal: &[u8], start: u64) -> WalError {
 
 /// The problem reading `wal` from `start` stops at, if it is a problem
 /// at an LSN.
-pub(crate) fn first_problem(major: u32, wal: &[u8], start: u64) -> Option<Problem> {
+pub(crate) fn first_problem(major: Major, wal: &[u8], start: u64) -> Option<Problem> {
     match first_error(major, wal, start) {
         WalError::At { problem, .. } => Some(problem),
         WalError::Gap { .. } | WalError::Sizes { .. } => None,
