@@ -124,15 +124,18 @@ pub(crate) fn values<S: BuildHasher>(
     labels: &HashMap<Oid, Label, S>,
 ) -> Result<Vec<Value>, Problem> {
     let mut values = Vec::new();
-    values_into(tuple, attributes, labels, &mut values)?;
+    values_into(tuple, attributes, attributes.len(), labels, &mut values)?;
     Ok(values)
 }
 
 /// The values of `tuple` into `values`, emptied first, as [`values`]
-/// reads them. The caller keeps the list from row to row.
+/// reads them, but only of the first `limit` attributes: the ones after
+/// hold no column a view reads, so the walk leaves out their bytes and
+/// `values` is that short. The caller keeps the list from row to row.
 pub(crate) fn values_into<S: BuildHasher>(
     tuple: &HeapTuple,
     attributes: &[Attribute],
+    limit: usize,
     labels: &HashMap<Oid, Label, S>,
     values: &mut Vec<Value>,
 ) -> Result<(), Problem> {
@@ -154,7 +157,7 @@ pub(crate) fn values_into<S: BuildHasher>(
     };
     let data = tuple.columns().ok_or(short)?;
     let mut at = 0;
-    for (index, attribute) in attributes.iter().enumerate() {
+    for (index, attribute) in attributes.iter().take(limit).enumerate() {
         if index >= column_count {
             values.push(Value::Missing);
             continue;
@@ -611,6 +614,96 @@ mod tests {
 
     fn four_byte_row() -> HeapTuple {
         row(&[attribute(4, 4, INT)], &[Some(&1i32.to_le_bytes())])
+    }
+
+    #[test]
+    fn stops_after_the_last_attribute_read() {
+        let attributes = [
+            attribute(4, 4, INT),
+            attribute(VARLENA_LENGTH, 4, TEXT),
+            attribute(C_STRING_LENGTH, 1, Kind::Other),
+            attribute(VARLENA_LENGTH, 4, Kind::Other),
+            attribute(4, 4, Kind::Other),
+        ];
+        let columns: [Option<&[u8]>; 5] = [
+            Some(&1i32.to_le_bytes()),
+            Some(&short_varlena("ab")),
+            Some(b"name\0"),
+            Some(&short_varlena("zz")),
+            Some(&[9, 9, 9, 9]),
+        ];
+        let labels = FastMap::default();
+        let tuple = row(&attributes, &columns);
+        let mut got = Vec::new();
+        values_into(&tuple, &attributes, 2, &labels, &mut got).unwrap();
+        assert_eq!(got, [int(1), text("ab")]);
+        // The bytes after the last attribute read are never looked at, but
+        // a walk to the end of the row still needs them.
+        let mut cut = tuple.clone();
+        cut.body = cut.body[..cut.body.len() - 3].into();
+        values_into(&cut, &attributes, 2, &labels, &mut got).unwrap();
+        assert_eq!(got, [int(1), text("ab")]);
+        assert_eq!(
+            values_into(&cut, &attributes, 5, &labels, &mut got),
+            Err(Problem::ShortRow)
+        );
+        // A row with more columns than the table has is refused, whatever
+        // the limit.
+        assert_eq!(
+            values_into(&tuple, &attributes[..3], 1, &labels, &mut got),
+            Err(Problem::TooManyColumns)
+        );
+        // A column the row predates is still missing, up to the limit.
+        let old = row(&attributes[..1], &columns[..1]);
+        values_into(&old, &attributes, 3, &labels, &mut got).unwrap();
+        assert_eq!(got, [int(1), Value::Missing, Value::Missing]);
+    }
+
+    /// A walk that stops after `limit` attributes gives the first `limit`
+    /// values of the whole walk, for any attributes after them.
+    #[test]
+    fn a_walk_to_a_limit_matches_the_whole_walk() {
+        let kinds = [
+            attribute(4, 4, INT),
+            attribute(VARLENA_LENGTH, 4, TEXT),
+            attribute(8, 8, Kind::Other),
+            attribute(C_STRING_LENGTH, 1, Kind::Other),
+            attribute(VARLENA_LENGTH, 4, Kind::Other),
+            attribute(1, 1, Kind::Read(ColumnType::Bool)),
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(bound).unwrap()).unwrap()
+        };
+        let mut walked = Vec::new();
+        for _ in 0..500 {
+            let count = 1 + next(12);
+            let picked: Vec<usize> = (0..count).map(|_| next(kinds.len())).collect();
+            let attributes: Vec<Attribute> = picked.iter().map(|&kind| kinds[kind]).collect();
+            let bytes: Vec<Option<Vec<u8>>> = picked
+                .iter()
+                .map(|&kind| {
+                    (next(4) != 0).then(|| match kind {
+                        0 => 7i32.to_le_bytes().to_vec(),
+                        1 => short_varlena("ab"),
+                        2 => vec![3; 8],
+                        3 => b"xy\0".to_vec(),
+                        4 => short_varlena("zzz"),
+                        _ => vec![1],
+                    })
+                })
+                .collect();
+            let columns: Vec<Option<&[u8]>> = bytes.iter().map(Option::as_deref).collect();
+            let tuple = row(&attributes, &columns);
+            let labels = FastMap::default();
+            let whole = values(&tuple, &attributes, &labels).unwrap();
+            let limit = next(count + 1);
+            values_into(&tuple, &attributes, limit, &labels, &mut walked).unwrap();
+            assert_eq!(walked, &whole[..limit], "{attributes:?} to {limit}");
+        }
     }
 
     #[test]

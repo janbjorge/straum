@@ -64,6 +64,27 @@ impl Clone for Layouts {
 struct Table {
     layout: Layout,
     announced: bool,
+    /// One past the last attribute a view reads: the walk of a row stops
+    /// there, for the attributes after it hold only columns it steps over.
+    read_limit: usize,
+}
+
+impl Table {
+    fn new(layout: Layout) -> Table {
+        let read_limit = match layout
+            .attributes
+            .iter()
+            .rposition(|attribute| attribute.kind != Kind::Other)
+        {
+            Some(last) => last + 1,
+            None => 0,
+        };
+        Table {
+            layout,
+            announced: false,
+            read_limit,
+        }
+    }
 }
 
 /// Turns commits into messages for the tables Straum reads.
@@ -100,13 +121,7 @@ impl Publisher {
     pub(crate) fn new(layouts: Layouts) -> Publisher {
         let mut tables = FastMap::default();
         for layout in layouts.tables {
-            tables.insert(
-                layout.file,
-                Table {
-                    layout,
-                    announced: false,
-                },
-            );
+            tables.insert(layout.file, Table::new(layout));
         }
         Publisher {
             tables,
@@ -166,13 +181,7 @@ impl Publisher {
                             drift: Drift::Altered,
                         });
                     }
-                    self.tables.insert(
-                        file,
-                        Table {
-                            layout: table.clone(),
-                            announced: false,
-                        },
-                    );
+                    self.tables.insert(file, Table::new(table.clone()));
                 }
                 _ => self.unfit.push(Unfit {
                     oid,
@@ -282,6 +291,7 @@ impl Publisher {
             let table = &entry.layout;
             let read = Read {
                 table,
+                limit: entry.read_limit,
                 labels: &self.labels,
                 lsn: committed.lsn,
             };
@@ -362,6 +372,7 @@ fn reads_enum(table: &Layout, enum_type: Oid) -> bool {
 /// What reading a row of one table in one commit needs.
 struct Read<'a> {
     table: &'a Layout,
+    limit: usize,
     labels: &'a FastMap<Oid, Label>,
     lsn: u64,
 }
@@ -397,30 +408,36 @@ impl Scratch {
 fn fields(read: &Read, tuple: &HeapTuple, scratch: &mut Scratch) -> Result<Tuple<'static>, Error> {
     let table = read.table;
     let values = &mut scratch.values;
-    if let Err(row_problem) = tuple::values_into(tuple, &table.attributes, read.labels, values) {
+    if let Err(row_problem) =
+        tuple::values_into(tuple, &table.attributes, read.limit, read.labels, values)
+    {
         return Err(problem(read.lsn, row_problem));
     }
     let mut fields = scratch.tuples.pop().unwrap_or_default();
     for &attribute in &table.columns {
-        fields.push(
-            match std::mem::replace(&mut values[attribute], Value::Missing) {
-                Value::Datum(datum) => Field::Datum(datum),
-                // Only a pointer to the value is on the page. pgoutput
-                // leaves out such a value only when the update kept it:
-                // the server keeps the old pointer only for a value equal
-                // byte for byte (`toast_helper.c`). The page can't tell a
-                // kept value from a changed one moved out of line, so
-                // filling it from the old row could publish the old value.
-                // The change is unfit for this cause, said before the
-                // decoder sees a row it can't fill, which it would take
-                // for one without its old row.
-                Value::External => {
-                    scratch.out_of_line = true;
-                    Field::Unchanged
-                }
-                Value::Missing => Field::Datum(table.missing[attribute].clone()),
-            },
-        );
+        // Past the walk's limit: a column no view reads, null as the walk
+        // gives one.
+        let Some(slot) = values.get_mut(attribute) else {
+            fields.push(Field::Datum(Datum::Null));
+            continue;
+        };
+        fields.push(match std::mem::replace(slot, Value::Missing) {
+            Value::Datum(datum) => Field::Datum(datum),
+            // Only a pointer to the value is on the page. pgoutput
+            // leaves out such a value only when the update kept it:
+            // the server keeps the old pointer only for a value equal
+            // byte for byte (`toast_helper.c`). The page can't tell a
+            // kept value from a changed one moved out of line, so
+            // filling it from the old row could publish the old value.
+            // The change is unfit for this cause, said before the
+            // decoder sees a row it can't fill, which it would take
+            // for one without its old row.
+            Value::External => {
+                scratch.out_of_line = true;
+                Field::Unchanged
+            }
+            Value::Missing => Field::Datum(table.missing[attribute].clone()),
+        });
     }
     Ok(fields)
 }
@@ -612,6 +629,39 @@ mod tests {
             Publisher::new(layouts(vec![table()])).files(),
             [FILE].into()
         );
+    }
+
+    #[test]
+    fn stops_at_the_last_attribute_read() {
+        // `late` is no column a fact reads now: the last attribute read is
+        // `name`, and what follows it is only stepped over.
+        let mut layout = table();
+        layout.attributes[4].kind = Kind::Other;
+        let whole = row(1, &short("a"));
+        let mut cut = whole.clone();
+        cut.body = cut.body[..ROW_PADDING + 8 + short("a").len()].into();
+        let publish_to = |layout: &Layout, row: &HeapTuple| {
+            let changes = vec![HeapChange::Insert {
+                file: FILE,
+                new: row.clone(),
+            }];
+            let mut publisher = Publisher::new(layouts(vec![layout.clone()]));
+            publisher.publish(&committed(changes), &mut decoder())
+        };
+        let published = publish_to(&layout, &whole).unwrap().unwrap().changes;
+        assert_eq!(published.len(), 1);
+        assert_eq!(
+            publish_to(&layout, &cut).unwrap().unwrap().changes,
+            published
+        );
+        // The same row is cut short for a layout that reads `late`.
+        assert!(matches!(
+            publish_to(&table(), &cut),
+            Err(Error::Wal(WalError::At {
+                problem: Problem::ShortRow,
+                ..
+            }))
+        ));
     }
 
     #[test]
