@@ -227,6 +227,11 @@ pub(super) struct Groups {
 enum GroupIndex {
     /// Group per combination of by-key numbers, 0 for none yet.
     Dense(Vec<u32>),
+    /// One non-time key: its number is the map key.
+    Sparse1(FastMap<u32, u32>),
+    /// Two non-time keys, packed as the first in the low 32 bits.
+    Sparse2(FastMap<u64, u32>),
+    /// Three or more non-time keys.
     Sparse(FastMap<Box<[u32]>, u32>),
 }
 
@@ -253,7 +258,11 @@ impl Groups {
         let dense_cap = DENSE.min(cells.max(DENSE_FLOOR));
         let index = match size {
             Some(size) if size <= dense_cap => GroupIndex::Dense(vec![0; size]),
-            _ => GroupIndex::Sparse(FastMap::default()),
+            _ => match non_time.len() {
+                1 => GroupIndex::Sparse1(FastMap::default()),
+                2 => GroupIndex::Sparse2(FastMap::default()),
+                _ => GroupIndex::Sparse(FastMap::default()),
+            },
         };
         let mut groups = Groups {
             index,
@@ -288,8 +297,11 @@ impl Groups {
         }
         if new_time_key {
             self.before = u32::try_from(self.made).expect("fewer groups than cells");
-            if let GroupIndex::Sparse(map) = &mut self.index {
-                map.clear();
+            match &mut self.index {
+                GroupIndex::Dense(_) => {}
+                GroupIndex::Sparse1(map) => map.clear(),
+                GroupIndex::Sparse2(map) => map.clear(),
+                GroupIndex::Sparse(map) => map.clear(),
             }
         }
     }
@@ -317,13 +329,14 @@ impl Groups {
                 };
                 assign_known(table, places, by, rollup, cells, groups)
             }
-            GroupIndex::Sparse(_) => {
-                for group in groups.iter_mut() {
+            // One pass: a lookup costs no more than marking the cell new.
+            GroupIndex::Sparse1(_) | GroupIndex::Sparse2(_) | GroupIndex::Sparse(_) => {
+                for (cell, group) in groups.iter_mut().enumerate() {
                     if *group != 0 {
-                        *group = NEW;
+                        *group = self.make(by, rollup, cells, cell);
                     }
                 }
-                true
+                return;
             }
         };
         if !new {
@@ -371,6 +384,12 @@ impl Groups {
                     table[at] = next;
                 }
                 table[at]
+            }
+            GroupIndex::Sparse1(map) => *map.entry(self.numbers[self.non_time[0]]).or_insert(next),
+            GroupIndex::Sparse2(map) => {
+                let low = u64::from(self.numbers[self.non_time[0]]);
+                let high = u64::from(self.numbers[self.non_time[1]]);
+                *map.entry(low | (high << 32)).or_insert(next)
             }
             // Looked up before inserting, so only a new group allocates.
             GroupIndex::Sparse(map) => {
@@ -898,7 +917,7 @@ mod tests {
         }];
         assert!(matches!(
             Groups::new(&high, 100).index,
-            GroupIndex::Sparse(_)
+            GroupIndex::Sparse1(_)
         ));
         assert!(matches!(
             Groups::new(&high, 50_000).index,
@@ -920,7 +939,7 @@ mod tests {
         }];
         assert!(matches!(
             Groups::new(&huge, DENSE * 2).index,
-            GroupIndex::Sparse(_)
+            GroupIndex::Sparse1(_)
         ));
 
         let overflow = [
@@ -962,7 +981,7 @@ mod tests {
             },
         ];
         let mut groups = Groups::new(&by, 10);
-        assert!(matches!(groups.index, GroupIndex::Sparse(_)));
+        assert!(matches!(groups.index, GroupIndex::Sparse1(_)));
 
         groups.enter(&mut by, 60);
         groups.numbers = vec![0, 7];
@@ -986,5 +1005,83 @@ mod tests {
         assert_eq!(groups.insert(), 4);
         groups.numbers = vec![1, 7];
         assert_eq!(groups.insert(), 3);
+    }
+
+    /// By keys that stay sparse: a time key when asked, then `keys` lookups.
+    fn sparse_by(keys: usize, time: bool) -> Vec<Grouping<'static>> {
+        use crate::rollup::PartIndex;
+
+        let mut by = Vec::new();
+        if time {
+            by.push(Grouping::Time {
+                width: Width { seconds: 60 },
+                bucket_starts: Vec::new(),
+            });
+        }
+        for part in 0..keys {
+            by.push(Grouping::Lookup {
+                lookup: Lookup::KeyPart(PartIndex(part)),
+                bound: 50_000,
+            });
+        }
+        by
+    }
+
+    /// Sparse groups, as one, two, three and four non-time keys index them
+    /// and across time buckets, number as a map of the keys does.
+    #[test]
+    fn sparse_groups_match_a_map_reference() {
+        use std::collections::HashMap;
+
+        // Few values, so that keys repeat, and both ends of `u32`.
+        let values = [0, 1, 7, 1 << 31, u32::MAX];
+        for seed in 0..16 {
+            let mut rng = Rng::new(seed);
+            for keys in 1..=4 {
+                for time in [false, true] {
+                    let mut by = sparse_by(keys, time);
+                    let mut groups = Groups::new(&by, 10);
+                    let sparse = matches!(
+                        (&groups.index, keys),
+                        (GroupIndex::Sparse1(_), 1)
+                            | (GroupIndex::Sparse2(_), 2)
+                            | (GroupIndex::Sparse(_), 3 | 4)
+                    );
+                    assert!(sparse, "{keys} keys");
+                    let mut reference: HashMap<(u32, Vec<u32>), u32> = HashMap::new();
+                    for bucket in 0..if time { 4_u32 } else { 1 } {
+                        groups.enter(&mut by, i64::from(bucket + 1) * 60);
+                        for _ in 0..300 {
+                            let mut key = Vec::new();
+                            for _ in 0..keys {
+                                let pick = rng.below(values.len() as u64);
+                                key.push(values[usize::try_from(pick).unwrap()]);
+                            }
+                            groups.numbers = if time { vec![bucket] } else { vec![] };
+                            groups.numbers.extend(&key);
+                            let next = u32::try_from(reference.len() + 1).unwrap();
+                            let want = *reference.entry((bucket, key)).or_insert(next);
+                            assert_eq!(groups.insert(), want, "seed {seed}, {keys} keys");
+                        }
+                    }
+                    assert_eq!(groups.len(), reference.len() + 1);
+                }
+            }
+        }
+    }
+
+    /// Two keys packed in one integer never meet: swapped keys and keys
+    /// that differ in the high half stay apart.
+    #[test]
+    fn two_keys_packed_in_one_integer_stay_apart() {
+        let by = sparse_by(2, false);
+        let mut groups = Groups::new(&by, 10);
+        let keys = [[1, 0], [0, 1], [u32::MAX, 0], [0, u32::MAX], [1, 0]];
+        let mut found = Vec::new();
+        for key in keys {
+            groups.numbers = key.to_vec();
+            found.push(groups.insert());
+        }
+        assert_eq!(found, vec![1, 2, 3, 4, 1]);
     }
 }
