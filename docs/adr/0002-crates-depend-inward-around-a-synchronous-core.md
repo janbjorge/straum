@@ -81,7 +81,7 @@ matters.
 - A long ask delays the writer, which shows as lag: an ask over every
   15-minute bucket of the taxi month holds the lock 2.4 to 3.0 s.
   After one wait for the lock, the writer applies every commit that
-  the stream has queued. Thus a long ask delays a batch, and not each
+  the stream has queued. So a long ask delays one batch, not each
   commit. A batch stops when the queue is empty, or when a reading of
   the WAL is due, about once a second. The time that the writer waits
   for the lock does not count, so a long ask moves the reading later.
