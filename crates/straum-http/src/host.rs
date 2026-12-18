@@ -8,7 +8,7 @@
 //! whatever name points at it. A port published on the host's loopback
 //! is reached as loopback is, so there the names are told.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// The names of this machine a request on loopback may name.
 const LOOPBACK_NAMES: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
@@ -66,7 +66,7 @@ impl Hosts {
                 }
             }
             Hosts::Named(NamedHosts { raw: named, parsed })
-        } else if address.ip().is_loopback() {
+        } else if is_loopback(address.ip()) {
             Hosts::Loopback(LoopbackHost {
                 address,
                 listen_name: listen_name(address),
@@ -189,6 +189,16 @@ fn allows(loopback: &LoopbackHost, host: Option<&[u8]>) -> bool {
     false
 }
 
+/// Whether `ip` is loopback, also as an IPv4 address mapped into IPv6.
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        IpAddr::V4(v4) => v4.is_loopback(),
+    }
+}
+
 /// The address Straum listens on as a `Host` names it, without the port:
 /// an IPv6 one in brackets.
 fn listen_name(address: SocketAddr) -> String {
@@ -287,6 +297,15 @@ mod tests {
         assert!(answers(&Hosts::Any, Some(b"evil.example")));
         assert!(matches!(loopback("127.0.0.1:8080"), Hosts::Loopback(_)));
         assert!(matches!(loopback("[::1]:8080"), Hosts::Loopback(_)));
+    }
+
+    #[test]
+    fn an_ipv4_mapped_loopback_checks_the_host() {
+        assert!(matches!(
+            loopback("[::ffff:127.0.0.1]:8080"),
+            Hosts::Loopback(_)
+        ));
+        assert_eq!(loopback("[::ffff:10.0.0.7]:8080"), Hosts::Any);
     }
 
     #[test]
