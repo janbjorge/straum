@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Either, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use hyper::header::{
+    ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use hyper::{Method, Request, Response, StatusCode};
 use straum_app::{AnswerError, Answered, App, Held, Lsn};
 use straum_domain::{Ask, AskError, Cut, Definition, Start, Window};
@@ -1163,6 +1166,8 @@ fn respond_bytes(status: StatusCode, content_type: &'static str, body: Bytes) ->
     // An answer is right as of its as_of and no later, so nothing between
     // Straum and a client may keep one.
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // A reply that echoes a path or a Host is text, never a page.
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     reply
 }
 

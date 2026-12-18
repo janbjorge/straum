@@ -133,6 +133,7 @@ fn a_subscription_sends_the_rows_then_a_patch_after_a_commit() {
         ("content-type", "text/event-stream"),
         ("cache-control", "no-store"),
         ("x-accel-buffering", "no"),
+        ("x-content-type-options", "nosniff"),
     ] {
         assert_eq!(header(&head, name).as_deref(), Some(value), "{head}");
     }

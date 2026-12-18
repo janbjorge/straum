@@ -42,7 +42,7 @@ use std::time::Duration;
 use http_body_util::Either;
 use hyper::Response;
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use straum_app::{Answered, Lsn, Since, Status};
 use straum_domain::{Ask, Cut};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -624,6 +624,7 @@ fn streaming(events: Events) -> Reply {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     // An event is right as of its id and no later, as an answer is.
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     // A proxy that buffers the reply holds back each event.
     headers.insert(X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
     reply

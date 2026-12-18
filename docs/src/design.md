@@ -444,7 +444,8 @@ takes its permits from the same semaphore as its bytes come, and gives
 them back once it is parsed.
 
 The answer carries `as_of` from the `Lag`, the applied LSN in the
-`Straum-LSN` header and `Cache-Control: no-store`. It is JSON, or a
+`Straum-LSN` header, `Cache-Control: no-store` and
+`X-Content-Type-Options: nosniff`. It is JSON, or a
 table in plain text for an ask sent with `Accept: text/plain`.
 
 The other endpoints reuse these paths. `GET /views` takes the read lock

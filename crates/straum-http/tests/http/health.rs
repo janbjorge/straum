@@ -33,6 +33,21 @@ fn no_reply_may_be_cached() {
 }
 
 #[test]
+fn every_reply_says_nosniff() {
+    let (_writer, server) = started(writer());
+    let answer = call(server.address, "POST", "/ask", &first_hour());
+    let missing = call(server.address, "GET", "/nope", "");
+    for reply in [answer, missing] {
+        assert!(
+            reply.head.contains("x-content-type-options: nosniff"),
+            "{}",
+            reply.head
+        );
+    }
+    server.stop();
+}
+
+#[test]
 fn routes() {
     let server = serve(writer().app().clone());
     let reply = call(server.address, "GET", "/livez", "");
