@@ -34,7 +34,7 @@ HTML text.
 **Consequence (I):** emptyDir covers goal (1) only for a *container* restart
 (crash, OOM kill, liveness failure) in the same Pod. A Deployment rollout,
 `kubectl rollout restart`, node drain, eviction or reschedule creates a new
-Pod. The new Pod receives a new empty volume. So emptyDir does **not** prevent
+Pod. The new Pod receives a new empty volume. So emptyDir does not prevent
 a full reload on deploy. A memory-medium emptyDir is worse than no volume for
 goal (2). It uses the same RAM budget as the in-memory state (1.5, 1.7).
 
@@ -99,7 +99,7 @@ goal (2). It uses the same RAM budget as the in-memory state (1.5, 1.7).
 | 6.1 | Fargate task ephemeral storage: 20 GiB default, up to 200 GiB. The containers of the task share it through bind mounts. | R | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html | "receive a minimum of 20 GiB of ephemeral storage. The total amount of ephemeral storage can be increased, up to a maximum of 200 GiB." |
 | 6.2 | ECS removes bind-mount data when all containers that use it stop, for example when the task stops. | R | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/bind-mounts.html | "Bind mounts are tied to the lifecycle of the container that uses them. After all of the containers that use a bind mount are stopped, such as when a task is stopped, the data is removed." |
 | 6.3 | The container restart policy restarts a container (also an essential one) in the same task. It does not replace the task. | R | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/container-restart-policy.html | "You can enable a restart policy for each essential and non-essential container ... Amazon ECS can restart the container if it exits, without needing to replace the task. Restart policies are not enabled for containers by default." |
-| 6.4 | The AWS docs that I fetched do **not state** if task ephemeral storage or a bind-mount volume survives such an in-place restart. Probably it does (same task, restarted "locally", 6.5). But the 6.2 text "all of the containers ... are stopped" leaves a single-container task unclear. Test this before you rely on it. | U / I | https://aws.amazon.com/about-aws/whats-new/2024/08/amazon-ecs-restart-containers-task-relaunch/ | "restarting individual containers locally, without requiring a full task relaunch" |
+| 6.4 | The AWS docs that I fetched do not state if task ephemeral storage or a bind-mount volume survives such an in-place restart. Probably it does (same task, restarted "locally", 6.5). But the 6.2 text "all of the containers ... are stopped" leaves a single-container task unclear. Test this before you rely on it. | U / I | https://aws.amazon.com/about-aws/whats-new/2024/08/amazon-ecs-restart-containers-task-relaunch/ | "restarting individual containers locally, without requiring a full task relaunch" |
 | 6.5 | A service deployment replaces tasks, so Fargate ephemeral storage never survives a deploy. | I | from 6.2 | None |
 | 6.6 | ECS deletes EBS volumes on Fargate (platform 1.4.0+) when the task ends. For service-managed tasks, you cannot change this. | R | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/configure-ebs-volume.html; https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ebs-volumes.html | "By default, EBS volumes that are attached to tasks are deleted when the task is termi[nated]" / ""deleteOnTermination": true //can't be configured for service-managed tasks, always true" |
 | 6.7 | EFS gives tasks shared persistent storage across instances. Of the Fargate options that I found, only EFS survives task replacement. | R + I | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/efs-volumes.html | "your tasks have access to the same persistent storage, no matter the instance on which they land." |
@@ -120,26 +120,26 @@ goal (2). It uses the same RAM budget as the in-memory state (1.5, 1.7).
 
 ## Decision summary (I unless noted)
 
-1. **No platform gives a free "survives deploy" local disk for a Deployment
-   with maxSurge 1.** emptyDir, generic ephemeral volumes, Fargate ephemeral
+1. No platform gives a free "survives deploy" local disk for a Deployment
+   with maxSurge 1. emptyDir, generic ephemeral volumes, Fargate ephemeral
    storage and Fargate EBS all end with the Pod or task (1.1, 3.1, 6.2, 6.6,
    R).
-2. **emptyDir does cover container restarts** (crash, OOM kill) in the same
+2. emptyDir does cover container restarts (crash, OOM kill) in the same
    Pod (1.2, R). It is the least expensive fix for the crash case. It does
    not use a PVC, and Restricted PSS allows it (4.3, R).
-3. **On Kubernetes, a state file that survives a deploy must use a PVC.** An
+3. On Kubernetes, a state file that survives a deploy must use a PVC. An
    RWO disk conflicts with maxSurge 1 (2.5, 2.8). The options are StatefulSet
    (at-most-one, delete then create, 2.10–2.11, R) or Deployment with
    `Recreate` (2.9, R). Both give up the zero-gap rollout to reuse the disk.
    RWOP gives a hard single-Pod guarantee (2.2, R), but it deadlocks a surge
    rollout.
-4. **Docker Compose is easy:** a named volume survives `down`/`up`. Only
+4. Docker Compose is easy: a named volume survives `down`/`up`. Only
    `down -v` deletes it (5.1–5.4, R).
-5. **Fargate:** only EFS survives task replacement (6.7). EFS is NFS, with
+5. Fargate: only EFS survives task replacement (6.7). EFS is NFS, with
    close-to-open consistency and advisory locks (7.2, R). The ECS in-place
    container restart probably keeps task storage, but AWS does not say so
    (6.4, U).
-6. **Never treat the on-disk state as authoritative.** It can disappear (node
+6. Never treat the on-disk state as authoritative. It can disappear (node
    loss, eviction, `down -v`, task stop). Two writers can overlap (RWO on one
    node, RWX, surge). The design must validate the file against PostgreSQL on
    start. If the file is not valid, the design must do a full reload. Fence
