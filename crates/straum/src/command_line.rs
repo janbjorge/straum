@@ -450,9 +450,12 @@ pub(crate) enum UsageError {
     HelpTakesOneCommand,
     VersionTakesNothing,
     AskNeedsQuery,
-    PageMemoryNeedsPhysical,
-    /// `--save-dir` on the line with `--wal logical`.
-    SaveNeedsPhysical,
+    /// A flag on the line that needs `--wal physical`.
+    NeedsPhysical {
+        flag: &'static str,
+        /// Why the flag needs it, when the flag name does not say.
+        why: Option<&'static str>,
+    },
     FlagNotTaken {
         command: Name,
         flag: String,
@@ -492,11 +495,13 @@ impl Display for UsageError {
             UsageError::HelpTakesOneCommand => formatter.write_str("straum help takes one command"),
             UsageError::VersionTakesNothing => formatter.write_str("straum version takes nothing"),
             UsageError::AskNeedsQuery => formatter.write_str("straum ask needs a query"),
-            UsageError::PageMemoryNeedsPhysical => {
-                formatter.write_str("--max-page-memory takes --wal physical")
+            UsageError::NeedsPhysical { flag, why } => {
+                write!(formatter, "{flag} takes --wal physical")?;
+                match why {
+                    Some(why) => write!(formatter, ": {why}"),
+                    None => Ok(()),
+                }
             }
-            UsageError::SaveNeedsPhysical => formatter
-                .write_str("--save-dir takes --wal physical: the logical stream cannot resume"),
             UsageError::FlagNotTaken { command, flag } => {
                 write!(formatter, "straum {} takes no {flag:?}", command.as_str())?;
                 let mut flags = command.flags().to_vec();
@@ -784,11 +789,14 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
             .given(flag)
             .is_some_and(|given| given.variable.is_none())
     };
-    if on_line(MAX_PAGE_MEMORY_FLAG) && !is_physical {
-        return Err(UsageError::PageMemoryNeedsPhysical);
-    }
-    if on_line(SAVE_DIR_FLAG) && !is_physical {
-        return Err(UsageError::SaveNeedsPhysical);
+    let needing_physical = [
+        (MAX_PAGE_MEMORY_FLAG, None),
+        (SAVE_DIR_FLAG, Some("the logical stream cannot resume")),
+    ];
+    for (flag, why) in needing_physical {
+        if on_line(flag) && !is_physical {
+            return Err(UsageError::NeedsPhysical { flag, why });
+        }
     }
     let max_lag = flags.parsed(MAX_LAG_FLAG, LIMITS.max_lag, lag, MAX_LAG_TAKES)?;
     let max_retained_wal = flags.parsed(
