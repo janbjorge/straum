@@ -3,10 +3,9 @@
 Could a spec's author write an aggregate Straum doesn't have? A cell
 must merge and must take a delete exactly (ADR-0003), and Straum goes
 back to the rows only by stopping and loading again (ADR-0009). This
-note holds the sources, what
-other systems do, the design those lead to, and what checking it
-against the code changed. Nothing here is built or decided. A build
-starts with an ADR.
+note holds the sources, what other systems do, the design those lead
+to, and what checking it against the code changed. Nothing here is
+built or decided. A build starts with an ADR.
 
 Tags as in README.md (R, U, I). R here: papers and documentation pages
 read through a fetch tool, PostgreSQL 18 run in a throwaway Compose
@@ -222,9 +221,9 @@ unsigned `U256`.
 
 ## 5. How PostgreSQL reads an expression
 
-A parser is reused (`sqlparser`, ADR-0004), so the risk is not the
-parser but reading the tree as PostgreSQL does: grouping, the reach of
-`::` and unary minus, a literal's type, implicit casts. PostgreSQL
+Straum reuses a parser (`sqlparser`, ADR-0004). The risk is in reading
+the tree as PostgreSQL does: grouping, the reach of `::` and unary
+minus, a literal's type, implicit casts. PostgreSQL
 prints its reading. On PostgreSQL 18 (R, run again on 18.7 on
 2026-11-21), for
 `CREATE TABLE t (a int, b int, c numeric(10,2), d bigint)` and the
