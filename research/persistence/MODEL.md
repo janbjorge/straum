@@ -98,11 +98,11 @@ exactly the commits that PostgreSQL holds up to its applied LSN.
 
 What it tells:
 
-- **C1 is the rule for safety. B is the rule for resumes.** Without B,
+- C1 is the rule for safety. B is the rule for resumes. Without B,
   Straum confirms what it read. Then each crash after a read past the
   file fails C1, and 40.5% of crashes load in full. With B, each crash
   with a file resumes.
-- **C3 is the only rule that catches a restore of a disk snapshot.**
+- C3 is the only rule that catches a restore of a disk snapshot.
   Without a witness row, the shortest failure is 5 steps:
 
 ```text
@@ -113,7 +113,7 @@ What it tells:
   5. start: resume                                pg=[] tl=1 slot[confirmed=0 on_disk=0] | straum cells=[1] applied=1 read=1 | file[lsn=1 tl=1]
 ```
 
-- **C1 catches a slot that someone made again with the same name.**
+- C1 catches a slot that someone made again with the same name.
   Without it, Straum loses the commit at LSN 1:
 
 ```text
@@ -128,7 +128,7 @@ What it tells:
   9. apply                                        pg=[1, 2] tl=1 slot[confirmed=1 on_disk=1] | straum cells=[2] applied=2 read=2 | file[lsn=0 tl=1]
 ```
 
-- **With failover slots, C2 is necessary.** The exception is a server
+- With failover slots, C2 is necessary. The exception is a server
   with `synchronized_standby_slots`. With it, the server does not send
   a commit that the standby does not have. Then a
   failover keeps each commit that Straum read.
