@@ -172,6 +172,9 @@ Research: [Straum and PostgreSQL](research/POSTGRESQL.md),
 [Alternatives](research/ALTERNATIVES.md). What is not built yet is in
 [ROADMAP.md](ROADMAP.md).
 
+To report a vulnerability, read [SECURITY.md](SECURITY.md). To
+contribute, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Development
 
 Every tool runs through [just](https://just.systems): `just` lists the
