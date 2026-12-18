@@ -23,7 +23,7 @@ use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Source, Sour
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
-use crate::catalog::{self, Checked, ColumnVersions, Followed, Tables};
+use crate::catalog::{self, Checked, Followed, Logical, Tables};
 use crate::decode::Decoder;
 use crate::error::Error;
 use crate::load;
@@ -177,10 +177,8 @@ struct Snapshot {
     /// The server's clock as the transaction began.
     taken: SystemTime,
     tables: Tables,
-    /// The versions of the columns read, as the snapshot sees them.
-    versions: Vec<ColumnVersions>,
-    /// The version of the publication, as the snapshot sees it.
-    publication: Option<String>,
+    /// What only a logical stream follows, as the snapshot sees it.
+    logical: Option<Logical>,
     /// Tables not loaded yet. The transaction ends with the last load, so
     /// it pins xmin and blocks DDL on the tables no longer than it must.
     unloaded: Vec<Identifier>,
@@ -295,8 +293,10 @@ fn snapshot(
         at,
         taken,
         tables,
-        versions,
-        publication: Some(publication),
+        logical: Some(Logical {
+            versions,
+            publication,
+        }),
         unloaded,
         stream,
     })
@@ -376,8 +376,7 @@ fn physical_snapshot(
         at,
         taken,
         tables,
-        versions: Vec::new(),
-        publication: None,
+        logical: None,
         unloaded,
         stream,
     })
@@ -751,8 +750,7 @@ impl Source for Postgres {
         self.followed = Followed {
             tables: checked(&snapshot.tables),
             labels: snapshot.tables.labels.clone(),
-            versions: snapshot.versions.clone(),
-            publication: snapshot.publication.clone(),
+            logical: snapshot.logical.clone(),
         };
         self.state = State::Loading(Box::new(snapshot));
         Ok(Opened { start, at })
@@ -866,8 +864,7 @@ impl Source for Postgres {
         self.followed = Followed {
             tables: checked(&tables),
             labels: tables.labels.clone(),
-            versions: Vec::new(),
-            publication: None,
+            logical: None,
         };
         self.state = State::Streaming(started.stream);
         Ok(())

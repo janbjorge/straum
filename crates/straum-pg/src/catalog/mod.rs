@@ -29,7 +29,7 @@ mod query;
 mod standby;
 
 pub(crate) use followed::{
-    ColumnVersions, Followed, column_versions, publication_version, still_followed,
+    Followed, Logical, column_versions, publication_version, still_followed,
 };
 pub(crate) use query::{labels, locked_tables, query};
 

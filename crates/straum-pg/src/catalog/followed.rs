@@ -18,6 +18,16 @@ use crate::source::Replication;
 use crate::value::Oid;
 use crate::wire::{APPLICATION_NAME, Connection, Row};
 
+/// What only a logical stream follows. The physical stream reads a rewrite
+/// in the WAL and reads no publication.
+#[derive(Debug, Clone)]
+pub(crate) struct Logical {
+    /// The versions of the columns read, as loaded.
+    pub(crate) versions: Vec<ColumnVersions>,
+    /// The version of the publication, as loaded.
+    pub(crate) publication: String,
+}
+
 /// The spec's tables a stream follows, as loaded.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Followed {
@@ -25,12 +35,8 @@ pub(crate) struct Followed {
     pub(crate) tables: Vec<Checked>,
     /// The labels of their enums, as loaded.
     pub(crate) labels: Vec<EnumLabel>,
-    /// The versions of the columns read, as loaded; none on the physical
-    /// stream, which reads a rewrite in the WAL.
-    pub(crate) versions: Vec<ColumnVersions>,
-    /// The version of the publication, as loaded; none on the physical
-    /// stream, which reads no publication.
-    pub(crate) publication: Option<String>,
+    /// The facts of a logical stream; none on the physical stream.
+    pub(crate) logical: Option<Logical>,
 }
 
 /// Fails once a table the stream follows is gone from under its name,
@@ -213,7 +219,11 @@ fn publication_changed(
     followed: &Followed,
     publication: &str,
 ) -> Result<Option<Problem>, Error> {
-    let Some(loaded) = &followed.publication else {
+    let Some(Logical {
+        publication: loaded,
+        ..
+    }) = &followed.logical
+    else {
         return Ok(None);
     };
     if *loaded == publication_version(connection, &followed.tables, publication)? {
@@ -415,12 +425,16 @@ fn altered(
     followed: &Followed,
     problems: &mut Vec<Problem>,
 ) -> Result<(), Error> {
-    if followed.versions.is_empty() {
+    let Some(logical) = followed
+        .logical
+        .as_ref()
+        .filter(|logical| !logical.versions.is_empty())
+    else {
         return Ok(());
-    }
+    };
     let now = column_versions(connection, &followed.tables)?;
     for table in &followed.tables {
-        let loaded = versions_of(&followed.versions, table.oid);
+        let loaded = versions_of(&logical.versions, table.oid);
         let current = versions_of(&now, table.oid);
         if let (Some(loaded), Some(current)) = (loaded, current)
             && loaded.is_altered_in(current)
