@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="576" viewBox="0 0 760 576" role="img" aria-labelledby="t d">
+<title id="t">Time to answer an ask; a shorter bar is faster</title>
+<desc id="d">Time to answer four asks, on a log scale. Trips by pickup borough, six months: PostgreSQL, raw tables 1.1 s, Materialized view 52.2 ms, Continuous aggregate 61.0 ms, Straum 269 µs; Fares per week, six months: PostgreSQL, raw tables 2.2 s, Materialized view 61.6 ms, Continuous aggregate 65.4 ms, Straum 233 µs; Trips per hour, one day: PostgreSQL, raw tables 16.8 ms, Materialized view 903 µs, Continuous aggregate 973 µs, Straum 164 µs; Median fare, six months: PostgreSQL, raw tables 4.8 s, Materialized view has no form, Continuous aggregate has no form, Straum 25.2 ms.</desc>
+<style>
+text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;font-size:13px;fill:#18202a}
+.title{font-size:16px;font-weight:600}
+.muted{fill:#5f6977}
+.num{font-variant-numeric:tabular-nums}
+.canvas{fill:#fbfcfc;stroke:#dfe3e8}
+.grid{stroke:#e3e7ec;stroke-width:1px}
+.axis{stroke:#c3cad3;stroke-width:1px}
+.row{fill:#f4f6f8}
+.pg{fill:#8a939f;stroke:#8a939f}
+.mv{fill:#fbfcfc;stroke:#3d4753;stroke-width:1.6px}
+.ca{fill:#b07d1a;stroke:#b07d1a}
+.st{fill:#0f766e;stroke:#0f766e}
+.line-pg{fill:none;stroke:#8a939f;stroke-width:2px}
+.line-st{fill:none;stroke:#0f766e;stroke-width:2px}
+.halo{stroke:#fbfcfc;stroke-width:4px;stroke-linejoin:round;paint-order:stroke}
+@media (prefers-color-scheme: dark){
+text{fill:#e6edf3}
+.muted{fill:#97a2ae}
+.canvas{fill:#0f141a;stroke:#2a323c}
+.grid{stroke:#222a33}
+.axis{stroke:#3a434e}
+.row{fill:#151b22}
+.pg{fill:#8a939f;stroke:#8a939f}
+.mv{fill:#0f141a;stroke:#c4ccd5}
+.ca{fill:#e0a83a;stroke:#e0a83a}
+.st{fill:#5ccfbf;stroke:#5ccfbf}
+.line-pg{stroke:#8a939f}
+.line-st{stroke:#5ccfbf}
+.halo{stroke:#0f141a}
+}
+</style>
+<rect class="canvas" x="0.5" y="0.5" width="759" height="575" rx="6"/>
+<text class="title" x="20" y="30">Time to answer an ask; a shorter bar is faster</text>
+<text class="muted" x="20" y="50">Log scale: each grid line is ten times the one before.</text>
+<line class="grid" x1="200.0" y1="64" x2="200.0" y2="542"/>
+<text class="muted num" x="200.0" y="560" text-anchor="middle">100 µs</text>
+<line class="grid" x1="283.0" y1="64" x2="283.0" y2="542"/>
+<text class="muted num" x="283.0" y="560" text-anchor="middle">1 ms</text>
+<line class="grid" x1="366.0" y1="64" x2="366.0" y2="542"/>
+<text class="muted num" x="366.0" y="560" text-anchor="middle">10 ms</text>
+<line class="grid" x1="449.0" y1="64" x2="449.0" y2="542"/>
+<text class="muted num" x="449.0" y="560" text-anchor="middle">100 ms</text>
+<line class="grid" x1="532.0" y1="64" x2="532.0" y2="542"/>
+<text class="muted num" x="532.0" y="560" text-anchor="middle">1 s</text>
+<line class="grid" x1="615.0" y1="64" x2="615.0" y2="542"/>
+<text class="muted num" x="615.0" y="560" text-anchor="middle">10 s</text>
+<text style="font-weight:600" x="20" y="78">Trips by pickup borough, six months</text>
+<text x="36" y="99">PostgreSQL, raw tables</text>
+<rect class="pg" x="200" y="88" width="334.1" height="14" rx="2"/>
+<text class="num" x="540.1" y="99">1.1 s</text>
+<text x="36" y="119">Materialized view</text>
+<rect class="mv" x="200" y="108" width="225.6" height="14" rx="2"/>
+<text class="num" x="431.6" y="119">52.2 ms</text>
+<text x="36" y="139">Continuous aggregate</text>
+<rect class="ca" x="200" y="128" width="231.2" height="14" rx="2"/>
+<text class="num" x="437.2" y="139">61.0 ms</text>
+<text x="36" y="159">Straum</text>
+<rect class="st" x="200" y="148" width="35.7" height="14" rx="2"/>
+<text class="num" x="241.7" y="159">269 µs</text>
+<text style="font-weight:600" x="20" y="202">Fares per week, six months</text>
+<text x="36" y="223">PostgreSQL, raw tables</text>
+<rect class="pg" x="200" y="212" width="359.7" height="14" rx="2"/>
+<text class="num" x="565.7" y="223">2.2 s</text>
+<text x="36" y="243">Materialized view</text>
+<rect class="mv" x="200" y="232" width="231.5" height="14" rx="2"/>
+<text class="num" x="437.5" y="243">61.6 ms</text>
+<text x="36" y="263">Continuous aggregate</text>
+<rect class="ca" x="200" y="252" width="233.7" height="14" rx="2"/>
+<text class="num" x="439.7" y="263">65.4 ms</text>
+<text x="36" y="283">Straum</text>
+<rect class="st" x="200" y="272" width="30.5" height="14" rx="2"/>
+<text class="num" x="236.5" y="283">233 µs</text>
+<text style="font-weight:600" x="20" y="326">Trips per hour, one day</text>
+<text x="36" y="347">PostgreSQL, raw tables</text>
+<rect class="pg" x="200" y="336" width="184.7" height="14" rx="2"/>
+<text class="num" x="390.7" y="347">16.8 ms</text>
+<text x="36" y="367">Materialized view</text>
+<rect class="mv" x="200" y="356" width="79.3" height="14" rx="2"/>
+<text class="num" x="285.3" y="367">903 µs</text>
+<text x="36" y="387">Continuous aggregate</text>
+<rect class="ca" x="200" y="376" width="82.0" height="14" rx="2"/>
+<text class="num" x="288.0" y="387">973 µs</text>
+<text x="36" y="407">Straum</text>
+<rect class="st" x="200" y="396" width="17.8" height="14" rx="2"/>
+<text class="num" x="223.8" y="407">164 µs</text>
+<text style="font-weight:600" x="20" y="450">Median fare, six months</text>
+<text x="36" y="471">PostgreSQL, raw tables</text>
+<rect class="pg" x="200" y="460" width="388.9" height="14" rx="2"/>
+<text class="num" x="594.9" y="471">4.8 s</text>
+<text x="36" y="491">Materialized view</text>
+<text class="muted" x="200" y="491">no form: needs the raw rows</text>
+<text x="36" y="511">Continuous aggregate</text>
+<text class="muted" x="200" y="511">no form: needs the raw rows</text>
+<text x="36" y="531">Straum</text>
+<rect class="st" x="200" y="520" width="199.3" height="14" rx="2"/>
+<text class="num" x="405.3" y="531">25.2 ms</text>
+</svg>

@@ -33,7 +33,7 @@ the same rollup answers in 903 µs to 68.3 ms, but only as of its last
 refresh, which reads every trip again and took 6,934.4 to 10,819.7 ms
 here, and it has no answer for the median, percentile, mode and
 distinct asks ([against a materialized
-view](https://janbjorge.github.io/straum/performance.html#against-a-materialized-view)).
+view](https://janbjorge.github.io/straum/performance.html#keeping-the-answers-current)).
 
 One run on an Apple M2 Pro with 16 GB, on 2026-11-19. Straum held
 305 MiB, and 202 MiB on 2026-11-20 once the distinct fares read the
