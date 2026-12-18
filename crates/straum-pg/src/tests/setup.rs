@@ -20,13 +20,16 @@ fn plan_sets_up_what_straum_needs() {
     let sql = crate::plan(&spec, "plan", "straum_plan", None, Replication::Logical);
     assert_eq!(
         sql,
-        "-- Straum setup: run once, as an owner of the tables; a superuser runs the lines said so.
--- A superuser: wal_level takes a restart. On Azure, set the server parameter instead.
-ALTER SYSTEM SET wal_level = logical;
--- A superuser creates the role Straum connects as.
--- REPLICATION is a privilege of that role, not another user.
-CREATE ROLE \"straum_plan\" LOGIN REPLICATION;
+        "-- Straum setup: run once, as an owner of the tables that has CREATEROLE.
+-- A line that only a superuser can run is a comment.
+-- On a managed service, use its parameter or role for that line instead.
+-- On 17 and 18, a superuser runs this and restarts the server:
+-- ALTER SYSTEM SET wal_level = logical;
+-- The role Straum connects as.
+CREATE ROLE \"straum_plan\" LOGIN;
 -- Then give \"straum_plan\" a password: \\password \"straum_plan\"
+-- The role needs replication to read the stream; a superuser runs:
+-- ALTER ROLE \"straum_plan\" REPLICATION;
 GRANT USAGE ON SCHEMA \"plan\" TO \"straum_plan\";
 GRANT SELECT ON \"plan\".\"zones\", \"plan\".\"trips\", \"plan\".\"logins\" TO \"straum_plan\";
 -- If a policy of row-level security hides rows of a table, a superuser runs:
@@ -40,18 +43,42 @@ ALTER TABLE \"plan\".\"logins\" REPLICA IDENTITY FULL;
 ALTER TABLE \"plan\".\"zones\" REPLICA IDENTITY FULL;
 "
     );
-    // One statement at a time: ALTER SYSTEM can't run in a transaction.
+    // The statements run as a table owner that is not a superuser, as on
+    // a managed service: no statement needs more.
+    db.run(
+        "CREATE ROLE plan_owner LOGIN CREATEROLE PASSWORD 'o';
+         GRANT CREATE ON DATABASE postgres TO plan_owner;
+         ALTER SCHEMA $S OWNER TO plan_owner;
+         ALTER TABLE $S.zones OWNER TO plan_owner;
+         ALTER TABLE $S.trips OWNER TO plan_owner;
+         ALTER TABLE $S.logins OWNER TO plan_owner",
+    );
+    let mut owner =
+        Connection::connect(&pg.dsn_as("plan_owner", "o"), ConnectionKind::Sql).unwrap();
     for statement in sql.lines() {
         if !statement.starts_with("--") {
-            db.run(statement);
+            owner
+                .execute(statement)
+                .unwrap_or_else(|error| panic!("{error}: {statement}"));
         }
     }
     db.run("ALTER ROLE straum_plan PASSWORD 'plan'");
-    let pg = source_over(
-        pg.dsn_as("straum_plan", "plan"),
-        "plan",
-        Replication::Logical,
+    let dsn = pg.dsn_as("straum_plan", "plan");
+    // Without the superuser line the role can't read the stream.
+    let mut refused = Writer::new(
+        App::new(spec.clone(), LIMITS),
+        source_over(dsn.clone(), "plan", Replication::Logical),
     );
+    let error = refused.step().unwrap_err().to_string();
+    assert!(error.contains("WAL sender"), "{error}");
+    db.run(
+        sql.lines()
+            .find_map(|line| line.strip_prefix("-- ALTER ROLE"))
+            .map(|rest| format!("ALTER ROLE{rest}"))
+            .as_deref()
+            .unwrap(),
+    );
+    let pg = source_over(dsn, "plan", Replication::Logical);
     let mut writer = Writer::new(App::new(spec, LIMITS), pg);
     writer.step().unwrap();
     db.run(&Rng::new(1).trip(1));

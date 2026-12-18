@@ -3,6 +3,11 @@
 //! tables PostgreSQL sends changes of) and each table's replica identity
 //! (what of the old row an update or delete carries). Pure text from the
 //! spec; nothing here connects.
+//!
+//! Each statement runs on any PostgreSQL, as a table owner that has
+//! `CREATEROLE`. A statement that only a superuser can run is a comment.
+//! A managed service gives that right through its own parameter or role,
+//! so the SQL stays the same on each server.
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use postgres_protocol::password::scram_sha_256;
@@ -11,16 +16,17 @@ use straum_domain::Spec;
 use crate::catalog::escaped;
 use crate::source::Replication;
 
-/// Turns on logical decoding, creates `role` with the replication
-/// attribute, lets it read the spec's tables, and publishes every one of
-/// them as `publication`. Each gets `REPLICA IDENTITY FULL`, so an update
+/// Creates `role`, lets it read the spec's tables, and publishes every
+/// one of them as `publication`. The superuser lines, as comments, turn
+/// on logical decoding on 17 and 18 and give the role replication. Each gets `REPLICA IDENTITY FULL`, so an update
 /// or delete carries the old row Straum takes out of its cell or its
 /// projection.
 ///
 /// With [`Replication::Physical`] none of that is needed: the physical
 /// WAL `wal_level = replica` writes holds every change and the pages hold
-/// the old rows (ADR-0008). The role may log which transactions run, so
-/// a start needn't wait for the next checkpoint.
+/// the old rows (ADR-0008). A superuser line, as a comment, lets the role
+/// log which transactions run, so a start needn't wait for the next
+/// checkpoint.
 ///
 /// With a `password`, the role gets it as a SCRAM-SHA-256 verifier, so
 /// neither the SQL nor the server's statement log holds the password
@@ -48,14 +54,14 @@ pub fn plan(
     let role = escape_identifier(role);
 
     let mut sql = vec![
-        "-- Straum setup: run once, as an owner of the tables; a superuser runs the lines said so."
-            .to_owned(),
+        "-- Straum setup: run once, as an owner of the tables that has CREATEROLE.".to_owned(),
+        "-- A line that only a superuser can run is a comment.".to_owned(),
+        "-- On a managed service, use its parameter or role for that line instead.".to_owned(),
     ];
     match replication {
         Replication::Logical => sql.extend([
-            "-- A superuser: wal_level takes a restart. On Azure, set the server parameter instead."
-                .to_owned(),
-            "ALTER SYSTEM SET wal_level = logical;".to_owned(),
+            "-- On 17 and 18, a superuser runs this and restarts the server:".to_owned(),
+            "-- ALTER SYSTEM SET wal_level = logical;".to_owned(),
         ]),
         Replication::Physical { .. } => sql.push(
             "-- --wal physical: wal_level replica and full_page_writes on, the defaults."
@@ -66,9 +72,9 @@ pub fn plan(
     sql.extend(grants(&schemas, &list, &role));
     if matches!(replication, Replication::Physical { .. }) {
         sql.extend([
-            "-- Lets Straum start without waiting for the next checkpoint; a superuser grants it."
+            "-- Lets Straum start without waiting for the next checkpoint; a superuser runs:"
                 .to_owned(),
-            format!("GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO {role};"),
+            format!("-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO {role};"),
         ]);
         return sql.join("\n") + "\n";
     }
@@ -106,21 +112,23 @@ fn replica_identities(spec: &Spec) -> Vec<String> {
 }
 
 /// Makes `role`, quoted already, with the password's verifier, or says
-/// how to set one.
+/// how to set one. Then says how the role gets replication, which only a
+/// superuser can give.
 fn role_lines(role: &str, password: Option<&str>) -> Vec<String> {
-    let mut sql = vec![
-        "-- A superuser creates the role Straum connects as.".to_owned(),
-        "-- REPLICATION is a privilege of that role, not another user.".to_owned(),
-    ];
+    let mut sql = vec!["-- The role Straum connects as.".to_owned()];
     if let Some(password) = password {
         sql.push(format!(
-            "CREATE ROLE {role} LOGIN REPLICATION PASSWORD {};",
+            "CREATE ROLE {role} LOGIN PASSWORD {};",
             escape_literal(&scram_sha_256(password.as_bytes()))
         ));
     } else {
-        sql.push(format!("CREATE ROLE {role} LOGIN REPLICATION;"));
+        sql.push(format!("CREATE ROLE {role} LOGIN;"));
         sql.push(format!("-- Then give {role} a password: \\password {role}"));
     }
+    sql.extend([
+        "-- The role needs replication to read the stream; a superuser runs:".to_owned(),
+        format!("-- ALTER ROLE {role} REPLICATION;"),
+    ]);
     sql
 }
 
@@ -201,7 +209,9 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains("CREATE ROLE \"r\" LOGIN REPLICATION;\n-- Then give \"r\" a password: \\password \"r\"\n"),
+            sql.contains(
+                "CREATE ROLE \"r\" LOGIN;\n-- Then give \"r\" a password: \\password \"r\"\n"
+            ),
             "{sql}"
         );
     }
@@ -219,7 +229,7 @@ mod tests {
         let sql = plan(&spec, "p", "r", Some("s'cret"), Replication::Logical);
         let line = line_starting(&sql, "CREATE ROLE");
         assert!(
-            line.starts_with("CREATE ROLE \"r\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:"),
+            line.starts_with("CREATE ROLE \"r\" LOGIN PASSWORD 'SCRAM-SHA-256$4096:"),
             "{line}"
         );
         assert!(line.ends_with("';"), "{line}");
@@ -232,6 +242,27 @@ mod tests {
             sql,
             plan(&spec, "p", "r", Some("s'cret"), Replication::Logical)
         );
+    }
+
+    /// Each statement that only a superuser can run is a comment, for both
+    /// streams. Each statement that is left runs as a table owner that has
+    /// `CREATEROLE`, on any PostgreSQL.
+    #[test]
+    fn superuser_lines_are_comments() {
+        let spec = straum_notation::parse(&view("x", "a.t")).unwrap();
+        for replication in [Replication::Logical, PHYSICAL] {
+            let sql = plan(&spec, "p", "r", None, replication);
+            for line in sql.lines().filter(|line| !line.starts_with("--")) {
+                for superuser in [
+                    "ALTER SYSTEM",
+                    "REPLICATION",
+                    "BYPASSRLS",
+                    "pg_log_standby_snapshot",
+                ] {
+                    assert!(!line.contains(superuser), "{line}");
+                }
+            }
+        }
     }
 
     const PHYSICAL: Replication = Replication::Physical { max_page_memory: 1 };
@@ -251,10 +282,11 @@ mod tests {
             assert!(!sql.contains(absent), "{absent}: {sql}");
         }
         for present in [
-            "CREATE ROLE \"r\" LOGIN REPLICATION;\n",
+            "CREATE ROLE \"r\" LOGIN;\n",
+            "-- ALTER ROLE \"r\" REPLICATION;\n",
             "GRANT SELECT ON \"a\".\"t\" TO \"r\";\n",
             "-- ALTER ROLE \"r\" BYPASSRLS;\n",
-            "GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO \"r\";\n",
+            "-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO \"r\";\n",
         ] {
             assert!(sql.contains(present), "{present}: {sql}");
         }

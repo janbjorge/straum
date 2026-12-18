@@ -16,8 +16,8 @@ name: straum-try
 services:
   postgres:
     image: postgres:18
-    # wal_level is on from the start, so the setup SQL's ALTER SYSTEM
-    # needs no restart.
+    # wal_level is logical from the start, so the setup SQL's ALTER SYSTEM
+    # comment needs no action.
     command: postgres -c wal_level=logical
     environment:
       POSTGRES_PASSWORD: postgres

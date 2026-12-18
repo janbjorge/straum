@@ -374,8 +374,28 @@ impl Drop for Running {
     }
 }
 
-/// Runs the statements of `straum plan` one at a time, since ALTER SYSTEM
-/// can't run in a transaction, but those that start with `hold`, which it
+/// The statements of `plan` that a superuser runs: each one that is not a
+/// comment, and the superuser lines that give the role replication and
+/// `pg_log_standby_snapshot`. The server already has `wal_level`, and no
+/// test needs `BYPASSRLS`.
+pub(crate) fn as_superuser(plan: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    for line in plan.lines() {
+        let statement = match line.strip_prefix("-- ") {
+            Some(superuser) => superuser,
+            None => line,
+        };
+        let superuser_line = statement.starts_with("GRANT EXECUTE")
+            || (statement.starts_with("ALTER ROLE") && statement.ends_with(" REPLICATION;"));
+        if superuser_line || !(line.is_empty() || line.starts_with("--")) {
+            statements.push(statement);
+        }
+    }
+    statements
+}
+
+/// Runs the statements of `straum plan` one at a time, as a superuser
+/// ([`as_superuser`]), but those that start with `hold`, which it
 /// returns. The role `straum` gets its password from the DSN the plan
 /// reads, the one `straum run` connects with after.
 fn set_up(pg: &PostgresContainer, spec: &str, hold: Option<&str>) -> Vec<String> {
@@ -384,10 +404,7 @@ fn set_up(pg: &PostgresContainer, spec: &str, hold: Option<&str>) -> Vec<String>
     let (code, plan, _) = output(&mut plan);
     assert_eq!(code, Some(0));
     let mut held_back = Vec::new();
-    for statement in plan.lines() {
-        if statement.starts_with("--") {
-            continue;
-        }
+    for statement in as_superuser(&plan) {
         let is_held = match hold {
             Some(hold) => statement.starts_with(hold),
             None => false,

@@ -107,12 +107,14 @@ configs:
 
   setup:
     content: |
-      -- Straum setup: run once, as an owner of the tables; a superuser runs the lines said so.
-      -- A superuser: wal_level takes a restart. On Azure, set the server parameter instead.
-      ALTER SYSTEM SET wal_level = logical;
-      -- A superuser creates the role Straum connects as.
-      -- REPLICATION is a privilege of that role, not another user.
-      CREATE ROLE "straum" LOGIN REPLICATION PASSWORD 'straum';
+      -- Straum setup: run once, as an owner of the tables that has CREATEROLE.
+      -- A line that only a superuser can run is a comment.
+      -- On a managed service, use its parameter or role for that line instead.
+      -- The server starts with wal_level = logical, so it needs no ALTER SYSTEM.
+      -- The role Straum connects as.
+      CREATE ROLE "straum" LOGIN PASSWORD 'straum';
+      -- The role needs replication to read the stream. This demo runs as a superuser:
+      ALTER ROLE "straum" REPLICATION;
       GRANT USAGE ON SCHEMA "public" TO "straum";
       GRANT SELECT ON "public"."taxi_zones", "public"."yellow_trips" TO "straum";
       -- If a policy of row-level security hides rows of a table, a superuser runs:

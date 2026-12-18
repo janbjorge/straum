@@ -101,7 +101,7 @@ fn plan_prints_the_setup_sql() {
     let dsn = scratch.file("dsn", "postgres://reader:plain-pw@db/app\n");
     let (code, stdout, stderr) = plan_with(&[&spec, "--dsn-file", &dsn], &[]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    let role = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
+    let role = "CREATE ROLE \"reader\" LOGIN PASSWORD 'SCRAM-SHA-256$4096:";
     assert!(stdout.contains(role), "{stdout}");
     assert!(
         !stdout.contains("plain-pw") && !stdout.contains("\\password"),
@@ -109,10 +109,7 @@ fn plan_prints_the_setup_sql() {
     );
     let named = [("STRAUM_DSN", "postgres://reader@db/app")];
     let (_, stdout, _) = plan_with(&[&spec, "--role", "r"], &named);
-    assert!(
-        stdout.contains("CREATE ROLE \"r\" LOGIN REPLICATION;\n"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("CREATE ROLE \"r\" LOGIN;\n"), "{stdout}");
     // A line break in the role would end a comment line and start a
     // statement: refused, from the flag or the DSN's user.
     let broken = "r\nDROP TABLE t; --";
@@ -137,7 +134,7 @@ fn plan_prints_the_setup_sql() {
 fn plan_takes_the_password_as_libpq_reads_it() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let verifier = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
+    let verifier = "CREATE ROLE \"reader\" LOGIN PASSWORD 'SCRAM-SHA-256$4096:";
     let pairs = [(
         "STRAUM_DSN",
         "host=db user=reader password='plain-pw' dbname=app",
@@ -161,7 +158,7 @@ fn plan_takes_the_password_as_libpq_reads_it() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.contains("has group or world access"), "{stderr}");
     assert!(
-        stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION;\n"),
+        stdout.contains("CREATE ROLE \"reader\" LOGIN;\n"),
         "{stdout}"
     );
 }
@@ -191,7 +188,7 @@ fn plan_refuses_a_raw_at_in_a_url_password() {
     )];
     let (code, stdout, stderr) = plan_with(&[&spec], &encoded);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    let verifier = "CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$4096:";
+    let verifier = "CREATE ROLE \"reader\" LOGIN PASSWORD 'SCRAM-SHA-256$4096:";
     assert!(stdout.contains(verifier), "{stdout}");
 }
 
@@ -205,13 +202,13 @@ fn plan_takes_the_role_from_the_connection_variables() {
     let (code, stdout, stderr) = plan_with(&[&spec], &[("PGTZ", "UTC")]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
-        stdout.contains("CREATE ROLE \"straum\" LOGIN REPLICATION;\n"),
+        stdout.contains("CREATE ROLE \"straum\" LOGIN;\n"),
         "{stdout}"
     );
     let (code, stdout, stderr) = plan_with(&[&spec], &[("PGUSER", "reader")]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
-        stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION;\n"),
+        stdout.contains("CREATE ROLE \"reader\" LOGIN;\n"),
         "{stdout}"
     );
     let wrong = [("PGUSER", "reader"), ("PGSSLMODE", "x")];
@@ -274,7 +271,7 @@ fn plan_reads_the_libpq_variables() {
     let (code, stdout, stderr) = plan_with(&[&spec], &variables);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
-        stdout.contains("CREATE ROLE \"reader\" LOGIN REPLICATION PASSWORD "),
+        stdout.contains("CREATE ROLE \"reader\" LOGIN PASSWORD "),
         "{stdout}"
     );
     assert!(!stdout.contains("secret"), "{stdout}");
@@ -310,13 +307,13 @@ fn plan_gives_the_dsn_password_only_to_its_user() {
     ];
     let (code, stdout, stderr) = plan_with(&[&spec, "--role", "postgres"], &admin);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    let verifier = "CREATE ROLE \"postgres\" LOGIN REPLICATION PASSWORD 'SCRAM-SHA-256$";
+    let verifier = "CREATE ROLE \"postgres\" LOGIN PASSWORD 'SCRAM-SHA-256$";
     assert!(stdout.contains(verifier), "{stdout}");
     // The password is the DSN user's, so another role gets none.
     let (code, stdout, stderr) = plan_with(&[&spec, "--role", "straum"], &admin);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(
-        stdout.contains("CREATE ROLE \"straum\" LOGIN REPLICATION;\n"),
+        stdout.contains("CREATE ROLE \"straum\" LOGIN;\n"),
         "{stdout}"
     );
     assert!(!stdout.contains("PASSWORD"), "{stdout}");

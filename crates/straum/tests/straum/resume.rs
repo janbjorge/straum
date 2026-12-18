@@ -24,16 +24,14 @@ fn physical_postgres() -> PostgresContainer {
     }
 }
 
-/// Runs each statement of `straum plan --wal physical`.
+/// Runs each statement of `straum plan --wal physical` as a superuser.
 fn set_up_physical(pg: &PostgresContainer, spec: &str) {
     let mut plan = straum(&["plan", "--wal", "physical", spec]);
     plan.env("STRAUM_DSN", pg.dsn("straum"));
     let (code, plan, stderr) = output(&mut plan);
     assert_eq!(code, Some(0), "{stderr}");
-    for statement in plan.lines() {
-        if !statement.starts_with("--") && !statement.is_empty() {
-            pg.psql(statement);
-        }
+    for statement in super::as_superuser(&plan) {
+        pg.psql(statement);
     }
 }
 

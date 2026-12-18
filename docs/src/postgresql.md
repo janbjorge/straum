@@ -2,7 +2,8 @@
 
 Straum needs PostgreSQL 17 or newer, self-hosted or managed, and no
 extension; its tests run on 17, 18 and 19. It connects as a role that
-is not a superuser; a superuser runs a few setup lines once.
+is not a superuser. A table owner runs the setup SQL, and a superuser
+or the managed service gives the role replication.
 
 `--wal` picks the stream. `straum run` needs it, and so does
 `straum plan` when it prints the setup SQL.
@@ -29,21 +30,33 @@ What else each stream needs:
 | | `--wal logical` | `--wal physical` |
 | --- | --- | --- |
 | Setup SQL | A role, `SELECT`, a publication and `REPLICA IDENTITY FULL` | A role, `SELECT` and one `GRANT EXECUTE` |
-| Where | Any server, managed ones included | Not RDS, Aurora or Cloud SQL, which don't hand out the physical stream. Not tested on Azure ([below](#physical-wal-on-azure)) |
+| Where | Any server, managed ones included | Not RDS or Aurora, which give no role a physical stream. Not shown to work on Cloud SQL or Azure ([below](#physical-wal-on-a-managed-service)) |
 | Generated columns | Stored ones from 18, once the publication sets `publish_generated_columns = stored`; none on 17 | Stored ones |
 
 Both give the same commits; the tests check that on a server running
 both.
 
-### Physical WAL on Azure
+### Physical WAL on a managed service
+
+On Amazon RDS and Aurora, the
+[main user](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Roles.rds_superuser.html)
+is not a superuser and has no `REPLICATION`. Only such a role can
+[give `REPLICATION`](https://www.postgresql.org/docs/current/sql-createrole.html),
+and `rds_replication` covers logical slots only. Thus no role there
+can open a physical stream.
+
+Google documents only logical decoding for clients outside Cloud SQL
+([replication](https://docs.cloud.google.com/sql/docs/postgres/replication)).
+No Google page says that Cloud SQL refuses a physical stream.
 
 Straum has not run with `--wal physical` on Azure Database for
-PostgreSQL flexible server. No Microsoft Learn page says that a client
-outside Azure can open a physical replication connection. On
-2026-07-08, an Azure test server on PostgreSQL 17 refused one with
-"28000: no pg_hba.conf entry for replication connection". This test
-does not show that all Azure servers refuse the connection. Before you
-use `--wal physical` on Azure, run the check on your server:
+PostgreSQL flexible server. A Microsoft moderator wrote in 2022 that
+[streaming replication out of Azure is not supported](https://learn.microsoft.com/en-us/answers/questions/857554/azure-postgresql-flexible-server-external-streamin).
+On 2026-07-08, an Azure test server on PostgreSQL 17 refused one with
+"28000: no pg_hba.conf entry for replication connection".
+
+Before you use `--wal physical` on a managed service, run the check
+on your server:
 
 ```sh
 straum check usage.sql --wal physical
@@ -54,21 +67,28 @@ refusal ([straum check](cli.md#straum-check)).
 
 ## 1. Run the setup SQL
 
-`straum plan` prints the SQL to run once, as an owner of the tables;
-its comments mark the superuser lines. For `usage`:
+`straum plan` prints the SQL to run once, as an owner of the tables
+that has `CREATEROLE` and `CREATE` on the database. Each statement
+runs on any PostgreSQL, managed ones included. A line that only a
+superuser can run is a comment. Run it as a superuser, or use the
+parameter or role of your managed service
+([Managed services](#managed-services)). For `usage`:
 
 ```sh
 straum plan usage.sql --wal logical
 ```
 
 ```sql
--- Straum setup: run once, as an owner of the tables; a superuser runs the lines said so.
--- A superuser: wal_level takes a restart. On Azure, set the server parameter instead.
-ALTER SYSTEM SET wal_level = logical;
--- A superuser creates the role Straum connects as.
--- REPLICATION is a privilege of that role, not another user.
-CREATE ROLE "straum" LOGIN REPLICATION;
+-- Straum setup: run once, as an owner of the tables that has CREATEROLE.
+-- A line that only a superuser can run is a comment.
+-- On a managed service, use its parameter or role for that line instead.
+-- On 17 and 18, a superuser runs this and restarts the server:
+-- ALTER SYSTEM SET wal_level = logical;
+-- The role Straum connects as.
+CREATE ROLE "straum" LOGIN;
 -- Then give "straum" a password: \password "straum"
+-- The role needs replication to read the stream; a superuser runs:
+-- ALTER ROLE "straum" REPLICATION;
 GRANT USAGE ON SCHEMA "public" TO "straum";
 GRANT SELECT ON "public"."accounts", "public"."events" TO "straum";
 -- If a policy of row-level security hides rows of a table, a superuser runs:
@@ -80,14 +100,21 @@ ALTER TABLE "public"."events" REPLICA IDENTITY FULL;
 ALTER TABLE "public"."accounts" REPLICA IDENTITY FULL;
 ```
 
-With `--wal physical`, the `ALTER SYSTEM`, publication and `REPLICA
+With `--wal physical`, the `wal_level`, publication and `REPLICA
 IDENTITY` lines go, with their comments. A comment says that
 `wal_level` and `full_page_writes` keep their defaults, and one grant
-comes in:
+comes in, as a superuser line:
 
 ```sql
--- Lets Straum start without waiting for the next checkpoint; a superuser grants it.
-GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
+-- Lets Straum start without waiting for the next checkpoint; a superuser runs:
+-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
+```
+
+Then run the check. It opens a replication connection, so it finds a
+role without replication or a server that does not serve the stream:
+
+```sh
+straum check usage.sql --wal logical
 ```
 
 [`straum plan`](cli.md#straum-plan) lists its flags, such as `--role`
@@ -95,20 +122,24 @@ and `--publication`.
 
 ### Managed services
 
-Where a service doesn't give out the physical stream, logical decoding
-is the only one. On 17 and 18, set the provider's parameter instead of
-`ALTER SYSTEM` and restart there:
+A managed service has no superuser. Each service gives the superuser
+lines of the setup SQL its own way, and its own page tells how. Where a
+service gives no physical stream, use `--wal logical`.
 
-| Service | Setting |
-| --- | --- |
-| Amazon RDS and Aurora | [`rds.logical_replication = 1`](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.LogicalReplication.html) |
-| Google Cloud SQL | [`cloudsql.logical_decoding = on`](https://docs.cloud.google.com/sql/docs/postgres/replication/configure-logical-replication) |
-| Google AlloyDB | [`alloydb.logical_decoding = on`](https://docs.cloud.google.com/alloydb/docs/reference/database-flags) |
-| Neon | [Enable logical replication](https://neon.com/docs/guides/logical-replication-neon) |
+| Service | Logical decoding on 17 and 18 | Replication for the role |
+| --- | --- | --- |
+| Amazon RDS and Aurora | [`rds.logical_replication = 1`](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.LogicalReplication.html), then a reboot | Grant the role [`rds_replication`](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Roles.rds_superuser.html) |
+| Google Cloud SQL | [`cloudsql.logical_decoding = on`](https://docs.cloud.google.com/sql/docs/postgres/replication/configure-logical-replication) | [`ALTER USER ... WITH REPLICATION`](https://docs.cloud.google.com/sql/docs/postgres/replication/configure-logical-replication) as `cloudsqlsuperuser` |
+| Google AlloyDB | [`alloydb.logical_decoding = on`](https://docs.cloud.google.com/alloydb/docs/reference/database-flags) | No official page found |
+| Azure flexible server | [`wal_level = logical`](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-logical), then a restart | [`ALTER ROLE ... WITH REPLICATION`](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-logical) as the admin |
+| Neon | [Enable logical replication](https://neon.com/docs/guides/logical-replication-neon); it restarts the computes and cannot be undone | [`ALTER ROLE ... REPLICATION`](https://neon.com/docs/guides/logical-replication-neon) |
 
-Some grant replication through a role of their own, such as
-[`rds_replication`](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.LogicalReplication.html)
-on Amazon RDS; grant it to Straum's role.
+Connect Straum to the database itself, not to a pooler or a proxy.
+[RDS Proxy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy.html#rds-proxy.limitations-pg)
+does not support the replication connection.
+
+Straum's slot is temporary, so a failover of the server drops it.
+Straum then stops. Whatever runs it starts it again, with a new slot.
 
 ### Physical WAL
 
