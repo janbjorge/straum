@@ -17,6 +17,7 @@ or --tag (or STRAUM_TAG) for a release of the official image.
 import argparse
 import json
 import os
+import pathlib
 import sys
 from collections.abc import Mapping, Sequence
 
@@ -24,19 +25,9 @@ OFFICIAL_IMAGE = "ghcr.io/janbjorge/straum"
 LOCAL_IMAGE = "straum"
 TRUTHY = {"1", "true", "yes"}
 
-SPEC = """\
-CREATE VIEW trips AS
-SELECT buckets(trips.pickup_at, '1 hour', '1 day', '7 days') AS bucket,
-       trips.payment_type AS payment_type,
-       trips.pu_location_id AS pu_location_id,
-       pickup.borough AS borough,
-       count(*) AS trips,
-       sum(trips.fare_amount) AS fare,
-       avg(trips.fare_amount) AS avg_fare
-FROM public.yellow_trips AS trips
-LEFT OUTER JOIN public.taxi_zones AS pickup ON pickup.location_id = trips.pu_location_id
-GROUP BY 1, 2, 3, 4;
-"""
+# The view of bench/demo.sql, from its CREATE VIEW line. The file starts with comments.
+DEMO_SQL = pathlib.Path(__file__).resolve().parents[2] / "bench" / "demo.sql"
+SPEC = DEMO_SQL.read_text()[DEMO_SQL.read_text().index("CREATE VIEW") :]
 
 
 def env_flag(environ: Mapping[str, str], name: str) -> bool:

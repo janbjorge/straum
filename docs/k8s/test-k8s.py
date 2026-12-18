@@ -16,6 +16,9 @@ import unittest
 K8S = pathlib.Path(__file__).resolve().parent
 
 
+DEMO_SQL = K8S.parent.parent / "bench" / "demo.sql"
+
+
 class LocalK8sValues(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -32,6 +35,12 @@ class LocalK8sValues(unittest.TestCase):
         self.assertIn('pullPolicy: "IfNotPresent"', out)
         self.assertIn('wal: "logical"', out)
         self.assertNotIn("persistent: true", out)
+
+    def test_spec_is_the_view_of_bench_demo_sql(self):
+        text = DEMO_SQL.read_text()
+        view = text[text.index("CREATE VIEW") :]
+        spec = self.values.render([], {}).split("spec: |\n", 1)[1]
+        self.assertEqual(spec, "".join(f"  {line}\n" for line in view.splitlines()))
 
     def test_local_flag_and_env_select_local_image(self):
         for argv, env in [
