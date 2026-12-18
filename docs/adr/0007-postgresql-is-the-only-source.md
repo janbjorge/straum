@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-08
+Status: Accepted 2026-11-10; revised 2026-12-18
 
 ## Context
 
@@ -63,7 +63,7 @@ own columns and groups the rows. A copy per view was dropped on
 each of the benchmark's two views, and 1304 ms to send the columns of
 both once. A table read as a dim and as a fact table is still copied
 for each, since dims load first. A reader thread decodes batches of
-8192 rows, four in flight; each width fills on its own thread. The
+8192 rows or a quarter of `--max-stream-memory` bytes, four in flight; each width fills on its own thread. The
 snapshot commits right after the last load.
 
 Every table a spec names, fact or dim, has `REPLICA IDENTITY FULL` and

@@ -160,7 +160,7 @@ stream holds: the load counts both after each batch into the
 views that read it (`Spec::facts_by_table`). It sets the column types
 from the catalog and runs one binary `COPY` of every column those views
 name, each once, handing each view its own columns of the rows in
-batches of 8,192 (`Store::add_rows`); each width's level adds a batch
+batches of 8,192 rows or a quarter of `--max-stream-memory` bytes (`Store::add_rows`); each width's level adds a batch
 on a thread of its own. The snapshot transaction commits with the last
 load. The writer reads the server's
 write-ahead log (WAL) position once and starts the `Lag` from when the

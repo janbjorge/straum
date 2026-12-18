@@ -64,13 +64,14 @@ pub(crate) fn estimate(connection: &mut Connection, table: &Checked) -> Result<E
 /// into the store, in the connection's snapshot: one copy of the table
 /// carries the columns of them all. The stream, which reads on meanwhile,
 /// is checked after each batch, and `counts` takes the batch's rows and
-/// what the stream holds.
+/// what the stream holds. `max_stream_memory` bounds the bytes of a batch.
 pub(crate) fn tables(
     connection: &mut Connection,
     tables: &[&Checked],
     store: &mut Store,
     stream: &mut Stream,
     counts: &LoadCounts,
+    max_stream_memory: usize,
 ) -> Result<(), Error> {
     let Some(copied) = copy_of(tables) else {
         return Ok(());
@@ -84,7 +85,7 @@ pub(crate) fn tables(
     // One more batch beside those in flight, of one reader's columns.
     let mut rows = Vec::new();
     let width = copied.columns.len();
-    copy(connection, &copied, |batch| {
+    copy(connection, &copied, max_stream_memory, |batch| {
         for reader in &readers {
             reader.add(batch, width, &mut rows, store)?;
         }
@@ -177,30 +178,34 @@ impl Reader {
 /// Rows per batch the reader thread hands over. A batch starts a thread
 /// per wider bucket width (`Rollup::add_rows`), so a small one costs.
 pub(crate) const BATCH: usize = 8192;
-/// Batches between the threads. With the one being read and the one being
-/// added, a load holds six batches besides what it fills: about 1.2 MB per
-/// column copied, however big the table. A table several views read holds
-/// one more, of one view's columns.
+/// Batches between the threads. With the one being read and the one
+/// being added, a load holds six batches besides what it fills. A batch
+/// ends at `BATCH` rows or at a quarter of `--max-stream-memory` in
+/// bytes of values, so rows of big text do not fill a batch of 8192.
+/// A table several views read holds one more, of one view's columns.
 const IN_FLIGHT: usize = 4;
 
 /// Runs a binary `COPY` of the table and calls `each` with every batch of
-/// rows, laid end to end. A second thread reads and decodes the next batch
-/// meanwhile; spent buffers go back to it.
+/// rows, laid end to end. A batch has `BATCH` rows at most, and a quarter
+/// of `max_stream_memory` bytes of values. A second thread reads and
+/// decodes the next batch meanwhile; spent buffers go back to it.
 // `impl FnMut`: the caller's code runs on each batch as it comes, so the
 // table never sits in memory whole.
 pub(crate) fn copy(
     connection: &mut Connection,
     table: &Checked,
+    max_stream_memory: usize,
     mut each: impl FnMut(&[Datum]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     // A fact has its time column, a dim its key.
     debug_assert_ne!(table.types.len(), 0);
     let width = table.types.len();
+    let budget = max_stream_memory / IN_FLIGHT;
     let (full, filled) = mpsc::sync_channel::<Vec<Datum>>(IN_FLIGHT);
     let (spent, empty) = mpsc::channel::<Vec<Datum>>();
     thread::scope(|scope| {
         let reader = scope.spawn(move || {
-            read(connection, table, |batch| {
+            read(connection, table, budget, |batch| {
                 let next = match empty.try_recv() {
                     Ok(spent) => spent,
                     Err(_) => Vec::with_capacity(BATCH * width),
@@ -230,18 +235,21 @@ pub(crate) fn copy(
 }
 
 /// Runs a binary `COPY` of the table, decoding rows into a batch and
-/// calling `hand_over` with each full one and the last, which it swaps for
+/// calling `hand_over` with each full one, at `BATCH` rows or `budget` bytes
+/// of values, and the last, which it swaps for
 /// an empty one.
 // `impl FnMut`: the batch goes to the other thread as soon as it is full.
 fn read(
     connection: &mut Connection,
     table: &Checked,
+    budget: usize,
     mut hand_over: impl FnMut(&mut Vec<Datum>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let types = &table.types;
     let mut batch = Vec::with_capacity(BATCH * types.len());
     let mut started = false;
     let mut ended = false;
+    let mut bytes = 0;
     connection.copy_out(&copy_sql(table), |mut data| {
         if !started {
             data = header(data)?;
@@ -281,13 +289,15 @@ fn read(
                             )));
                         };
                         data = rest;
+                        bytes += length;
                         read_binary(*column_type, value)
                             .map_err(|error| error.at(&table.qualified(), name))?
                     }
                 });
             }
-            if batch.len() >= BATCH * types.len() {
+            if batch.len() >= BATCH * types.len() || bytes >= budget {
                 hand_over(&mut batch)?;
+                bytes = 0;
             }
         }
         Ok(())

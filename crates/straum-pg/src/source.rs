@@ -783,7 +783,13 @@ impl Source for Postgres {
         let State::Loading(snapshot) = &mut self.state else {
             return Err(Error::Stopped.into());
         };
-        match load_tables(snapshot, tables, store, counts) {
+        match load_tables(
+            snapshot,
+            tables,
+            store,
+            counts,
+            self.settings.max_stream_memory,
+        ) {
             Ok(()) => Ok(()),
             Err(error) => Err(self.failed(error)),
         }
@@ -969,6 +975,7 @@ fn load_tables(
     tables: &[Identifier],
     store: &mut Store,
     counts: &LoadCounts,
+    max_stream_memory: usize,
 ) -> Result<(), Error> {
     let mut checked = Vec::new();
     for table in tables {
@@ -980,6 +987,7 @@ fn load_tables(
         store,
         &mut snapshot.stream,
         counts,
+        max_stream_memory,
     )?;
     loaded(snapshot, tables)
 }

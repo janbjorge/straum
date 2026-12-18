@@ -48,7 +48,7 @@ fn binary_copies_read_as_text_does() {
     let mut binaries = Vec::new();
     let names: Vec<&str> = columns.split(", ").collect();
     let every = Checked::public("every", "every", &names, EVERY_TYPE.to_vec());
-    load::copy(&mut connection, &every, |batch| {
+    load::copy(&mut connection, &every, 1 << 30, |batch| {
         binaries.extend(batch.chunks(EVERY_TYPE.len()).map(<[Datum]>::to_vec));
         Ok(())
     })
@@ -303,7 +303,7 @@ fn copied(messages: &[Vec<u8>], after: &[u8]) -> Result<Vec<Vec<Datum>>, Error> 
     reply.extend(after);
     let mut connection = connect(vec![now(reply)], ConnectionKind::Sql)?;
     let mut rows = Vec::new();
-    load::copy(&mut connection, &two_ints(), |batch| {
+    load::copy(&mut connection, &two_ints(), 1 << 30, |batch| {
         rows.extend(batch.chunks(2).map(<[Datum]>::to_vec));
         Ok(())
     })?;
@@ -366,7 +366,7 @@ fn copies_hand_over_bounded_batches() {
     let mut connection = connect(vec![now(reply.clone())], ConnectionKind::Sql).unwrap();
     let mut batches = Vec::new();
     let mut next = 0;
-    load::copy(&mut connection, &two_ints(), |batch| {
+    load::copy(&mut connection, &two_ints(), 1 << 30, |batch| {
         batches.push(batch.len() / 2);
         for row in batch.chunks(2) {
             assert_eq!(row, [Datum::Int(next), Datum::Null]);
@@ -381,13 +381,52 @@ fn copies_hand_over_bounded_batches() {
     // A failed batch stops the copy, and its error is the one returned.
     let mut connection = connect(vec![now(reply)], ConnectionKind::Sql).unwrap();
     let mut calls = 0;
-    let error = load::copy(&mut connection, &two_ints(), |_| {
+    let error = load::copy(&mut connection, &two_ints(), 1 << 30, |_| {
         calls += 1;
         Err(Error::Stopped)
     })
     .unwrap_err();
     assert_eq!(error.to_string(), "the replication stream stopped");
     assert_eq!(calls, 1);
+}
+
+/// The sizes of the batches of a copy of one text column with `texts`,
+/// at a `--max-stream-memory` of 1 MiB.
+fn text_batches(texts: &[String]) -> Vec<usize> {
+    let mut reply = copy_out(1);
+    reply.extend(copy_data(&copy_header(b"")));
+    for text in texts {
+        let mut row = 1_i16.to_be_bytes().to_vec();
+        row.extend(i32::try_from(text.len()).unwrap().to_be_bytes());
+        row.extend(text.as_bytes());
+        reply.extend(copy_data(&row));
+    }
+    reply.extend(copy_data(&COPY_END));
+    reply.extend(copy_done());
+    let mut connection = connect(vec![now(reply)], ConnectionKind::Sql).unwrap();
+    let table = Checked::public("t", "t", &["a"], vec![ColumnType::Text]);
+    let mut batches = Vec::new();
+    load::copy(&mut connection, &table, 1 << 20, |batch| {
+        batches.push(batch.len());
+        Ok(())
+    })
+    .unwrap();
+    batches
+}
+
+/// Big values end a batch at a quarter of the memory limit, long before
+/// `BATCH` rows.
+#[test]
+fn big_values_end_a_batch_before_the_row_count() {
+    let texts = vec!["x".repeat(100_000); 7];
+    assert_eq!(text_batches(&texts), [3, 3, 1]);
+}
+
+/// Small values still fill a batch of `BATCH` rows.
+#[test]
+fn small_values_fill_a_batch_of_rows() {
+    let texts = vec!["x".to_owned(); load::BATCH + 1];
+    assert_eq!(text_batches(&texts), [load::BATCH, 1]);
 }
 
 /// `parts` one after another.
