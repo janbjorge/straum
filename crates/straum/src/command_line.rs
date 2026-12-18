@@ -129,6 +129,10 @@ const WAL_TAKES: &str = "logical or physical";
 /// What `--allow-hosts` takes, as its error says.
 const ALLOW_HOSTS_TAKES: &str = "names with their port, as localhost:8080,127.0.0.1:8080";
 
+/// The words of the two commands that are not in `Name`.
+const HELP_COMMAND: &str = "help";
+const VERSION_COMMAND: &str = "version";
+
 /// A command's name, the first word after `straum`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Name {
@@ -142,6 +146,131 @@ pub(crate) enum Name {
     Inspect,
 }
 
+/// What a command takes as the words that are not flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    /// No word: `status`, `views` and `shell`.
+    None,
+    /// The query and its parameters, read as written after the flags.
+    Query,
+    Spec,
+    /// `plan` takes several, and `plan_command` says when.
+    Specs,
+    SaveFile,
+}
+
+impl Operand {
+    /// Whether `Flags::read` takes the words that are not flags as specs.
+    fn is_read_as_specs(self) -> bool {
+        matches!(self, Operand::Spec | Operand::Specs | Operand::SaveFile)
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Operand::SaveFile => "save file",
+            Operand::None | Operand::Query | Operand::Spec | Operand::Specs => "spec",
+        }
+    }
+}
+
+/// Everything the command line knows about one command, in one place.
+struct Facts {
+    word: &'static str,
+    /// What `straum <name> --help` prints.
+    help: &'static str,
+    flags: &'static [&'static str],
+    /// The flags that take no value.
+    switches: &'static [&'static str],
+    operand: Operand,
+}
+
+const RUN: Facts = Facts {
+    word: "run",
+    help: RUN_HELP,
+    flags: &[
+        LISTEN_FLAG,
+        HEALTH_LISTEN_FLAG,
+        ALLOW_HOSTS_FLAG,
+        WAL_FLAG,
+        PUBLICATION_FLAG,
+        DSN_FILE_FLAG,
+        MAX_LAG_FLAG,
+        MAX_RETAINED_WAL_FLAG,
+        MAX_TRANSACTION_ROWS_FLAG,
+        MAX_ANSWER_ROWS_FLAG,
+        MAX_PAGE_MEMORY_FLAG,
+        MAX_STREAM_MEMORY_FLAG,
+        MAX_MEMORY_FLAG,
+        SAVE_DIR_FLAG,
+        SAVE_EVERY_FLAG,
+    ],
+    switches: &[],
+    operand: Operand::Spec,
+};
+
+const PLAN: Facts = Facts {
+    word: "plan",
+    help: PLAN_HELP,
+    flags: &[
+        WAL_FLAG,
+        PUBLICATION_FLAG,
+        ROLE_FLAG,
+        DSN_FILE_FLAG,
+        OUT_FLAG,
+        COPY_FLAG,
+    ],
+    switches: &[TABLES_FLAG],
+    operand: Operand::Specs,
+};
+
+const CHECK: Facts = Facts {
+    word: "check",
+    help: CHECK_HELP,
+    flags: &[WAL_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
+    switches: &[],
+    operand: Operand::Spec,
+};
+
+const STATUS: Facts = Facts {
+    word: "status",
+    help: STATUS_HELP,
+    flags: &[URL_FLAG, TIMEOUT_FLAG],
+    switches: &[JSON_FLAG],
+    operand: Operand::None,
+};
+
+const VIEWS: Facts = Facts {
+    word: "views",
+    help: VIEWS_HELP,
+    flags: &[URL_FLAG, TIMEOUT_FLAG],
+    switches: &[JSON_FLAG],
+    operand: Operand::None,
+};
+
+const ASK: Facts = Facts {
+    word: "ask",
+    help: ASK_HELP,
+    flags: &[URL_FLAG, TIMEOUT_FLAG],
+    switches: &[JSON_FLAG],
+    operand: Operand::Query,
+};
+
+const SHELL: Facts = Facts {
+    word: "shell",
+    help: SHELL_HELP,
+    flags: &[URL_FLAG, TIMEOUT_FLAG],
+    switches: &[],
+    operand: Operand::None,
+};
+
+const INSPECT: Facts = Facts {
+    word: "inspect",
+    help: INSPECT_HELP,
+    flags: &[],
+    switches: &[],
+    operand: Operand::SaveFile,
+};
+
 impl Name {
     const ALL: [Name; 8] = [
         Name::Run,
@@ -154,6 +283,19 @@ impl Name {
         Name::Inspect,
     ];
 
+    fn facts(self) -> &'static Facts {
+        match self {
+            Name::Run => &RUN,
+            Name::Plan => &PLAN,
+            Name::Check => &CHECK,
+            Name::Status => &STATUS,
+            Name::Views => &VIEWS,
+            Name::Ask => &ASK,
+            Name::Shell => &SHELL,
+            Name::Inspect => &INSPECT,
+        }
+    }
+
     fn parse(text: &str) -> Option<Name> {
         for name in Name::ALL {
             if name.as_str() == text {
@@ -164,86 +306,25 @@ impl Name {
     }
 
     fn as_str(self) -> &'static str {
-        match self {
-            Name::Run => "run",
-            Name::Plan => "plan",
-            Name::Check => "check",
-            Name::Status => "status",
-            Name::Views => "views",
-            Name::Ask => "ask",
-            Name::Shell => "shell",
-            Name::Inspect => "inspect",
-        }
+        self.facts().word
     }
 
-    /// What the command takes as the word that is not a flag.
-    fn operand(self) -> &'static str {
-        match self {
-            Name::Inspect => "save file",
-            Name::Run
-            | Name::Plan
-            | Name::Check
-            | Name::Status
-            | Name::Views
-            | Name::Ask
-            | Name::Shell => "spec",
-        }
+    fn operand(self) -> Operand {
+        self.facts().operand
     }
 
     /// What `straum <name> --help` prints.
     pub(crate) fn help(self) -> &'static str {
-        match self {
-            Name::Run => RUN_HELP,
-            Name::Plan => PLAN_HELP,
-            Name::Check => CHECK_HELP,
-            Name::Status => STATUS_HELP,
-            Name::Views => VIEWS_HELP,
-            Name::Ask => ASK_HELP,
-            Name::Shell => SHELL_HELP,
-            Name::Inspect => INSPECT_HELP,
-        }
+        self.facts().help
     }
 
     fn flags(self) -> &'static [&'static str] {
-        match self {
-            Name::Run => &[
-                LISTEN_FLAG,
-                HEALTH_LISTEN_FLAG,
-                ALLOW_HOSTS_FLAG,
-                WAL_FLAG,
-                PUBLICATION_FLAG,
-                DSN_FILE_FLAG,
-                MAX_LAG_FLAG,
-                MAX_RETAINED_WAL_FLAG,
-                MAX_TRANSACTION_ROWS_FLAG,
-                MAX_ANSWER_ROWS_FLAG,
-                MAX_PAGE_MEMORY_FLAG,
-                MAX_STREAM_MEMORY_FLAG,
-                MAX_MEMORY_FLAG,
-                SAVE_DIR_FLAG,
-                SAVE_EVERY_FLAG,
-            ],
-            Name::Plan => &[
-                WAL_FLAG,
-                PUBLICATION_FLAG,
-                ROLE_FLAG,
-                DSN_FILE_FLAG,
-                OUT_FLAG,
-                COPY_FLAG,
-            ],
-            Name::Check => &[WAL_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
-            Name::Status | Name::Views | Name::Ask | Name::Shell => &[URL_FLAG, TIMEOUT_FLAG],
-            Name::Inspect => &[],
-        }
+        self.facts().flags
     }
 
     /// The flags that take no value.
     fn switches(self) -> &'static [&'static str] {
-        match self {
-            Name::Status | Name::Views | Name::Ask => &[JSON_FLAG],
-            Name::Plan => &[TABLES_FLAG],
-            Name::Run | Name::Check | Name::Shell | Name::Inspect => &[],
-        }
+        self.facts().switches
     }
 }
 
@@ -402,7 +483,7 @@ impl Display for UsageError {
         match self {
             UsageError::UnknownCommand(text) => {
                 write!(formatter, "unknown command {text:?}")?;
-                let mut names = vec!["help", "version"];
+                let mut names = vec![HELP_COMMAND, VERSION_COMMAND];
                 for name in Name::ALL {
                     names.push(name.as_str());
                 }
@@ -429,11 +510,11 @@ impl Display for UsageError {
                 write!(formatter, "{flag} takes {takes}, not {value:?}")
             }
             UsageError::NeedsSpec(command) => {
-                let (name, operand) = (command.as_str(), command.operand());
+                let (name, operand) = (command.as_str(), command.operand().noun());
                 write!(formatter, "straum {name} needs a {operand}")
             }
             UsageError::OneSpec(command) => {
-                let (name, operand) = (command.as_str(), command.operand());
+                let (name, operand) = (command.as_str(), command.operand().noun());
                 write!(formatter, "straum {name} takes one {operand}")
             }
             UsageError::SetupTakesOneSpec => {
@@ -509,7 +590,7 @@ pub(crate) fn command(args: &[String], environment: &Environment) -> Result<Comm
 }
 
 fn help_or_version(word: &str, rest: &[String]) -> Result<Command, UsageError> {
-    if ["help", "--help", "-h"].contains(&word) {
+    if [HELP_COMMAND, "--help", "-h"].contains(&word) {
         return match rest {
             [] => Ok(Command::Help(None)),
             [topic] => match Name::parse(topic) {
@@ -519,7 +600,7 @@ fn help_or_version(word: &str, rest: &[String]) -> Result<Command, UsageError> {
             _ => Err(UsageError::HelpTakesOneCommand),
         };
     }
-    if ["version", "--version", "-V"].contains(&word) {
+    if [VERSION_COMMAND, "--version", "-V"].contains(&word) {
         return match rest {
             [] => Ok(Command::Version),
             _ => Err(UsageError::VersionTakesNothing),
@@ -572,7 +653,7 @@ fn flags(name: Name, rest: &[String], environment: &Environment) -> Result<Comma
     // The query and its parameters are read as written, so a parameter
     // may be `-h` or a negative number. Everywhere else, -h anywhere
     // asks for help.
-    if name != Name::Ask && asks_for_help(rest) {
+    if name.operand() != Operand::Query && asks_for_help(rest) {
         return Ok(Command::Help(Some(name)));
     }
     match name {
@@ -804,7 +885,7 @@ impl Flags {
     /// spec is whichever word is left, and for `inspect` the save file. Only `plan` takes several, and
     /// `plan_command` says when.
     fn read(name: Name, rest: &[String]) -> Result<Flags, UsageError> {
-        let takes_spec = matches!(name, Name::Run | Name::Plan | Name::Check | Name::Inspect);
+        let operand = name.operand();
         let mut flags = Flags {
             given: Vec::new(),
             switches: Vec::new(),
@@ -817,8 +898,8 @@ impl Flags {
                 flags_ended = true;
                 continue;
             }
-            if takes_spec && (flags_ended || !word.starts_with('-')) {
-                if !flags.specs.is_empty() && name != Name::Plan {
+            if operand.is_read_as_specs() && (flags_ended || !word.starts_with('-')) {
+                if !flags.specs.is_empty() && operand != Operand::Specs {
                     return Err(UsageError::OneSpec(name));
                 }
                 flags.specs.push(word.clone());
