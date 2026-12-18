@@ -205,6 +205,10 @@ read, nothing on their sequences.
 `load.sql` creates the tables and loads the CSVs in one transaction,
 then runs `ANALYZE`. Indexes, keys and defaults are left behind.
 
+`load.sql` runs `schema.sql` with `\i`. The text of `schema.sql` comes
+from the source server. A `\!` line in it runs a shell command on the
+loading host. Run `load.sql` only with a source that you trust.
+
 Both print each table as they reach it. The first error stops either,
 and psql exits with 3. `-v dir=PATH` points them at another directory.
 
