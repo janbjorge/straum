@@ -476,19 +476,19 @@
           "why_not": { "type": ["string", "null"] },
           "applied": {
             "type": ["string", "null"],
-            "description": "The LSN up to which every commit is applied."
+            "description": "The LSN up to which every commit is applied. In the reload mode, a label of the served store: a commit below it can be absent until the next round."
           },
           "committed": {
             "type": ["string", "null"],
             "format": "date-time",
-            "description": "When the commit at applied committed; null when applied is where the stream started."
+            "description": "When the commit at applied committed; null when applied is where the stream started. In the reload mode, it is always null."
           },
           "as_of": { "type": ["string", "null"], "format": "date-time" },
           "lag_ms": { "type": ["integer", "null"], "minimum": 0 },
           "max_lag_ms": { "type": "integer", "minimum": 0 },
           "caught_up": {
             "type": ["string", "null"],
-            "description": "The LSN lag_ms counts to: every commit up to it is applied, WAL that holds nothing for Straum included, so on a quiet server it runs ahead of applied."
+            "description": "The LSN lag_ms counts to: every commit up to it is applied, WAL that holds nothing for Straum included, so on a quiet server it runs ahead of applied. In the reload mode, the server's insert position read before the snapshot of the served store, at or below applied."
           },
           "commits_per_second": {
             "type": ["integer", "null"],
@@ -502,7 +502,7 @@
           },
           "wal_written": {
             "type": ["string", "null"],
-            "description": "The LSN PostgreSQL has written to."
+            "description": "The LSN PostgreSQL has written to. In the reload mode, Straum reads it only at each swap."
           },
           "wal_retained_bytes": { "type": ["integer", "null"], "minimum": 0 },
           "max_retained_wal_bytes": { "type": "integer", "minimum": 0 },

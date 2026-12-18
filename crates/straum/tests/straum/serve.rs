@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use crate::{
     ASK, PostgresContainer, Running, SPEC, Scratch, TABLES, Until, no_slot_left, output, postgres,
-    run, set_up, straum,
+    run, set_up, set_up_reload, straum,
 };
 
 #[test]
@@ -238,4 +238,35 @@ fn stops_on_sigterm(pg: &PostgresContainer, straum: Running) {
         "{log}"
     );
     no_slot_left(pg);
+}
+
+/// A role with only SELECT serves through the reload mode: each round
+/// reads every table again, so a new row shows within a few rounds.
+#[test]
+fn serves_asks_from_a_reload() {
+    let pg = postgres();
+    pg.psql(TABLES);
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    set_up_reload(&pg, &spec);
+    let args = [
+        "run",
+        "--reload-every",
+        "1",
+        "--max-lag",
+        "5",
+        &spec,
+        "--listen",
+        "127.0.0.1:0",
+    ];
+    let mut straum = run(&args, &pg.dsn("straum"));
+    straum.wait_for("ready", &Until::Ready);
+    straum.wait_for_rows(&pg, "the load");
+    pg.psql("INSERT INTO shop.trips VALUES (5, '2024-01-02 00:00Z', 'cab', 2, 1.25)");
+    straum.wait_for_rows(&pg, "the new row");
+    let (code, log) = straum.stop("-TERM");
+    assert_eq!(code, Some(0), "{log}");
+    let rounds = log.matches("straum: loaded every table; serving ").count();
+    assert!(rounds >= 2, "{log}");
+    assert!(!log.contains("streaming from"), "{log}");
 }

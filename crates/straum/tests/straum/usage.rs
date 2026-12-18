@@ -139,3 +139,54 @@ fn warns_once_that_the_connection_can_be_plain_text() {
     let quiet = stderr("postgres://straum@db.invalid/straum?sslmode=disable");
     assert!(!quiet.contains("plain text"), "{quiet}");
 }
+
+/// The reload mode and its usage errors, through the binary: exit 2 and
+/// the line that names the problem.
+#[test]
+fn refuses_reload_every_where_it_does_not_apply() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let together = "--reload-every and --wal don't go together";
+    // Each case with the value of STRAUM_WAL, if it sets one.
+    let cases: &[(&[&str], Option<&str>, &str)] = &[
+        (
+            &["run", &spec, "--reload-every", "10", "--wal", "logical"],
+            None,
+            together,
+        ),
+        (
+            &["run", &spec, "--reload-every", "10"],
+            Some("logical"),
+            together,
+        ),
+        (
+            &["run", &spec, "--reload-every", "30"],
+            None,
+            "--max-lag must be longer than --reload-every",
+        ),
+        (
+            &["run", &spec, "--reload-every", "10", "--save-dir", "/data"],
+            None,
+            "--save-dir takes --wal physical: a reload does not resume",
+        ),
+        (
+            &["check", &spec, "--reload-every", "0"],
+            None,
+            "--reload-every takes whole seconds from 1 to 86400, not \"0\"",
+        ),
+    ];
+    for (args, wal, error) in cases {
+        let mut command = straum(args);
+        if let Some(wal) = wal {
+            command.env("STRAUM_WAL", wal);
+        }
+        let (code, stdout, stderr) = output(&mut command);
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}: {stderr}");
+        let try_line = format!("straum {} --help", args[0]);
+        assert_eq!(
+            stderr,
+            format!("straum: {error}\ntry: {try_line}\n"),
+            "{args:?}"
+        );
+    }
+}

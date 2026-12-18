@@ -31,6 +31,14 @@ before the old one stops.
 `progressDeadlineSeconds`, an hour, is how long that load may take
 before the rollout is called failed.
 
+`reloadEvery`, 0 by default, selects the reload mode when it is above
+0: the chart passes `--reload-every` and no `--wal`, and the role
+needs only `SELECT`. Leave `wal` empty with it. Without it, `wal` is
+required. `maxLag` must be longer than `reloadEvery`: set it above
+the interval plus the time of a round. A round holds two stores in
+memory, so size `maxMemory` and `resources` above two times the
+store. The chart saves nothing in the reload mode.
+
 On an IPv6-only cluster set `listenAddress` to `[::]`. The chart
 always passes `--listen`: on its own straum listens on `127.0.0.1`,
 which no probe or Service reaches. straum has no authentication or

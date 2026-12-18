@@ -86,15 +86,26 @@ spec:
             - {{ .Values.maxAnswerRows | int64 | quote }}
             - --max-stream-memory
             - {{ .Values.maxStreamMemory | quote }}
+            {{- if gt (int .Values.reloadEvery) 0 }}
+            {{- if .Values.wal }}
+            {{- fail "reloadEvery: leave wal empty, because reloadEvery and wal do not go together" }}
+            {{- end }}
+            {{- if le (int .Values.maxLag) (int .Values.reloadEvery) }}
+            {{- fail "maxLag: must be longer than reloadEvery" }}
+            {{- end }}
+            - --reload-every
+            - {{ .Values.reloadEvery | int64 | quote }}
+            {{- else }}
             - --wal
-            - {{ required "wal: name the WAL straum reads, logical or physical" .Values.wal | quote }}
+            - {{ required "wal: name the WAL straum reads, logical or physical, or set reloadEvery" .Values.wal | quote }}
+            {{- end }}
             {{- if eq .Values.wal "physical" }}
             - --max-page-memory
             - {{ .Values.maxPageMemory | quote }}
             {{- end }}
             {{- if .Values.save.persistent }}
             {{- if ne .Values.wal "physical" }}
-            {{- fail "save.persistent: takes wal physical, because the logical stream cannot resume" }}
+            {{- fail "save.persistent: takes wal physical: only the physical stream resumes" }}
             {{- end }}
             {{- if not .Values.save.enabled }}
             {{- fail "save.persistent: takes save.enabled" }}

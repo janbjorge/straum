@@ -11,8 +11,10 @@
 //! interval and once more at a clean stop (ADR-0027).
 
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use straum_domain::{Identifier, RowError, Spec, Store};
@@ -20,6 +22,7 @@ use straum_domain::{Identifier, RowError, Spec, Store};
 use crate::app::{App, Following, Progress, State, Touches};
 use crate::lag::Lag;
 use crate::loading::{Load, Loading, loaded, loads, planned};
+use crate::memory::Memory;
 use crate::rate::Applying;
 use crate::resume::{Origin, Reason, Save, Start, WalRemoved, decide, refused};
 use crate::saved::{SaveError, Saved};
@@ -39,6 +42,13 @@ const WAL_EVERY: Duration = Duration::from_secs(1);
 const APPLY_BUDGET: Duration = Duration::from_millis(10);
 
 const BYTES_PER_MIB: u32 = 1 << 20;
+
+/// How often a writer that waits for a reload round reads the stop flag.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// How many stores live during a reload round: the served store and
+/// the new store.
+const STORES_IN_A_ROUND: u64 = 2;
 
 /// Reads the source and keeps an [`App`] in step with it: the loop that
 /// does the I/O. One writer per app, and one stream per writer: a writer
@@ -62,6 +72,20 @@ pub struct Writer<S> {
     saving: Option<Saving>,
     /// Set by another thread at a clean stop: see [`Writer::stopper`].
     stop: Arc<AtomicBool>,
+    /// The interval of reload rounds, when the writer reloads in place of
+    /// a stream: see [`Writer::reloading`].
+    reload: Option<Reload>,
+}
+
+/// The interval of reload rounds and when the next round falls due.
+struct Reload {
+    every: Duration,
+    /// When the next round falls due: one interval after the last round
+    /// started.
+    due_at: Instant,
+    /// Set when a round succeeds: from then on, the memory guard
+    /// checks no round.
+    fitted: bool,
 }
 
 /// The save file and when the next save falls due.
@@ -79,7 +103,8 @@ struct Saving {
 enum Phase {
     /// Nothing loaded yet: the next step loads every table.
     Loading,
-    /// Every table loaded: the next step applies the next commit.
+    /// Every table loaded: the next step applies the next commit. A
+    /// reloading writer waits for the next round.
     Following,
     /// A step failed. Straum starts again in a new process, from a new
     /// stream, so this writer never loads again.
@@ -103,8 +128,15 @@ pub enum Step {
     /// Applied the commits queued, the last of which ends here.
     Applied(Lsn),
     /// Read the server's WAL, saved the store once if saves are on, and
-    /// applied nothing: the stop that [`Writer::stopper`] asked for.
+    /// applied nothing: the stop that [`Writer::stopper`] asked for. A
+    /// reloading writer reads no WAL and saves nothing at a stop.
     Stopped,
+    /// Loaded every table again and swapped in the new store, which
+    /// holds each commit up to here.
+    Reloaded(Lsn),
+    /// A reload round failed or was skipped: the last store stays in
+    /// service.
+    Kept,
 }
 
 impl Progress {
@@ -218,6 +250,7 @@ impl<S: Source> Writer<S> {
             report: report_nothing,
             saving: None,
             stop: Arc::default(),
+            reload: None,
         }
     }
 
@@ -234,6 +267,23 @@ impl<S: Source> Writer<S> {
         };
         Writer {
             saving: Some(saving),
+            ..self
+        }
+    }
+
+    /// The writer, loading every table again each `every` in place of
+    /// a stream, and swapping in each new store. A failed round keeps the
+    /// last store in service, and the next round tries again (ADR-0009).
+    /// Do not combine it with [`Writer::saving`]: a reload does not resume.
+    #[must_use]
+    pub fn reloading(self, every: Duration) -> Writer<S> {
+        let reload = Reload {
+            every,
+            due_at: Instant::now() + every,
+            fitted: false,
+        };
+        Writer {
+            reload: Some(reload),
             ..self
         }
     }
@@ -266,7 +316,8 @@ impl<S: Source> Writer<S> {
     /// After an error Straum is not ready and the writer is done: Straum
     /// starts again with a new app and writer, from a new stream. Once the
     /// flag of [`Writer::stopper`] is set, a step that follows the stream
-    /// gives [`Step::Stopped`].
+    /// gives [`Step::Stopped`]. A writer of [`Writer::reloading`] waits
+    /// for the next round in place of a commit.
     ///
     /// # Panics
     ///
@@ -274,7 +325,10 @@ impl<S: Source> Writer<S> {
     pub fn step(&mut self) -> Result<Step, Error> {
         let step = match self.phase {
             Phase::Loading => self.start(),
-            Phase::Following => self.apply_next(),
+            Phase::Following => match &self.reload {
+                Some(reload) => Ok(self.reload_next(reload.due_at)),
+                None => self.apply_next(),
+            },
             Phase::Failed => panic!("{FAILED}"),
         };
         if step.is_err() {
@@ -301,7 +355,12 @@ impl<S: Source> Writer<S> {
         {
             return Ok(Step::Resumed(lsn));
         }
-        self.load_all(&spec).map(Step::Started)
+        let lsn = self.load_all(&spec)?;
+        if self.reload.is_some() {
+            Ok(Step::Reloaded(lsn))
+        } else {
+            Ok(Step::Started(lsn))
+        }
     }
 
     /// Reads the save file, then deletes it, so that a resume that fails
@@ -394,16 +453,30 @@ impl<S: Source> Writer<S> {
     /// Loads every dim and fact into a new store outside the lock, then
     /// swaps it in.
     fn load_all(&mut self, spec: &Spec) -> Result<Lsn, Error> {
+        if let Some(reload) = &mut self.reload {
+            reload.due_at = Instant::now() + reload.every;
+        }
         // WAL the server writes from here on waits for the load.
         let opened = Instant::now();
         let Opened { start, at } = self.source.open(spec)?;
+        // A swap at the position of the last one still gives a new
+        // position, so an ask since the last one gets a whole answer.
+        let start = self
+            .app
+            .applied()
+            .map_or(start, |last| start.max(Lsn(last.0.saturating_add(1))));
         let loads = loads(spec);
         let mut estimates = Vec::new();
         for load in &loads {
             estimates.push(self.source.estimate(&load.names)?);
         }
         let plan = planned(&loads, &estimates);
-        (self.report)(&format!("opened a stream at {start}; {plan}"));
+        let opened_what = if self.reload.is_some() {
+            "a snapshot"
+        } else {
+            "a stream"
+        };
+        (self.report)(&format!("opened {opened_what} at {start}; {plan}"));
         let mut store = Store::new(spec.clone());
         // Before the load, so no row older than the horizon makes a
         // narrow cell, and the load holds only what the store keeps.
@@ -428,6 +501,7 @@ impl<S: Source> Writer<S> {
     /// Swaps `store` in, which holds each commit up to `start` and
     /// nothing written after `opened` that the stream has not given,
     /// and follows the stream from there.
+    /// A reload gives a label, not this: see [`Opened::start`].
     fn follow(
         &mut self,
         mut store: Store,
@@ -441,7 +515,7 @@ impl<S: Source> Writer<S> {
         let mut state = self.app.write();
         // The load touched every view before any ask could read it.
         store.take_touched();
-        state.store = store;
+        let old = mem::replace(&mut state.store, store);
         state.applied = Some(start);
         state.touched.clear();
         state.floor = start;
@@ -457,6 +531,10 @@ impl<S: Source> Writer<S> {
             wal,
             applying: Applying::starting(self.wal_read_at),
         });
+        drop(progress);
+        drop(state);
+        // Outside the lock: a large store takes long to free.
+        drop(old);
         Ok(())
     }
 
@@ -474,6 +552,67 @@ impl<S: Source> Writer<S> {
         let rows = counts.rows.load(Ordering::Relaxed);
         (self.report)(&loaded(load, rows, bytes, seconds));
         Ok(())
+    }
+
+    /// Waits until the round falls due at `due_at`, then runs it. A stop
+    /// ends the wait, but not a round in progress.
+    fn reload_next(&mut self, due_at: Instant) -> Step {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Step::Stopped;
+            }
+            let now = Instant::now();
+            if now >= due_at {
+                return self.round();
+            }
+            thread::sleep((due_at - now).min(STOP_POLL));
+        }
+    }
+
+    /// Loads every table into a new store beside the served one, then
+    /// swaps it in. A failure leaves no state to reset: the served store
+    /// stays, and the next round tries again. Until one round succeeds,
+    /// a round that two stores would push past the memory limit is skipped.
+    fn round(&mut self) -> Step {
+        // shortcut: only the rounds before the first one that fits are
+        // checked; a later round that outgrows the memory limit costs one
+        // restart, then this check holds the new process.
+        if let Some(reload) = &mut self.reload
+            && !reload.fitted
+            && let Some(Memory {
+                resident_bytes,
+                limit_bytes: Some(limit),
+            }) = self.app.memory_readings().last()
+            && resident_bytes.saturating_mul(STORES_IN_A_ROUND) > limit
+        {
+            reload.due_at = Instant::now() + reload.every;
+            (self.report)(&format!(
+                "skipped a reload: two stores need about {} of resident memory, \
+                 and the memory limit is {}",
+                format_mebibytes(resident_bytes.saturating_mul(STORES_IN_A_ROUND)),
+                format_mebibytes(limit)
+            ));
+            return Step::Kept;
+        }
+        let spec = Spec::clone(&self.app.spec);
+        match self.load_all(&spec) {
+            Ok(lsn) => {
+                if let Some(reload) = &mut self.reload {
+                    reload.fitted = true;
+                }
+                Step::Reloaded(lsn)
+            }
+            Err(error) => {
+                let mut progress = self.app.progress();
+                progress.loading = None;
+                let applied = progress.following().applied;
+                drop(progress);
+                (self.report)(&format!(
+                    "the reload failed, and Straum serves the store at {applied}: {error}"
+                ));
+                Step::Kept
+            }
+        }
     }
 
     fn apply_next(&mut self) -> Result<Step, Error> {

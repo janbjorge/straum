@@ -42,6 +42,7 @@ const LISTEN_FLAG: &str = "--listen";
 const HEALTH_LISTEN_FLAG: &str = "--health-listen";
 const ALLOW_HOSTS_FLAG: &str = "--allow-hosts";
 const WAL_FLAG: &str = "--wal";
+const RELOAD_EVERY_FLAG: &str = "--reload-every";
 const PUBLICATION_FLAG: &str = "--publication";
 const ROLE_FLAG: &str = "--role";
 const DSN_FILE_FLAG: &str = "--dsn-file";
@@ -61,11 +62,12 @@ pub(crate) const URL_VARIABLE: &str = "STRAUM_URL";
 /// Each flag of `straum run` and the variable that sets it when the line
 /// does not. Each name is `STRAUM_` and the flag in capitals, so that an
 /// orchestrator can set each flag in the environment.
-pub(crate) const RUN_VARIABLES: [(&str, &str); 15] = [
+pub(crate) const RUN_VARIABLES: [(&str, &str); 16] = [
     (LISTEN_FLAG, "STRAUM_LISTEN"),
     (HEALTH_LISTEN_FLAG, "STRAUM_HEALTH_LISTEN"),
     (ALLOW_HOSTS_FLAG, "STRAUM_ALLOW_HOSTS"),
     (WAL_FLAG, "STRAUM_WAL"),
+    (RELOAD_EVERY_FLAG, "STRAUM_RELOAD_EVERY"),
     (PUBLICATION_FLAG, "STRAUM_PUBLICATION"),
     (DSN_FILE_FLAG, "STRAUM_DSN_FILE"),
     (MAX_LAG_FLAG, "STRAUM_MAX_LAG"),
@@ -192,6 +194,7 @@ const RUN: Facts = Facts {
         HEALTH_LISTEN_FLAG,
         ALLOW_HOSTS_FLAG,
         WAL_FLAG,
+        RELOAD_EVERY_FLAG,
         PUBLICATION_FLAG,
         DSN_FILE_FLAG,
         MAX_LAG_FLAG,
@@ -213,6 +216,7 @@ const PLAN: Facts = Facts {
     help: PLAN_HELP,
     flags: &[
         WAL_FLAG,
+        RELOAD_EVERY_FLAG,
         PUBLICATION_FLAG,
         ROLE_FLAG,
         DSN_FILE_FLAG,
@@ -226,7 +230,7 @@ const PLAN: Facts = Facts {
 const CHECK: Facts = Facts {
     word: "check",
     help: CHECK_HELP,
-    flags: &[WAL_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
+    flags: &[WAL_FLAG, RELOAD_EVERY_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
     switches: &[],
     operand: Operand::Spec,
 };
@@ -477,8 +481,12 @@ pub(crate) enum UsageError {
         flag: &'static str,
         other: &'static str,
     },
-    /// `run`, or `plan` printing the setup, without `--wal`.
+    /// `run`, `check`, or `plan` printing the setup, without `--wal` or
+    /// `--reload-every`.
     NeedsWal(Name),
+    /// `--max-lag` at or below `--reload-every`: the lag grows to the
+    /// interval between two rounds, so `/readyz` would turn off.
+    LagWithinReload,
 }
 
 impl Display for UsageError {
@@ -530,9 +538,12 @@ impl Display for UsageError {
             }
             UsageError::NeedsWal(command) => write!(
                 formatter,
-                "straum {} needs --wal logical or --wal physical",
+                "straum {} needs --wal logical, --wal physical or --reload-every",
                 command.as_str()
             ),
+            UsageError::LagWithinReload => {
+                formatter.write_str("--max-lag must be longer than --reload-every")
+            }
         }
     }
 }
@@ -782,6 +793,10 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     };
     let replication = flags.replication(Name::Run)?;
     let is_physical = matches!(replication, Replication::Physical { .. });
+    let cannot_resume = match replication {
+        Replication::Reload { .. } => "a reload does not resume",
+        Replication::Logical | Replication::Physical { .. } => "the logical stream cannot resume",
+    };
     // Straum ignores the variable when it does not apply, so that one set
     // of variables can serve both WALs. It refuses the flag.
     let on_line = |flag| {
@@ -791,14 +806,14 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     };
     let needing_physical = [
         (MAX_PAGE_MEMORY_FLAG, None),
-        (SAVE_DIR_FLAG, Some("the logical stream cannot resume")),
+        (SAVE_DIR_FLAG, Some(cannot_resume)),
     ];
     for (flag, why) in needing_physical {
         if on_line(flag) && !is_physical {
             return Err(UsageError::NeedsPhysical { flag, why });
         }
     }
-    let max_lag = flags.parsed(MAX_LAG_FLAG, LIMITS.max_lag, lag, MAX_LAG_TAKES)?;
+    let max_lag = max_lag(flags, replication)?;
     let max_retained_wal = flags.parsed(
         MAX_RETAINED_WAL_FLAG,
         LIMITS.max_retained_wal,
@@ -844,6 +859,17 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
         save_dir: flags.text(SAVE_DIR_FLAG).filter(|_| is_physical),
         save_every: flags.parsed(SAVE_EVERY_FLAG, SAVE_EVERY, seconds, SAVE_EVERY_TAKES)?,
     }))
+}
+
+/// `--max-lag`, which in the reload mode must be longer than the interval.
+fn max_lag(flags: &Flags, replication: Replication) -> Result<Duration, UsageError> {
+    let max_lag = flags.parsed(MAX_LAG_FLAG, LIMITS.max_lag, lag, MAX_LAG_TAKES)?;
+    if let Replication::Reload { every } = replication
+        && max_lag <= every
+    {
+        return Err(UsageError::LagWithinReload);
+    }
+    Ok(max_lag)
 }
 
 /// A word that starts a flag: `--url`, or `--url=VALUE` with its value
@@ -1058,6 +1084,18 @@ impl Flags {
     }
 
     fn replication(&self, command: Name) -> Result<Replication, UsageError> {
+        let reload_every = self.given(RELOAD_EVERY_FLAG);
+        if reload_every.is_some() && self.given(WAL_FLAG).is_some() {
+            return Err(UsageError::Together {
+                flag: RELOAD_EVERY_FLAG,
+                other: WAL_FLAG,
+            });
+        }
+        // The writer adds the interval to the clock, as a client adds its
+        // timeout, so the two take the same range.
+        if let Some(every) = self.parsed_if_given(RELOAD_EVERY_FLAG, timeout, TIMEOUT_TAKES)? {
+            return Ok(Replication::Reload { every });
+        }
         let Some(given) = self.given(WAL_FLAG) else {
             return Err(UsageError::NeedsWal(command));
         };

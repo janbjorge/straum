@@ -47,9 +47,20 @@ rootCert:
 # wal is the WAL straum reads: "logical", logical decoding through the
 # publication, or "physical", the WAL wal_level replica writes, for a server
 # that can't take the restart logical decoding needs. Run
-# `straum plan --wal physical` for its setup. Required: the chart assumes
-# neither.
+# `straum plan --wal physical` for its setup. Required without
+# reloadEvery: the chart assumes neither.
 wal: ""
+
+# reloadEvery, above 0, selects the reload mode: straum reads no WAL,
+# and reads every table again in one snapshot each reloadEvery seconds.
+# The chart passes it as --reload-every. The role then needs only SELECT
+# on the spec's tables; run `straum plan --reload-every SECONDS` for its
+# setup. Keep wal "" with it. Set maxLag above the interval plus the
+# time of a round, or /readyz turns off before each swap. A round holds
+# two stores in memory, so size maxMemory and resources.limits.memory
+# above two times the store. The chart saves nothing in this mode. 0,
+# the default, is off.
+reloadEvery: 0
 
 # maxPageMemory, with wal "physical", is how many bytes of rows straum may
 # hold from the WAL, pages changed since the last checkpoint and changes of
@@ -133,7 +144,8 @@ maxAnswerRows: 100000
 # restart resumes from the file instead of a full load. The chart passes
 # --save-dir /var/lib/straum. PostgreSQL stays the source of truth: each
 # start checks the file against the server, and loads in full when a
-# check fails. With wal "logical" the chart saves nothing.
+# check fails. With wal "logical" or reloadEvery the chart saves
+# nothing.
 save:
   # save.enabled passes --save-dir. By default the save file is on an
   # emptyDir, which survives a restart of the container but not a deploy.
@@ -162,7 +174,8 @@ save:
   every: 300
 
 # replicaCount is how many pods run. Each holds its own replication slot
-# and walsender on PostgreSQL, so keep it low.
+# and walsender on PostgreSQL, so keep it low. In the reload mode, a pod
+# holds no slot, and each pod reads every table on each interval.
 replicaCount: 1
 
 # progressDeadlineSeconds is how long a new pod may take to turn ready

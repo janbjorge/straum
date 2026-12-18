@@ -213,6 +213,7 @@ fn checked_step(
             lsn
         }
         Ok(Step::Stopped) => panic!("nothing stops the writer"),
+        Ok(Step::Reloaded(_) | Step::Kept) => panic!("nothing reloads"),
         Err(error) => {
             assert!(!matches!(error, Error::Save(_)), "{error}");
             tally.failed += 1;

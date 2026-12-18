@@ -685,3 +685,102 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "spec: set the Straum SQL spec"
+
+  - it: reloads every table on the interval, with no WAL
+    template: deployment.yaml
+    set:
+      wal: ""
+      reloadEvery: 60
+      maxLag: 120
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - run
+            - /etc/straum/spec.sql
+            - --listen
+            - 0.0.0.0:8080
+            - --health-listen
+            - 0.0.0.0:8081
+            - --publication
+            - straum
+            - --max-lag
+            - "120"
+            - --max-retained-wal
+            - 4Gi
+            - --max-transaction-rows
+            - "100000"
+            - --max-answer-rows
+            - "100000"
+            - --max-stream-memory
+            - 256Mi
+            - --reload-every
+            - "60"
+
+  - it: refuses a WAL with the reload mode
+    template: deployment.yaml
+    set:
+      reloadEvery: 60
+      maxLag: 120
+    asserts:
+      - failedTemplate:
+          errorPattern: "reloadEvery: "
+
+  - it: needs a WAL or the reload mode
+    template: deployment.yaml
+    set:
+      wal: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "wal: .*or set reloadEvery"
+
+  - it: refuses a lag limit at the reload interval
+    template: deployment.yaml
+    set:
+      wal: ""
+      reloadEvery: 60
+      maxLag: 60
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxLag: must be longer than reloadEvery"
+
+  - it: takes a lag limit just above the reload interval
+    template: deployment.yaml
+    set:
+      wal: ""
+      reloadEvery: 60
+      maxLag: 61
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --reload-every
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "61"
+
+  - it: saves nothing in the reload mode
+    template: deployment.yaml
+    set:
+      wal: ""
+      reloadEvery: 60
+      maxLag: 120
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --save-dir
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: save
+          any: true
+
+  - it: refuses a claim in the reload mode
+    template: deployment.yaml
+    set:
+      wal: ""
+      reloadEvery: 60
+      maxLag: 120
+      save.persistent: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "save.persistent: takes wal physical"

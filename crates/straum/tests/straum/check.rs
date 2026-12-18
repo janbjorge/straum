@@ -4,7 +4,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use crate::{PostgresContainer, SPEC, Scratch, TABLES, output, postgres, set_up, straum};
+use crate::{
+    PostgresContainer, SPEC, Scratch, TABLES, output, postgres, set_up, set_up_reload, straum,
+};
 
 /// `straum check` fails with exit 1 where a start would, and logs each
 /// problem. It passes once the setup is whole. `--wal` reaches the
@@ -191,4 +193,30 @@ fn a_service_names_the_server(
         stderr.contains("definition of service \"missing\" not found"),
         "{stderr}"
     );
+}
+
+/// A role with only SELECT, on tables with no publication and the default
+/// replica identity, passes the checks of a reload and fails those of the
+/// logical stream.
+#[test]
+fn check_takes_reload_every() {
+    let pg = postgres();
+    pg.psql(TABLES);
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    set_up_reload(&pg, &spec);
+    let passed = (
+        Some(0),
+        format!("{spec}: the setup check found no problem\n"),
+        String::new(),
+    );
+    assert_eq!(check_in(&pg, &spec, &["--reload-every", "60"]), passed);
+    let (code, stdout, stderr) = check_in(&pg, &spec, &["--wal", "logical"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+}
+
+/// The output of `straum check` with `mode` as the role `straum` of `pg`.
+fn check_in(pg: &PostgresContainer, spec: &str, mode: &[&str]) -> (Option<i32>, String, String) {
+    let mut command = straum(&["check", spec]);
+    output(command.args(mode).env("STRAUM_DSN", pg.dsn("straum")))
 }

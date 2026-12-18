@@ -40,11 +40,12 @@ fn variable_of(flag: &str) -> String {
 
 /// Each flag of `straum run`, a value for it, and a different value. The
 /// line has `--wal physical`, so that `--max-page-memory` applies.
-const RUN_VALUES: [(&str, &str, &str); 15] = [
+const RUN_VALUES: [(&str, &str, &str); 16] = [
     ("--listen", "0.0.0.0:8080", "127.0.0.1:9"),
     ("--health-listen", "0.0.0.0:8081", "127.0.0.1:10"),
     ("--allow-hosts", "straum:8080,localhost:8080", "straum"),
     ("--wal", "physical", "logical"),
+    ("--reload-every", "10", "20"),
     ("--publication", "p", "q"),
     ("--dsn-file", "/run/secrets/dsn", "d"),
     ("--max-lag", "5", "6"),
@@ -59,10 +60,10 @@ const RUN_VALUES: [(&str, &str, &str); 15] = [
 ];
 
 /// `run s`, with `flag` and its value, and with `--wal physical` unless
-/// `flag` is `--wal`.
+/// `flag` is `--wal` or `--reload-every`.
 fn run_line(flag: Option<(&str, &str)>) -> Vec<String> {
     let mut line = args("run s");
-    if flag.map(|(flag, _)| flag) != Some(WAL_FLAG) {
+    if !flag.is_some_and(|(flag, _)| [WAL_FLAG, RELOAD_EVERY_FLAG].contains(&flag)) {
         line.extend(args("--wal physical"));
     }
     if let Some((flag, value)) = flag {
@@ -91,8 +92,10 @@ fn each_run_flag_reads_its_variable() {
     for (flag, value, _) in RUN_VALUES {
         let variable = variable_of(flag);
         let set = with_variables(&[(variable.as_str(), value)]);
-        let read = command(&run_line(None), &set);
-        let flagged = command_of(&run_line(Some((flag, value))));
+        let line = run_line(Some((flag, value)));
+        // The same line without the flag and its value.
+        let read = command(&line[..line.len() - 2], &set);
+        let flagged = command_of(&line);
         assert!(flagged.is_ok(), "{flag}: {flagged:?}");
         assert_eq!(read, flagged, "{variable}={value}");
     }
@@ -204,7 +207,7 @@ fn an_empty_variable_is_unset() {
     assert_eq!(command(&line, &set), command_of(&line));
     assert_eq!(
         usage_with("run s", &set),
-        "straum run needs --wal logical or --wal physical"
+        "straum run needs --wal logical, --wal physical or --reload-every"
     );
 }
 
@@ -296,13 +299,13 @@ fn plan_and_check_do_not_read_the_run_variables() {
     ]);
     assert_eq!(
         usage_with("plan s", &set),
-        "straum plan needs --wal logical or --wal physical"
+        "straum plan needs --wal logical, --wal physical or --reload-every"
     );
     let line = args("plan s --wal logical");
     assert_eq!(command(&line, &set), command_of(&line));
     assert_eq!(
         usage_with("check s", &set),
-        "straum check needs --wal logical or --wal physical"
+        "straum check needs --wal logical, --wal physical or --reload-every"
     );
     let line = args("check s --wal logical");
     assert_eq!(command(&line, &set), command_of(&line));
@@ -1032,22 +1035,25 @@ fn wal_flags_say_what_they_take() {
             "--wal takes logical or physical, not \"both\"",
         ),
         ("run s --wal", "--wal needs a value"),
-        ("run s", "straum run needs --wal logical or --wal physical"),
+        (
+            "run s",
+            "straum run needs --wal logical, --wal physical or --reload-every",
+        ),
         (
             "run s --max-page-memory 1Gi",
-            "straum run needs --wal logical or --wal physical",
+            "straum run needs --wal logical, --wal physical or --reload-every",
         ),
         (
             "plan s",
-            "straum plan needs --wal logical or --wal physical",
+            "straum plan needs --wal logical, --wal physical or --reload-every",
         ),
         (
             "check s",
-            "straum check needs --wal logical or --wal physical",
+            "straum check needs --wal logical, --wal physical or --reload-every",
         ),
         (
             "plan s --out setup.sql",
-            "straum plan needs --wal logical or --wal physical",
+            "straum plan needs --wal logical, --wal physical or --reload-every",
         ),
         (
             "run s --wal logical --max-page-memory 1Gi",
@@ -1143,6 +1149,185 @@ fn max_lag_is_at_least_two_seconds() {
         usage("run s --wal logical --max-lag 1"),
         "--max-lag takes whole seconds of 2 or more, not \"1\""
     );
+}
+
+/// The reload mode, every `seconds`.
+fn reload(seconds: u64) -> Replication {
+    Replication::Reload {
+        every: Duration::from_secs(seconds),
+    }
+}
+
+/// `--reload-every` alone selects the reload mode. The limits of the
+/// streams are taken.
+#[test]
+fn run_takes_reload_every() {
+    let Ok(Command::Run(run)) = command_of(&args("run s --reload-every 10")) else {
+        panic!("--reload-every 10");
+    };
+    assert_eq!(run.replication, reload(10));
+    assert_eq!(run.limits, LIMITS);
+    assert_eq!(run.save_dir, None);
+    let line = "run s --reload-every 10 --max-retained-wal 1Gi --max-stream-memory 1Gi \
+                --max-transaction-rows 5 --publication p --save-every 60";
+    let Ok(Command::Run(run)) = command_of(&args(line)) else {
+        panic!("{line}");
+    };
+    assert_eq!(run.replication, reload(10));
+}
+
+#[test]
+fn check_takes_reload_every() {
+    assert_eq!(
+        command_of(&args("check s --reload-every 60")),
+        Ok(Command::Check(Check {
+            spec: "s".into(),
+            replication: reload(60),
+            publication: PUBLICATION.into(),
+            dsn_file: None,
+        }))
+    );
+}
+
+#[test]
+fn plan_takes_reload_every() {
+    let Ok(Command::Plan(plan)) = command_of(&args("plan s --reload-every 60")) else {
+        panic!("plan s --reload-every 60");
+    };
+    let setup = Printed::Setup {
+        replication: reload(60),
+    };
+    assert_eq!(plan.printed, setup);
+}
+
+/// `straum run` reads `STRAUM_RELOAD_EVERY`, and `plan` and `check` do
+/// not.
+#[test]
+fn reload_every_reads_its_variable() {
+    let set = with_variables(&[("STRAUM_RELOAD_EVERY", "10")]);
+    let Ok(Command::Run(run)) = command(&args("run s"), &set) else {
+        panic!("STRAUM_RELOAD_EVERY=10");
+    };
+    assert_eq!(run.replication, reload(10));
+    assert_eq!(
+        usage_with("check s", &set),
+        "straum check needs --wal logical, --wal physical or --reload-every"
+    );
+    let zero = with_variables(&[("STRAUM_RELOAD_EVERY", "0")]);
+    assert_eq!(
+        usage_with("run s", &zero),
+        "STRAUM_RELOAD_EVERY takes whole seconds from 1 to 86400, not \"0\""
+    );
+}
+
+#[test]
+fn reload_every_and_wal_do_not_go_together() {
+    let together = "--reload-every and --wal don't go together";
+    for line in [
+        "run s --reload-every 10 --wal logical",
+        "run s --wal physical --reload-every 10",
+        "check s --reload-every 10 --wal logical",
+        "plan s --reload-every 10 --wal physical",
+    ] {
+        assert_eq!(usage(line), together, "{line}");
+    }
+}
+
+/// A variable of one mode and a flag of the other are refused too: the
+/// two do not go together from any source.
+#[test]
+fn reload_every_and_wal_from_straum_wal_do_not_go_together() {
+    let together = "--reload-every and --wal don't go together";
+    let wal = with_variables(&[("STRAUM_WAL", "logical")]);
+    assert_eq!(usage_with("run s --reload-every 10", &wal), together);
+    let every = with_variables(&[("STRAUM_RELOAD_EVERY", "10")]);
+    assert_eq!(usage_with("run s --wal logical", &every), together);
+    let both = with_variables(&[("STRAUM_WAL", "physical"), ("STRAUM_RELOAD_EVERY", "10")]);
+    assert_eq!(usage_with("run s", &both), together);
+}
+
+/// The interval takes the range of `--timeout`: the writer adds it to
+/// the clock.
+#[test]
+fn reload_every_zero_is_refused() {
+    for line in [
+        "run s --reload-every 0",
+        "check s --reload-every 0",
+        "plan s --reload-every 0",
+    ] {
+        assert_eq!(
+            usage(line),
+            "--reload-every takes whole seconds from 1 to 86400, not \"0\"",
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn reload_every_above_a_day_is_refused() {
+    for every in ["86401", "18446744073709551615"] {
+        assert_eq!(
+            usage(&format!("check s --reload-every {every}")),
+            format!("--reload-every takes whole seconds from 1 to 86400, not \"{every}\"")
+        );
+    }
+    let Ok(Command::Check(check)) = command_of(&args("check s --reload-every 86400")) else {
+        panic!("--reload-every 86400");
+    };
+    assert_eq!(check.replication, reload(86400));
+}
+
+/// The lag grows until the next round swaps a store in, so `--max-lag`,
+/// given or its default of 30, must be longer than the interval.
+#[test]
+fn max_lag_at_reload_every_is_refused() {
+    let within = "--max-lag must be longer than --reload-every";
+    assert_eq!(usage("run s --reload-every 10 --max-lag 10"), within);
+    assert_eq!(usage("run s --reload-every 30"), within);
+    let set = with_variables(&[("STRAUM_MAX_LAG", "10")]);
+    assert_eq!(usage_with("run s --reload-every 10", &set), within);
+    for (line, lag) in [
+        ("run s --reload-every 10 --max-lag 11", 11),
+        ("run s --reload-every 29", 30),
+    ] {
+        let Ok(Command::Run(run)) = command_of(&args(line)) else {
+            panic!("{line}");
+        };
+        assert_eq!(run.limits.max_lag, Duration::from_secs(lag), "{line}");
+    }
+}
+
+/// A reload has no save file. The flags are refused and their variables
+/// ignored, as with `--wal logical`.
+#[test]
+fn save_dir_with_reload_every_is_refused() {
+    assert_eq!(
+        usage("run s --reload-every 10 --save-dir /data"),
+        "--save-dir takes --wal physical: a reload does not resume"
+    );
+    assert_eq!(
+        usage("run s --reload-every 10 --max-page-memory 1Gi"),
+        "--max-page-memory takes --wal physical"
+    );
+    let set = with_variables(&[
+        ("STRAUM_SAVE_DIR", "/data"),
+        ("STRAUM_MAX_PAGE_MEMORY", "lots"),
+    ]);
+    let Ok(Command::Run(run)) = command(&args("run s --reload-every 10"), &set) else {
+        panic!("STRAUM_SAVE_DIR=/data");
+    };
+    assert_eq!(run.save_dir, None);
+    assert_eq!(run.replication, reload(10));
+}
+
+#[test]
+fn needs_wal_names_reload_every() {
+    for name in ["run", "plan", "check"] {
+        assert_eq!(
+            usage(&format!("{name} s")),
+            format!("straum {name} needs --wal logical, --wal physical or --reload-every")
+        );
+    }
 }
 
 #[test]

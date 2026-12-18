@@ -56,6 +56,20 @@ last figure. A cap on cells was
 rejected: a cell took from 33 to 177 bytes in the benchmark's runs, so
 a count of cells bounds bytes only loosely.
 
+A reload round holds two stores until the swap. Before a round,
+Straum skips it when twice the last reading of resident memory is more
+than `--max-memory`, and tries again one interval later. Only the
+rounds before the first round that succeeds get this check. Resident
+memory may not fall when Straum releases a store, so a check of each
+round could skip every round. A later round that outgrows the limit
+ends Straum through the memory watch, and the new process checks its
+first round again.
+
+If the store needs more than half of `--max-memory`, Straum skips
+each round and logs the skip at each interval. It serves the store of
+the first load, so `/readyz` turns off past `--max-lag`, and `/livez`
+stays on. The operator must raise `--max-memory` and the memory limit.
+
 ## Consequences
 
 - One cell form; an ask, a change and a dim change never wait on disk.

@@ -311,7 +311,8 @@ pub(crate) fn check(
     let mut problems = Vec::new();
     check_server(catalog, publication, replication, &mut problems);
     // A replication connection it names may confirm commits alone.
-    if standby::names_standby(&catalog.synchronous_standby_names, APPLICATION_NAME) {
+    let streams = !matches!(replication, Replication::Reload { .. });
+    if streams && standby::names_standby(&catalog.synchronous_standby_names, APPLICATION_NAME) {
         problems.push(Problem::Server(ServerProblem::SynchronousStandby {
             setting: catalog.synchronous_standby_names.clone(),
         }));
@@ -395,7 +396,9 @@ fn check_server(
         Replication::Logical if !catalog.major().slot_turns_decoding_on() => &["logical"],
         _ => &["replica", "logical"],
     };
-    if !enough.contains(&catalog.wal_level.as_str()) {
+    // A reload reads no WAL, so any level serves.
+    let reload = matches!(replication, Replication::Reload { .. });
+    if !reload && !enough.contains(&catalog.wal_level.as_str()) {
         problems.push(Problem::Server(ServerProblem::WalLevel {
             wal_level: catalog.wal_level.clone(),
             enough,
@@ -433,6 +436,7 @@ fn check_server(
                 problems.push(Problem::Server(ServerProblem::WalCompressionZstd));
             }
         }
+        Replication::Reload { .. } => {}
     }
     // Pages hold text in the database's encoding, which the physical
     // stream reads as UTF-8; a connection is sent text in it. SQL_ASCII
@@ -623,7 +627,7 @@ fn check_reads(
         }));
     }
     // An unlogged table writes no WAL; a publication refuses it.
-    if !logical && class.persistence == "u" {
+    if matches!(replication, Replication::Physical { .. }) && class.persistence == "u" {
         problems.push(names.table_problem(TableProblem::Unlogged));
     }
     if logical && class.row_filter {
@@ -691,7 +695,7 @@ impl ColumnReader<'_> {
         };
         // A virtual column's value is computed as it is read; the pages
         // hold none.
-        if column.generated == "v" && self.replication != Replication::Logical {
+        if column.generated == "v" && matches!(self.replication, Replication::Physical { .. }) {
             return Err(self.problem(column_name, ColumnProblem::Virtual));
         }
         if let Some(published) = self.published

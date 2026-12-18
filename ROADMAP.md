@@ -22,6 +22,16 @@ These steps remain:
 2. Find out if users want this. Show it in a Show HN post and in a
    Railway template.
 
+## Now: the reload mode
+
+`straum run`, `straum check` and `straum plan` take
+`--reload-every` (ADR-0028). These steps remain:
+
+1. A save file in the reload mode, so that a restart serves the last
+   store. Straum refuses `--save-dir` with `--reload-every` now.
+2. A time bound of the load, so that a round reads only the rows that
+   the store keeps.
+
 ## Next: the frame of an answer
 
 An answer is a frame: the columns, then the rows (ADR-0025). Each

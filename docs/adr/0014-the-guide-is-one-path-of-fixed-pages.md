@@ -1,6 +1,6 @@
 # ADR-0014: The guide is one path of fixed pages
 
-Status: Accepted 2026-11-16; revised 2026-12-08
+Status: Accepted 2026-11-16; revised 2026-12-18
 
 ## Context
 
@@ -35,17 +35,21 @@ before leaves:
    one or the physical stream;
    comparing an ask with SQL, and the steps on the database itself.
 4. `how-it-works.md`, how it works: load, follow, cells, dims, the
-   physical stream's mechanism, `as_of` and its consistency.
+   physical stream's mechanism, the reload mode, `as_of` and its
+   consistency.
 5. `aggregates.md`, what a measure costs: merging, deletes, what a
    cell keeps per measure.
 6. `postgresql.md`, connecting a database: logical and physical setup,
-   the start checks, what Straum costs the server.
+   the setup of the reload mode, the start checks, what Straum costs
+   the server and what a reload round costs it.
 7. `deploy.md`, running it for real: the binary, the image, and what
    Straum requires on Kubernetes, Docker Compose and Amazon ECS. The
    commands that set each one up live in the file, not on the
    page. Chart values live in `deploy/helm/straum/README.md`; each
    other file under `deploy/` opens with a comment.
-8. `performance.md`, what to expect: the benchmark and memory sizing.
+   It also owns the lag and the interval of the reload mode.
+8. `performance.md`, what to expect: the benchmark and memory sizing,
+   with the memory of a reload round.
 
 Off the path, looked up rather than read:
 

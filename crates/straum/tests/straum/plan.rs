@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
 
 use crate::{SPEC, Scratch, output, straum};
 
@@ -349,4 +350,32 @@ fn plan_can_write_the_setup_sql() {
     assert_eq!((code, stdout.as_str()), (Some(1), ""));
     let start = format!("straum: writing {missing}: ");
     assert!(stderr.starts_with(&start), "{stderr}");
+}
+
+/// `--reload-every` prints the role and its grants only: no WAL setting,
+/// no replication, no publication and no replica identity.
+#[test]
+fn plan_prints_the_reload_setup() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let parsed = straum_notation::parse(SPEC).unwrap();
+    let (code, stdout, stderr) = output(&mut straum(&["plan", &spec, "--reload-every", "60"]));
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let reload = straum_pg::Replication::Reload {
+        every: Duration::from_secs(60),
+    };
+    assert_eq!(
+        stdout,
+        straum_pg::plan(&parsed, "straum", "straum", None, reload)
+    );
+    let line = "-- --reload-every: no WAL setting; the role needs only SELECT on the tables.\n";
+    assert!(stdout.contains(line), "{stdout}");
+    for absent in [
+        "REPLICATION",
+        "PUBLICATION",
+        "REPLICA IDENTITY",
+        "wal_level",
+    ] {
+        assert!(!stdout.contains(absent), "{absent}: {stdout}");
+    }
 }

@@ -3,10 +3,11 @@
 Straum needs PostgreSQL 17 or newer, self-hosted or managed, and no
 extension; its tests run on 17, 18 and 19. It connects as a role that
 is not a superuser. A table owner runs the setup SQL, and a superuser
-or the managed service gives the role replication.
+or the managed service gives the role replication. The [reload
+mode](#reload-mode) needs no replication.
 
-`--wal` picks the stream. `straum run` needs it, and so does
-`straum plan` when it prints the setup SQL.
+`--wal` picks the stream. `straum run` needs it or `--reload-every`,
+and so does `straum plan` when it prints the setup SQL.
 Logical decoding reads changes through a publication; the physical
 write-ahead log (WAL) reads the WAL itself. The server's `wal_level`
 decides which it can serve:
@@ -64,6 +65,28 @@ straum check usage.sql --wal physical
 
 The check opens a replication connection, so it shows the same
 refusal ([straum check](cli.md#straum-check)).
+
+### Reload mode
+
+Use the reload mode on a managed PostgreSQL service that does not give
+the `REPLICATION` attribute or logical decoding. With `--reload-every
+SECONDS`, Straum follows no stream. It reads every table of the spec
+again on each interval ([The reload
+mode](how-it-works.md#the-reload-mode)). The role needs only `SELECT`
+on the tables. The server needs no `wal_level` change, no publication
+and no `REPLICA IDENTITY`.
+
+`straum plan usage.sql --reload-every 60` prints only the role and
+its grants. This line comes in place of the `wal_level` lines:
+
+```sql
+-- --reload-every: no WAL setting; the role needs only SELECT on the tables.
+```
+
+`straum check usage.sql --reload-every 60` opens no replication
+connection. It still refuses a standby: give Straum the DSN of the
+primary. [What Straum checks at start](#what-straum-checks-at-start)
+gives the other checks of this mode.
 
 ## 1. Run the setup SQL
 
@@ -124,7 +147,8 @@ and `--publication`.
 
 A managed service has no superuser. Each service gives the superuser
 lines of the setup SQL its own way, and its own page tells how. Where a
-service gives no physical stream, use `--wal logical`.
+service gives no physical stream, use `--wal logical`. Where it gives
+no logical decoding either, use the [reload mode](#reload-mode).
 
 | Service | Logical decoding on 17 and 18 | Replication for the role |
 | --- | --- | --- |
@@ -200,12 +224,12 @@ read a part of the password as the host or the database. Straum does
 not find each raw `?`: a `?` before a `/` hides a later `@` from its
 check. Percent-encode all three in each password.
 
-The role has the `REPLICATION` attribute, so its DSN gives more than the
-`SELECT` grants show. A holder of the DSN can open a slot of its own and
-read every change in the database, past each grant and each row-level
-security policy. With `--wal physical` it reads the WAL of every
-database on the server. Protect the DSN as you protect a superuser
-secret.
+With `--wal`, the role has the `REPLICATION` attribute, so its DSN
+gives more than the `SELECT` grants show. A holder of the DSN can open
+a slot of its own and read every change in the database, past each
+grant and each row-level security policy. With `--wal physical` it
+reads the WAL of every database on the server. Protect the DSN as you
+protect a superuser secret.
 
 An empty `STRAUM_DSN` counts as unset, but an empty DSN file fails: a
 secret that is mounted empty does not fall back to libpq's variables.
@@ -340,8 +364,8 @@ Straum connects with `application_name` `straum` and confirms each
 commit it reads. A `synchronous_standby_names` holding `*` or `straum`
 could count it as a synchronous standby: a commit only Straum
 confirmed is then lost on failover, and a Straum stopped holds up
-commits. Straum refuses to start under one, and stops when a reload
-sets one. List your standbys by name instead.
+commits. Straum refuses to start under one, and stops when a
+configuration reload sets one. List your standbys by name instead.
 
 ```text
 the server is a standby in recovery; give Straum the primary's DSN
@@ -379,11 +403,16 @@ usage: public.events is unlogged, so the WAL holds none of its changes: ALTER TA
 usage: column kind of public.events is virtual, so the WAL holds no value of it; --wal physical needs it STORED
 ```
 
-A start waits for every writing transaction open when it began, in any
-database on the server, to end. The physical WAL also waits for
-PostgreSQL to log which transactions run (the `GRANT EXECUTE` speeds
-that up) and for the commits it read to reach the load's snapshot.
-After a minute Straum names what holds it back and stops:
+The reload mode checks the first list, except
+`synchronous_standby_names`, and refuses a `SQL_ASCII` database. It
+does not check `wal_level`, the publication or `REPLICA IDENTITY`.
+
+A start of a stream waits for every writing transaction open when it
+began, in any database on the server, to end. The physical WAL also
+waits for PostgreSQL to log which transactions run (the `GRANT
+EXECUTE` speeds that up) and for the commits it read to reach the
+load's snapshot. After a minute Straum names what holds it back and
+stops:
 
 ```text
 the start waited 60 s for transactions open on the server to end before its slot could be made: xid 7512; a long or prepared one (pg_prepared_xacts) holds the start back
@@ -414,14 +443,14 @@ the start waited 5 s for a lock on public.events; another session holds or waits
 
 ## What Straum costs the server
 
-Each Straum takes one replication connection and one slot, out of
-`max_wal_senders` and `max_replication_slots`, of which managed
-services often keep some. It also opens plain connections: one for
-the WAL position, one for the watchdog, one for the load while the
-tables load, and with `--wal physical` one more for table layouts; a
-role `CONNECTION LIMIT` needs room for them. Run one Straum per
-database: a second needs another slot and load, and with logical
-decoding the server decodes the WAL once for each.
+Each Straum on a stream takes one replication connection and one slot,
+out of `max_wal_senders` and `max_replication_slots`, of which managed
+services often keep some. It also opens plain connections: one for the
+WAL position, one for the watchdog, one for the load while the tables
+load, and with `--wal physical` one more for table layouts; a role
+`CONNECTION LIMIT` needs room for them. Run one Straum per database: a
+second needs another slot and load, and with logical decoding the server
+decodes the WAL once for each.
 
 The server keeps WAL until Straum confirms it has read it, every
 second; the commits read and not yet applied wait in Straum's memory,
@@ -478,6 +507,19 @@ however many views read it. A table that is both a dim and a fact table
 is read once for each. Each load's snapshot holds back vacuum for the
 whole database and makes `ALTER TABLE` on its tables wait. Straum ends
 it right after the last table loads.
+
+In the reload mode, each round is such a load. A round is one
+read-only `REPEATABLE READ` transaction, so it holds back vacuum for
+its time. It holds each spec table in `ACCESS SHARE` mode until it
+ends, so a statement that rewrites or drops a spec table waits for
+it. A round waits at most 5 seconds for each lock, as a start does,
+and then fails.
+
+The reload mode takes no slot and no replication connection. Straum
+keeps one plain connection, idle between rounds, and opens a new one
+for each round. Each read of a round fails after 60 s with no bytes
+from the server. A failed round keeps the served store
+([Reload mode](deploy.md#reload-mode)).
 
 The slot is temporary, so PostgreSQL drops it when the connection
 closes, crashes and deleted pods included. It does not move to a

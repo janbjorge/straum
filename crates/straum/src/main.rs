@@ -645,18 +645,18 @@ fn run(
     start_memory_watch(max_memory, app.memory_readings())?;
     // Before the first connect, so a usage or bind error stands alone.
     warn_plain_text(&dsn);
-    let mut writer = Writer::new(
-        app.clone(),
-        Postgres::new(
-            dsn,
-            &publication,
-            max_transaction_rows,
-            limits.max_retained_wal,
-            replication,
-            limits.max_stream_memory,
-        ),
-    )
-    .reporting(log);
+    let postgres = Postgres::new(
+        dsn,
+        &publication,
+        max_transaction_rows,
+        limits.max_retained_wal,
+        replication,
+        limits.max_stream_memory,
+    );
+    let mut writer = Writer::new(app.clone(), postgres).reporting(log);
+    if let Replication::Reload { every } = replication {
+        writer = writer.reloading(every);
+    }
     let saves_at_stop = saved.is_some();
     if let Some(saved) = saved {
         writer = writer.saving(Box::new(saved), save_every);
@@ -804,7 +804,8 @@ fn run_writer(mut writer: Writer<Postgres>) {
             Ok(Step::Resumed(lsn)) => {
                 log(&format!("resumed from the save file; streaming from {lsn}"));
             }
-            Ok(Step::Applied(_)) => {}
+            Ok(Step::Reloaded(lsn)) => log(&format!("loaded every table; serving {lsn}")),
+            Ok(Step::Applied(_) | Step::Kept) => {}
             Ok(Step::Stopped) => return,
             Err(error) => {
                 log(&error.to_string());

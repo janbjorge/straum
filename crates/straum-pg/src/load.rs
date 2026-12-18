@@ -62,14 +62,15 @@ pub(crate) fn estimate(connection: &mut Connection, table: &Checked) -> Result<E
 
 /// Loads `tables`, spec tables that read one table of PostgreSQL, whole
 /// into the store, in the connection's snapshot: one copy of the table
-/// carries the columns of them all. The stream, which reads on meanwhile,
-/// is checked after each batch, and `counts` takes the batch's rows and
-/// what the stream holds. `max_stream_memory` bounds the bytes of a batch.
+/// carries the columns of them all. The stream, if any, reads on
+/// meanwhile and is checked after each batch, and `counts` takes the
+/// batch's rows and what the stream holds. A reload has no stream.
+/// `max_stream_memory` bounds the bytes of a batch.
 pub(crate) fn tables(
     connection: &mut Connection,
     tables: &[&Checked],
     store: &mut Store,
-    stream: &mut Stream,
+    mut stream: Option<&mut Stream>,
     counts: &LoadCounts,
     max_stream_memory: usize,
 ) -> Result<(), Error> {
@@ -91,6 +92,9 @@ pub(crate) fn tables(
         }
         let read = u64::try_from(batch.len() / width).unwrap_or(u64::MAX);
         counts.rows.fetch_add(read, Ordering::Relaxed);
+        let Some(stream) = stream.as_deref_mut() else {
+            return Ok(());
+        };
         (counts.held_bytes).store(stream.held_bytes(), Ordering::Relaxed);
         stream.check()
     })

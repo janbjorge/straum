@@ -8,7 +8,8 @@
 //! stream's thread reads beside the loads, and each load checks it has not
 //! failed. A resume of the physical stream streams from a saved redo
 //! point and loads nothing (ADR-0027). A plain connection on the side
-//! reads the server's WAL position.
+//! reads the server's WAL position. A reload reads every table in one
+//! snapshot on one plain connection, with no slot and no stream.
 //! The first connection of a start picks the server from the DSN, and each
 //! later connection of that start reaches that server.
 
@@ -46,11 +47,19 @@ pub enum Replication {
     Logical,
     /// Past `max_page_memory` bytes of rows held, Straum stops.
     Physical { max_page_memory: usize },
+    /// No WAL: each round reads every table again in one snapshot. The
+    /// writer keeps `every`; this crate does not read it. The interval
+    /// rides here, so one value selects the mode of the source and of
+    /// the writer.
+    Reload { every: Duration },
 }
 
 /// Why a logical source refuses [`Source::resume`]: a new logical slot
 /// cannot decode older WAL.
 const LOGICAL_CANNOT_RESUME: &str = "the logical stream cannot resume from a save file";
+/// Why a reload source refuses [`Source::origin`] and [`Source::resume`]:
+/// a reload has no stream to resume.
+const RELOAD_CANNOT_RESUME: &str = "a reload does not resume";
 
 /// How long a physical stream waits for PostgreSQL to log which
 /// transactions run, which the background writer does every 15 seconds
@@ -62,6 +71,10 @@ const LOGICAL_FROM: Lsn = Lsn(0);
 /// How long a reading of the WAL position waits for its answer: as long
 /// as the watchdog gives the slot's.
 pub(crate) const WAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long each read of a reload waits for the server. No watchdog
+/// reads beside a reload, so a server that does not answer would hold
+/// a round for ever.
+const RELOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a physical start waits before it takes the load's snapshot
 /// again.
 const SNAPSHOT_AGAIN: Duration = Duration::from_millis(20);
@@ -132,6 +145,8 @@ pub(crate) struct Settings {
     /// How long a start waits for its slot, and a physical start for a
     /// consistent point.
     pub(crate) consistent_wait: Duration,
+    /// How long each read of a reload waits for the server.
+    pub(crate) reload_read_timeout: Duration,
 }
 
 impl Settings {
@@ -150,6 +165,7 @@ impl Settings {
             replication,
             max_stream_memory,
             consistent_wait: CONSISTENT_WAIT,
+            reload_read_timeout: RELOAD_READ_TIMEOUT,
         }
     }
 }
@@ -159,6 +175,7 @@ enum State {
     Closed,
     /// Every dim and fact loads in the snapshot of the slot the stream
     /// starts from. Boxed: it outweighs the other states many times.
+    /// A reload has no slot: its snapshot is its own.
     Loading(Box<Snapshot>),
     Streaming(Stream),
 }
@@ -166,12 +183,15 @@ enum State {
 /// A plain connection in a read-only, repeatable-read transaction that
 /// sees the database as of where the stream starts, beside the stream
 /// already reading.
+/// A reload has no stream, and its transaction takes its own snapshot.
 struct Snapshot {
     connection: Connection,
     /// The DSN, kept on the server of the slot.
+    /// A reload has no slot and keeps it on the server it reached.
     server: Dsn,
     slot: String,
     /// Where the slot's retained WAL counts from, as the watchdog counts.
+    /// A reload holds no WAL and keeps [`LOGICAL_FROM`].
     from: Lsn,
     at: Lsn,
     /// The server's clock as the transaction began.
@@ -182,8 +202,9 @@ struct Snapshot {
     /// Tables not loaded yet. The transaction ends with the last load, so
     /// it pins xmin and blocks DDL on the tables no longer than it must.
     unloaded: Vec<Identifier>,
-    /// The stream, which reads on while the tables load.
-    stream: Stream,
+    /// The stream, which reads on while the tables load. A reload has
+    /// none.
+    stream: Option<Stream>,
 }
 
 impl Postgres {
@@ -298,7 +319,7 @@ fn snapshot(
             publication,
         }),
         unloaded,
-        stream,
+        stream: Some(stream),
     })
 }
 
@@ -327,6 +348,50 @@ fn begin_in_snapshot(connection: &mut Connection, exported: &str) -> Result<(), 
         "SET TRANSACTION SNAPSHOT {}",
         escape_literal(exported)
     ))
+}
+
+/// A transaction on a plain connection that reads every table in one
+/// snapshot, with no slot and no stream. It connects with `dsn`.
+fn reload_snapshot(settings: &Settings, dsn: &Dsn, spec: &Spec) -> Result<Snapshot, Error> {
+    let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
+    let server = connection.same_server(dsn);
+    // shortcut: a read that gives nothing for 60 s fails the round; use a
+    // probe beside the load if a load can be silent that long.
+    connection.set_read_timeout(settings.reload_read_timeout);
+    // Read before the snapshot, so that each commit made after the
+    // snapshot ends above it.
+    let at = match insert_lsn(&mut connection) {
+        Ok(at) => at,
+        // A standby refuses the position with an error that names no
+        // fix; the setup check says what to change.
+        Err(error) => {
+            read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
+            return Err(error);
+        }
+    };
+    connection.execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")?;
+    let taken = snapshot_time(&mut connection)?;
+    let tables = read_in_time(&mut connection, spec, settings, AfterRead::HoldTables)?;
+    let unloaded = unloaded(&tables);
+    Ok(Snapshot {
+        connection,
+        server,
+        slot: String::new(),
+        from: LOGICAL_FROM,
+        at,
+        taken,
+        tables,
+        logical: None,
+        unloaded,
+        stream: None,
+    })
+}
+
+/// The server's WAL insert position (ADR-0005).
+fn insert_lsn(connection: &mut Connection) -> Result<Lsn, Error> {
+    let rows = connection.rows("SELECT pg_current_wal_insert_lsn()")?;
+    (first_row_value(&rows, 0).and_then(parse_lsn))
+        .ok_or(Error::Protocol(Unexpected::NoWalPosition))
 }
 
 /// A physical stream reading from the last redo point, and a transaction
@@ -378,7 +443,7 @@ fn physical_snapshot(
         tables,
         logical: None,
         unloaded,
-        stream,
+        stream: Some(stream),
     })
 }
 
@@ -521,7 +586,7 @@ fn seen_snapshot(
 
 /// `straum check`: the checks of a start, with no slot and no load. The
 /// setup check reads the catalog, then a replication connection shows
-/// that the role may stream.
+/// that the role may stream. A reload opens no replication connection.
 pub fn check(
     dsn: Dsn,
     spec: &Spec,
@@ -533,7 +598,9 @@ pub fn check(
     let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
     read_in_time(&mut connection, spec, &settings, AfterRead::Nothing)?;
     let server = connection.same_server(&settings.dsn);
-    drop(Connection::connect(&server, ConnectionKind::Replication)?);
+    if !matches!(replication, Replication::Reload { .. }) {
+        drop(Connection::connect(&server, ConnectionKind::Replication)?);
+    }
     Ok(())
 }
 
@@ -737,6 +804,7 @@ impl Source for Postgres {
                 };
                 physical_snapshot(settings, &dsn, spec, pages, &mut self.guard)
             }
+            Replication::Reload { .. } => reload_snapshot(settings, &dsn, spec),
         };
         let snapshot = match opened {
             Ok(snapshot) => snapshot,
@@ -806,6 +874,12 @@ impl Source for Postgres {
         if matches!(self.state, State::Closed) {
             return Err(Error::Stopped.into());
         }
+        if let Replication::Reload { .. } = self.settings.replication {
+            return match self.reload_wal() {
+                Ok(wal) => Ok(wal),
+                Err(error) => Err(self.failed(error)),
+            };
+        }
         // A reading's connection may die on its own, terminated or cut,
         // while the stream is whole: one more try, on a new connection,
         // before Straum stops for it. A setup failure comes from a live
@@ -832,6 +906,9 @@ impl Source for Postgres {
     /// Read on a replication connection of its own, with no slot. The
     /// next open or resume connects to the server that it reached.
     fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
+        if let Replication::Reload { .. } = self.settings.replication {
+            return Err(RELOAD_CANNOT_RESUME.into());
+        }
         let (origin, server) = origin::read(&self.settings.dsn, spec)?;
         self.pinned = Some(server);
         Ok(origin)
@@ -850,8 +927,10 @@ impl Source for Postgres {
         self.plain = None;
         self.wal_segment_size = None;
         let dsn = self.dsn();
-        let Replication::Physical { max_page_memory } = self.settings.replication else {
-            return Err(LOGICAL_CANNOT_RESUME.into());
+        let max_page_memory = match self.settings.replication {
+            Replication::Physical { max_page_memory } => max_page_memory,
+            Replication::Reload { .. } => return Err(RELOAD_CANNOT_RESUME.into()),
+            Replication::Logical => return Err(LOGICAL_CANNOT_RESUME.into()),
         };
         let pages = PageLimits {
             limit: self.settings.max_transaction_rows,
@@ -881,7 +960,7 @@ impl Source for Postgres {
     /// is a commit that the writer applied, and never falls.
     fn redo(&self, applied: Lsn) -> Option<Lsn> {
         match &self.state {
-            State::Loading(snapshot) => snapshot.stream.redo(applied),
+            State::Loading(snapshot) => snapshot.stream.as_ref()?.redo(applied),
             State::Streaming(stream) => stream.redo(applied),
             State::Closed => None,
         }
@@ -918,7 +997,10 @@ impl Postgres {
         // Taken before the server's position, so the lag a reading gives
         // is never shorter than it is.
         let applied = match &self.state {
-            State::Loading(snapshot) => snapshot.stream.caught_up(),
+            State::Loading(snapshot) => match &snapshot.stream {
+                Some(stream) => stream.caught_up(),
+                None => return Err(Error::Stopped),
+            },
             State::Streaming(stream) => stream.caught_up(),
             State::Closed => return Err(Error::Stopped),
         };
@@ -943,10 +1025,24 @@ impl Postgres {
     /// The stream's error, if the stream thread failed.
     fn stream_error(&mut self) -> Option<Error> {
         match &mut self.state {
-            State::Loading(snapshot) => snapshot.stream.check().err(),
+            State::Loading(snapshot) => snapshot.stream.as_mut()?.check().err(),
             State::Streaming(stream) => stream.check().err(),
             State::Closed => None,
         }
+    }
+
+    /// The insert position on the connection of a reload's snapshot,
+    /// idle after the last load. A reload holds no WAL.
+    fn reload_wal(&mut self) -> Result<Wal, Error> {
+        let State::Loading(snapshot) = &mut self.state else {
+            return Err(Error::Stopped);
+        };
+        let written = insert_lsn(&mut snapshot.connection)?;
+        Ok(Wal {
+            written,
+            applied: snapshot.at,
+            restart: written,
+        })
     }
 }
 
@@ -985,7 +1081,7 @@ fn load_tables(
         &mut snapshot.connection,
         &checked,
         store,
-        &mut snapshot.stream,
+        snapshot.stream.as_mut(),
         counts,
         max_stream_memory,
     )?;
@@ -1145,7 +1241,7 @@ fn stream(mut snapshot: Snapshot) -> Result<Stream, Error> {
     if !snapshot.unloaded.is_empty() {
         snapshot.connection.execute("COMMIT")?;
     }
-    Ok(snapshot.stream)
+    snapshot.stream.ok_or(Error::Stopped)
 }
 
 /// `16/B374D848`, as PostgreSQL prints an LSN.

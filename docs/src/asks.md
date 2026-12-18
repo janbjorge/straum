@@ -289,6 +289,10 @@ a time limit.
 SELECT '0/1A2B3D0'::pg_lsn >= '0/1A2B3C8'::pg_lsn;  -- caught_up >= mine
 ```
 
+This does not hold in the [reload mode](how-it-works.md#the-reload-mode).
+There the position is a label of the store, and a commit below it can
+be absent until the next round. Do not use it to read your own write.
+
 `caught_up` and `Straum-LSN` are written as PostgreSQL writes a
 `pg_lsn`, such as `0/1A2B3C8`. Compare them as `pg_lsn` or as two
 hexadecimal numbers, never as strings. Do not wait for `Straum-LSN` to

@@ -96,9 +96,10 @@ accept that fails for one client's connection is passed by.
 `run_writer` logs a failed step's error and exits 1, and PostgreSQL
 drops the temporary slot as the connection closes. With `--save-dir`,
 `run` sets the flag of `Writer::stopper` after the asks in flight
-end, and waits 10 s at most for the writer thread to return. Straum
-never retries inside the process: whatever runs it starts it again,
-and the new process loads afresh or resumes from the save file
+end, and waits 10 s at most for the writer thread to return. Except in
+a reload round ([A reload round](#a-reload-round)), Straum never
+retries inside the process: whatever runs it starts it again, and the
+new process loads afresh or resumes from the save file
 ([States](deploy.md#states)).
 
 `straum plan --copy` writes the psql scripts that copy the spec's
@@ -385,6 +386,54 @@ shuts the stream's sockets and the load's, then has PostgreSQL end the
 slot's session each second the slot is still there. Its clock touches
 no network at all: after 10 seconds without a reading, whatever the
 reader is stuck on, it shuts the same sockets.
+
+## A reload round
+
+A writer of `Writer::reloading` follows no stream. Each step waits
+until the next round falls due, and reads the stop flag each 100 ms
+meanwhile. A round loads every table into a new store beside the
+served store, as `Writer::start` does, then swaps it in
+(`Writer::round`). Asks answer the served store until the swap. The
+writer drops the old store after it releases the locks.
+
+The next round falls due one interval after the last round started.
+So a round that ends late starts the next round at once. The position
+of a swap is the larger of the position that `Source::open` gives and
+the last position plus 1. Thus a subscriber gets a whole answer after
+each swap. Between rounds the writer reads no WAL, so the lag grows
+until the next swap.
+
+A failed round keeps the served store, and the next round tries again
+(ADR-0009). This applies to each failure of a round: its open, its
+loads and its reading of the WAL. The memory watch of `--max-memory`
+still ends Straum during a round. A failed first load and a failed
+stream still end Straum. `straum run --reload-every` makes a reloading
+writer.
+
+Until one round succeeds, `Writer::round` skips a round when twice the
+last reading of resident memory is more than `--max-memory`. A skipped
+round gives `Step::Kept`, and the next check comes one interval later.
+ADR-0010 tells why the check stops after the first round that fits.
+
+In a reload round, `Source::open` of PostgreSQL makes no slot and
+opens no replication connection. On one plain connection, it reads
+`pg_current_wal_insert_lsn()` first, before the snapshot. Then it
+begins a read-only, repeatable-read transaction. In that transaction
+it reads and checks the catalog, as a logical start does. Then it
+locks each spec table against a rewrite until the transaction ends.
+
+In reload mode the position is a label of the store. The store holds
+the rows that the snapshot saw, and a commit below the position can
+be absent until the next round. Thus a client must not use the
+position to read its own write.
+
+Every table loads in that one snapshot, and the transaction commits
+with the last load. A reading of the WAL then gives the insert
+position on the same connection, and no retained WAL. The next open
+closes that connection and connects again. A read on that connection
+fails when the server sends nothing for 60 s
+(`RELOAD_READ_TIMEOUT`), so a server that does not answer fails the
+round.
 
 ## Answering an ask
 

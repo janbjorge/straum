@@ -10,7 +10,9 @@ alone. [Design](design.md) names the code behind each step.
 streams every commit the snapshot did not see, and applies each of them
 exactly once. How the two meet depends on
 [the logical stream](#the-logical-stream) or
-[the physical stream](#the-physical-stream).
+[the physical stream](#the-physical-stream). Where the server gives
+neither, [the reload mode](#the-reload-mode) loads again on an
+interval.
 
 The load is one binary `COPY` per dim and one per fact table, grouped
 into cells as rows arrive, so Straum never holds a table's rows. A table
@@ -238,6 +240,25 @@ commit at or below the saved LSN. If the server no longer holds the WAL
 up to the saved LSN, Straum loads in full.
 [The save file](save-file.md#a-start-from-the-save-file) gives each
 check.
+
+## The reload mode
+
+`--reload-every SECONDS` follows no stream. Each round reads every
+spec table again in one snapshot, into a new store beside the served
+store, then swaps the new store in. Asks answer the served store until
+the swap. A round needs only `SELECT`, no slot and no publication
+([Reload mode](postgresql.md#reload-mode)).
+[A reload round](design.md#a-reload-round) names the code.
+
+The position of a swap is the larger of two: the server's WAL insert
+position, read before the snapshot, and the last position plus 1. It
+is a label of the store. A commit below it can be absent from the
+store until the next round. So a client must not use the position to
+read its own write. Each feed reads its whole ask at its first run
+after a swap.
+
+Lag, memory and the choice of the interval are in [Reload
+mode](deploy.md#reload-mode).
 
 ## Answering an ask
 

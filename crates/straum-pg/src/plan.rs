@@ -29,6 +29,9 @@ use crate::source::Replication;
 /// log which transactions run, so a start needn't wait for the next
 /// checkpoint.
 ///
+/// With [`Replication::Reload`] the role needs only its grants: a reload
+/// reads no WAL and opens no replication connection.
+///
 /// With a `password`, the role gets it as a SCRAM-SHA-256 verifier, so
 /// neither the SQL nor the server's statement log holds the password
 /// itself. Without one, the SQL says how to set it.
@@ -68,8 +71,18 @@ pub fn plan(
             "-- --wal physical: wal_level replica and full_page_writes on, the defaults."
                 .to_owned(),
         ),
+        Replication::Reload { .. } => sql.push(
+            "-- --reload-every: no WAL setting; the role needs only SELECT on the tables."
+                .to_owned(),
+        ),
     }
     sql.extend(role_lines(&role, password));
+    if !matches!(replication, Replication::Reload { .. }) {
+        sql.extend([
+            "-- The role needs replication to read the stream; a superuser runs:".to_owned(),
+            format!("-- ALTER ROLE {role} REPLICATION;"),
+        ]);
+    }
     sql.extend(grants(&schemas, &list, &role));
     if matches!(replication, Replication::Physical { .. }) {
         sql.extend([
@@ -77,6 +90,8 @@ pub fn plan(
                 .to_owned(),
             format!("-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO {role};"),
         ]);
+    }
+    if replication != Replication::Logical {
         return sql.join("\n") + "\n";
     }
     sql.extend(replica_identities(spec));
@@ -113,8 +128,7 @@ fn replica_identities(spec: &Spec) -> Vec<String> {
 }
 
 /// Makes `role`, quoted already, with the password's verifier, or says
-/// how to set one. Then says how the role gets replication, which only a
-/// superuser can give.
+/// how to set one.
 fn role_lines(role: &str, password: Option<&str>) -> Vec<String> {
     let mut sql = vec!["-- The role Straum connects as.".to_owned()];
     if let Some(password) = password {
@@ -126,10 +140,6 @@ fn role_lines(role: &str, password: Option<&str>) -> Vec<String> {
         sql.push(format!("CREATE ROLE {role} LOGIN;"));
         sql.push(format!("-- Then give {role} a password: \\password {role}"));
     }
-    sql.extend([
-        "-- The role needs replication to read the stream; a superuser runs:".to_owned(),
-        format!("-- ALTER ROLE {role} REPLICATION;"),
-    ]);
     sql
 }
 
@@ -245,13 +255,13 @@ mod tests {
         );
     }
 
-    /// Each statement that only a superuser can run is a comment, for both
-    /// streams. Each statement that is left runs as a table owner that has
+    /// Each statement that only a superuser can run is a comment, in each
+    /// mode. Each statement that is left runs as a table owner that has
     /// `CREATEROLE`, on any PostgreSQL.
     #[test]
     fn superuser_lines_are_comments() {
         let spec = straum_notation::parse(&view("x", "a.t")).unwrap();
-        for replication in [Replication::Logical, PHYSICAL] {
+        for replication in [Replication::Logical, PHYSICAL, RELOAD] {
             let sql = plan(&spec, "p", "r", None, replication);
             for line in sql.lines().filter(|line| !line.starts_with("--")) {
                 for superuser in [
@@ -290,6 +300,46 @@ mod tests {
             "-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO \"r\";\n",
         ] {
             assert!(sql.contains(present), "{present}: {sql}");
+        }
+    }
+
+    const RELOAD: Replication = Replication::Reload {
+        every: std::time::Duration::from_secs(1),
+    };
+
+    /// Reload: the role and its grants only. No WAL setting, no
+    /// replication, publication or replica identity.
+    #[test]
+    fn reload_plans_only_the_role_and_grants() {
+        let sql = plan(
+            &straum_notation::parse(&view("x", "a.t")).unwrap(),
+            "p",
+            "r",
+            None,
+            RELOAD,
+        );
+        assert_eq!(
+            sql,
+            r#"-- Straum setup: run once, as an owner of the tables that has CREATEROLE.
+-- A line that only a superuser can run is a comment.
+-- On a managed service, use its parameter or role for that line instead.
+-- --reload-every: no WAL setting; the role needs only SELECT on the tables.
+-- The role Straum connects as.
+CREATE ROLE "r" LOGIN;
+-- Then give "r" a password: \password "r"
+GRANT USAGE ON SCHEMA "a" TO "r";
+GRANT SELECT ON "a"."t" TO "r";
+-- If a policy of row-level security hides rows of a table, a superuser runs:
+-- ALTER ROLE "r" BYPASSRLS;
+"#
+        );
+        for absent in [
+            "REPLICATION",
+            "PUBLICATION",
+            "REPLICA IDENTITY",
+            "wal_level",
+        ] {
+            assert!(!sql.contains(absent), "{absent}: {sql}");
         }
     }
 }

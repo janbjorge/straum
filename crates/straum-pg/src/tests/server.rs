@@ -322,11 +322,25 @@ fn too_old_and_standby_say_so_alone(spec: &Spec, catalog: &mut Catalog) {
             "PostgreSQL 16 is too old; Straum needs 17 or newer".to_owned()
         ])
     );
+    // A reload reads no WAL, but a server too old or a standby is no
+    // source for it either.
+    assert_eq!(
+        check_lines(spec, catalog, "access", RELOAD),
+        Some(vec![
+            "PostgreSQL 16 is too old; Straum needs 17 or newer".to_owned()
+        ])
+    );
     // A standby is no source, whatever else it is.
     catalog.server_version = 180_000;
     catalog.in_recovery = true;
     assert_eq!(
         check_lines(spec, catalog, "access", Replication::Logical),
+        Some(vec![
+            "the server is a standby in recovery; give Straum the primary's DSN".to_owned()
+        ])
+    );
+    assert_eq!(
+        check_lines(spec, catalog, "access", RELOAD),
         Some(vec![
             "the server is a standby in recovery; give Straum the primary's DSN".to_owned()
         ])

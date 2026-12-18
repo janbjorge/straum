@@ -245,15 +245,20 @@ open.
   ([Load once](how-it-works.md#load-once-follow-every-commit)).
 - **Fail hard**: a failure ends the process with exit 1; whatever runs
   Straum starts it again, a **restart**, from a new slot
-  ([States](deploy.md#states)). Straum never retries in the process.
+  ([States](deploy.md#states)). Straum retries in the process only a
+  failed **reload round**.
 - **States**: Loading, Ready, Lagging, Exited, Stopping
   ([States](deploy.md#states)); no enum.
 - **Ready** (`Status::ready`): every table loaded and lag within
   `--max-lag`; else "not ready" and why.
 - **Lag** (`Lag`): time since Straum last caught up with PostgreSQL's
   write-ahead log (WAL) ([States](deploy.md#states)). Also "behind".
+  In the **reload mode**, the time since the round of the served store
+  started ([Reload mode](deploy.md#reload-mode)).
 - **Caught up** (`Wal::applied`): the position every commit up to is
   applied, WAL with nothing for Straum included; the lag counts to it.
+  In the **reload mode**, the server's insert position read before the
+  snapshot of the served store, at or below the applied position.
 - **Snapshot** (`Snapshot`, `TransactionSnapshot`): the database at the
   consistent point, which the load reads.
 - **Consistent point** (`Snapshot::at`, `Consistency`): where the
@@ -268,6 +273,12 @@ open.
 - **Step** (`Writer::step`): one turn of the writer; one that fails is
   a **failure**, after which the writer takes no more and Straum
   exits.
+- **Reload round** (`Writer::reloading`): a load of every table into
+  a new store beside the served store, then a swap. A failed round
+  keeps the served store ([A reload round](design.md#a-reload-round)).
+- **Reload mode** (`Replication::Reload`, `--reload-every`): Straum
+  follows no stream and runs a **reload round** on each interval
+  ([The reload mode](how-it-works.md#the-reload-mode)).
 - **Commit** (`Commit`): one transaction's changes, applied whole.
   "Transaction" only where PostgreSQL's word is needed.
 - **Change** (`Change`, `HeapChange`): one insert, update, delete or
@@ -335,8 +346,9 @@ open.
   (`--publication`).
 - **Replication slot**: the temporary slot each start creates; "the
   slot" in the guide.
-- **Replication** (`Replication`, `--wal`): logical decoding or the
-  physical WAL.
+- **Replication** (`Replication`, `--wal`, `--reload-every`):
+  logical decoding or the physical WAL. `Reload` reads no WAL: each
+  **reload round** reads every table again.
 - **Physical stream** (`Physical`, `Replay`): the physical WAL turned
   into pgoutput messages
   ([The physical stream](how-it-works.md#the-physical-stream)).

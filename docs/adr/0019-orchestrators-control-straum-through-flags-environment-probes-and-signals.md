@@ -31,9 +31,9 @@ the flag's error. An empty variable is unset, as an empty `STRAUM_URL`
 is, because a template often writes a variable with no value. Straum
 ignores each other `STRAUM_` name. A Kubernetes Service adds
 `STRAUM_PORT` and more to each pod, and the tests read `STRAUM_TEST_*`.
-With `--wal logical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY` and does
-not check it, so that one set of variables serves both WALs. The flag
-stays a usage error there. Only `run` reads these variables. The DSN
+Without `--wal physical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY` and
+does not check it, so that one set of variables serves each mode. The
+flag stays a usage error there. Only `run` reads these variables. The DSN
 comes from `--dsn-file`, else `STRAUM_DSN_FILE`, else `STRAUM_DSN`.
 With none, libpq takes each key from its variables, the service file
 and its defaults, as for psql. `RUN_VARIABLES` in `command_line.rs` lists each

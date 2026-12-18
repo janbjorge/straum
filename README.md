@@ -9,7 +9,8 @@ A dashboard runs the same `GROUP BY` over the same tables all day, and
 PostgreSQL reads every row again each time. Straum reads them once,
 keeps each group in memory, and follows every insert, update and delete
 from PostgreSQL's replication stream. Apps ask over HTTP and never
-touch the database.
+touch the database. Where the server gives no replication stream,
+Straum reads every table again on an interval instead.
 
 It takes the place of a materialized view refreshed on a schedule or a
 rollup table kept by triggers, and needs no extension or superuser.

@@ -31,6 +31,7 @@ pub trait Source {
     /// Checks the setup against the spec and starts a new stream, dropping
     /// any stream before it. Returns where it starts: commits up to there
     /// are in the snapshot, later ones are streamed.
+    /// A reload gives a label, not this: see [`Opened::start`].
     fn open(&mut self, spec: &Spec) -> Result<Opened, SourceError>;
 
     /// Guesses how big the table `tables` read is, as [`Source::load`]
@@ -41,6 +42,7 @@ pub trait Source {
     /// yet: one dim, or the views that read one fact table, which the
     /// source reads once for all of them. The rows are as of the LSN
     /// [`Source::open`] returned: every commit up to it and none after.
+    /// A reload gives a label, not this: see [`Opened::start`].
     /// They hold [`Fact::columns`] or [`Dim::columns`] and go through
     /// [`Store::add_rows`]. The source counts into `counts` as it reads.
     fn load(
@@ -89,6 +91,9 @@ pub trait Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opened {
     /// Commits up to here are in the snapshot, later ones are streamed.
+    /// In a reload, the position is a label of the store: the store
+    /// holds the rows that the snapshot saw, and a commit below the
+    /// position can be absent until the next round.
     pub start: Lsn,
     /// The snapshot's time on the server's clock, which a commit's
     /// `committed` reads too: the store keeps narrow buckets back from it.

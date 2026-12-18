@@ -604,6 +604,7 @@ fn the_watchdog_releases_the_load_socket_when_streaming_starts() {
         let pg = match replication {
             Replication::Logical => postgres(),
             Replication::Physical { .. } => postgres_at_replica(&tag()),
+            Replication::Reload { .. } => unreachable!("no case here reloads"),
         };
         let db = Db::new(&pg, name, TABLES);
         let tracker = SocketTracker::to(pg.container.port);

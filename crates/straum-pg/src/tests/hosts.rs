@@ -91,6 +91,7 @@ fn stays_then_picks_again(
     let connections = match replication {
         Replication::Logical => LOGICAL_CONNECTIONS,
         Replication::Physical { .. } => PHYSICAL_CONNECTIONS,
+        Replication::Reload { .. } => unreachable!("no case here reloads"),
     };
     let spec = dbs[0].spec(SPEC);
     let first = Proxy::new(first_server.container.port, 1);

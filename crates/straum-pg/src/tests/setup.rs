@@ -7,6 +7,7 @@ use straum_app::{App, Opened, Source, SourceError, Writer};
 
 use super::references::*;
 use super::support::*;
+use crate::catalog;
 use crate::error::Error;
 use crate::source::Replication;
 use crate::wire::{Connection, ConnectionKind};
@@ -993,4 +994,147 @@ fn the_role_must_read_every_table() {
             format!("Straum's role can't read access.{table}: GRANT SELECT ON access.{table}");
         assert!(error.contains(&line), "{error}");
     }
+}
+
+/// A reload reads no WAL: it needs no publication, no replica identity
+/// and no `wal_level`, and a synchronous standby name does not apply.
+#[test]
+fn reload_check_passes_without_a_publication_or_identity() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloaded", &unpublished_tables());
+    let spec = db.spec(SPEC);
+    let checked = crate::check(db.dsn.clone(), &spec, &db.name, RELOAD);
+    assert!(checked.is_ok(), "{checked:?}");
+    let mut catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
+    catalog.wal_level = "minimal".into();
+    catalog.synchronous_standby_names = "straum".into();
+    assert_eq!(check_lines(&spec, &catalog, &db.name, RELOAD), None);
+    let logical = check_lines(&spec, &catalog, &db.name, Replication::Logical).unwrap();
+    for problem in ["wal_level", "publication reloaded does not exist", "straum"] {
+        assert!(
+            logical.iter().any(|line| line.contains(problem)),
+            "{problem}: {logical:?}"
+        );
+    }
+}
+
+/// A role with only `SELECT` passes the reload check; the logical check
+/// refuses the same role, which may not stream.
+#[test]
+fn reload_check_needs_no_replication_attribute() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "selectonly", TABLES);
+    db.run(
+        "CREATE ROLE selectonly LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO selectonly;
+         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO selectonly",
+    );
+    let spec = db.spec(SPEC);
+    let dsn = pg.dsn_as("selectonly", "r");
+    let checked = crate::check(dsn.clone(), &spec, &db.name, RELOAD);
+    assert!(checked.is_ok(), "{checked:?}");
+    let error = crate::check(dsn, &spec, &db.name, Replication::Logical)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("WAL sender"), "{error}");
+}
+
+/// The reload check names each table the role may not read, and no other.
+#[test]
+fn reload_check_still_refuses_a_table_without_select() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "noselect", &unpublished_tables());
+    db.run(
+        "CREATE ROLE noselect LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO noselect;
+         GRANT SELECT ON $S.zones, $S.trips TO noselect",
+    );
+    let spec = db.spec(SPEC);
+    let error = crate::check(pg.dsn_as("noselect", "r"), &spec, &db.name, RELOAD)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Straum's role can't read noselect.logins: GRANT SELECT ON noselect.logins"),
+        "{error}"
+    );
+    assert!(!error.contains("noselect.trips"), "{error}");
+}
+
+/// `TABLES` with trips unlogged, which no publication may hold.
+fn unlogged_tables() -> String {
+    TABLES
+        .replace("CREATE TABLE $S.trips", "CREATE UNLOGGED TABLE $S.trips")
+        .replace("$S.zones, $S.trips, $S.logins;", "$S.zones, $S.logins;")
+}
+
+/// A reload reads an unlogged table as any other: it needs no WAL of it.
+#[test]
+fn reload_check_allows_an_unlogged_table() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "unloggedreload", &unlogged_tables());
+    let spec = db.spec(SPEC);
+    let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
+    assert_eq!(check_lines(&spec, &catalog, &db.name, RELOAD), None);
+}
+
+/// The logical check still refuses an unlogged table: no publication
+/// holds it.
+#[test]
+fn logical_check_still_refuses_an_unlogged_table() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "unloggedlogical", &unlogged_tables());
+    let spec = db.spec(SPEC);
+    let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
+    assert_eq!(
+        check_lines(&spec, &catalog, &db.name, Replication::Logical),
+        Some(vec![
+            "trips: publication unloggedlogical leaves out unloggedlogical.trips: \
+             ALTER PUBLICATION unloggedlogical ADD TABLE unloggedlogical.trips"
+                .to_owned()
+        ])
+    );
+}
+
+/// `SQL_ASCII` keeps any byte, so a reload refuses it as the streams do;
+/// another encoding is sent to Straum as UTF8 and passes.
+#[test]
+fn reload_check_refuses_sql_ascii() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "asciireload", &unpublished_tables());
+    let spec = db.spec(SPEC);
+    let mut catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
+    catalog.server_encoding = "LATIN1".into();
+    assert_eq!(check_lines(&spec, &catalog, &db.name, RELOAD), None);
+    catalog.server_encoding = "SQL_ASCII".into();
+    assert_eq!(
+        check_lines(&spec, &catalog, &db.name, RELOAD),
+        Some(vec![
+            "the database's encoding is SQL_ASCII; Straum reads UTF8 text".to_owned()
+        ])
+    );
+}
+
+/// A policy would filter what a reload reads with no error, so the reload
+/// check refuses it until the role bypasses it.
+#[test]
+fn reload_check_still_refuses_row_security() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "policedreload", &unpublished_tables());
+    db.run(
+        "CREATE ROLE policedreload LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO policedreload;
+         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO policedreload;
+         ALTER TABLE $S.trips ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY every ON $S.trips USING (true);",
+    );
+    let spec = db.spec(SPEC);
+    let dsn = pg.dsn_as("policedreload", "r");
+    let error = crate::check(dsn.clone(), &spec, &db.name, RELOAD)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error
+            .contains("row-level security filters what policedreload reads of policedreload.trips"),
+        "{error}"
+    );
+    db.run("ALTER ROLE $S BYPASSRLS");
+    let checked = crate::check(dsn, &spec, &db.name, RELOAD);
+    assert!(checked.is_ok(), "{checked:?}");
 }

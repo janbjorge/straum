@@ -55,6 +55,21 @@ pub(super) const PAGE_MEMORY: usize = 256 << 20;
 pub(super) const PHYSICAL: Replication = Replication::Physical {
     max_page_memory: PAGE_MEMORY,
 };
+/// A short interval, so that each round of a writer starts soon.
+pub(super) const EVERY: Duration = Duration::from_millis(50);
+/// Reload mode at [`EVERY`]: each round reads the tables in one
+/// snapshot, and no WAL.
+pub(super) const RELOAD: Replication = Replication::Reload { every: EVERY };
+
+/// `TABLES` with no publication and the default replica identity.
+pub(super) fn unpublished_tables() -> String {
+    super::references::TABLES
+        .replace("REPLICA IDENTITY FULL", "REPLICA IDENTITY DEFAULT")
+        .replace(
+            "CREATE PUBLICATION $S FOR TABLE $S.zones, $S.trips, $S.logins;",
+            "",
+        )
+}
 /// 2100-01-01, on every bucket edge.
 pub(super) const END: i64 = 4_102_444_800;
 /// 2024-01-15, where test rows start.

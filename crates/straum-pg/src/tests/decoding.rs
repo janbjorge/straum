@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use straum_app::{Commit, Lsn, Since, Source, Step, Writer};
+use straum_app::{App, Commit, Lsn, Since, Source, Step, Writer};
 use straum_domain::{Answer, Ask, AskKey, Datum, Start, Width, Window};
 
 use super::references::*;
@@ -231,6 +231,49 @@ fn follows_random_workloads_from_a_random_logical_start() {
     }
     assert!(done.all_ran(), "seeds {:?}: {done:?}", seeds());
 }
+
+/// The same workloads in reload mode. Before each round a part of the
+/// workload runs, and transactions stay open or prepared across it.
+/// After each round every view equals its SQL, at a position at or
+/// above the server's position before the round.
+#[test]
+fn reloads_follow_random_workloads() {
+    let pg = plain(image(&tag()).with_cmd(&["-c", "max_prepared_transactions=8"]));
+    let mut done = Done::default();
+    for seed in seeds() {
+        let mut rng = Rng::new(5_000 + seed);
+        let mut db = random_db(&pg, &format!("reload{seed}"), &mut rng);
+        let source = source_over(db.dsn.clone(), &db.name, RELOAD);
+        let app = App::new(db.spec(SPEC), LIMITS);
+        let mut writer = Writer::new(app, source).reloading(EVERY);
+        let mut workload = Workload::new(&db);
+        let mut last = None;
+        for round in 0..ROUNDS {
+            let before = db.insert_lsn();
+            let step = writer.step();
+            let Ok(Step::Reloaded(lsn)) = step else {
+                panic!("seed {seed}, round {round}: {step:?}");
+            };
+            let context = format!("seed {seed}, round {round}: {lsn}");
+            assert!(
+                lsn >= before && last < Some(lsn),
+                "{context}, {before}, {last:?}"
+            );
+            last = Some(lsn);
+            compare_after(&mut db, writer.app(), &taxi_oracles(2), &context);
+            for _ in 0..STEPS / ROUNDS {
+                workload.step(&mut rng, &mut db);
+            }
+        }
+        // A prepared transaction outlives its session, so end each one.
+        workload.finish(&mut db);
+        done.add(workload.done);
+    }
+    assert!(done.all_ran(), "seeds {:?}: {done:?}", seeds());
+}
+
+/// Rounds of each workload in reload mode.
+const ROUNDS: u64 = 8;
 
 /// Runs the workload of `seed` over schema `name` on another thread,
 /// starts the writer `writer_for` makes at a random step of it, goes on

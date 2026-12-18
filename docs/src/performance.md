@@ -197,6 +197,11 @@ this benchmark held 202 MiB with every measure. The table and its
 indexes take 2,475 MiB in PostgreSQL, the materialized views 245 MiB
 and the continuous aggregates 519 MiB on disk.
 
+In the [reload mode](how-it-works.md#the-reload-mode), two stores are
+in memory during a round: the served store and the new one. Size
+`--max-memory` and the memory limit of the pod above two times the
+store ([Reload mode](deploy.md#reload-mode)).
+
 ### Keeping widths for a time
 
 The narrowest width holds most cells. Keep it for a recent window only,

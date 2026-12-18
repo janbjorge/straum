@@ -413,6 +413,19 @@ fn set_up(pg: &PostgresContainer, spec: &str, hold: Option<&str>) -> Vec<String>
     held_back
 }
 
+/// Runs the statements of `straum plan --reload-every` as a superuser:
+/// the role and its grants, SELECT only, with no replication, publication
+/// or replica identity.
+fn set_up_reload(pg: &PostgresContainer, spec: &str) {
+    let mut plan = straum(&["plan", "--reload-every", "60", spec]);
+    plan.env("STRAUM_DSN", pg.dsn("straum"));
+    let (code, plan, _) = output(&mut plan);
+    assert_eq!(code, Some(0));
+    for statement in as_superuser(&plan) {
+        pg.psql(statement);
+    }
+}
+
 /// Waits for the replication slots to be gone: a temporary one goes with
 /// the connection that made it.
 fn no_slot_left(pg: &PostgresContainer) {

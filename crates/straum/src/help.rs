@@ -29,6 +29,7 @@ Guide: https://janbjorge.github.io/straum/
 /// What `straum run --help` prints.
 pub(crate) const RUN_HELP: &str = "\
 usage: straum run FILE --wal logical|physical [flags]
+       straum run FILE --reload-every SECONDS [flags]
 
 Loads every table FILE names, follows their changes and answers asks over
 HTTP. SIGTERM, SIGINT or SIGHUP stops it. FILE is the spec. Any failure to load
@@ -44,7 +45,9 @@ on the line wins, and an empty variable is unset.
                                loopback its names, else any)
   --wal logical|physical       logical decoding through the publication, or
                                the physical WAL wal_level replica writes;
-                               required
+                               it or --reload-every is required
+  --reload-every SECONDS       read every table again on this interval, in
+                               place of a WAL; the role needs only SELECT
   --publication NAME           the publication straum plan made (straum)
   --dsn-file FILE              a file holding the DSN; else STRAUM_DSN,
                                else libpq's variables and defaults, as
@@ -73,18 +76,19 @@ Guide: https://janbjorge.github.io/straum/cli.html#straum-run
 /// What `straum plan --help` prints.
 pub(crate) const PLAN_HELP: &str = "\
 usage: straum plan FILE --wal logical|physical [flags]
+       straum plan FILE --reload-every SECONDS [flags]
        straum plan FILE... --copy DIR
        straum plan FILE... --tables
 
 Prints the SQL that sets PostgreSQL up for FILE, the spec. With --wal
 logical: logical decoding, the role, its grants and the publication.
-With --wal physical: the role and its grants. With a DSN, or a libpq
-variable that names the server or the sign-in, the role is the user
-that libpq signs in as, unless --role names another. Only that user
-gets libpq's password, from the DSN, PGPASSWORD or the password file,
-as a SCRAM-SHA-256 verifier. --out writes the SQL to a file instead of
-stdout. The file can hold a password hash. Straum creates it with
-mode 0600.
+With --wal physical or --reload-every: the role and its grants. With
+a DSN, or a libpq variable that names the server or the sign-in, the
+role is the user that libpq signs in as, unless --role names another.
+Only that user gets libpq's password, from the DSN, PGPASSWORD or the
+password file, as a SCRAM-SHA-256 verifier. --out writes the SQL to a
+file instead of stdout. The file can hold a password hash. Straum
+creates it with mode 0600.
 
 --copy writes two psql scripts into DIR that copy the tables of one or
 more specs: export.sql runs on the source and writes their schema and
@@ -93,8 +97,11 @@ read-only snapshot; load.sql runs on the destination and loads them.
 psql connects, so Straum reads no database.
 
   --wal logical|physical
-                      the WAL straum run reads; required for the
-                      setup SQL
+                      the WAL straum run reads; it or --reload-every
+                      is required for the setup SQL
+  --reload-every SECONDS
+                      the interval at which straum run reads every
+                      table again, in place of a WAL
   --publication NAME  the publication to make (straum)
   --role NAME         the role straum run connects as (libpq's user
                       with a DSN, PGHOST, PGUSER and the like, else straum)
@@ -111,13 +118,17 @@ Guide: https://janbjorge.github.io/straum/postgresql.html#1-run-the-setup-sql
 /// What `straum check --help` prints.
 pub(crate) const CHECK_HELP: &str = "\
 usage: straum check FILE --wal logical|physical [flags]
+       straum check FILE --reload-every SECONDS [flags]
 
 Checks PostgreSQL against FILE, the spec, as straum run does at its
 start, then exits. It makes no replication slot and loads no rows. It
 logs each problem with its fix and exits with 1, or exits with 0 when
 it finds none. Run it before a deploy.
 
-  --wal logical|physical  the WAL straum run reads; required
+  --wal logical|physical  the WAL straum run reads; it or --reload-every
+                          is required
+  --reload-every SECONDS  the interval at which straum run reads every
+                          table again, in place of a WAL
   --publication NAME      the publication straum run reads (straum)
   --dsn-file FILE         a file holding the DSN; else STRAUM_DSN, else
                           libpq's variables and defaults, as for psql

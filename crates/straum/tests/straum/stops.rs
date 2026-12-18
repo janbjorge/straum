@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     ASK, SPEC, Scratch, TABLES, Until, no_slot_left, not_ready_exits_with_3, output, postgres, run,
-    set_up, straum,
+    set_up, set_up_reload, straum,
 };
 
 /// Straum fails hard: a setup missing at the start, or a table that
@@ -263,4 +263,37 @@ fn a_reader_that_left_is_no_failure() {
     assert_eq!(child.try_wait().unwrap(), None, "straum run exited");
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+/// A reloading Straum that waits for its next round ends on SIGTERM at
+/// once: the wait holds no stop back.
+#[test]
+fn a_reloading_straum_stops_on_sigterm() {
+    let pg = postgres();
+    pg.psql(TABLES);
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    set_up_reload(&pg, &spec);
+    let args = [
+        "run",
+        "--reload-every",
+        "60",
+        "--max-lag",
+        "120",
+        &spec,
+        "--listen",
+        "127.0.0.1:0",
+    ];
+    let mut straum = run(&args, &pg.dsn("straum"));
+    straum.wait_for("ready", &Until::Ready);
+    let clock = Instant::now();
+    let (code, log) = straum.stop("-TERM");
+    let waited = clock.elapsed();
+    assert_eq!(code, Some(0), "{log}");
+    assert!(
+        log.contains("straum: loaded every table; serving "),
+        "{log}"
+    );
+    assert!(log.ends_with("straum: stopped\n"), "{log}");
+    assert!(waited < Duration::from_secs(20), "{waited:?}");
 }

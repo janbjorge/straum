@@ -19,6 +19,17 @@ stops past `--max-transaction-rows`, `--max-stream-memory`,
 `max_slot_wal_keep_size` at `-1`, so there `--max-retained-wal` is the
 only WAL limit.
 
+A reload round is the one exception. The writer of `Writer::reloading`
+loads every table into a new store beside the served store. A round
+that fails keeps the served store, and the next round tries again. The
+round leaves no state to reset, because the served store does not change
+until the swap. A failed first load and a failed stream still end
+Straum.
+
+The exception applies to each failure of a round: its open, its loads
+and its reading of the WAL. The memory watch of `--max-memory` still
+ends Straum during a round.
+
 The stream reports the WAL that it has read, not the WAL that the writer
 has applied. A temporary slot never streams twice, so the server does
 not use that WAL again. A resume makes a new slot and starts at the
@@ -34,9 +45,15 @@ Once a second, the writer reads `pg_current_wal_insert_lsn()`. Lag is
 the time since the last value that Straum has wholly applied. `/readyz`
 is off past `--max-lag`.
 
+In the reload mode, the writer reads no position between rounds. A
+round reads it two times: before the snapshot and at the swap. The lag
+is then the time since the start of the round that made
+the served store (ADR-0028).
+
 Rejected:
 
-- A retry inside the process. Each failure left state to reset.
+- A retry inside the process, other than a reload round. Each failure
+  left state to reset.
 - A report of the applied WAL. A long load then met the WAL limit.
 - One `pg_terminate_backend`. A walsender whose client reads nothing
   keeps the slot after it (PostgreSQL 17 to 19).
@@ -45,7 +62,8 @@ Rejected:
 
 ## Consequences
 
-- Straum has one recovery path: a new start.
+- Straum has one recovery path for a stream and for a first load: a
+  new start. A failed reload round keeps the served store.
 - A network cut stops Straum after 10 seconds. With Straum's TCP times,
   the server ended an idle session and a session that sent data 62 s to
   68 s after a cut. The test used PostgreSQL 18 on Linux. With the

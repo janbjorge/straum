@@ -273,7 +273,8 @@ speaks HTTP/2 to the browser removes this limit.
 ![The states of a running Straum](diagrams/lifecycle.svg)
 
 *Loading turns Ready once every table is in. Ready turns Lagging past
-`--max-lag` and back when it catches up. Any failure ends the process
+`--max-lag` and back when it catches up. Any failure, except a failed
+round of the [reload mode](#reload-mode), ends the process
 with exit 1, and the new process whatever runs Straum starts loads or
 resumes from a new slot. SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 
@@ -298,10 +299,12 @@ the commits the stream holds against `--max-stream-memory`. The percent
 is left out for a table never analysed, which has no estimate. Before
 the first table it says only `not ready: loading`.
 
-Straum reads the server's write-ahead log (WAL) position every second.
+On a stream, Straum reads the server's write-ahead log (WAL) position
+every second.
 Lag is the time since Straum last caught up with a position the server
 had reached, so it can overstate the true delay by up to one second but
-never understate it.
+never understate it. For the lag of the reload mode, see [Reload
+mode](#reload-mode).
 
 A lost connection, a missing setup, a change Straum can't apply, a
 table altered under it, too much WAL retained for its slot, or more
@@ -312,8 +315,9 @@ descriptor. An accept that fails for one client's connection does not
 stop Straum. The connections close with it, and PostgreSQL drops the
 temporary slot.
 Apart from a [save file](save-file.md), Straum keeps no state across a
-failure, and it never retries inside the process. Whatever runs it
-starts it again, with a wait of its own.
+failure. It retries inside the process only a failed round of the
+[reload mode](#reload-mode). Whatever runs it starts it again, with a
+wait of its own.
 
 ```text
 straum: PostgreSQL held 5120.0 MiB of WAL for Straum's slot, past the --max-retained-wal limit of 4096.0 MiB; the watchdog ended the slot's session
@@ -354,6 +358,47 @@ again at once. Batch a backfill or bulk update into transactions under
 the limit, or raise the limit and pay what
 [Transactions](performance.md#transactions) measures.
 
+### Reload mode
+
+With `--reload-every` ([Reload mode](postgresql.md#reload-mode)),
+Straum reads no WAL between rounds. The lag is the time since the
+start of the round that made the served store. Just after a swap, the
+lag is about the time of a round. Just before the next swap, it is
+about the interval plus the time of a round. The log gives the time
+of each table of a round ([straum run](cli.md#straum-run)).
+
+Set `--max-lag` above the interval plus the time of a round, or
+`/readyz` turns off before each swap. Straum refuses only a
+`--max-lag` at or below the interval. Choose the interval by the age
+of an answer that your clients accept. An answer can be as old as the
+interval plus the time of a round. Each round reads every table
+again, so a shorter interval puts more load on the server ([What
+Straum costs the server](postgresql.md#what-straum-costs-the-server)).
+A round that takes longer than the interval starts the next round at
+once.
+
+Asks answer the served store during a round. A failed round logs the
+error and keeps the served store, and the next round runs at the next
+interval. A failed first load ends the process, as on a stream.
+
+Two stores are in memory during a round
+([Memory](performance.md#memory)). Until one round succeeds, Straum
+skips a round when twice the last reading of resident memory is more
+than `--max-memory`. Then it tries again one interval later. After the
+first round that succeeds, a round that goes past `--max-memory` stops
+Straum, as at any time.
+
+If the store needs more than half of `--max-memory`, Straum skips
+each round. It logs the `skipped a reload` line at each interval and
+serves the store of the first load. `/readyz` turns off past
+`--max-lag`, and `/livez` stays on. To correct this, raise
+`--max-memory` and the memory limit of the container.
+
+The reload mode takes no `--save-dir`, so each start loads in full.
+The chart takes the reload mode through the value `reloadEvery`
+(its
+[README](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/README.md)).
+
 ## Kubernetes
 
 The chart is
@@ -376,11 +421,14 @@ liveness `/livez`, so a load or a lag takes the pod out of the Service
 and never restarts it. The probes read port 8081 (`healthPort`), which
 `--health-listen` serves ([Connections](#connections)). The Service
 does not expose that port. Each replica holds its own slot and loads every
-table.
+table. In the reload mode, a replica holds no slot, and each replica
+reads every table on each interval.
 
 A new spec rolls the pod. Unless `save.persistent` is set, the new
 pod loads every table before the old one stops, so asks keep answering, and PostgreSQL holds two slots until
-the old pod is gone. Kubernetes gives that load an hour before it calls
+the old pod is gone. In the reload mode, no pod holds a slot, and both
+pods read every table on each interval. Kubernetes gives that load an
+hour before it calls
 the rollout failed. A stopping pod leaves the Service, pauses 5
 seconds, then takes SIGTERM and finishes the asks in flight. With a save
 file, it then saves once. All of this fits in its 30 second grace

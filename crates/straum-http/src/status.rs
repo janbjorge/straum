@@ -157,6 +157,8 @@ fn as_of(status: &Status) -> String {
 /// The lag, and the position it counts to: every commit up to there is
 /// applied, WAL that holds nothing for Straum included, so on a quiet
 /// server it runs ahead of `applied`, which only a commit moves.
+/// In the reload mode, the server's insert position read before the
+/// snapshot of the served store, at or below `applied`.
 fn lag(status: &Status) -> String {
     let Some(lag) = status.lag else {
         return UNKNOWN.to_owned();

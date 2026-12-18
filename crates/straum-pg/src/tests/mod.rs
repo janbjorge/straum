@@ -18,6 +18,7 @@ mod physical_setup;
 mod protocol;
 mod records;
 mod references;
+mod reload;
 mod resume;
 mod retention;
 mod server;

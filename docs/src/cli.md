@@ -40,9 +40,9 @@ rules apply:
 - An empty variable is unset.
 - A bad value is a command line error that names the variable, as
   `STRAUM_MAX_LAG takes whole seconds of 2 or more, not "30s"`.
-- With `--wal logical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY` and
-  `STRAUM_SAVE_DIR`. Thus one set of variables can serve `--wal
-  logical` and `--wal physical`.
+- With `--wal logical` or `--reload-every`, Straum ignores
+  `STRAUM_MAX_PAGE_MEMORY` and `STRAUM_SAVE_DIR`. Thus one set of
+  variables can serve each mode.
 - Straum ignores each other `STRAUM_` name, such as `STRAUM_PORT`, which
   a Kubernetes Service can add to a pod.
 - Only `straum run` reads these variables. `straum plan` and `straum
@@ -94,6 +94,7 @@ runs it to start it again ([States](deploy.md#states)).
 
 ```text
 straum run FILE --wal logical|physical [flags]
+straum run FILE --reload-every SECONDS [flags]
 ```
 
 Loads every table the [spec](spec.md) in `FILE` names, follows their
@@ -104,10 +105,11 @@ changes and answers [asks](asks.md) over HTTP.
 | `--listen ADDRESS` | `127.0.0.1:8080` | Where to serve HTTP. The default reaches this host only ([Who can ask](deploy.md#who-can-ask)). |
 | `--health-listen ADDRESS` | Off | Where to serve `/livez`, `/readyz` and `/status` alone, with connections of their own. `--listen` serves them too ([Connections](deploy.md#connections)). |
 | `--allow-hosts NAME:PORT,...` | On loopback its names, else any | The only `Host` names a request may name, each with the port the client writes, `localhost:8080` say; a name without one means port 80. Any other gets 421 ([Who can ask](deploy.md#who-can-ask)). |
-| `--wal logical\|physical` | Required | Logical decoding through the publication, or the [physical write-ahead log (WAL)](postgresql.md#physical-wal) that `wal_level = replica` writes. |
+| `--wal logical\|physical` | Required without `--reload-every` | Logical decoding through the publication, or the [physical write-ahead log (WAL)](postgresql.md#physical-wal) that `wal_level = replica` writes. |
+| `--reload-every SECONDS` | Off | Read every table again on this interval, in place of a stream: the [reload mode](how-it-works.md#the-reload-mode). Whole seconds from 1 to 86400. The role needs only `SELECT` ([Reload mode](postgresql.md#reload-mode)). `--max-retained-wal`, `--max-transaction-rows` and `--publication` have no effect in this mode. `--max-stream-memory` still bounds a batch of rows of the load, and the answers without `--max-memory`. |
 | `--publication NAME` | `straum` | The publication `straum plan` made. |
 | `--dsn-file FILE` | `STRAUM_DSN_FILE`, else `STRAUM_DSN`, else none: libpq's variables, service file and defaults, as for psql | A file holding the [data source name (DSN)](postgresql.md#2-connect), a libpq connection string. An empty file fails. |
-| `--max-lag SECONDS` | `30` | How far behind PostgreSQL before `/readyz` turns off. The minimum is 2: Straum reads the WAL a second after the last reading ends. |
+| `--max-lag SECONDS` | `30` | How far behind PostgreSQL before `/readyz` turns off. The minimum is 2: Straum reads the WAL a second after the last reading ends. With `--reload-every`, it must be longer than the interval ([Reload mode](deploy.md#reload-mode)). |
 | `--max-retained-wal BYTES` | `4Gi` | WAL retained for the slot before Straum stops. The [watchdog](postgresql.md#what-straum-costs-the-server) checks it every second, during loads too. |
 | `--max-transaction-rows ROWS` | `100000` | Rows one transaction may change in the spec's tables before Straum [stops](how-it-works.md#following) instead of applying it. A row counts once, however many views and dims read its table ([Large transactions](deploy.md#large-transactions)). |
 | `--max-answer-rows ROWS` | `100000` | Rows an ask may get. An answer is written whole in memory, so an ask whose answer has more is [refused with 400](asks.md#errors). |
@@ -116,6 +118,16 @@ changes and answers [asks](asks.md) over HTTP.
 | `--max-memory BYTES` | Off | Resident memory Straum may hold before it [stops](deploy.md#states). Straum reads resident memory about once a second from the start on, loads included, set or not, for [`straum status`](#straum-status): `VmRSS` in `/proc/self/status` on Linux, `ps -o rss=` where that file is missing, as on macOS. Where neither can be read, a set limit fails the start. With a limit set, a figure that can no longer be read while Straum runs stops it. With no limit, Straum stops only the memory watch. Set it under the memory limit of the pod or host ([Kubernetes](deploy.md#kubernetes)). The ask bodies that Straum reads, the answers that it has not sent yet and the subscriptions may hold a quarter of it; an answer gets [503](asks.md#errors) when too few of these bytes are free, and 400 when it is larger than all of them, or of 4 GiB or more ([Connections](deploy.md#connections)). |
 | `--save-dir DIRECTORY` | Off | Only with `--wal physical`, else a command line error: the directory of the [save file](save-file.md#the-file-of-straum-run), made if it is not there. A start resumes from the file when each check passes, else it loads in full. The writer saves to it each `--save-every`, and once at a clean stop. One Straum at a time holds the directory. |
 | `--save-every SECONDS` | `300` | The time from the end of a save, or from the start, to the next save. Only with `--save-dir`. |
+
+These command lines are errors, and exit with 2:
+
+```text
+straum run needs --wal logical, --wal physical or --reload-every
+--reload-every and --wal don't go together
+--reload-every takes whole seconds from 1 to 86400, not "0"
+--max-lag must be longer than --reload-every
+--save-dir takes --wal physical: a reload does not resume
+```
 
 It logs to stderr, each line starting `straum: `: the address it
 listens on, the stream it opened with each table to load, its
@@ -146,6 +158,19 @@ straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
 straum: loads each table in full: the server no longer holds the WAL from the saved redo point
 ```
 
+With `--reload-every`, each round logs `opened a snapshot` in place
+of `opened a stream`, then each table as it loads, then one line:
+
+```text
+straum: loaded every table; serving 0/17BE3F8
+```
+
+A failed round logs `the reload failed, and Straum serves the store
+at`, the position and the error, and keeps the served store. Until
+one round succeeds, Straum skips a round that two stores would push
+past `--max-memory`. It then logs `skipped a reload: two stores need
+about` and the figures ([Reload mode](deploy.md#reload-mode)).
+
 On SIGTERM, SIGINT or SIGHUP it stops accepting, finishes the asks in
 flight for at most 10 seconds and exits; PostgreSQL drops the slot as the
 connection closes. A second signal ends that wait at once. With
@@ -158,6 +183,7 @@ file of the save before stays valid.
 
 ```text
 straum plan FILE --wal logical|physical [flags]
+straum plan FILE --reload-every SECONDS [flags]
 straum plan FILE... --copy DIR
 straum plan FILE... --tables
 ```
@@ -169,7 +195,8 @@ with the columns both read.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--wal logical\|physical` | Required for the SQL | The setup for that stream: the physical one needs no publication or `REPLICA IDENTITY FULL`. |
+| `--wal logical\|physical` | Required for the SQL without `--reload-every` | The setup for that stream: the physical one needs no publication or `REPLICA IDENTITY FULL`. |
+| `--reload-every SECONDS` | | The setup of the [reload mode](postgresql.md#reload-mode): the role and its grants only. |
 | `--publication NAME` | `straum` | The publication to make; give `straum run` the same name. |
 | `--role NAME` | The user that libpq signs in as, when a DSN is set or one of `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE` and `PGSERVICE`; else `straum` | The role `straum run` connects as. |
 | `--dsn-file FILE` | `STRAUM_DSN`, else libpq's variables and service file | Only the user that libpq signs in as gets libpq's password, from the DSN, `PGPASSWORD` or the password file, as a SCRAM-SHA-256 verifier. Another role gets a `\password` line. Straum reads the files and opens no connection. With a list of hosts, the password file gives the password of the first host. |
@@ -218,21 +245,23 @@ and psql exits with 3. `-v dir=PATH` points them at another directory.
 
 ```text
 straum check FILE --wal logical|physical [flags]
+straum check FILE --reload-every SECONDS [flags]
 ```
 
 Runs the checks of a `straum run` start, then exits. It makes no slot
 and loads no rows. It reads the catalog as a start does
-([What Straum checks at start](postgresql.md#what-straum-checks-at-start)),
-then opens a replication connection, which fails for a role without
-`REPLICATION`. It logs each problem and exits with 1, or prints one
-line and exits with 0.
+([What Straum checks at start](postgresql.md#what-straum-checks-at-start)).
+With `--wal`, it then opens a replication connection, which fails for
+a role without `REPLICATION`. It logs each problem and exits with 1,
+or prints one line and exits with 0.
 
 A start can still fail after a check passes: the server can have no
 free slot, or a table can change in between.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--wal logical\|physical` | Required | The stream to check for, as `straum run` takes it. |
+| `--wal logical\|physical` | Required without `--reload-every` | The stream to check for, as `straum run` takes it. |
+| `--reload-every SECONDS` | | Check for the [reload mode](postgresql.md#reload-mode), as `straum run` takes it. |
 | `--publication NAME` | `straum` | The publication `straum run` reads. |
 | `--dsn-file FILE` | `STRAUM_DSN`, else none: libpq's variables, service file and defaults, as for psql | The DSN `straum run` connects with. An empty file fails. |
 
