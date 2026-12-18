@@ -332,8 +332,7 @@ StartReplication(cmd);` (R, [walsender.c:2211-2212](https://github.com/postgres/
 Straum's replication connection already sends `replication=database`
 (R, `crates/straum-pg/src/wire.rs:105`). So Straum's physical stream
 goes through the same `pg_hba` line as logical decoding (I). The
-2026-07-08 refusal does not apply to it (I). This is the most important
-thing to test on Azure. One side effect: such a sender has
+2026-07-08 refusal does not apply to it (I). One side effect: such a sender has
 `MyDatabaseId` set, so it shows as kind logical and waits on the
 logical condition variable (R, walsender.c:3039-3042). On a primary,
 flushes wake both kinds (R, xlog.c:2910), so this costs nothing (I).
