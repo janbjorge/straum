@@ -58,7 +58,11 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - copy:/copy
-    command: ["psql", "${DATABASE_URL:?set DATABASE_URL}", "-f", "/copy/export.sql"]
+    # The DSN goes through the environment, so it is not in docker compose ps
+    # or docker inspect. $$ keeps the shell, not Compose, reading the name.
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+    command: ["sh", "-c", 'psql "$$DATABASE_URL" -f /copy/export.sql']
 
   load:
     image: postgres:18
