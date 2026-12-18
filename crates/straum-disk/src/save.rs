@@ -8,6 +8,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
@@ -65,6 +66,7 @@ impl Directory {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
+            .mode(0o600)
             .write(true)
             .open(path.join(LOCK_NAME))?;
         if let Err(error) = lock.try_lock() {
@@ -95,6 +97,7 @@ impl Directory {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)?;
         Ok(TempFile {
             file: BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),

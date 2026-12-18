@@ -5,9 +5,10 @@
 //! the section head. Thus no copy of the store is in memory.
 
 use std::fmt::Display;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
 use std::iter;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use straum_app::{Lsn, Origin, Save, SaveError, Saved};
@@ -29,7 +30,7 @@ pub(crate) struct SaveDirectory {
 impl SaveDirectory {
     /// Makes the directory if it is not there, and takes its lock.
     pub(crate) fn lock(path: &Path) -> Result<SaveDirectory, LockError> {
-        fs::create_dir_all(path)?;
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
         let directory = Directory::lock(path)?;
         Ok(SaveDirectory { directory })
     }

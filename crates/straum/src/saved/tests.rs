@@ -277,3 +277,35 @@ fn a_read_that_fails_leaves_no_file() {
     assert!(!path.join(NAME).exists());
     fs::remove_dir_all(path).unwrap();
 }
+
+/// Only the owner reads the save directory, the lock file and the save
+/// file.
+#[cfg(unix)]
+#[test]
+fn a_new_save_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let path = directory("private");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert_eq!(mode(&path), 0o700);
+    assert_eq!(mode(&path.join(straum_disk::LOCK_NAME)), 0o600);
+    assert_eq!(mode(&path.join(NAME)), 0o600);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A directory that is there keeps its mode.
+#[cfg(unix)]
+#[test]
+fn an_existing_save_directory_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = directory("kept");
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let saved = SaveDirectory::lock(&path).unwrap();
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    drop(saved);
+    fs::remove_dir_all(path).unwrap();
+}

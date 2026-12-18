@@ -258,6 +258,12 @@ deletes itself when it drops. A failed directory sync after the rename
 leaves the old file or the new file, and each one is whole. The caller
 treats a failed save as not durable.
 
+`Directory::lock` makes the lock file and `Directory::create_temp`
+makes each temp file with mode `0600`. Straum makes a new save
+directory with mode `0700`, and it does not change the mode of a
+directory that is there. Only Straum may write the save directory.
+A CRC does not stop a user who can write there (ADR-0026).
+
 ## A later version
 
 A later build can add a section with a new tag. The caller gives a
