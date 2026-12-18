@@ -4,3 +4,4 @@
 /exclude/
 __pycache__/
 .DS_Store
+/deploy/compose/dsn
