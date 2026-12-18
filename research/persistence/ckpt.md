@@ -95,8 +95,8 @@ URL: https://www.usenix.org/system/files/conference/osdi14/osdi14-paper-zheng_we
   checkpoint and 64 GB of log to recreate a 43.2 GB database. Recovery takes
   106 s, or about 1.06 s/GB of recovery data." And TPC-C: "SiloR must recover
   15.7 GB of checkpoint and 180 GB of log [...] Recovery takes 211 s".
-- **R** Log replay takes most of the time. p.3: "log recovery accounts for 90% of recovery
-  time."
+- **R** Log replay takes most of the time. p.3: "log recovery accounts for 90% of
+  recovery time."
 - **I** Relevance: recovery time is proportional to checkpoint size plus log
   length. A frequent checkpoint keeps the WAL span to replay short. For an
   aggregate server, replay of a PostgreSQL change stream must be idempotent or
@@ -142,7 +142,7 @@ https://www.cs.cmu.edu/~15721-f24/papers/Hekaton_SQL_Server.pdf
 - **I** Relevance: this is the closest design to a server that already
   receives a change stream. The checkpoint writer can consume the same
   change stream (or a copy of the cells at an LSN) and never block the
-  apply path. The "inventory" has the function of a manifest file that names the
+  apply path. The "inventory" is like a manifest file that names the
   segment files and the LSN.
 
 ### 1.3 CALC (Ren, Diamond, Abadi, Thomson, SIGMOD 2016)
@@ -227,8 +227,8 @@ URL: https://www.cs.cornell.edu/~wmwhite/papers/2011-SIGMOD-Checkpoint.pdf
 - **I** Relevance: an aggregate server has natural points of consistency
   (after each applied transaction / commit LSN). A synchronous copy of a
   small cell map at such a point (Naive Snapshot, x2 memory) is the simplest
-  correct option. It costs a pause proportional to state size. Measure this pause before
-  you choose a more complex method.
+  correct option. It costs a pause proportional to state size. Measure this
+  pause before you choose a more complex method.
 
 ### 1.6 Comparison study and fork costs
 
@@ -489,8 +489,9 @@ URL: https://www.usenix.org/system/files/atc20-rebello.pdf
   at a fixed offset, a fingerprint, and the resume LSN. The fingerprint covers
   each item that changes the meaning of the cells (spec hash, PostgreSQL
   system identifier, timeline, table OIDs/relfilenodes, bucket width). On any
-  mismatch, do not use the file and do a full reload. Because PostgreSQL is the source of truth, the safe failure
-  mode is always "discard and reload", never "repair".
+  mismatch, do not use the file and do a full reload. PostgreSQL is the
+  source of truth, so the safe failure mode is always "discard and
+  reload", never "repair".
 
 ---
 
