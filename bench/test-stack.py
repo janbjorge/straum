@@ -359,6 +359,38 @@ class MaterializedViews(unittest.TestCase):
                 materialized.create_statements(planted)
 
 
+class SuperuserStatements(unittest.TestCase):
+    PLAN = """-- Straum setup: run once, as an owner of the tables that has CREATEROLE.
+-- ALTER SYSTEM SET wal_level = logical;
+CREATE ROLE "straum" LOGIN PASSWORD 'x';
+-- The role needs replication to read the stream; a superuser runs:
+-- ALTER ROLE "straum" REPLICATION;
+GRANT USAGE ON SCHEMA "public" TO "straum";
+-- ALTER ROLE "straum" BYPASSRLS;
+-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
+
+CREATE PUBLICATION "straum" FOR TABLE "public"."yellow_trips";
+"""
+
+    def test_the_bench_runs_the_statements_and_the_lines_it_needs(self):
+        self.assertEqual(
+            COPIES[0].superuser_statements(self.PLAN),
+            [
+                "CREATE ROLE \"straum\" LOGIN PASSWORD 'x';",
+                'ALTER ROLE "straum" REPLICATION;',
+                'GRANT USAGE ON SCHEMA "public" TO "straum";',
+                'GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";',
+                'CREATE PUBLICATION "straum" FOR TABLE "public"."yellow_trips";',
+            ],
+        )
+
+    def test_the_other_comments_stay_comments(self):
+        statements = " ".join(COPIES[0].superuser_statements(self.PLAN))
+        self.assertNotIn("ALTER SYSTEM", statements)
+        self.assertNotIn("BYPASSRLS", statements)
+        self.assertNotIn("superuser runs", statements)
+
+
 class MaterializedAsks(unittest.TestCase):
     def test_an_ask_a_materialized_view_answers_reads_only_materialized_views(self):
         names = [view.name for view in materialized.MATERIALIZED_VIEWS]

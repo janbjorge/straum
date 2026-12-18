@@ -52,7 +52,14 @@ import orjson
 import psutil
 import taxi
 from answers import duration
-from stack import POSTGRES, POSTGRES_PORT, Stack, connected, run_environment
+from stack import (
+    POSTGRES,
+    POSTGRES_PORT,
+    Stack,
+    connected,
+    run_environment,
+    superuser_statements,
+)
 
 # The asks read January, and one month loads in the shortest time.
 MONTHS = 1
@@ -282,9 +289,8 @@ async def run(
     async with connected(url) as pg:
         log(f"loading {MONTHS} month")
         stack.load_taxi_trips(MONTHS)
-        for line in plan.splitlines():
-            if line and not line.startswith("--"):
-                await pg.execute(line)
+        for statement in superuser_statements(plan):
+            await pg.execute(statement)
         await pg.execute(f"ALTER ROLE straum PASSWORD '{password}'")
         trips = await pg.fetchval(
             f"""SELECT array_agg(id) FROM yellow_trips

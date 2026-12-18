@@ -165,6 +165,22 @@ class Stack:
             raise SystemExit("load_taxi_trips.py failed")
 
 
+def superuser_statements(plan: str) -> list[str]:
+    """The statements of `straum plan` that a bench runs as the superuser:
+    each line that is not a comment, and the commented superuser lines
+    that give the role replication and pg_log_standby_snapshot. The
+    server has its wal_level from the command line already."""
+    statements = []
+    for line in plan.splitlines():
+        statement = line.removeprefix("-- ")
+        superuser = statement.startswith("GRANT EXECUTE") or (
+            statement.startswith("ALTER ROLE") and statement.endswith(" REPLICATION;")
+        )
+        if superuser or (line and not line.startswith("--")):
+            statements.append(statement)
+    return statements
+
+
 @contextlib.asynccontextmanager
 async def connected(url: str) -> AsyncIterator[asyncpg.Connection]:
     """A connection to PostgreSQL at `url`, in New York's zone, closed on

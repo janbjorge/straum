@@ -96,6 +96,7 @@ from stack import (
     git_version,
     postgres_service,
     run_environment,
+    superuser_statements,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -378,9 +379,8 @@ async def run(
             await pg.execute("CHECKPOINT")
         # The plan writes a statement a line, and ALTER SYSTEM can't share a
         # query string with others.
-        for line in plan.splitlines():
-            if line and not line.startswith("--"):
-                await pg.execute(line)
+        for statement in superuser_statements(plan):
+            await pg.execute(statement)
         await pg.execute(f"ALTER ROLE straum PASSWORD '{password}'")
         dsn = f"postgres://straum:{password}@127.0.0.1:{port}/postgres?sslmode=disable"
         flags = ["--wal", wal]
