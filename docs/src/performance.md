@@ -6,6 +6,8 @@ sends Straum and PostgreSQL the same asks about six months
 of New York taxi trips, checks that the answers are equal, then times
 both. [Against a materialized view](#against-a-materialized-view) asks
 the same of a materialized view and measures its refresh,
+[Against a continuous aggregate](#against-a-continuous-aggregate) does
+the same with TimescaleDB,
 [Transactions](#transactions) what one large transaction costs Straum,
 [Subscriptions](#subscriptions) what 100 subscriptions cost Straum,
 [Physical write-ahead log (WAL)](#physical-wal) how fast Straum reads
@@ -169,6 +171,68 @@ disk with their indexes; Straum held 201 MiB in memory in the same
 run, both views with every measure, the fares' counts per value
 included.
 
+## Against a continuous aggregate
+
+A database that runs TimescaleDB can keep such a summary as a
+continuous aggregate. `just taxi continuous` measures one beside
+Straum on the `timescale/timescaledb` image, TimescaleDB 2.32.3. It
+copies the trips into a hypertable on `pickup_at`. Straum refuses a
+hypertable ([What Straum checks at
+start](postgresql.md#what-straum-checks-at-start)), so it reads the
+plain `yellow_trips` on the same server. Each continuous aggregate has
+the name, keys and measures of its [materialized
+view](#against-a-materialized-view), so the same asks read it, and each
+answer must equal Straum's.
+
+One run on 2026-12-18, on the machine of the [Results](#results), with
+PostgreSQL 18.7. Other work ran on the machine, so the times are rough.
+The image does not tune the server (`NO_TS_TUNE`), so PostgreSQL has
+the settings of the other modes. Real-time is the same ask with
+real-time aggregation on.
+
+| Ask | Rows | PostgreSQL | Continuous aggregate | Real-time | Straum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trips | 1 | 224.3 ms | 40.7 ms | 57.9 ms | 132 µs |
+| Card trips | 1 | 400.5 ms | 37.5 ms | 43.5 ms | 185 µs |
+| Trips by pickup borough | 8 | 1,087.7 ms | 61.0 ms | 83.3 ms | 252 µs |
+| Fares by payment type | 6 | 842.0 ms | 67.0 ms | 86.5 ms | 236 µs |
+| Fare spread by payment type | 6 | 926.8 ms | 72.9 ms | 90.5 ms | 277 µs |
+| Median fare | 1 | 5,331.7 ms | needs the raw rows | needs the raw rows | 16.3 ms |
+| p99 fare by payment type | 6 | 8,896.4 ms | needs the raw rows | needs the raw rows | 16.0 ms |
+| Most common fare by payment type | 6 | 10,459.4 ms | needs the raw rows | needs the raw rows | 11.8 ms |
+| Distinct fares by payment type | 6 | 11,936.5 ms | needs the raw rows | needs the raw rows | 4.9 ms |
+| Median fare per hour, one day | 24 | 48.3 ms | needs the raw rows | needs the raw rows | 726 µs |
+| Manhattan pickups, one week | 1 | 75.8 ms | 2.3 ms | 3.1 ms | 206 µs |
+| Trips per hour, one day | 24 | 15.7 ms | 973 µs | 1.3 ms | 147 µs |
+| Trips per hour by borough, one month | 4,454 | 921.5 ms | 32.3 ms | 38.6 ms | 2.5 ms |
+| Trips per day by borough, one month | 243 | 923.7 ms | 24.9 ms | 26.5 ms | 361 µs |
+| Fares per week | 31 | 1,769.0 ms | 65.4 ms | 85.4 ms | 204 µs |
+| Tips by dropoff borough | 8 | 1,739.3 ms | 61.8 ms | 77.1 ms | 195 µs |
+
+A continuous aggregate reads each hour in the ask's range. So it
+answered a month or more in 24.9 to 72.9 ms, and a day or a week in
+973 µs to 2.3 ms. Real-time aggregation added up to 22.3 ms, with no
+new rows to read. A median, percentile, mode or distinct count has no
+form here, as with a materialized view.
+
+| Continuous aggregate | Rows | Size | Build | Refresh, no change | Refresh, 1,000 trips of one day | Refresh, 1,000 trips over six months |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `trips_hourly` | 1,157,581 | 307 MiB | 21,974.2 ms | 5.1 ms | 8.8 ms | 24,780.2 ms |
+| `dropoffs_hourly` | 713,457 | 212 MiB | 18,307.6 ms | 1.9 ms | 6.3 ms | 20,369.9 ms |
+
+TimescaleDB tracks the changed rows of the hypertable, and a refresh
+updates their buckets. Before each refresh, an `UPDATE` sets
+`fare_amount` to itself in 1,000 trips, which changes no answer.
+Changes in one day took a refresh of 6.3 to 8.8 ms. Changes over six
+months took a refresh longer than the build. Between refreshes an
+answer is as old as the last refresh, unless real-time aggregation is
+on.
+
+The continuous aggregates took 519 MiB on disk, and the hypertable
+copy 2,150 MiB beside the 2,475 MiB of `yellow_trips`. Straum held
+205 MiB and applies a commit in milliseconds
+([Transactions](#transactions)), wherever its rows fall.
+
 ## Running it yourself
 
 ```sh
@@ -189,11 +253,14 @@ PostgreSQL's `avg`, variance and standard deviation rounded half to even
 at the places Straum gives them. A run takes about 80 seconds once the
 data is there.
 
-The recipe has six modes, each after the same setup. `just taxi`
+The recipe has seven modes, each after the same setup. `just taxi`
 or `just taxi asks` gives the [Results](#results).
 `just taxi materialized` builds and refreshes the materialized
 views, then asks all three sides
 ([Against a materialized view](#against-a-materialized-view)).
+`just taxi continuous` does the same with continuous aggregates on
+the TimescaleDB image
+([Against a continuous aggregate](#against-a-continuous-aggregate)).
 `just taxi transactions` runs one transaction of 1,000 to 1,000,000
 changed rows while a client asks Straum back to back
 ([Transactions](#transactions)). `just taxi load` samples the WAL

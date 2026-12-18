@@ -38,6 +38,11 @@ POSTGRES_PORT = 5432
 # The PostgreSQL image the benches run: the major the tests run, as the
 # justfile's postgres setting says.
 POSTGRES_IMAGE = f"postgres:{os.environ.get('STRAUM_TEST_POSTGRES', '18')}"
+# The image of taxi.py's continuous mode: TimescaleDB on the same major.
+# The -oss images leave out continuous aggregates.
+TIMESCALE_IMAGE = (
+    f"timescale/timescaledb:2.32.3-pg{os.environ.get('STRAUM_TEST_POSTGRES', '18')}"
+)
 
 
 def postgres_service(

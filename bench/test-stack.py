@@ -15,8 +15,9 @@ compose` output handed to them here. try_your_data.py's Compose file
 names the Host names Straum answers, which a test reads.
 
 bench/answers.py says when Straum and PostgreSQL answer alike,
-bench/materialized.py writes the materialized views and the asks over them
-that bench/taxi.py's materialized mode times, and bench/retention.py the
+bench/materialized.py writes the materialized views, continuous aggregates
+and asks over them that bench/taxi.py's materialized and continuous modes
+time, and bench/retention.py the
 specs and asks of its retention mode. bench/load_usage_events.py
 compares its sample with the trace; a test moves the sample to see
 the check stop it. Stack.load_taxi_trips gets a fake loader and a psql
@@ -357,6 +358,53 @@ class MaterializedViews(unittest.TestCase):
             )
             with self.subTest(measure=measure), self.assertRaises(ValueError):
                 materialized.create_statements(planted)
+            with self.subTest(measure=measure), self.assertRaises(ValueError):
+                materialized.continuous_statement(planted)
+
+    def test_a_continuous_aggregate_keeps_the_same_keys_over_the_hypertable(self):
+        view = materialized.continuous_statement(TRIPS_VIEW)
+        self.assertTrue(
+            view.startswith(
+                "CREATE MATERIALIZED VIEW trips_hourly WITH (timescaledb.continuous) AS"
+            )
+        )
+        self.assertIn("time_bucket('1 hour', trips.pickup_at) AS bucket", view)
+        self.assertIn("FROM yellow_trips_hypertable AS trips", view)
+        self.assertIn("LEFT JOIN taxi_zones AS pickup", view)
+        self.assertIn("sum(trips.fare_amount * trips.fare_amount) AS fare_squares", view)
+        self.assertTrue(view.endswith("GROUP BY 1, 2, 3, 4"))
+
+    def test_a_continuous_aggregate_must_read_the_trips_once(self):
+        planted = materialized.MaterializedView(
+            name=TRIPS_VIEW.name,
+            straum_view=TRIPS_VIEW.straum_view,
+            source="taxi_zones AS pickup",
+            time=TRIPS_VIEW.time,
+            keys=TRIPS_VIEW.keys,
+            measures=TRIPS_VIEW.measures,
+        )
+        with self.assertRaises(ValueError):
+            materialized.continuous_statement(planted)
+
+    def test_a_change_touches_only_the_hypertable_and_changes_no_value(self):
+        self.assertEqual(len(materialized.CHANGED_TRIPS), 2)
+        for name, sql in materialized.CHANGED_TRIPS.items():
+            with self.subTest(change=name):
+                self.assertTrue(
+                    sql.startswith(
+                        "UPDATE yellow_trips_hypertable "
+                        "SET fare_amount = fare_amount\n"
+                    )
+                )
+                self.assertIn(f"LIMIT {materialized.CHANGED_ROWS})", sql)
+                self.assertNotIn("yellow_trips ", sql)
+
+    def test_the_hypertable_holds_the_trips_with_a_pickup_time(self):
+        create, not_null, hypertable, copy = materialized.HYPERTABLE_STATEMENTS
+        self.assertEqual(create, "CREATE TABLE yellow_trips_hypertable (LIKE yellow_trips)")
+        self.assertIn("ALTER pickup_at SET NOT NULL", not_null)
+        self.assertIn("by_range('pickup_at')", hypertable)
+        self.assertTrue(copy.endswith("FROM yellow_trips WHERE pickup_at IS NOT NULL"))
 
 
 class SuperuserStatements(unittest.TestCase):

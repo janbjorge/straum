@@ -1,16 +1,20 @@
-"""The materialized views bench/taxi.py's materialized mode measures, and
-the asks written over them.
+"""The materialized views bench/taxi.py's materialized mode measures, the
+TimescaleDB continuous aggregates its continuous mode measures, and the
+asks written over them.
 
 Each `MaterializedView` holds one view of bench/trips.sql as PostgreSQL
 would keep it: the same keys, at the view's narrowest bucket, one hour
 on the epoch grid. `create_statements` writes its `CREATE MATERIALIZED
 VIEW` and the unique index `REFRESH MATERIALIZED VIEW CONCURRENTLY`
-needs. It keeps only counts and sums, which add across buckets and
-groups, so an avg, a variance and a standard deviation come from them in
-the ask. A median, percentile, mode or distinct count does not merge
-from per-bucket rows; `MATERIALIZED_ASKS` marks those asks None, and
-their row says they need the raw rows. Imports only bench/answers.py, so
-bench/test-stack.py runs it without the bench's packages.
+needs. `continuous_statement` writes the same view as a continuous
+aggregate over a hypertable copy of the trips, with the same name, so
+the same asks read either. It keeps only counts and sums, which add
+across buckets and groups, so an avg, a variance and a standard
+deviation come from them in the ask. A median, percentile, mode or
+distinct count does not merge from per-bucket rows; `MATERIALIZED_ASKS`
+marks those asks None, and their row says they need the raw rows.
+Imports only bench/answers.py, so bench/test-stack.py runs it without
+the bench's packages.
 """
 
 import dataclasses
@@ -90,6 +94,45 @@ MATERIALIZED_VIEWS = [
 def create_statements(view: MaterializedView) -> list[str]:
     """The statements that create `view`: the view, then the unique
     index on its keys that a concurrent refresh needs."""
+    bucket = f"date_bin('{NARROWEST_BUCKET}', {view.time}, timestamptz 'epoch')"
+    names = ", ".join(["bucket", *(column.name for column in view.keys)])
+    # A trip of a zone missing from taxi_zones has a null borough, so the
+    # key holds nulls, and only NULLS NOT DISTINCT makes it a key.
+    return [
+        f"CREATE MATERIALIZED VIEW {view.name} AS\n{select(view, bucket, view.source)}",
+        f"CREATE UNIQUE INDEX ON {view.name} ({names}) NULLS NOT DISTINCT",
+    ]
+
+
+# The copy of yellow_trips the continuous aggregates read. Straum refuses a
+# hypertable, so it reads the plain table on the same server.
+HYPERTABLE = "yellow_trips_hypertable"
+# A hypertable's time column must not be null. Straum puts a trip with no
+# pickup time in no bucket, so an ask with a range never counts it.
+HYPERTABLE_STATEMENTS = [
+    f"CREATE TABLE {HYPERTABLE} (LIKE yellow_trips)",
+    f"ALTER TABLE {HYPERTABLE} ALTER pickup_at SET NOT NULL",
+    f"SELECT create_hypertable('{HYPERTABLE}', by_range('pickup_at'))",
+    f"INSERT INTO {HYPERTABLE} SELECT * FROM yellow_trips WHERE pickup_at IS NOT NULL",
+]
+
+
+def continuous_statement(view: MaterializedView) -> str:
+    """The statement that creates `view` as a continuous aggregate over
+    HYPERTABLE, with the data. time_bucket's hours fall on the epoch's."""
+    source = view.source.replace("yellow_trips AS ", f"{HYPERTABLE} AS ")
+    if source.count(f"{HYPERTABLE} AS ") != 1:
+        raise ValueError(f"{view.name}: its source reads yellow_trips not once")
+    bucket = f"time_bucket('{NARROWEST_BUCKET}', {view.time})"
+    return (
+        f"CREATE MATERIALIZED VIEW {view.name} WITH (timescaledb.continuous) AS\n"
+        f"{select(view, bucket, source)}"
+    )
+
+
+def select(view: MaterializedView, bucket: str, source: str) -> str:
+    """The SELECT of `view` with `bucket` and `source`: its keys at the
+    bucket and its measures, which must add across buckets."""
     for measure in view.measures:
         additive = measure.expression.startswith(ADDITIVE)
         if not additive or any(
@@ -98,26 +141,28 @@ def create_statements(view: MaterializedView) -> list[str]:
             raise ValueError(
                 f"{view.name}: {measure.expression} does not add across buckets"
             )
-    bucket = Column(
-        f"date_bin('{NARROWEST_BUCKET}', {view.time}, timestamptz 'epoch')", "bucket"
-    )
-    keys = [bucket, *view.keys]
+    keys = [Column(bucket, "bucket"), *view.keys]
     columns = ",\n       ".join(
         f"{column.expression} AS {column.name}" for column in keys + view.measures
     )
     positions = ", ".join(str(position) for position in range(1, len(keys) + 1))
-    names = ", ".join(column.name for column in keys)
-    # A trip of a zone missing from taxi_zones has a null borough, so the
-    # key holds nulls, and only NULLS NOT DISTINCT makes it a key.
-    return [
-        (
-            f"CREATE MATERIALIZED VIEW {view.name} AS\n"
-            f"SELECT {columns}\n"
-            f"  FROM {view.source}\n"
-            f" GROUP BY {positions}"
-        ),
-        f"CREATE UNIQUE INDEX ON {view.name} ({names}) NULLS NOT DISTINCT",
-    ]
+    return f"SELECT {columns}\n  FROM {source}\n GROUP BY {positions}"
+
+
+# The changes that the continuous mode times a refresh after: 1,000 trips
+# of one day, then 1,000 trips over the six months. A column set to itself
+# changes no answer, but TimescaleDB marks the row's buckets for a refresh.
+CHANGED_TRIPS = {
+    "1,000 trips of one day": f"""UPDATE {HYPERTABLE} SET fare_amount = fare_amount
+     WHERE (pickup_at, id) IN (
+           SELECT pickup_at, id FROM {HYPERTABLE}
+            WHERE pickup_at >= '2024-01-17T00:00:00-05:00'
+              AND pickup_at < '2024-01-18T00:00:00-05:00'
+            ORDER BY id LIMIT 1000)""",
+    "1,000 trips over six months": f"""UPDATE {HYPERTABLE} SET fare_amount = fare_amount
+     WHERE id IN (SELECT id FROM {HYPERTABLE} WHERE id % 20000 = 0 ORDER BY id LIMIT 1000)""",
+}
+CHANGED_ROWS = 1000
 
 
 ALL_TIME = "bucket >= '2000-01-01T00:00:00Z' AND bucket < '2030-01-01T00:00:00Z'"

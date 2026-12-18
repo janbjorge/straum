@@ -45,6 +45,14 @@ against PostgreSQL. Straum reads the WAL while the tables load and holds
 the commits itself, so the WAL kept should stay small however long the
 load takes. Straum's log goes to stderr.
 
+continuous: runs on the TimescaleDB image, copies the trips into a
+hypertable and builds a continuous aggregate per view of bench/trips.sql,
+with the keys and measures of the materialized mode. It times the build,
+and a refresh after no change, after 1,000 changed trips of one day and
+after 1,000 over the six months. Then it asks as materialized does, with
+real-time aggregation off, then on; each answer must equal Straum's.
+Straum reads the plain table, since it refuses a hypertable.
+
 retention: runs Straum on bench/trips.sql as is, then with widths kept
 for a time (bench/retention.py), and reports the memory each run holds.
 Asks it can answer must equal PostgreSQL's; asks of dropped widths must
@@ -80,16 +88,22 @@ import retention
 import tabulate
 from answers import alike, duration, median
 from materialized import (
+    CHANGED_ROWS,
+    CHANGED_TRIPS,
+    HYPERTABLE,
+    HYPERTABLE_STATEMENTS,
     MATERIALIZED_ASKS,
     MATERIALIZED_VIEWS,
     MaterializedView,
     answer_cell,
+    continuous_statement,
     create_statements,
 )
 from stack import (
     POSTGRES,
     POSTGRES_IMAGE,
     POSTGRES_PORT,
+    TIMESCALE_IMAGE,
     Stack,
     build_environment,
     connected,
@@ -310,11 +324,21 @@ def main() -> int:
     parser.add_argument(
         "mode",
         nargs="?",
-        choices=["asks", "transactions", "materialized", "load", "retention", "shell"],
+        choices=[
+            "asks",
+            "transactions",
+            "materialized",
+            "continuous",
+            "load",
+            "retention",
+            "shell",
+        ],
         default="asks",
         help="asks: time the asks on both sides (default); "
         "transactions: what one large transaction costs Straum; "
         "materialized: the asks over materialized views too, and their upkeep; "
+        "continuous: the asks over TimescaleDB continuous aggregates too, "
+        "and their upkeep; "
         "load: the WAL kept and memory held while Straum loads under writes; "
         "retention: the memory widths kept for a time save; "
         "shell: open straum shell at the trips",
@@ -337,7 +361,9 @@ def main() -> int:
         [straum, "plan", SPEC, "--wal", args.wal], text=True, env=environment
     )
     password = secrets.token_hex(16)
-    with Stack("straum-taxi", {POSTGRES: postgres(password, args.wal)}) as stack:
+    timescale = args.mode == "continuous"
+    service = postgres(password, args.wal, timescale)
+    with Stack("straum-taxi", {POSTGRES: service}) as stack:
         log(f"starting PostgreSQL in stack {stack.name}")
         stack.up(POSTGRES)
         return asyncio.run(run(stack, straum, plan, password, args.mode, args.wal))
@@ -391,6 +417,8 @@ async def run(
                 return await transactions(pg, straum, dsn, flags)
             case "materialized":
                 return await materialized(pg, straum, dsn, flags)
+            case "continuous":
+                return await continuous(pg, straum, dsn, flags)
             case "load":
                 return await load_under_writes(pg, url, straum, dsn, flags)
             case "retention":
@@ -534,6 +562,139 @@ async def materialized(
     ]
     print_table(table, headers, "lrrrrr")
     return 0
+
+
+async def continuous(
+    pg: asyncpg.Connection, straum: str, dsn: str, flags: list[str]
+) -> int:
+    version = (await pg.fetchval("SHOW server_version")).split()[0]
+    await pg.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+    timescale = await pg.fetchval(
+        "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'"
+    )
+    log(f"copying the trips into {HYPERTABLE}")
+    start = time.perf_counter()
+    for statement in HYPERTABLE_STATEMENTS:
+        await pg.execute(statement)
+    copied = time.perf_counter() - start
+    await pg.execute(f"VACUUM ANALYZE {HYPERTABLE}")
+    trips, size, hypertable_size = await pg.fetchrow(
+        "SELECT count(*), pg_total_relation_size('yellow_trips'), "
+        f"hypertable_size('{HYPERTABLE}') FROM yellow_trips"
+    )
+    built = {}
+    for view in MATERIALIZED_VIEWS:
+        log(f"building {view.name}")
+        start = time.perf_counter()
+        await pg.execute(continuous_statement(view))
+        built[view.name] = time.perf_counter() - start
+    log("refreshing after changes")
+    refreshes = await refresh_after_changes(pg)
+    # The answers are timed after a vacuum, as after an autovacuum.
+    await pg.execute("VACUUM ANALYZE")
+    upkeep = []
+    for view in MATERIALIZED_VIEWS:
+        rows = await pg.fetchval(f"SELECT count(*) FROM {view.name}")
+        bytes_on_disk = await pg.fetchval(
+            """SELECT hypertable_size(format('%I.%I',
+                      materialization_hypertable_schema,
+                      materialization_hypertable_name)::regclass)
+                 FROM timescaledb_information.continuous_aggregates
+                WHERE view_name = $1""",
+            view.name,
+        )
+        upkeep.append(
+            (view.name, rows, bytes_on_disk, built[view.name], *refreshes[view.name])
+        )
+    async with serve(straum, dsn, *flags) as (http, loaded, process, _):
+        rss = held(process)
+        log("asking, real-time aggregation off")
+        kind = "continuous aggregate"
+        results = [
+            await compare_materialized(pg, http, *each, kind=kind) for each in ASKS
+        ]
+        for view in MATERIALIZED_VIEWS:
+            await pg.execute(
+                f"ALTER MATERIALIZED VIEW {view.name} "
+                "SET (timescaledb.materialized_only = false)"
+            )
+        log("asking, real-time aggregation on")
+        real_time = [
+            await summary_time(pg, http, name, query, parameters, "real-time")
+            for name, _, query, parameters in ASKS
+        ]
+
+    aggregates_size = sum(each[2] for each in upkeep)
+    print(
+        f"PostgreSQL {version}, TimescaleDB {timescale}: {trips:,} trips, "
+        f"{size / 2**20:,.0f} MiB; the hypertable copy {hypertable_size / 2**20:,.0f} "
+        f"MiB, copied in {duration(copied)}."
+    )
+    print(
+        f"Continuous aggregates: {aggregates_size / 2**20:,.0f} MiB together. "
+        f"Straum: ready in {loaded:.1f} s, holding {rss / 2**20:,.0f} MiB."
+    )
+    print()
+    table = [
+        (
+            name,
+            rows,
+            duration(pg_time),
+            answer_cell(aggregate_time),
+            answer_cell(real_time_time),
+            duration(straum_time),
+        )
+        for (name, rows, pg_time, aggregate_time, straum_time), real_time_time in zip(
+            results, real_time, strict=True
+        )
+    ]
+    headers = ["Ask", "Rows", "PostgreSQL", "Continuous aggregate", "Real-time", "Straum"]
+    print_table(table, headers, "lrrrrr")
+    print()
+    table = [
+        (
+            f"`{name}`",
+            f"{rows:,}",
+            f"{bytes_on_disk / 2**20:,.0f} MiB",
+            *(duration(seconds) for seconds in times),
+        )
+        for name, rows, bytes_on_disk, *times in upkeep
+    ]
+    headers = [
+        "Continuous aggregate",
+        "Rows",
+        "Size",
+        "Build",
+        "Refresh, no change",
+        *(f"Refresh, {change}" for change in CHANGED_TRIPS),
+    ]
+    print_table(table, headers, "lrr" + "r" * (len(headers) - 3))
+    return 0
+
+
+async def refresh_after_changes(pg: asyncpg.Connection) -> dict[str, list[float]]:
+    """Per continuous aggregate, the median seconds of a refresh after no
+    change, then after each of CHANGED_TRIPS."""
+    times: dict[str, list[list[float]]] = {
+        view.name: [[] for _ in range(1 + len(CHANGED_TRIPS))]
+        for view in MATERIALIZED_VIEWS
+    }
+    for _ in range(REFRESH_RUNS):
+        for column, change in enumerate([None, *CHANGED_TRIPS.values()]):
+            if change is not None:
+                status = await pg.execute(change)
+                if status != f"UPDATE {CHANGED_ROWS}":
+                    raise SystemExit(f"taxi: a change answered {status}")
+            for view in MATERIALIZED_VIEWS:
+                start = time.perf_counter()
+                await pg.execute(
+                    f"CALL refresh_continuous_aggregate('{view.name}', NULL, NULL)"
+                )
+                times[view.name][column].append(time.perf_counter() - start)
+    return {
+        name: [statistics.median(each) for each in columns]
+        for name, columns in times.items()
+    }
 
 
 async def retention_runs(
@@ -722,19 +883,33 @@ async def compare_materialized(
     sql: str,
     query: str,
     parameters: list,
+    kind: str = "materialized view",
 ) -> tuple[str, int, float, float | None, float]:
-    """As `compare`, and the ask over the materialized views where one
-    answers it: it must answer as Straum does, then it is timed."""
+    """As `compare`, and the ask over the materialized views, or the
+    continuous aggregates of the same names, where one answers it."""
     name, rows, pg_time, straum_time = await compare(
         pg, http, name, sql, query, parameters
     )
-    materialized_sql = MATERIALIZED_ASKS[name]
-    if materialized_sql is None:
-        return name, rows, pg_time, None, straum_time
+    summary = await summary_time(pg, http, name, query, parameters, kind)
+    return name, rows, pg_time, summary, straum_time
+
+
+async def summary_time(
+    pg: asyncpg.Connection,
+    http: aiohttp.ClientSession,
+    name: str,
+    query: str,
+    parameters: list,
+    kind: str,
+) -> float | None:
+    """The median seconds of the ask in MATERIALIZED_ASKS, or None where
+    none is. It must answer as Straum does first."""
+    summary_sql = MATERIALIZED_ASKS[name]
+    if summary_sql is None:
+        return None
     body = orjson.dumps({"query": query, "parameters": parameters})
-    await check(pg, http, f"{name}, materialized view", materialized_sql, body)
-    materialized_time = await median(lambda: pg.fetch(materialized_sql))
-    return name, rows, pg_time, materialized_time, straum_time
+    await check(pg, http, f"{name}, {kind}", summary_sql, body)
+    return await median(lambda: pg.fetch(summary_sql))
 
 
 def print_table(rows: list, headers: list[str], align: str) -> None:
@@ -750,7 +925,7 @@ def print_table(rows: list, headers: list[str], align: str) -> None:
     )
 
 
-def postgres(password: str, wal: str) -> dict:
+def postgres(password: str, wal: str, timescale: bool = False) -> dict:
     # Reads see the defaults but for shared_buffers, sized as a server
     # would be. The rest only speed the load: no checkpoint midway and
     # memory for the index builds. run() turns page images and the flush
@@ -764,7 +939,16 @@ def postgres(password: str, wal: str) -> dict:
         "maintenance_work_mem": "1GB",
         "max_parallel_maintenance_workers": "4",
     }
-    return postgres_service(POSTGRES_IMAGE, password, settings, shm_size="1g")
+    if not timescale:
+        return postgres_service(POSTGRES_IMAGE, password, settings, shm_size="1g")
+    # The telemetry setting stops TimescaleDB sending reports out.
+    settings["shared_preload_libraries"] = "timescaledb"
+    settings["timescaledb.telemetry_level"] = "off"
+    service = postgres_service(TIMESCALE_IMAGE, password, settings, shm_size="1g")
+    # Without NO_TS_TUNE the image tunes its settings at the first start,
+    # so its raw-table times would not compare with the other modes'.
+    service["environment"]["NO_TS_TUNE"] = "true"
+    return service
 
 
 def build() -> str:

@@ -126,7 +126,9 @@ Straum does not. Choose pg_ivm when the summary must be right inside
 the transaction, a continuous aggregate when the data is already in
 TimescaleDB, and Straum when the database should stay as it is, the
 work should leave it and an answer may be [milliseconds
-behind](performance.md#transactions).
+behind](performance.md#transactions). [Against a continuous
+aggregate](performance.md#against-a-continuous-aggregate) compares
+Straum with TimescaleDB on the taxi trips.
 
 ## What it is not
 
