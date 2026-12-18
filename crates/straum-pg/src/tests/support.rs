@@ -626,7 +626,7 @@ impl Rng {
     /// Numbers from `seed`, with times within `hours` of `START`.
     pub(super) fn within_hours(seed: u64, hours: u64) -> Rng {
         Rng {
-            numbers: SplitMix(seed),
+            numbers: SplitMix::new(seed),
             hours,
         }
     }

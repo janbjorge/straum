@@ -136,6 +136,7 @@ impl fmt::Display for Reason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     fn origin() -> Origin {
         Origin {
@@ -273,19 +274,7 @@ mod tests {
         assert_eq!(Reason::Removed.to_string(), removed);
     }
 
-    /// splitmix64, as in `lag.rs`: a unit test can't reach the helpers
-    /// of another module's tests.
-    struct Rng(u64);
-
     impl Rng {
-        fn below(&mut self, bound: u64) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut bits = self.0;
-            bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            (bits ^ (bits >> 31)) % bound
-        }
-
         /// Two values only, so that most fields agree.
         fn origin(&mut self) -> Origin {
             Origin {
@@ -319,7 +308,7 @@ mod tests {
     fn matches_the_rules_of_adr_0027() {
         let mut resumes = 0;
         for seed in 0..5_000 {
-            let mut random = Rng(seed);
+            let mut random = Rng::new(seed);
             let now = random.origin();
             // Half the saves copy the server, so that a resume occurs.
             let was = if random.below(2) == 0 {

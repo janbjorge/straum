@@ -42,6 +42,10 @@ mod compose;
 
 use compose::{Service, Stack, tag};
 
+// The unit tests of every crate draw their numbers from this file; it uses std alone.
+#[path = "../../../straum-domain/src/test_rng.rs"]
+mod test_rng;
+
 const STRAUM: &str = env!("CARGO_BIN_EXE_straum");
 
 const SPEC: &str = "

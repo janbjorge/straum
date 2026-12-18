@@ -21,7 +21,7 @@ fn major_of_seed(seed: u64) -> Major {
 #[test]
 fn reads_back_every_record_however_the_bytes_come() {
     for seed in 0..200 {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         let major = major_of_seed(seed);
         let start = SEGMENT * (1 + rng.below(4));
         let mut specs = Vec::new();
@@ -45,7 +45,7 @@ fn reads_back_every_record_however_the_bytes_come() {
 
 #[test]
 fn splits_a_record_header_across_pages() {
-    let mut rng = Rng(1);
+    let mut rng = Rng::new(1);
     // A main data length that leaves 8 bytes on the first page, so the
     // second record's header runs across the page boundary.
     let left_on_page = 8;
@@ -68,7 +68,7 @@ fn splits_a_record_header_across_pages() {
 
 #[test]
 fn waits_for_the_rest_of_a_record() {
-    let mut rng = Rng(2);
+    let mut rng = Rng::new(2);
     let mut spec = random_spec(&mut rng);
     spec.main = rng.bytes(20_000);
     let LaidOut { wal, lsns } = lay_out(MAJOR, SEGMENT, &[assemble(&spec)]);
@@ -98,7 +98,7 @@ fn passed_after(specs: &[Spec]) -> (u64, LaidOut) {
 
 #[test]
 fn passes_the_padding_a_switch_leaves() {
-    let mut rng = Rng(5);
+    let mut rng = Rng::new(5);
     let (passed, laid_out) = passed_after(&[random_spec(&mut rng), switch()]);
     let segment_end = 2 * SEGMENT;
     assert_eq!(SEGMENT + laid_out.wal.len() as u64, segment_end);
@@ -115,7 +115,7 @@ fn passes_the_padding_a_switch_leaves() {
 /// segment before it sends them.
 #[test]
 fn passes_no_further_than_the_bytes_fed_after_a_switch() {
-    let mut rng = Rng(5);
+    let mut rng = Rng::new(5);
     let specs = [random_spec(&mut rng), switch()];
     let assembled: Vec<Vec<u8>> = specs.iter().map(assemble).collect();
     let laid_out = lay_out(MAJOR, SEGMENT, &assembled);
@@ -136,7 +136,7 @@ fn passes_no_further_than_the_bytes_fed_after_a_switch() {
 
 #[test]
 fn passes_no_further_than_a_record_mid_segment() {
-    let mut rng = Rng(5);
+    let mut rng = Rng::new(5);
     let (passed, laid_out) = passed_after(&[random_spec(&mut rng), random_spec(&mut rng)]);
     assert!(passed < 2 * SEGMENT);
     assert_eq!(passed, SEGMENT + laid_out.wal.len() as u64);
@@ -144,7 +144,7 @@ fn passes_no_further_than_a_record_mid_segment() {
 
 #[test]
 fn gathers_a_record_fed_in_pieces_once() {
-    let mut rng = Rng(4);
+    let mut rng = Rng::new(4);
     let mut spec = random_spec(&mut rng);
     spec.main = rng.bytes(200_000);
     let LaidOut { wal, lsns } = lay_out(MAJOR, SEGMENT, &[assemble(&spec)]);
@@ -167,7 +167,7 @@ fn gathers_a_record_fed_in_pieces_once() {
 
 #[test]
 fn goes_on_with_a_record_whose_header_runs_across_pages() {
-    let mut rng = Rng(5);
+    let mut rng = Rng::new(5);
     let left_on_page = 8;
     let mut first = random_spec(&mut rng);
     first.blocks.clear();
@@ -221,7 +221,7 @@ fn concerns(record: &Record, files: &FastSet<RelationFile>) -> bool {
 fn passes_by_exactly_the_records_of_other_files() {
     let mut passed_by = 0;
     for seed in 0..300 {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         let mut chosen = Vec::new();
         for relation in 0..3 {
             if rng.below(2) == 0 {
@@ -372,7 +372,7 @@ fn one_record() -> LaidOut {
 
 /// As [`one_record`], laid out as PostgreSQL `major` does.
 fn one_record_of(major: Major) -> LaidOut {
-    let mut rng = Rng(3);
+    let mut rng = Rng::new(3);
     let mut spec = random_spec(&mut rng);
     spec.main = rng.bytes(100);
     lay_out(major, SEGMENT, &[assemble(&spec)])
@@ -391,7 +391,7 @@ fn set_first_page_flag(wal: &mut [u8], flag: u16) {
 
 /// One record so long it runs on to a second page.
 fn record_across_pages(seed: u64) -> LaidOut {
-    let mut rng = Rng(seed);
+    let mut rng = Rng::new(seed);
     let mut spec = random_spec(&mut rng);
     spec.main = rng.bytes(10_000);
     lay_out(MAJOR, SEGMENT, &[assemble(&spec)])

@@ -73,6 +73,9 @@ mod llms;
 mod negotiate;
 mod routes;
 mod status;
+#[cfg(test)]
+#[path = "../../straum-domain/src/test_rng.rs"]
+mod test_rng;
 mod time;
 mod views;
 

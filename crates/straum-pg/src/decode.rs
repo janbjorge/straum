@@ -877,7 +877,7 @@ mod tests {
     #[test]
     fn the_byte_limit_holds_each_transaction_alone() {
         for seed in 0..200 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let limit = 200 + rng.below_usize(2_000);
             let mut decoder = zones_decoder();
             decoder.transaction.byte_limit = limit;

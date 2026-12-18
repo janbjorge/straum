@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn decompresses_what_was_compressed() {
         for seed in 0..40 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let size = 1 + rng.below_usize(8192);
             let data = page_like(&mut rng, size);
             assert_eq!(
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn refuses_what_does_not_come_out_whole() {
-        let data = page_like(&mut Rng(7), 3000);
+        let data = page_like(&mut Rng::new(7), 3000);
         let packed = pglz_compress(&data);
         assert!(pglz(&packed, 3001).is_none());
         assert!(pglz(&packed[..packed.len() - 1], 3000).is_none());

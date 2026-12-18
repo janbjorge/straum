@@ -34,6 +34,14 @@ mod store;
 mod tally;
 #[cfg(test)]
 mod test_rng;
+
+#[cfg(test)]
+impl test_rng::Rng {
+    /// A position in a list of `length` items.
+    fn position_below(&mut self, length: usize) -> usize {
+        usize::try_from(self.below(length as u64)).expect("below a usize")
+    }
+}
 mod uuid;
 mod value;
 mod value_counts;

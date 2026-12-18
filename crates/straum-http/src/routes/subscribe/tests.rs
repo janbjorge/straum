@@ -15,6 +15,7 @@ use straum_domain::{Answer, AnswerColumn, AnswerRow, BoundZone, Cut, Datum, Iden
 
 use super::patch::{hash_of, held_bytes};
 use super::*;
+use crate::test_rng::Rng;
 
 /// A budget with room for all that a test writes.
 fn budget() -> Budget {
@@ -651,22 +652,9 @@ fn a_feed_leaves_the_list_only_when_no_client_joined() {
     assert!(!shares.runs(&ask()));
 }
 
-/// `SplitMix64`: random enough for a test, with no crate.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (mixed ^ (mixed >> 31)) % bound
-    }
-}
-
 /// An answer at `lsn` of some of nine row keys, with values that can
 /// change their raw form and keep their JSON.
-fn random_answer(random: &mut Random, lsn: u64) -> Answered {
+fn random_answer(random: &mut Rng, lsn: u64) -> Answered {
     let mut rows = Vec::new();
     for hour in 0..3 {
         for kind in [Datum::Null, Datum::Int(0), Datum::Int(1)] {
@@ -682,7 +670,7 @@ fn random_answer(random: &mut Random, lsn: u64) -> Answered {
 }
 
 /// Some of the hours of [`random_answer`], each one time in three.
-fn random_hours(random: &mut Random) -> BTreeSet<i64> {
+fn random_hours(random: &mut Rng) -> BTreeSet<i64> {
     let mut hours = BTreeSet::new();
     for hour in 0..3 {
         if random.below(3) == 0 {
@@ -694,12 +682,7 @@ fn random_hours(random: &mut Random) -> BTreeSet<i64> {
 
 /// The answer at `lsn`: the rows of `before` outside `hours`, and
 /// random rows in them.
-fn random_part(
-    random: &mut Random,
-    before: &Answered,
-    hours: &BTreeSet<i64>,
-    lsn: u64,
-) -> Answered {
+fn random_part(random: &mut Rng, before: &Answered, hours: &BTreeSet<i64>, lsn: u64) -> Answered {
     let mut rows = Vec::new();
     for row in random_answer(random, lsn).answer.rows {
         if hours.contains(&hour_of(&row)) {
@@ -908,7 +891,7 @@ impl Fed {
 fn events_give_the_rows_of_a_new_ask_at_each_id() {
     let mut parts = 0;
     for seed in 0..SEEDS {
-        let mut random = Random(seed);
+        let mut random = Rng::new(seed);
         let mut lsn = 1;
         let mut answers = BTreeMap::new();
         let mut commits = Commits {

@@ -16,6 +16,9 @@ mod rate;
 mod resume;
 mod saved;
 mod source;
+#[cfg(test)]
+#[path = "../../straum-domain/src/test_rng.rs"]
+mod test_rng;
 mod writer;
 
 pub use app::{AnswerError, Answered, App, Limits, Since, Status};

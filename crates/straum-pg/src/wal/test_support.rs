@@ -105,24 +105,9 @@ pub(crate) const TEST_LSN: u64 = 0x100_0028;
 /// A `RepOriginId` for records that name a replication origin.
 const ORIGIN_ID: u16 = 7;
 
-/// A splitmix generator, so a failing seed replays.
-pub(crate) struct Rng(pub(crate) u64);
+pub(crate) use crate::test_rng::Rng;
 
 impl Rng {
-    /// The next number of the sequence.
-    pub(crate) fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        mixed ^ (mixed >> 31)
-    }
-
-    /// A number below `limit`.
-    pub(crate) fn below(&mut self, limit: u64) -> u64 {
-        self.next() % limit
-    }
-
     /// A number below `limit`, for a length or an index.
     pub(crate) fn below_usize(&mut self, limit: usize) -> usize {
         usize::try_from(self.below(limit as u64)).unwrap()

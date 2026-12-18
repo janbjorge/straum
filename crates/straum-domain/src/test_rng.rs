@@ -1,7 +1,7 @@
-//! The random numbers the unit tests draw: splitmix64 from a fixed seed,
-//! so a failing case fails the same way every run. The tests need no
-//! crate for randomness. `tests/common` has its own copy, since the tests
-//! there build against the crate from outside and can't reach this one.
+//! The random numbers the tests draw: splitmix64 from a fixed seed, so a
+//! failing case fails the same way every run. The tests need no crate for
+//! randomness. Each crate that draws numbers includes this one file with
+//! `#[path]`, so the file uses std alone.
 
 /// A splitmix64 sequence from a seed.
 pub(crate) struct Rng {
@@ -26,10 +26,5 @@ impl Rng {
     /// A number from 0 up to, not including, `bound`.
     pub(crate) fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
-    }
-
-    /// A position in a list of `length` items.
-    pub(crate) fn position_below(&mut self, length: usize) -> usize {
-        usize::try_from(self.below(length as u64)).expect("below a usize")
     }
 }

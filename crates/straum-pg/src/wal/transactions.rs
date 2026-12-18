@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn commits_what_a_reference_commits() {
         for seed in 0..500 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let mut workload = Workload::new(seed, &mut rng);
             while workload.step(&mut rng) {}
             workload.finish();

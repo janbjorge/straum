@@ -31,6 +31,9 @@ mod report;
 mod source;
 mod stream;
 #[cfg(test)]
+#[path = "../../straum-domain/src/test_rng.rs"]
+mod test_rng;
+#[cfg(test)]
 mod tests;
 mod unexpected;
 mod value;

@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::compose::{Service, Stack};
+use super::test_rng::Rng;
 use super::{ASK, PostgresContainer, Running, STATUS_CODE, Scratch, output, run, straum, tag};
 
 /// The trips view of the other tests, and a view of the same fact by day
@@ -131,18 +132,7 @@ const REMOVED: &str = "the server no longer holds the WAL from the saved redo po
 /// lock that the other holds.
 const HELD_IDS: u64 = 10_000;
 
-/// splitmix64, as in the other random tests.
-struct Rng(u64);
-
 impl Rng {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut bits = self.0;
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (bits ^ (bits >> 31)) % bound
-    }
-
     /// True one time in `n`.
     fn one_in(&mut self, n: u64) -> bool {
         self.below(n) == 0
@@ -565,7 +555,7 @@ fn a_restart_answers_as_a_full_load_at_random() {
 
 fn one_seed(seed: u64) {
     let began = Instant::now();
-    let mut rng = Rng(seed);
+    let mut rng = Rng::new(seed);
     let (pg, scratch, spec) = started();
     let directory = scratch.path.join("save");
     let dsn = pg.dsn("straum");
@@ -684,7 +674,7 @@ fn after_a_save(
 
 #[test]
 fn a_restart_resumes_across_a_kill_and_an_open_transaction() {
-    let mut rng = Rng(7);
+    let mut rng = Rng::new(7);
     let (pg, scratch, spec) = started();
     let directory = scratch.path.join("save");
     let dsn = pg.dsn("straum");
@@ -733,7 +723,7 @@ fn a_restart_resumes_across_a_kill_and_an_open_transaction() {
 
 #[test]
 fn a_change_of_the_server_between_runs_loads_in_full() {
-    let mut rng = Rng(11);
+    let mut rng = Rng::new(11);
     let (pg, scratch, spec) = started();
     let directory = scratch.path.join("save");
     let paths = (spec.as_str(), directory.as_path());

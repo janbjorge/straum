@@ -401,7 +401,7 @@ mod tests {
         let mut given = 0;
         let mut asked = 0;
         for seed in 0..2_000 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let mut wal = Wal {
                 next_xid: (u32::MAX - 40).wrapping_add(rng.below_u32(80)),
                 ..Wal::default()

@@ -73,22 +73,9 @@ pub(crate) fn next_report(last: Reported, progress: Progress) -> Reported {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
     use std::collections::VecDeque;
     use std::mem;
-
-    /// splitmix64, as `straum-app`'s lag tests use: a unit test can't
-    /// reach another crate's test code.
-    struct Rng(u64);
-
-    impl Rng {
-        fn below(&mut self, bound: u64) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut bits = self.0;
-            bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            (bits ^ (bits >> 31)) % bound
-        }
-    }
 
     /// Which stream the reference plays.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +261,7 @@ mod tests {
     fn reports_what_is_read_and_counts_the_lag_from_what_is_applied() {
         for seed in 0..500 {
             for kind in [Kind::Logical, Kind::Physical] {
-                let mut random = Rng(seed);
+                let mut random = Rng::new(seed);
                 let mut model = Model::new(kind);
                 for step in 0..200 {
                     let before = model.reported;

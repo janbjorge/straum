@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn scales_numerics_as_the_reference_does() {
-        let mut rng = Rng(7);
+        let mut rng = Rng::new(7);
         let mut read = 0;
         for _ in 0..200_000 {
             let mut digits = Vec::new();

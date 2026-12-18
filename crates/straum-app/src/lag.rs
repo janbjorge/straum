@@ -72,6 +72,7 @@ impl Lag {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     fn wal(server: u64, applied: u64) -> Wal {
         Wal {
@@ -152,25 +153,11 @@ mod tests {
         }
     }
 
-    /// splitmix64. `tests/app` has its own: a unit test can't reach an
-    /// integration test's helpers, and the crate exports no test code.
-    struct Rng(u64);
-
-    impl Rng {
-        fn below(&mut self, bound: u64) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut bits = self.0;
-            bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            (bits ^ (bits >> 31)) % bound
-        }
-    }
-
     #[test]
     fn matches_every_reading_kept() {
         let start = Instant::now();
         for seed in 0..200 {
-            let mut random = Rng(seed);
+            let mut random = Rng::new(seed);
             let mut lag = Lag::new(start);
             let mut naive = Naive {
                 start,

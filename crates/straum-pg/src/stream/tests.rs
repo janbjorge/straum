@@ -429,7 +429,7 @@ fn random_commit(rng: &mut Rng, lsn: u64, seen: &mut [usize; 5]) -> Commit {
 fn queue_counts_follow_a_random_reference() {
     let mut seen = [0; 5];
     for seed in 0..32 {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         let (mut stream, mut thread) = ends(STREAM_MEMORY);
         let mut reference = VecDeque::new();
         for step in 0..256 {
