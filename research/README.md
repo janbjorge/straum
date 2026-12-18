@@ -27,15 +27,17 @@ design; `docs/adr/` holds the decisions. The surveys of planner hooks,
 Rust crates and competitors that led here are in the git history
 before 2026-11-12.
 
-What carried over: the speed comes from pre-aggregation, since DuckDB
-and ClickHouse are 31x and 103x faster than PostgreSQL on ClickBench
-with the data cached (hot runs on its largest machine, a geometric
-mean over the 43 queries computed from ClickBench's result files; the
-method is in `research/COMPETITORS.md` before `75e6dbe`), and 1000x
-needs rows that collapse into far fewer groups;
-ingest works on managed PostgreSQL with one parameter and a restart;
-drift is fixable per ask with a WAL barrier (POSTGRESQL.md §3), which
-v1 doesn't build.
+What carried over:
+
+- The speed comes from pre-aggregation. DuckDB and ClickHouse are 31x
+  and 103x faster than PostgreSQL on ClickBench with the data cached.
+  These are hot runs on its largest machine, a geometric mean over
+  the 43 queries, computed from ClickBench's result files. The method
+  is in `research/COMPETITORS.md` before `75e6dbe`.
+- 1000x needs rows that collapse into far fewer groups.
+- Ingest works on managed PostgreSQL with one parameter and a restart.
+- A WAL barrier fixes drift per ask (POSTGRESQL.md §3). v1 doesn't
+  build it.
 
 ## Files
 
