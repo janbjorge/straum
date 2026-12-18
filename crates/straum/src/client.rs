@@ -88,6 +88,11 @@ pub(crate) enum ClientError {
         expected: usize,
         got: usize,
     },
+    /// A reply of more than `MAX_REPLY_BYTES` bytes, which Straum never sends.
+    TooLarge {
+        url: String,
+        wanted: Wanted,
+    },
     /// A `/status` reply that does not say whether Straum is ready.
     NoReadiness {
         url: String,
@@ -153,6 +158,12 @@ impl Display for ClientError {
             ClientError::CutShort { url, expected, got } => write!(
                 formatter,
                 "{url} sent {got} of the {expected} bytes its reply said it would"
+            ),
+            ClientError::TooLarge { url, wanted } => write!(
+                formatter,
+                "asking {url} for {}: the reply is more than {MAX_REPLY_BYTES} bytes, which Straum \
+                 never sends",
+                wanted.as_str()
             ),
             ClientError::NoReadiness { url } => write!(
                 formatter,
@@ -516,6 +527,7 @@ fn unanswered_error(unanswered: Exchange, server: &Server, wanted: Wanted) -> Cl
             timeout: server.timeout,
         },
         Exchange::NotText => ClientError::NotText { url, wanted },
+        Exchange::TooLarge => ClientError::TooLarge { url, wanted },
     }
 }
 
@@ -647,6 +659,11 @@ fn request_text(address: &str, request: &Request) -> String {
     text
 }
 
+/// The most bytes of a reply that the client keeps: twice the 1 GiB that
+/// `--max-stream-memory` gives an answer by default. A server that sends more
+/// is no Straum.
+const MAX_REPLY_BYTES: usize = 2 << 30;
+
 /// Bytes one read takes from the socket.
 const READ_AT_ONCE: usize = 8192;
 
@@ -657,7 +674,7 @@ fn exchange(address: &str, request: &str, timeout: Duration) -> Result<String, E
     let deadline = Instant::now() + timeout;
     let mut stream = connect(address, deadline).map_err(Exchange::Failed)?;
     write_within(&mut stream, request.as_bytes(), deadline)?;
-    let bytes = read_within(&mut stream, deadline)?;
+    let bytes = read_within(&mut stream, deadline, MAX_REPLY_BYTES)?;
     String::from_utf8(bytes).map_err(|_| Exchange::NotText)
 }
 
@@ -675,9 +692,14 @@ fn write_within(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> Resu
     }
 }
 
-/// Reads until the server closes the connection. Each read waits only
-/// for the time left, so a slow trickle cannot outlast the deadline.
-fn read_within(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Exchange> {
+/// Reads until the server closes the connection, or past `limit` bytes. Each
+/// read waits only for the time left, so a slow trickle cannot outlast the
+/// deadline.
+fn read_within(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    limit: usize,
+) -> Result<Vec<u8>, Exchange> {
     let mut reply = Vec::new();
     let mut buf = [0u8; READ_AT_ONCE];
     loop {
@@ -686,6 +708,7 @@ fn read_within(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Exc
             .map_err(Exchange::Failed)?;
         match stream.read(&mut buf) {
             Ok(0) => return Ok(reply),
+            Ok(read) if reply.len() + read > limit => return Err(Exchange::TooLarge),
             Ok(read) => reply.extend_from_slice(&buf[..read]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if gave_up(&error) => return Err(Exchange::Silent),
@@ -719,6 +742,8 @@ enum Exchange {
     Failed(io::Error),
     /// The deadline passed before a whole reply arrived.
     Silent,
+    /// More than `MAX_REPLY_BYTES` bytes came, with no end in sight.
+    TooLarge,
     /// A whole reply came, but its bytes are not UTF-8.
     NotText,
 }

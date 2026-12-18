@@ -242,6 +242,37 @@ fn a_write_that_cannot_finish_ends_the_exchange() {
     holder.thread.join().unwrap();
 }
 
+/// Reads the request, then sends twenty bytes and closes.
+fn reply_twenty_bytes(mut stream: TcpStream) {
+    let mut buf = [0u8; 1024];
+    let _ = stream.read(&mut buf);
+    let _ = stream.write_all(&[b'x'; 20]);
+}
+
+/// A reply of no more than the limit is read whole.
+#[test]
+fn a_reply_within_the_limit_is_read() {
+    let holder = serving(reply_twenty_bytes);
+    let mut stream = TcpStream::connect(holder.address).unwrap();
+    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let deadline = Instant::now() + SHORT_TIMEOUT;
+    let reply = read_within(&mut stream, deadline, 20).ok().unwrap();
+    assert_eq!(reply.len(), 20);
+    holder.thread.join().unwrap();
+}
+
+/// A reply of more than the limit is cut off, not held.
+#[test]
+fn a_reply_past_the_limit_is_too_large() {
+    let holder = serving(reply_twenty_bytes);
+    let mut stream = TcpStream::connect(holder.address).unwrap();
+    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let deadline = Instant::now() + SHORT_TIMEOUT;
+    let error = read_within(&mut stream, deadline, 19).err().unwrap();
+    assert!(matches!(error, Exchange::TooLarge));
+    holder.thread.join().unwrap();
+}
+
 /// A reply whose bytes are not UTF-8 is named as such, not as a server
 /// that cannot be reached.
 #[test]
