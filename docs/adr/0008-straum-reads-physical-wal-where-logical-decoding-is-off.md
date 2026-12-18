@@ -1,6 +1,6 @@
 # ADR-0008: Straum reads physical WAL where logical decoding is off
 
-Status: Accepted 2026-11-14; revised 2026-12-08
+Status: Accepted 2026-11-14; revised 2026-12-18
 
 ## Context
 
@@ -20,8 +20,8 @@ into the messages the logical stream yields, `Begin`, `Relation`,
 `Insert`, `Update` with the whole old row, `Delete` and `Commit`, so
 one decoder feeds the store from both streams. Values are read from
 the row's bytes as the load reads binary `COPY`, sharing `value.rs`;
-printing them as text to parse back was dropped, and its reader
-refused years before 1 or after 9999. Only the columns the spec reads
+printing them as text to parse back was dropped.
+Only the columns the spec reads
 are decoded; the others are stepped over, as a busy table's other
 values were most of the decoding. The load is plain SQL in a
 `REPEATABLE READ` transaction, and commits its snapshot saw are
@@ -69,8 +69,8 @@ length needs a partial column walk per major.
   major, whose layout no test has seen. The reader takes the page
   flags from the major the setup check read; the WAL page magic guards
   only a change of format mid-stream, not which major wrote it.
-- A physical value equals the load's, years the text reader refuses
-  included; the logical stream still errors on those.
+- A physical value equals the load's. The logical stream reads the
+  text form to the same value, years before 1 and after 9999 included.
 - Proof: on a `wal_level = logical` server both modes yield equal
   commits for a seeded workload; the view oracles pass in physical mode
   under `replica`; page oracles against `pageinspect` compare rows; a
