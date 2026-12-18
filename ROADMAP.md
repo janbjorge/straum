@@ -4,7 +4,7 @@ What Straum does not do yet, in the order we mean to take it. Decisions
 live in [docs/adr/](docs/adr/); an item here names its record and goes
 when it ships. An item under Parked says what would bring it back.
 
-## Now: usage metering
+## Now: the launch
 
 A billing service, for example Stripe Meters, Lago or OpenMeter,
 charges each account for its usage. Many apps write a row for each use
@@ -22,7 +22,30 @@ These steps remain:
 2. Find out if users want this. Show it in a Show HN post and in a
    Railway template.
 
-## Next: agents
+## Next: the frame of an answer
+
+An answer is a frame: the columns, then the rows (ADR-0025). Each
+column has a name, a role and a type. These steps remain:
+
+1. Find out if the domain knows the PostgreSQL type of each measure,
+   for example `avg` of an `int` or a percentile.
+2. Give `AnswerColumn` its role and its type. Give the type of each
+   key and each measure to the views of `/views`.
+3. Send `columns` before `rows` in `/ask` and in the `rows` event
+   of `/subscribe`. Change `openapi.json` and the guide in the same
+   commit.
+
+## Then: a client for a dashboard tool
+
+A client for one dashboard tool, for example a Grafana data source
+plugin. The client lives in its own repository and reads only
+`/views` and the frame (ADR-0025). No crate names the tool.
+
+Start it only when users of the launch ask for a dashboard tool.
+
+## Parked
+
+### Agents
 
 An agent can drive Straum through the `straum` command, the
 `openapi.json` of the HTTP crate and `/llms.txt` (ADR-0023). These
@@ -34,7 +57,17 @@ steps remain:
 3. Give each error a kind in `details`, only if the eval shows that
    agents need it.
 
-## Parked
+Back when: the launch shows that users drive Straum with an agent.
+
+### The PostgreSQL wire protocol
+
+A tool that speaks the PostgreSQL wire protocol could ask Straum with
+no client of its own. Such a tool writes SQL with literals, and
+ADR-0005 refuses a literal. The protocol would be a new adapter crate
+beside `straum-http` (ADR-0025).
+
+Back when: users need a tool that has no client, and ADR-0005 allows
+the literals of that tool.
 
 ### An ask that pins each part of the rollup key
 
