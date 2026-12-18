@@ -101,14 +101,44 @@ impl AskKey {
     }
 }
 
+/// What a key of an ask reads in a view.
+enum KeyRead<'k> {
+    /// The view's time at `width`; `buckets` when the ask wrote
+    /// `buckets`.
+    Time { width: Width, buckets: bool },
+    /// `buckets` of a name that is not the time.
+    NotTime { name: &'k Identifier, width: Width },
+    /// Any other name.
+    Key(&'k Identifier),
+}
+
 impl Fact {
     /// The width `key` groups the view's time by; `None` for a key that
     /// is not the time.
     pub fn time_width(&self, key: &AskKey) -> Option<Width> {
+        match self.key_read(key) {
+            KeyRead::Time { width, .. } | KeyRead::NotTime { width, .. } => Some(width),
+            KeyRead::Key(_) => None,
+        }
+    }
+
+    /// What `key` reads in the view. The view's time is one form at every
+    /// width: a plain key that names it reads its narrowest width.
+    fn key_read<'k>(&self, key: &'k AskKey) -> KeyRead<'k> {
         match key {
-            AskKey::Key(name) if *name == self.time.name => Some(self.time.width),
-            AskKey::Key(_) => None,
-            AskKey::WiderBucket { width, .. } => Some(*width),
+            AskKey::Key(name) if *name == self.time.name => KeyRead::Time {
+                width: self.time.width,
+                buckets: false,
+            },
+            AskKey::Key(name) => KeyRead::Key(name),
+            AskKey::WiderBucket { name, width } if *name == self.time.name => KeyRead::Time {
+                width: *width,
+                buckets: true,
+            },
+            AskKey::WiderBucket { name, width } => KeyRead::NotTime {
+                name,
+                width: *width,
+            },
         }
     }
 }
@@ -121,13 +151,13 @@ impl Ask {
     /// none at all, so no bound can be on one of its edges.
     pub fn row_width(&self, fact: &Fact) -> Option<Width> {
         for key in &self.keys {
-            let AskKey::WiderBucket { name, width } = key else {
-                continue;
-            };
-            if *name == fact.time.name && fact.time.wider.contains(width) {
-                return Some(*width);
+            match fact.key_read(key) {
+                KeyRead::Time { buckets: false, .. } | KeyRead::Key(_) => {}
+                KeyRead::Time { width, .. } => {
+                    return fact.time.wider.contains(&width).then_some(width);
+                }
+                KeyRead::NotTime { .. } => return None,
             }
-            return None;
         }
         Some(fact.time.width)
     }
@@ -199,20 +229,22 @@ fn check_measures(fact: &Fact, ask: &Ask, errors: &mut Vec<AskError>) {
 fn check_keys(fact: &Fact, ask: &Ask, errors: &mut Vec<AskError>) {
     let mut time_read = false;
     for key in &ask.keys {
-        let reads_time = match key {
-            AskKey::Key(name) if *name == fact.time.name => true,
-            AskKey::Key(name) => {
+        let reads_time = match fact.key_read(key) {
+            KeyRead::Time { width, buckets } => {
+                if buckets {
+                    check_row_width(fact, width, errors);
+                }
+                true
+            }
+            KeyRead::NotTime { name, .. } => {
+                errors.push(not_time(fact, name));
+                false
+            }
+            KeyRead::Key(name) => {
                 if fact.resolve(name).is_none() {
                     errors.push(unknown_key(fact, name));
                 }
                 false
-            }
-            AskKey::WiderBucket { name, width } => {
-                let is_time = check_is_time(fact, name, errors);
-                if is_time {
-                    check_row_width(fact, *width, errors);
-                }
-                is_time
             }
         };
         if reads_time {
@@ -230,11 +262,15 @@ fn check_is_time(fact: &Fact, name: &Identifier, errors: &mut Vec<AskError>) -> 
     if *name == fact.time.name {
         return true;
     }
-    errors.push(AskError::NotTime {
+    errors.push(not_time(fact, name));
+    false
+}
+
+fn not_time(fact: &Fact, name: &Identifier) -> AskError {
+    AskError::NotTime {
         name: name.clone(),
         time: fact.time.name.clone(),
-    });
-    false
+    }
 }
 
 /// A row width must be one the view keeps, so each row is one stored
@@ -269,11 +305,9 @@ fn unknown_measure(fact: &Fact, name: &Identifier) -> AskError {
 
 /// The view's time is a key an ask may name too.
 fn unknown_key(fact: &Fact, name: &Identifier) -> AskError {
-    let mut keys = vec![&fact.time.name];
-    keys.extend(fact.keys());
     AskError::UnknownKey {
         name: name.clone(),
-        instead: Instead::of(name, keys),
+        instead: Instead::of(name, fact.key_names()),
     }
 }
 

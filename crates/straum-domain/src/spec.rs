@@ -434,10 +434,17 @@ impl Fact {
         names
     }
 
+    /// Every key an ask may group by: the time, then [`Fact::keys`].
+    pub fn key_names(&self) -> Vec<&Identifier> {
+        let mut names = vec![&self.time.name];
+        names.extend(self.keys());
+        names
+    }
+
     /// Whether `name` is a key an ask may group by: one of
     /// [`Fact::keys`], or the view's time.
     pub(crate) fn names_key(&self, name: &Identifier) -> bool {
-        self.resolve(name).is_some() || *name == self.time.name
+        self.key_names().contains(&name)
     }
 }
 

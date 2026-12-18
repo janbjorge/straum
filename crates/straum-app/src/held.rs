@@ -129,8 +129,8 @@ fn rows_ask(store: &Store, fact: &Fact) -> Ask {
             from = horizon.kept_from;
         }
     }
-    let mut keys = vec![AskKey::Key(fact.time.name.clone())];
-    for key in fact.keys() {
+    let mut keys = Vec::new();
+    for key in fact.key_names() {
         keys.push(AskKey::Key(key.clone()));
     }
     Ask {
