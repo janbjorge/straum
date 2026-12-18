@@ -19,9 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_app::{
-    Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Reason, Source, SourceError, Wal,
-};
+use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Source, SourceError, Wal};
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
@@ -49,6 +47,10 @@ pub enum Replication {
     /// Past `max_page_memory` bytes of rows held, Straum stops.
     Physical { max_page_memory: usize },
 }
+
+/// Why a logical source refuses [`Source::resume`]: a new logical slot
+/// cannot decode older WAL.
+const LOGICAL_CANNOT_RESUME: &str = "the logical stream cannot resume from a save file";
 
 /// How long a physical stream waits for PostgreSQL to log which
 /// transactions run, which the background writer does every 15 seconds
@@ -845,7 +847,7 @@ impl Source for Postgres {
         self.wal_segment_size = None;
         let dsn = self.dsn();
         let Replication::Physical { max_page_memory } = self.settings.replication else {
-            return Err(Reason::Logical.to_string().into());
+            return Err(LOGICAL_CANNOT_RESUME.into());
         };
         let pages = PageLimits {
             limit: self.settings.max_transaction_rows,

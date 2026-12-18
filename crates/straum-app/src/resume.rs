@@ -46,7 +46,6 @@ pub enum Start {
 /// Why a start loads in full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    Logical,
     NoFile,
     Format,
     Spec,
@@ -60,10 +59,8 @@ pub enum Reason {
 /// Chooses a resume only when each check of ADR-0027 passes. `saved`
 /// is `None` when no save file reads whole. The server can refuse the
 /// WAL only after the stream starts: [`refused`] gives that choice.
-pub fn decide(saved: Option<&Save>, now: &Origin, physical: bool) -> Start {
-    let reason = if !physical {
-        Reason::Logical
-    } else if let Some(save) = saved {
+pub fn decide(saved: Option<&Save>, now: &Origin) -> Start {
+    let reason = if let Some(save) = saved {
         let was = &save.origin;
         if was.format != now.format {
             Reason::Format
@@ -124,7 +121,6 @@ pub fn refused(skip_through: Lsn, reached: Lsn) -> Option<Reason> {
 impl fmt::Display for Reason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Reason::Logical => "the logical stream cannot resume from a save file",
             Reason::NoFile => "no save file reads whole",
             Reason::Format => "the save file has another format fingerprint than this build",
             Reason::Spec => "the save file has another spec hash than the spec",
@@ -165,7 +161,7 @@ mod tests {
 
     #[test]
     fn a_save_that_agrees_resumes_from_its_redo_point() {
-        let start = decide(Some(&save()), &origin(), true);
+        let start = decide(Some(&save()), &origin());
         let skip_through = Lsn(200);
         assert_eq!(
             start,
@@ -183,7 +179,7 @@ mod tests {
             ..save()
         };
         let skip_through = Lsn(200);
-        let start = decide(Some(&save), &origin(), true);
+        let start = decide(Some(&save), &origin());
         assert_eq!(
             start,
             Start::Resume {
@@ -194,16 +190,8 @@ mod tests {
     }
 
     #[test]
-    fn the_logical_stream_loads_with_a_save_that_agrees() {
-        assert_eq!(
-            decide(Some(&save()), &origin(), false),
-            load(Reason::Logical)
-        );
-    }
-
-    #[test]
     fn no_whole_file_loads() {
-        assert_eq!(decide(None, &origin(), true), load(Reason::NoFile));
+        assert_eq!(decide(None, &origin()), load(Reason::NoFile));
     }
 
     #[test]
@@ -233,7 +221,7 @@ mod tests {
                 origin: was,
                 ..save()
             };
-            assert_eq!(decide(Some(&save), &now, true), load(reason), "{reason}");
+            assert_eq!(decide(Some(&save), &now), load(reason), "{reason}");
         }
     }
 
@@ -243,7 +231,7 @@ mod tests {
             redo: Lsn(201),
             ..save()
         };
-        assert_eq!(decide(Some(&save), &origin(), true), load(Reason::Redo));
+        assert_eq!(decide(Some(&save), &origin()), load(Reason::Redo));
     }
 
     #[test]
@@ -269,7 +257,6 @@ mod tests {
     #[test]
     fn each_reason_has_its_own_text() {
         let reasons = [
-            Reason::Logical,
             Reason::NoFile,
             Reason::Format,
             Reason::Spec,
@@ -312,13 +299,12 @@ mod tests {
     }
 
     /// Whether a load for `reason` is true of these inputs.
-    fn holds(reason: Reason, saved: Option<&Save>, now: &Origin, physical: bool) -> bool {
+    fn holds(reason: Reason, saved: Option<&Save>, now: &Origin) -> bool {
         let Some(save) = saved else {
-            return reason == Reason::NoFile || (reason == Reason::Logical && !physical);
+            return reason == Reason::NoFile;
         };
         let was = &save.origin;
         match reason {
-            Reason::Logical => !physical,
             Reason::NoFile | Reason::Removed => false,
             Reason::Format => was.format != now.format,
             Reason::Spec => was.spec_hash != now.spec_hash,
@@ -334,7 +320,6 @@ mod tests {
         let mut resumes = 0;
         for seed in 0..5_000 {
             let mut random = Rng(seed);
-            let physical = random.below(4) != 0;
             let now = random.origin();
             // Half the saves copy the server, so that a resume occurs.
             let was = if random.below(2) == 0 {
@@ -352,18 +337,15 @@ mod tests {
             let saved = (random.below(8) != 0).then_some(&save);
             // The reference: each rule of ADR-0027, one by one.
             let agrees = saved.is_some() && was == now && redo <= lsn;
-            match decide(saved, &now, physical) {
+            match decide(saved, &now) {
                 Start::Resume { from, skip_through } => {
                     resumes += 1;
-                    assert!(physical && agrees, "seed {seed}: resumes");
+                    assert!(agrees, "seed {seed}: resumes");
                     assert_eq!((from, skip_through), (redo, lsn), "seed {seed}");
                 }
                 Start::Load { reason } => {
-                    assert!(!(physical && agrees), "seed {seed}: loads, {reason}");
-                    assert!(
-                        holds(reason, saved, &now, physical),
-                        "seed {seed}: {reason}"
-                    );
+                    assert!(!agrees, "seed {seed}: loads, {reason}");
+                    assert!(holds(reason, saved, &now), "seed {seed}: {reason}");
                 }
             }
         }

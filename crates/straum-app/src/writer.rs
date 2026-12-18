@@ -321,7 +321,7 @@ impl<S: Source> Writer<S> {
         };
         saving.saved.delete().map_err(Error::Save)?;
         let saved = read.as_ref().map(|(save, _)| save);
-        let reason = match (decide(saved, &origin, true), read) {
+        let reason = match (decide(saved, &origin), read) {
             (Start::Resume { from, skip_through }, Some((_, store))) => {
                 (self.report)(&format!(
                     "resumes from the save file at {skip_through}; streams from the redo point {from}"
