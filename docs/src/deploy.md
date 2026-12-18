@@ -45,9 +45,14 @@ base with no shell and no package manager. It runs as user 65532.
 ## Run it
 
 ```sh
-export STRAUM_DSN='postgres://straum:PASSWORD@db.example.com:5432/app?sslmode=verify-full&sslrootcert=system'
-straum run usage.sql --wal logical
+# Type the DSN, then press Ctrl-D. Only you can read the file.
+(umask 077; cat > straum.dsn)
+straum run usage.sql --wal logical --dsn-file straum.dsn
 ```
+
+The DSN has the password ([Connect](postgresql.md#2-connect)). A file
+keeps it out of the shell history and the environment of each child
+process.
 
 Straum loads every table, then follows the stream. `GET /readyz` says
 whether it is loaded and within `--max-lag` of PostgreSQL, `GET /livez`
