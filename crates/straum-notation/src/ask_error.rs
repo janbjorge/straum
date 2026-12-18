@@ -101,6 +101,7 @@ impl fmt::Display for Described<'_> {
                 write_wrong_type(out, key, *column, value)
             }
             AskError::OffsetOnWallClock => out.write_str(OFFSET_ON_WALL_CLOCK),
+            AskError::GroupsPastBytes { needs } => write_groups_past_bytes(out, *needs),
             AskError::RangeEmpty { from, to } => write!(out, "empty range [{from}, {to})"),
             AskError::RangeUnaligned { at, width } => write_unaligned(out, *at, *width),
             AskError::PastRetention { width, kept_from } => write!(
@@ -111,6 +112,15 @@ impl fmt::Display for Described<'_> {
             ),
         }
     }
+}
+
+/// A HAVING whose groups pass the bytes that one ask may hold.
+fn write_groups_past_bytes(formatter: &mut fmt::Formatter<'_>, needs: usize) -> fmt::Result {
+    write!(
+        formatter,
+        "HAVING needs at least {needs} bytes for its groups, past what one ask may hold; \
+         narrow the ask: a shorter range, fewer keys or a filter"
+    )
 }
 
 /// A filter value not of its key's type, and how to write one that is.

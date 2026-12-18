@@ -529,6 +529,26 @@ impl<'s> Partials<'s> {
         }
     }
 
+    /// The bytes that one group takes in these partials, `LANES` lanes of
+    /// each part; a set or a list counts its handle only.
+    pub(crate) fn group_bytes(&self) -> usize {
+        match self {
+            Partials::Count(_) => size_of::<u64>() * LANES,
+            Partials::Sum { finish, .. } => {
+                let squares = if let Finish::Spread(_) = finish {
+                    size_of::<U256>()
+                } else {
+                    0
+                };
+                (size_of::<i128>() + size_of::<u64>() + squares) * LANES
+            }
+            Partials::Extreme { .. } => (size_of::<i64>() + size_of::<bool>()) * LANES,
+            Partials::Distinct { .. } => size_of::<Distinct>() + size_of::<Option<Tally>>(),
+            Partials::Percentile { .. } => size_of::<Gathered>(),
+            Partials::Bools { .. } => size_of::<u8>(),
+        }
+    }
+
     /// Makes room for `groups` groups, group 0 counted.
     pub(crate) fn grow(&mut self, groups: usize) {
         let lanes = groups * LANES;

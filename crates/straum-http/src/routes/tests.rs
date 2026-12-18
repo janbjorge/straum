@@ -162,6 +162,29 @@ fn a_body_holds_the_bytes_of_its_parse() {
     assert_eq!(hold_parse(&mut bytes, body.as_bytes()), Err(needs));
 }
 
+/// Two asks with HAVING at once hold their partials of one budget: the
+/// second is refused what the first holds, and that is 503 busy, while
+/// partials past one answer's bytes are 400.
+#[test]
+fn two_having_asks_cannot_hold_more_than_the_budget() {
+    let answer_bytes = Arc::new(Semaphore::new(1_000_000));
+    let mut first = Reservation::new(&answer_bytes, 1_000_000);
+    let mut second = Reservation::new(&answer_bytes, 1_000_000);
+    assert!(first.hold(600_000, RESERVATION_CHUNK));
+    assert!(!second.hold(600_000, RESERVATION_CHUNK));
+    assert!(second.hold(400_000, RESERVATION_CHUNK));
+    assert_eq!(answer_bytes.available_permits(), 0);
+    let refused = |needs| AnswerError::Invalid(vec![AskError::GroupsPastBytes { needs }]);
+    assert!(matches!(
+        past_partials(refused(600_000), 1_000_000),
+        Unwritten::NoBytes { needs: 600_000 }
+    ));
+    assert!(matches!(
+        past_partials(refused(1_000_001), 1_000_000),
+        Unwritten::App(_)
+    ));
+}
+
 /// An answer of many rows, `need` bytes of JSON in all.
 fn wide_answer() -> Answered {
     let mut rows = Vec::new();

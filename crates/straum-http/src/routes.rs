@@ -483,7 +483,7 @@ fn run_post_ask(
     let mut reservation = Reservation::new(answer_bytes, max_bytes);
     let timed = answer_timed(
         app,
-        |store| every_row(store, &asked, writing.max_rows),
+        |store, taken| every_row(store, &asked, writing.max_rows, taken, max_bytes),
         writing.format,
         max_bytes,
         &mut reservation,
@@ -875,10 +875,34 @@ fn range_refusal(asked: &Ask, format: Format) -> Option<Reply> {
 
 /// The answer to `asked` of every row, refused past the `max_rows` an
 /// ask may get.
-fn every_row(app: &App, asked: &Ask, max_rows: usize) -> Result<Answered, Unwritten> {
-    let answered = app.ask_window(asked, answer_window(max_rows))?;
+fn every_row(
+    app: &App,
+    asked: &Ask,
+    max_rows: usize,
+    taken: &mut Reservation,
+    max_bytes: usize,
+) -> Result<Answered, Unwritten> {
+    let window = answer_window(max_rows);
+    // The partials of an ask with HAVING take bytes of the budget as
+    // they grow, and keep them till the answer is built.
+    let mut hold = |bytes: usize| taken.hold(bytes, RESERVATION_CHUNK);
+    let answered = (app.ask_window_within(asked, window, &mut hold))
+        .map_err(|error| past_partials(error, max_bytes))?;
     within_answer_rows(answered.cut, max_rows)?;
     Ok(answered)
+}
+
+/// `error`, as the byte limits refuse an answer: partials of more bytes
+/// than one answer may hold are 400 as they are; fewer, which the asks
+/// and answers in flight hold, a retry may fit, so they are 503 busy.
+fn past_partials(error: AnswerError, max_bytes: usize) -> Unwritten {
+    if let AnswerError::Invalid(invalid) = &error
+        && let [AskError::GroupsPastBytes { needs }] = invalid.as_slice()
+        && *needs <= max_bytes
+    {
+        return Unwritten::NoBytes { needs: *needs };
+    }
+    Unwritten::App(error)
 }
 
 /// The answer that `read` gives, on a blocking thread, holding `turn`
@@ -901,7 +925,13 @@ async fn reply(
     // threads.
     let answered = tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        let timed = answer_timed(&app, read, format, max_bytes, &mut reservation);
+        let timed = answer_timed(
+            &app,
+            |app, _| read(app),
+            format,
+            max_bytes,
+            &mut reservation,
+        );
         (timed, reservation)
     })
     .await;
@@ -929,13 +959,13 @@ struct Timed {
 // Generic: the app's read and the asks' reads are closures.
 fn answer_timed(
     app: &App,
-    read: impl FnOnce(&App) -> Result<Answered, Unwritten>,
+    read: impl FnOnce(&App, &mut Reservation) -> Result<Answered, Unwritten>,
     format: Format,
     max_bytes: usize,
     reservation: &mut Reservation,
 ) -> Result<Timed, Unwritten> {
     let answering = Instant::now();
-    let answered = read(app)?;
+    let answered = read(app, &mut *reservation)?;
     let written_from = Instant::now();
     let body = match format {
         Format::Json => answer::write(&answered, max_bytes, &mut |bytes| {

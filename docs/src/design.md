@@ -426,6 +426,15 @@ An ask without `HAVING` merges the cells of at most that many groups.
 Past them it only counts the groups. Then it reads the cells again and
 merges only the cells of the groups of the rows it builds.
 
+An ask with `HAVING` merges every group. `Partials::group_bytes` gives
+the bytes of one group. Each time the groups grow,
+`Store::ask_window_within` calls a `hold` function with the bytes of
+all the partials. It stops with `GroupsPastBytes` when `hold` says no.
+The HTTP layer backs `hold` with the reservation of the ask. The
+partials take permits of the second semaphore, and keep them until
+the answer is built. A refusal for bytes that other asks hold is 503
+busy. Partials of more bytes than one answer may hold are 400.
+
 The answer takes one permit for each of its bytes from a second
 semaphore. That semaphore holds a quarter of `--max-memory`, or
 `--max-stream-memory` without it. The functions of `answer.rs` write

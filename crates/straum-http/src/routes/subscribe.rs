@@ -49,8 +49,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::{
-    Parsed, Refusal, Reply, Unwritten, Writing, answer_error, answer_window, busy, every_row,
-    one_answer_bytes, range_refusal, read_ask, refusal, take_turn, within_answer_rows,
+    Parsed, RESERVATION_CHUNK, Refusal, Reply, Reservation, Unwritten, Writing, answer_error,
+    answer_window, busy, every_row, one_answer_bytes, past_partials, range_refusal, read_ask,
+    refusal, take_turn, within_answer_rows,
 };
 use crate::answer::{self, RowWriter};
 use crate::events::{self, Events, Sender};
@@ -505,7 +506,15 @@ fn run(
     let since = oldest(subscribers).id;
     let shares = &served.subscriptions;
     let budget = Budget::new(&shares.bytes, &served.answer_bytes, shares.max_bytes);
-    match served.app.ask_since(ask, answer_window(max_rows), since)? {
+    let mut taken = Reservation::new(&served.answer_bytes, shares.max_bytes);
+    let window = answer_window(max_rows);
+    let mut hold = |bytes: usize| taken.hold(bytes, RESERVATION_CHUNK);
+    let read = (served.app)
+        .ask_since_within(ask, window, since, &mut hold)
+        .map_err(|error| past_partials(error, shares.max_bytes));
+    drop(taken);
+    let read = read?;
+    match read {
         Since::Same(applied) => Ok(send_same(applied, subscribers)),
         Since::Part { part, spans } => send_part(
             &part,
@@ -589,10 +598,11 @@ pub(super) async fn post(
     };
     let budget = Budget::new(&shares.bytes, &served.answer_bytes, shares.max_bytes);
     let max_bytes = shares.max_bytes;
+    let mut taken = Reservation::new(&served.answer_bytes, max_bytes);
     let app = served.app.clone();
     let started = tokio::task::spawn_blocking(move || -> Result<First, Unwritten> {
         let _turns = turns;
-        let answered = every_row(&app, &asked, max_rows)?;
+        let answered = every_row(&app, &asked, max_rows, &mut taken, max_bytes)?;
         first(asked, &answered, budget, max_bytes)
     })
     .await;

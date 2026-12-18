@@ -378,6 +378,29 @@ pub(crate) fn answer_budget(bytes: usize) -> ServeLimits {
     }
 }
 
+/// An ask with HAVING keeps the partials of every group, which the answer
+/// budget counts: within it the ask answers, past it the ask gets 400.
+#[test]
+fn a_having_ask_past_the_answer_bytes_is_refused() {
+    let writer = many_rows();
+    let body = r#"{"query": "SELECT bucket, kind, zone_id, trips, fare FROM trips WHERE bucket >= $1 AND bucket < $2 GROUP BY bucket, kind, zone_id HAVING trips > $3", "parameters": ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z", 1000]}"#;
+    let having = |address: SocketAddr| {
+        format!(
+            "POST /ask HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let server = serve_limited(writer.app().clone(), SERVE_LIMITS);
+    assert_eq!(send(server.address, &having(server.address)).status, 200);
+    server.stop();
+    let server = serve_limited(writer.app().clone(), answer_budget(4 << 20));
+    let refused = send(server.address, &having(server.address));
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.body.contains("HAVING needs"), "{}", refused.body);
+    server.stop();
+}
+
 /// A client that does not read its answer holds it in the server. With a
 /// budget of one and a half answers, a second ask gets 503 while the
 /// first is unread, and 200 once the first is read.

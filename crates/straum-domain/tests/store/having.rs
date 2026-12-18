@@ -309,6 +309,27 @@ fn having_can_drop_the_one_row_of_an_ask_without_keys() {
     assert_eq!(store.ask(&none).unwrap().rows.len(), 0);
 }
 
+/// HAVING keeps the partials of every group, so past its bytes it stops;
+/// within them it answers as without a limit.
+#[test]
+fn a_having_ask_stops_past_its_bytes_and_answers_within_them() {
+    let store = store();
+    let kept = having("trips", Comparison::Greater, Literal::Int(0));
+    let by_pay = ask(vec![AskKey::Key(id("pay"))], Vec::new(), vec![kept]);
+    let Err(errors) = store.ask_window_within(&by_pay, None, &mut |_| false) else {
+        panic!("one byte holds no group");
+    };
+    assert!(matches!(errors[..], [AskError::GroupsPastBytes { .. }]));
+    let mut most = 0;
+    let mut hold = |bytes: usize| {
+        most = most.max(bytes);
+        true
+    };
+    let within = store.ask_window_within(&by_pay, None, &mut hold).unwrap();
+    assert!(most > 0, "the partials are held as they grow");
+    assert_eq!(within.answer, store.ask(&by_pay).unwrap());
+}
+
 #[test]
 fn each_wrong_condition_says_what_is_wrong() {
     use Comparison::Greater;

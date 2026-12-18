@@ -321,12 +321,24 @@ impl App {
 
     /// Answers once every table is loaded.
     pub fn ask(&self, ask: &Ask) -> Result<Answered, AnswerError> {
-        self.answer(ask, None)
+        self.answer(ask, None, &mut |_| true)
     }
 
     /// As [`App::ask`], building only the rows `window` shows.
     pub fn ask_window(&self, ask: &Ask, window: Window) -> Result<Answered, AnswerError> {
-        self.answer(ask, Some(window))
+        self.ask_window_within(ask, window, &mut |_| true)
+    }
+
+    /// As [`App::ask_window`]. An ask with HAVING stops with
+    /// `AskError::GroupsPastBytes` when `hold`, which it calls with the bytes
+    /// of its partials as they grow, says no.
+    pub fn ask_window_within(
+        &self,
+        ask: &Ask,
+        window: Window,
+        hold: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Answered, AnswerError> {
+        self.answer(ask, Some(window), hold)
     }
 
     /// As [`App::ask_window`], unless commits after `since` touched only
@@ -337,6 +349,17 @@ impl App {
     /// lock holds the store, the applied LSN and what each commit
     /// touched, so they agree.
     pub fn ask_since(&self, ask: &Ask, window: Window, since: Lsn) -> Result<Since, AnswerError> {
+        self.ask_since_within(ask, window, since, &mut |_| true)
+    }
+
+    /// As [`App::ask_since`], with the `hold` of [`App::ask_window_within`].
+    pub fn ask_since_within(
+        &self,
+        ask: &Ask,
+        window: Window,
+        since: Lsn,
+        hold: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Since, AnswerError> {
         self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
         let state = self.read();
         let applied = state.applied.ok_or(AnswerError::NotReady)?;
@@ -344,23 +367,30 @@ impl App {
             if spans.is_empty() {
                 return Ok(Since::Same(applied));
             }
-            if let Ok(read) = state.store.ask_spans(ask, &spans, Some(window))
+            if let Ok(read) = state
+                .store
+                .ask_spans_within(ask, &spans, Some(window), &mut *hold)
                 && read.cut.count == read.cut.total
             {
                 let part = self.answered(read, applied);
                 return Ok(Since::Part { part, spans });
             }
         }
-        self.answer_checked(&state, ask, Some(window))
+        self.answer_checked(&state, ask, Some(window), hold)
             .map(Since::Whole)
     }
 
-    fn answer(&self, ask: &Ask, window: Option<Window>) -> Result<Answered, AnswerError> {
+    fn answer(
+        &self,
+        ask: &Ask,
+        window: Option<Window>,
+        hold: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Answered, AnswerError> {
         // An ask the spec refuses is refused without taking the store's
         // lock, and even while loading; only a load knows the types the
         // store checks.
         self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
-        self.answer_checked(&self.read(), ask, window)
+        self.answer_checked(&self.read(), ask, window, hold)
     }
 
     /// As [`App::answer`], from the store that `state` holds.
@@ -371,7 +401,7 @@ impl App {
         window: Option<Window>,
     ) -> Result<Answered, AnswerError> {
         self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
-        self.answer_checked(state, ask, window)
+        self.answer_checked(state, ask, window, &mut |_| true)
     }
 
     /// Answers `ask` from `state` once the spec has accepted it.
@@ -380,9 +410,12 @@ impl App {
         state: &State,
         ask: &Ask,
         window: Option<Window>,
+        hold: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Answered, AnswerError> {
         let applied = state.applied.ok_or(AnswerError::NotReady)?;
-        let read = (state.store.ask_window(ask, window)).map_err(AnswerError::Invalid)?;
+        let read = (state.store)
+            .ask_window_within(ask, window, hold)
+            .map_err(AnswerError::Invalid)?;
         Ok(self.answered(read, applied))
     }
 

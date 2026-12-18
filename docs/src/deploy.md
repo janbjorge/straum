@@ -185,6 +185,13 @@ stops the write at the first row past that size, so it does not build
 the rest. The bytes come back when the client reads its answer, or when
 its connection closes.
 
+An ask with `HAVING` keeps a partial result for each group before it
+checks the group. It takes the bytes of these results from the budget
+as the groups grow, and keeps them until the answer is built. It
+stops at the group for which too few bytes are free, and does not
+build the rest. That is 503 busy. Results of more bytes than one
+answer may hold are 400 ([Errors](asks.md#errors)).
+
 An ask body of up to 1 MiB holds one byte of the same budget for each
 byte that has come, while Straum reads it. A body holds nothing for the
 length that its `Content-Length` declares and that has not come. An ask

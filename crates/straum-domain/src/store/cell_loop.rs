@@ -25,7 +25,7 @@ use super::{AnswerRow, Cut, Window};
 // The `'s` in this file borrows the store for the length of the ask.
 pub(super) struct CellLoop<'s> {
     pub(super) rollup: &'s Rollup,
-    pub(super) merging: Merging,
+    pub(super) merging: Merging<'s>,
     /// Which buckets the ask reads.
     pub(super) cover: Cover,
     /// The cells the ask reads.
@@ -50,19 +50,29 @@ pub(super) struct Asked<'s> {
 }
 
 /// Which groups the cell loop merges into partials.
-pub(super) enum Merging {
+pub(super) enum Merging<'h> {
     /// The groups while they are at most this many, group 0 counted.
     /// Past that, the loop only counts the groups it meets.
     AtMost(usize),
     /// Only the groups of a window: per group, the place of its row in
     /// the window, from 1, and 0 for a group the window does not show.
     Shown { places: Vec<u32>, rows: usize },
+    /// Every group, as HAVING needs. A group that is new asks `hold` for
+    /// the bytes of the partials of all groups so far, `per_group` each.
+    /// Once `hold` says no, the loop only counts the groups it meets, and
+    /// `refused` has the bytes that `hold` refused.
+    Held {
+        hold: &'h mut dyn FnMut(usize) -> bool,
+        per_group: usize,
+        asked: usize,
+        refused: Option<usize>,
+    },
 }
 
-impl Merging {
+impl<'h> Merging<'h> {
     /// The groups a loop that made `made` groups merges when it shows
     /// `shown` alone.
-    pub(super) fn shown(shown: &[u32], made: usize) -> Merging {
+    pub(super) fn shown(shown: &[u32], made: usize) -> Merging<'h> {
         let mut places = vec![0; made];
         for (place, &group) in (1..).zip(shown) {
             places[group as usize] = place;
@@ -73,14 +83,33 @@ impl Merging {
 
     /// The groups the partials hold, group 0 counted, once each of
     /// `groups` is its place among them; `None` past the most to merge.
-    fn held(&self, made: usize, groups: &mut [u32]) -> Option<usize> {
+    fn held(&mut self, made: usize, groups: &mut [u32]) -> Option<usize> {
         match self {
             Merging::AtMost(most) => (made <= *most).then_some(made),
             Merging::Shown { places, rows } => {
                 for group in groups {
                     *group = places[*group as usize];
                 }
-                Some(rows + 1)
+                Some(*rows + 1)
+            }
+            Merging::Held {
+                hold,
+                per_group,
+                asked,
+                refused,
+            } => {
+                if refused.is_some() {
+                    return None;
+                }
+                if made > *asked {
+                    let bytes = made.saturating_mul(*per_group);
+                    if !hold(bytes) {
+                        *refused = Some(bytes);
+                        return None;
+                    }
+                    *asked = made;
+                }
+                Some(made)
             }
         }
     }

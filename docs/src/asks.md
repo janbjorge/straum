@@ -146,6 +146,13 @@ reads `!=` as an alias of it, but Straum SQL keeps one spelling per
 meaning, so `!=` is refused. PostgreSQL has no `==`, so `WHERE` and
 `HAVING` refuse it.
 
+An ask with `HAVING` keeps a partial result for each group before it
+checks the group. These results take bytes of the same budget as an
+answer ([Connections](deploy.md#connections)). Past the bytes of one
+answer, the ask gets 400. Past the bytes that are free now, it gets
+503 busy. A shorter range, fewer keys or a filter makes the ask
+smaller.
+
 A null measure meets no comparison, `<>` included, as in PostgreSQL,
 so its group is left out. An ask without keys answers its one row
 only if it meets every comparison; otherwise none.

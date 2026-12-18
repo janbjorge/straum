@@ -513,6 +513,12 @@ pub enum AskError {
         at: i64,
         width: Width,
     },
+    /// An ask with HAVING needs partials for each group before it checks
+    /// the groups, and those of the groups it met pass the bytes it may
+    /// take: `needs` at least.
+    GroupsPastBytes {
+        needs: usize,
+    },
     /// The ask reads buckets of `width` from before `kept_from`, the
     /// first the view still keeps of that width.
     PastRetention {

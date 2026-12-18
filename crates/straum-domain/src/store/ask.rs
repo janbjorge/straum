@@ -70,6 +70,19 @@ impl Store {
         ask: &Ask,
         window: Option<Window>,
     ) -> Result<WindowAnswer, Vec<AskError>> {
+        self.ask_window_within(ask, window, &mut |_| true)
+    }
+
+    /// As [`Store::ask_window`]. An ask with HAVING keeps partials for every
+    /// group it meets. Each time the groups grow, it calls `hold` with the
+    /// bytes of all the partials, and stops with `GroupsPastBytes` when
+    /// `hold` says no. A distinct set or a list of values counts its handle.
+    pub fn ask_window_within(
+        &self,
+        ask: &Ask,
+        window: Option<Window>,
+        hold: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<WindowAnswer, Vec<AskError>> {
         let Reading { fact, read } = self.reading(ask)?;
         check_horizons(read.rollup(), ask, cover_of(fact, ask))?;
         self.check_types(fact, read, ask)?;
@@ -85,12 +98,34 @@ impl Store {
         // Without HAVING, a group past the window's rows needs no partials
         // to count; a window that shows fewer rows than the groups reads
         // the cells again for the groups it shows.
+        let having = !ask.having.is_empty();
         let most = match window {
-            Some(window) if ask.having.is_empty() => window.count.saturating_add(1),
+            Some(window) if !having => window.count.saturating_add(1),
             _ => usize::MAX,
         };
-        let merging = Merging::AtMost(most);
+        let merging = if having {
+            // HAVING needs the partials of every group, so they are held.
+            let per_group = (asked.iter())
+                .map(|measure| Partials::new(&measure.aggregate).group_bytes())
+                .sum::<usize>()
+                .max(1);
+            Merging::Held {
+                hold,
+                per_group,
+                asked: 0,
+                refused: None,
+            }
+        } else {
+            Merging::AtMost(most)
+        };
         let cell_loop = self.cell_loop(fact, read, ask, &asked, &mut expander, merging);
+        if let Merging::Held {
+            refused: Some(needs),
+            ..
+        } = &cell_loop.merging
+        {
+            return Err(vec![AskError::GroupsPastBytes { needs: *needs }]);
+        }
         let columns = answer_columns(ask, rollup, &cell_loop.by, &asked);
         let Rows { rows, cut } = if cell_loop.groups.len() <= most {
             cell_loop.answer_rows(&having_checks(ask, &columns), window)
@@ -116,6 +151,18 @@ impl Store {
         spans: &[Range<i64>],
         window: Option<Window>,
     ) -> Result<WindowAnswer, Vec<AskError>> {
+        self.ask_spans_within(ask, spans, window, &mut |_| true)
+    }
+
+    /// As [`Store::ask_spans`], with the `hold` of [`Store::ask_window_within`]
+    /// for each span.
+    pub fn ask_spans_within(
+        &self,
+        ask: &Ask,
+        spans: &[Range<i64>],
+        window: Option<Window>,
+        hold: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<WindowAnswer, Vec<AskError>> {
         let mut part = WindowAnswer {
             answer: Answer {
                 columns: Vec::new(),
@@ -127,7 +174,8 @@ impl Store {
         for span in spans {
             narrow.from = Some(span.start);
             narrow.to = Some(span.end);
-            let WindowAnswer { answer, cut } = self.ask_window(&narrow, window)?;
+            let WindowAnswer { answer, cut } =
+                self.ask_window_within(&narrow, window, &mut *hold)?;
             part.answer.columns = answer.columns;
             part.answer.rows.extend(answer.rows);
             part.cut.count += cut.count;
@@ -177,7 +225,7 @@ impl Store {
         ask: &Ask,
         asked: &[&Measure],
         expander: &mut Option<Expander<'s>>,
-        merging: Merging,
+        merging: Merging<'s>,
     ) -> CellLoop<'s> {
         let mut cell_loop = self.new_cell_loop(fact, read, ask, asked, expander.is_some());
         cell_loop.merging = merging;
