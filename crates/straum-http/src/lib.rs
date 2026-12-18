@@ -126,10 +126,13 @@ pub const OPEN_FILES: usize = 1024;
 /// the end of the load with `--wal physical`: 22. That is stdin, stdout
 /// and stderr, the two listeners, the status file of the memory watch,
 /// three of the runtime, three Unix sockets for its signals and ten
-/// PostgreSQL connections. `--wal logical` held 19. Two more cover the
-/// root certificate file that a TLS connection reads when it starts, for
-/// the writer and the watchdog, which can connect at the same time.
-pub const OWN_FILES: usize = 24;
+/// PostgreSQL connections. `--wal logical` held 19. With `--save-dir`,
+/// the lock file adds one for the life of Straum, and a save or a resume
+/// adds two at once: the temp file or the save file, and the directory
+/// (counted in the code on 2026-12-18, not measured: 25). Two more cover
+/// the root certificate file that a TLS connection reads when it starts,
+/// for the writer and the watchdog, which can connect at the same time.
+pub const OWN_FILES: usize = 27;
 /// The connections `straum run` serves at once: each holds a file
 /// descriptor, and its answer within `max_answer_bytes`. With the health
 /// checks and Straum's own files, they fill [`OPEN_FILES`] and no more.

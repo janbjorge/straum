@@ -896,7 +896,7 @@ SETTLE_SECONDS = 30
 # (CONNECTION_DEADLINE in crates/straum-http/src/lib.rs). The other steps of
 # a run need the remaining time.
 LONGEST_SECONDS = 200
-# Straum serves 984 connections at once (MAX_CONNECTIONS in
+# Straum serves 981 connections at once (MAX_CONNECTIONS in
 # crates/straum-http/src/lib.rs). A connection past them gets no reply, so
 # --subscriptions stays below them.
 MOST_HELD = 900

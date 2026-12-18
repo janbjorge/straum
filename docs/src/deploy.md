@@ -163,10 +163,10 @@ pod, where the probes reach it.
 
 ## Connections
 
-Straum serves at most 984 connections at once. Straum lives inside 1024
+Straum serves at most 981 connections at once. Straum lives inside 1024
 open files, the soft limit that a container gets by default, and does
 not raise it. The health listener takes 16 of the 1024, and Straum
-holds 24 for itself: its PostgreSQL connections, listeners and files.
+holds 27 for itself: its PostgreSQL connections, listeners and files.
 Straum does not accept a connection past that limit. The connection
 waits in the listen backlog until another connection closes. Straum
 cuts a connection that sends no request head for 5 s, from when it
