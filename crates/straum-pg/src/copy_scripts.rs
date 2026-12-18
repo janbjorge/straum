@@ -216,7 +216,9 @@ fn column_list(table: &Copied) -> String {
 /// A single-quoted argument to a psql backslash command, which reads a
 /// doubled quote as one and a backslash as the start of an escape.
 fn psql_string(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+    // psql ends a command at a line break, so a break becomes the escape.
+    let text = text.replace('\\', "\\\\").replace('\'', "''");
+    format!("'{}'", text.replace('\n', "\\n").replace('\r', "\\r"))
 }
 
 /// The columns joined to the catalog: each relation, column and the type
@@ -395,6 +397,12 @@ mod tests {
             "{}",
             scripts.load
         );
+    }
+
+    #[test]
+    fn a_line_break_in_the_directory_stays_in_the_quotes() {
+        assert_eq!(psql_string("a\nb\rc"), "'a\\nb\\rc'");
+        assert!(!psql_string("a\nb\rc").contains(['\n', '\r']));
     }
 
     #[test]
