@@ -392,5 +392,3 @@ fn not_null_in<'r>(rows: &[&'r [Datum]], input: &Identifier) -> Vec<&'r Datum> {
     }
     values
 }
-
-
