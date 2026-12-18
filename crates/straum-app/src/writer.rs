@@ -312,31 +312,40 @@ impl<S: Source> Writer<S> {
         let origin = self.source.origin(spec)?;
         let saving = self.saving.as_mut().expect(SAVING);
         saving.origin = Some(origin);
-        let read = match saving.saved.read(spec) {
-            Ok(read) => read,
+        let header = match saving.saved.header() {
+            Ok(header) => header,
             Err(error) => {
                 (self.report)(&format!("cannot use the save file: {error}"));
                 None
             }
         };
         saving.saved.delete().map_err(Error::Save)?;
-        let saved = read.as_ref().map(|(save, _)| save);
-        let reason = match (decide(saved, &origin), read) {
-            (Start::Resume { from, skip_through }, Some((_, store))) => {
-                (self.report)(&format!(
-                    "resumes from the save file at {skip_through}; streams from the redo point {from}"
-                ));
-                match self.resume(spec, store, from, skip_through) {
-                    Ok(lsn) => return Ok(Some(lsn)),
-                    Err(error) => match removed(&error, skip_through) {
-                        Some(reason) => reason,
-                        None => return Err(error),
-                    },
+        // The store decodes only after `decide` accepts the header.
+        let reason = match decide(header.as_ref(), &origin) {
+            Start::Resume { from, skip_through } => match saving.saved.store(spec) {
+                Ok(store) => {
+                    (self.report)(&format!(
+                        "resumes from the save file at {skip_through}; streams from the redo point {from}"
+                    ));
+                    match self.resume(spec, store, from, skip_through) {
+                        Ok(lsn) => return Ok(Some(lsn)),
+                        Err(error) => match removed(&error, skip_through) {
+                            Some(reason) => reason,
+                            None => return Err(error),
+                        },
+                    }
                 }
+                Err(error) => {
+                    (self.report)(&format!("cannot use the save file: {error}"));
+                    Reason::NoFile
+                }
+            },
+            Start::Load { reason } => {
+                saving.saved.forget();
+                reason
             }
-            (Start::Load { reason }, _) => reason,
-            (Start::Resume { .. }, None) => Reason::NoFile,
         };
+
         (self.report)(&format!("loads each table in full: {reason}"));
         Ok(None)
     }
@@ -688,7 +697,8 @@ pub fn format_mebibytes(bytes: u64) -> String {
 mod tests {
     use std::collections::VecDeque;
     use std::mem;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -861,13 +871,16 @@ mod tests {
     };
 
     impl Saved for Kept {
-        fn read(&mut self, spec: &Spec) -> Result<Option<(Save, Store)>, SaveError> {
-            let save = Save {
+        fn header(&mut self) -> Result<Option<Save>, SaveError> {
+            Ok(Some(Save {
                 lsn: Lsn(200),
                 redo: Lsn(150),
                 origin: ORIGIN,
-            };
-            Ok(Some((save, Store::new(spec.clone()))))
+            }))
+        }
+
+        fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
+            Ok(Store::new(spec.clone()))
         }
 
         fn write(&mut self, _save: &Save, _store: &Store) -> Result<(), SaveError> {
@@ -877,6 +890,65 @@ mod tests {
         fn delete(&mut self) -> Result<(), SaveError> {
             Ok(())
         }
+    }
+
+    /// A save file of `origin` that counts the reads of its store, and
+    /// the times that the writer drops the opened file.
+    struct Counted(Origin, Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+    impl Saved for Counted {
+        fn header(&mut self) -> Result<Option<Save>, SaveError> {
+            Ok(Some(Save {
+                lsn: Lsn(200),
+                redo: Lsn(150),
+                origin: self.0,
+            }))
+        }
+
+        fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(Store::new(spec.clone()))
+        }
+
+        fn forget(&mut self) {
+            self.2.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn write(&mut self, _save: &Save, _store: &Store) -> Result<(), SaveError> {
+            Ok(())
+        }
+
+        fn delete(&mut self) -> Result<(), SaveError> {
+            Ok(())
+        }
+    }
+
+    /// A header that `decide` refuses never decodes the store.
+    #[test]
+    fn a_refused_header_never_reads_the_store() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let origin = Origin {
+            timeline: 2,
+            ..ORIGIN
+        };
+        let forgets = Arc::new(AtomicUsize::new(0));
+        let saved = Counted(origin, reads.clone(), forgets.clone());
+        let mut writer =
+            Writer::new(app(), Behind { given: Lsn(200) }).saving(Box::new(saved), Duration::ZERO);
+        assert!(matches!(writer.step().unwrap(), Step::Started(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(forgets.load(Ordering::SeqCst), 1);
+    }
+
+    /// A header that `decide` accepts reads the store once.
+    #[test]
+    fn an_accepted_header_reads_the_store_once() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let saved = Counted(ORIGIN, reads.clone(), Arc::default());
+        let mut writer =
+            Writer::new(app(), Behind { given: Lsn(200) }).saving(Box::new(saved), Duration::ZERO);
+        assert_eq!(writer.step().unwrap(), Step::Resumed(Lsn(300)));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     /// A resume whose stream gives its one commit, at 300, only after a

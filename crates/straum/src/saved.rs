@@ -25,6 +25,8 @@ pub(crate) const NAME: &str = "straum.save";
 /// The save directory, which this process holds the lock of.
 pub(crate) struct SaveDirectory {
     directory: Directory,
+    /// The file that `header` opened and unlinked, until `store` decodes it.
+    open: Option<FileReader<File>>,
 }
 
 impl SaveDirectory {
@@ -32,7 +34,10 @@ impl SaveDirectory {
     pub(crate) fn lock(path: &Path) -> Result<SaveDirectory, LockError> {
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
         let directory = Directory::lock(path)?;
-        Ok(SaveDirectory { directory })
+        Ok(SaveDirectory {
+            directory,
+            open: None,
+        })
     }
 
     fn file(&self) -> PathBuf {
@@ -41,24 +46,35 @@ impl SaveDirectory {
 }
 
 impl Saved for SaveDirectory {
-    fn read(&mut self, spec: &Spec) -> Result<Option<(Save, Store)>, SaveError> {
+    fn header(&mut self) -> Result<Option<Save>, SaveError> {
+        self.open = None;
         let path = self.file();
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(at(&path, error)),
         };
-        // Unlink before the decode, so a crash in the decode leaves no file.
+        // Unlink before any decode, so a crash in the decode leaves no file.
         // The open descriptor still reads the data.
         self.delete()?;
-        match read(file, spec) {
-            Ok(read) => Ok(Some(read)),
-            Err(error) => Err(at(&path, error)),
-        }
+        let reader = open(file).map_err(|error| at(&path, error))?;
+        let save = save_of(reader.header());
+        self.open = Some(reader);
+        Ok(Some(save))
+    }
+
+    fn forget(&mut self) {
+        self.open = None;
+    }
+
+    fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
+        let reader = self.open.take().ok_or("no save file is open")?;
+        store_of(reader, spec).map_err(|error| at(&self.file(), error))
     }
 
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
         let path = self.file();
+        self.open = None;
         write(&self.directory, save, store).map_err(|error| at(&path, error))
     }
 
@@ -85,11 +101,14 @@ fn piece_max() -> usize {
     usize::try_from(FRAME_MAX).unwrap_or(usize::MAX)
 }
 
-/// The save and the store in `file`, once END matched.
-fn read(file: File, spec: &Spec) -> Result<(Save, Store), String> {
+/// The reader of `file`, with its header read.
+fn open(file: File) -> Result<FileReader<File>, String> {
     let length = file.metadata().map_err(|error| error.to_string())?.len();
-    let mut reader = FileReader::open(file, length, &[STORE]).map_err(|error| error.to_string())?;
-    let save = save_of(reader.header());
+    FileReader::open(file, length, &[STORE]).map_err(|error| error.to_string())
+}
+
+/// The store in `reader`, once END matched.
+fn store_of(mut reader: FileReader<File>, spec: &Spec) -> Result<Store, String> {
     if reader
         .next_section()
         .map_err(|error| error.to_string())?
@@ -105,7 +124,7 @@ fn read(file: File, spec: &Spec) -> Result<(Save, Store), String> {
     let store = Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?;
     // Only after END matched is the content whole.
     match reader.next_section() {
-        Ok(None) => Ok((save, store)),
+        Ok(None) => Ok(store),
         Ok(Some(_)) => Err("the file holds a second store".to_owned()),
         Err(error) => Err(error.to_string()),
     }

@@ -30,6 +30,8 @@ struct File {
     damaged: bool,
     /// Each write fails and keeps the old file.
     full: bool,
+    /// The pieces that a header read opened, until the store read.
+    open: Option<Vec<Vec<u8>>>,
     /// Each delete fails.
     stuck: bool,
 }
@@ -39,17 +41,24 @@ struct File {
 struct Disk(Arc<Mutex<File>>);
 
 impl Saved for Disk {
-    fn read(&mut self, spec: &Spec) -> Result<Option<(Save, Store)>, SaveError> {
-        let file = self.0.lock().unwrap();
+    fn header(&mut self) -> Result<Option<Save>, SaveError> {
+        let mut file = self.0.lock().unwrap();
         let Some((save, pieces)) = &file.save else {
             return Ok(None);
         };
         if file.damaged {
             return Err("damaged".into());
         }
-        let pieces = pieces.iter().cloned().map(Ok::<_, Infallible>);
-        let store = Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?;
-        Ok(Some((*save, store)))
+        let (save, pieces) = (*save, pieces.clone());
+        file.open = Some(pieces);
+        Ok(Some(save))
+    }
+
+    fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
+        let mut file = self.0.lock().unwrap();
+        let pieces = file.open.take().ok_or("no file is open")?;
+        let pieces = pieces.into_iter().map(Ok::<_, Infallible>);
+        Ok(Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?)
     }
 
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {

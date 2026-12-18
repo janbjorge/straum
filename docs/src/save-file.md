@@ -428,18 +428,22 @@ So a rewrite changes the schema hash, and the next start loads in full.
 A start does these steps (`Writer` in `straum-app`):
 
 1. Read the origin from the server.
-2. Read the file. A damaged file, a file of another layout, a store
-   that does not decode for the spec and a missing file each count as
-   no file. The log says `cannot use the save file:` and the reason.
+2. Read the header of the file. This reads no store. A damaged file,
+   a file of another layout and a missing file each count as no
+   file. The log says `cannot use the save file:` and the reason.
 3. Delete the file. The read in step 2 already deleted it: it unlinks
-   the file after it opens the file and before it decodes the file.
-   Thus a crash in the decode does not repeat at each start. A resume
+   the file after it opens the file and before it decodes anything.
+   Thus a crash in a decode does not repeat at each start. A resume
    that fails is never tried again, and the next start loads in full.
-4. Call `decide`. A full load says its reason in the log, for example
-   `loads each table in full: the server is on another timeline than
-   the save file`.
+4. Call `decide` on the header. A full load says its reason in the
+   log, for example `loads each table in full: the server is on
+   another timeline than the save file`.
    Only the physical stream resumes, and each doubt gives a full load.
-5. For a resume, `Postgres::resume` in `straum-pg` makes a new
+   A header that `decide` refuses never causes a decode of the store.
+5. For a resume, decode the store for the spec. A store that does not
+   decode counts as no file, and the log says `cannot use the save
+   file:` and the reason.
+6. For a resume, `Postgres::resume` in `straum-pg` makes a new
    temporary physical slot and streams from the saved redo point. A
    status update with that redo point goes to the server at once, so
    the slot holds the WAL of the catch-up. Skip each commit at or below
@@ -448,7 +452,7 @@ A start does these steps (`Writer` in `straum-app`):
    server stood when the resume began. Then swap the store in, as after a
    load, and `Step::Resumed` says so. No table loads.
 
-Until step 5 ends, Straum is in the loading state, as during a full
+Until step 6 ends, Straum is in the loading state, as during a full
 load. `/readyz` says `not ready: loading`, and asks get 503
 ([States](deploy.md#states)).
 

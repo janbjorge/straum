@@ -117,6 +117,35 @@ fn a_file_that_cannot_be_used_says_why() {
     fs::remove_dir_all(path).unwrap();
 }
 
+/// A header read of a file of other views gives the save and unlinks the
+/// file. Only the store read fails.
+#[test]
+fn a_header_read_decodes_no_store() {
+    let path = directory("header");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert_eq!(saved.header().unwrap(), Some(save()));
+    assert!(!path.join(NAME).exists());
+    let other = saved.store(&self::spec("1 day")).unwrap_err().to_string();
+    assert!(other.contains("other views than the spec"), "{other}");
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A header that the start does not resume from leaves no open file.
+#[test]
+fn a_forgotten_header_holds_no_open_file() {
+    let path = directory("forget");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    saved.header().unwrap();
+    saved.forget();
+    let error = saved.store(&spec).unwrap_err().to_string();
+    assert!(error.contains("no save file is open"), "{error}");
+    fs::remove_dir_all(path).unwrap();
+}
+
 /// A delete removes the file, and a delete with no file does nothing.
 #[test]
 fn a_delete_removes_the_file() {
