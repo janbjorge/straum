@@ -1,6 +1,6 @@
 # ADR-0012: Straum ships as one image, from a release
 
-Status: Accepted 2026-11-10; revised 2026-12-08
+Status: Accepted 2026-11-10; revised 2026-12-17
 
 ## Context
 
@@ -63,8 +63,8 @@ The maintainer publishes a release on the release page with a new tag
 `-rc.1`. A draft or a push to `main` publishes nothing. The tag is the
 version: `Cargo.toml` and the chart's `version` and `appVersion` stay
 `0.0.0`, and `straum version` prints what CI passes. CI checks the
-tagged commit, fails unless the tag is well formed, on `main` and its
-release has no assets, then publishes the image as `X.Y.Z`, `X.Y` and,
+tagged commit, fails unless the tag is well formed, on `main`, its
+notes have a `## Breaking changes` heading and its release has no assets, then publishes the image as `X.Y.Z`, `X.Y` and,
 for the highest unsuffixed tag, `latest`. It copies the amd64 and arm64
 binaries out of that image, checks the amd64 one prints the version,
 attests both and attaches them with `SHA256SUMS`. It pushes the chart,

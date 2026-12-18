@@ -158,6 +158,8 @@ a replica or a cache, and answers only what its spec declares.
 
 > [!WARNING]
 > Straum is not stable yet. The spec, the asks and the flags may change.
+> Each release lists its
+> [breaking changes](https://janbjorge.github.io/straum/deploy.html#get-straum).
 
 ## Documentation
 

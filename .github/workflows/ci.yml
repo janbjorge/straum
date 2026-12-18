@@ -206,8 +206,8 @@ jobs:
       - run: just image
 
   # Only a release publishes. It fails unless its tag is vX.Y.Z on a
-  # commit on main, marked pre-release exactly when it has a suffix, and
-  # has no assets yet: publishing again would move the image tags off the
+  # commit on main, marked pre-release exactly when it has a suffix, has a
+  # Breaking changes heading in its notes, and has no assets yet: publishing again would move the image tags off the
   # digest the release names. latest goes only to the highest release
   # without a suffix, so a fix to an older line doesn't move it back.
   gate:
@@ -218,6 +218,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.event.release.tag_name }}
       PRERELEASE: ${{ github.event.release.prerelease }}
+      NOTES: ${{ github.event.release.body }}
     outputs:
       publish: ${{ steps.gate.outputs.publish }}
       latest: ${{ steps.gate.outputs.latest }}
@@ -243,6 +244,10 @@ jobs:
           fi
           if [ "$(gh release view "$TAG" --json assets --jq '.assets | length')" != 0 ]; then
             echo "::error::$TAG already has assets; make a new release instead"
+            exit 1
+          fi
+          if ! grep -qxE '## Breaking changes[[:space:]]*' <<<"$NOTES"; then
+            echo "::error::the notes of $TAG have no '## Breaking changes' heading; write None if there are none"
             exit 1
           fi
           highest=$(git tag -l 'v[0-9]*' --sort=-v:refname | awk '!/-/' | head -1)

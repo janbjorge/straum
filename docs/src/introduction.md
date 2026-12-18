@@ -145,6 +145,7 @@ input is PostgreSQL's replication stream.
 
 > [!WARNING]
 > Straum is not stable yet. The spec, the asks and the flags may change.
+> Each release lists its [breaking changes](deploy.md#get-straum).
 
 [llms.txt](llms.txt) lists these pages for an agent. A running Straum
 serves its own `/llms.txt` ([Endpoints](asks.md#endpoints)).
