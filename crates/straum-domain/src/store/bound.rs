@@ -4,9 +4,10 @@
 //! row reaches them through its join rows: per join, the dim row its key
 //! finds now. A keyed bucket is poured in whole when a dim is replaced.
 
+use crate::direction::Direction;
 use crate::identifier::Identifier;
 use crate::projection::{AttributeIndex, Projection};
-use crate::rollup::{Cells, ColumnIndex, Direction, LevelBucket, PartIndex, Rollup, RowError};
+use crate::rollup::{Cells, ColumnIndex, LevelBucket, PartIndex, Rollup, RowError};
 use crate::spec::{Fact, JoinRows, Ref, RefKind, Spec, Via};
 use crate::value::Datum;
 

@@ -12,13 +12,14 @@ use std::mem;
 use std::ops::Range;
 
 use crate::ask::AskError;
+use crate::direction::Direction;
 use crate::value::Datum;
 use crate::width::Width;
 
 use super::cells::Cells;
 use super::row_error::RowError;
 use super::state::State;
-use super::{BucketId, Cover, CoveredBucket, DATE_BIN, Direction, Input, LevelIndex, Rollup, TIME};
+use super::{BucketId, Cover, CoveredBucket, DATE_BIN, Input, LevelIndex, Rollup, TIME};
 
 /// The cells of one bucket width.
 #[derive(Debug)]

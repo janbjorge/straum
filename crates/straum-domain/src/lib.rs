@@ -17,6 +17,7 @@ mod closest;
 mod codes;
 mod column;
 mod date;
+mod direction;
 mod encoding;
 mod gathered;
 mod hash;

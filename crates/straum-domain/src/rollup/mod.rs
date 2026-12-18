@@ -11,6 +11,7 @@ use std::{mem, panic, thread};
 
 use crate::aggregate::{Aggregate, Reads};
 use crate::codes::{Codes, worth_recoding};
+use crate::direction::Direction;
 use crate::identifier::Identifier;
 use crate::spec::{Fact, KeyPart, Retention};
 use crate::value::{ColumnType, Datum};
@@ -94,13 +95,6 @@ pub(crate) enum Cover {
     /// lies inside one bucket of it: an ask grouped by the bucket at that
     /// width needs no more.
     NoWiderThan(Width),
-}
-
-/// Whether rows go into the cells or come out of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Direction {
-    Add,
-    Remove,
 }
 
 /// One cell per rollup key, holding what the fact's measures need. Cells

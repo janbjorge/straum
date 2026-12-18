@@ -5,8 +5,9 @@
 
 use std::ops::Range;
 
+use crate::direction::Direction;
 use crate::projection::Projection;
-use crate::rollup::{Cells, Direction, LevelBucket, LevelIndex, Rollup, RowError};
+use crate::rollup::{Cells, LevelBucket, LevelIndex, Rollup, RowError};
 use crate::value::{ColumnType, Datum};
 
 use super::bound::{Bound, KeyCodes, KeyedCell, Overlay, cell_holds};
