@@ -129,9 +129,8 @@ from stack import (
     POSTGRES_PORT,
     TIMESCALE_IMAGE,
     Stack,
-    build_environment,
+    build,
     connected,
-    git_version,
     postgres_service,
     run_environment,
     superuser_statements,
@@ -412,7 +411,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.mode == "subscribe":
         check_subscribe_flags(parser, args)
-    straum = build()
+    straum = build("taxi")
     # The plan reads its role from STRAUM_DSN, else PGUSER, else the OS
     # user; the bench's role is straum, whatever the caller exported.
     environment = run_environment(os.environ)
@@ -1456,22 +1455,6 @@ def postgres(password: str, wal: str, timescale: bool = False) -> dict:
     return service
 
 
-def build() -> str:
-    log("building straum")
-    messages = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "straum"]
-        + ["--message-format=json-render-diagnostics"],
-        cwd=ROOT,
-        env=build_environment(os.environ, git_version()),
-        check=True,
-        stdout=subprocess.PIPE,
-        text=True,
-    ).stdout
-    return next(
-        message["executable"]
-        for message in map(orjson.loads, messages.splitlines())
-        if message.get("executable")
-    )
 
 
 @contextlib.asynccontextmanager

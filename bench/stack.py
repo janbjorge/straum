@@ -13,7 +13,7 @@ network, on an error or SIGTERM too.
 bench/try_your_data.py carries its own copy, since it runs from a URL
 where this file is not beside it.
 
-A bench that builds Straum builds it with `build_environment`, so the
+A bench that builds Straum builds it with `build`, so the
 binary names the commit it is built from, as a release names its tag. A
 bench that starts Straum gives it `run_environment`, so the caller's
 STRAUM_* and PG* variables do not change the run.
@@ -26,6 +26,7 @@ import pathlib
 import re
 import signal
 import subprocess
+import sys
 from collections.abc import AsyncIterator, Mapping
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -227,6 +228,25 @@ def build_environment(environ: Mapping[str, str], described: str | None) -> dict
         return built
     built["STRAUM_VERSION"] = described.removeprefix("v")
     return built
+
+
+def build(tool: str) -> str:
+    """The path of Straum, built as a release is, for the bench `tool`."""
+    print(f"{tool}: building straum", file=sys.stderr, flush=True)
+    messages = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "-p", "straum"]
+        + ["--message-format=json-render-diagnostics"],
+        cwd=pathlib.Path(__file__).resolve().parents[1],
+        env=build_environment(os.environ, git_version()),
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout
+    return next(
+        message["executable"]
+        for message in map(json.loads, messages.splitlines())
+        if message.get("executable")
+    )
 
 
 def run_environment(environ: Mapping[str, str]) -> dict[str, str]:

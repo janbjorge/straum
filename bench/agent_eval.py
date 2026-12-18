@@ -86,7 +86,7 @@ from stack import (
     POSTGRES_IMAGE,
     POSTGRES_PORT,
     Stack,
-    build_environment,
+    build,
     git_version,
     postgres_service,
     run_environment,
@@ -737,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(
             f"agent_eval: {copy} has no schema.sql; run just usage-events --days 1"
         )
-    straum = build()
+    straum = build("agent_eval")
     password = secrets.token_hex(16)
     with (
         tempfile.TemporaryDirectory() as directory,
@@ -895,23 +895,6 @@ def serve(
             server.wait()
 
 
-def build() -> str:
-    """The path of straum, built as bench/taxi.py builds it."""
-    log("building straum")
-    messages = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "straum"]
-        + ["--message-format=json-render-diagnostics"],
-        cwd=ROOT,
-        env=build_environment(os.environ, git_version()),
-        check=True,
-        stdout=subprocess.PIPE,
-        text=True,
-    ).stdout
-    return next(
-        message["executable"]
-        for message in map(json.loads, messages.splitlines())
-        if message.get("executable")
-    )
 
 
 def log(message: str) -> None:
