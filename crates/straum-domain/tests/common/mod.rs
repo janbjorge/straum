@@ -463,3 +463,25 @@ impl Rng {
         &items[self.below(items.len())]
     }
 }
+
+/// The integer cells of column `column`, one per row that has one.
+pub fn ints_at(rows: &[&[Datum]], column: usize) -> Vec<i128> {
+    let mut ints = Vec::new();
+    for row in rows {
+        if let Datum::Int(int) = row[column] {
+            ints.push(i128::from(int));
+        }
+    }
+    ints
+}
+
+/// The boolean cells of column `column`, one per row that has one.
+pub fn bools_at(rows: &[&[Datum]], column: usize) -> Vec<bool> {
+    let mut bools = Vec::new();
+    for row in rows {
+        if let Datum::Bool(flag) = row[column] {
+            bools.push(flag);
+        }
+    }
+    bools
+}

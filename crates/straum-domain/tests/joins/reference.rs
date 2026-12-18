@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::common::{GroupInputs, SPREAD_PLACES, aggregate_value, bucket_key, holds, in_range};
+use crate::common::{
+    GroupInputs, SPREAD_PLACES, aggregate_value, bools_at, bucket_key, holds, in_range, ints_at,
+};
 use crate::view::{
     AT, BLOCKED, CUSTOMER, CUSTOMERS, Dims, EVEN, HOUR_WIDTH, Loaded, PRODUCT, QUANTITY, TAGS,
     TIERS,
@@ -202,7 +204,7 @@ fn reference_value(measure: &Measure, group: &[ViewRow<'_>]) -> Value {
     }
     // The view's one count of distinct values is of the products; every
     // other measure reads the quantity, or whether it is even.
-    let quantities = quantities(&rows);
+    let quantities = ints_at(&rows, QUANTITY);
     let mut products = HashSet::new();
     for row in &rows {
         if row[PRODUCT] != Datum::Null {
@@ -213,32 +215,10 @@ fn reference_value(measure: &Measure, group: &[ViewRow<'_>]) -> Value {
         rows: rows.len(),
         not_null: quantities.len(),
         ints: quantities,
-        bools: evens(&rows),
+        bools: bools_at(&rows, EVEN),
         distinct: products.len(),
     };
     aggregate_value(&measure.aggregate, group)
-}
-
-/// The quantities of the rows that have one.
-fn quantities(rows: &[&[Datum]]) -> Vec<i128> {
-    let mut quantities = Vec::new();
-    for row in rows {
-        if let Datum::Int(quantity) = row[QUANTITY] {
-            quantities.push(i128::from(quantity));
-        }
-    }
-    quantities
-}
-
-/// Whether each row's quantity is even, for the rows that have one.
-fn evens(rows: &[&[Datum]]) -> Vec<bool> {
-    let mut evens = Vec::new();
-    for row in rows {
-        if let Datum::Bool(even) = row[EVEN] {
-            evens.push(even);
-        }
-    }
-    evens
 }
 
 /// The store's answer to `ask` is the reference's over `rows`.

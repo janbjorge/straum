@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::common::{
-    GroupInputs, SPREAD_PLACES, aggregate_value, bucket_key, holds, in_range, spread_parts,
+    GroupInputs, SPREAD_PLACES, aggregate_value, bools_at, bucket_key, holds, in_range, ints_at,
+    spread_parts,
 };
 use crate::views::trip_types;
 use crate::{AT, DIST, DRO, Dims, FARE, HOME, PAY, PU, RIDER, SHARED, TIP, TOLLED, VENDOR, WIDTH};
@@ -372,8 +373,8 @@ fn inputs(measure: &Measure, rows: &[&[Datum]], dims: &Dims) -> GroupInputs {
     }
     GroupInputs {
         rows: kept.len(),
-        ints: ints_in(&kept, input),
-        bools: bools_in(&kept, input),
+        ints: ints_at(&kept, column(input.as_str())),
+        bools: bools_at(&kept, column(input.as_str())),
         not_null: not_null.len(),
         distinct: distinct.len(),
     }
@@ -392,22 +393,4 @@ fn not_null_in<'r>(rows: &[&'r [Datum]], input: &Identifier) -> Vec<&'r Datum> {
     values
 }
 
-fn ints_in(rows: &[&[Datum]], input: &Identifier) -> Vec<i128> {
-    let mut ints = Vec::new();
-    for row in rows {
-        if let Datum::Int(int) = row[column(input.as_str())] {
-            ints.push(i128::from(int));
-        }
-    }
-    ints
-}
 
-fn bools_in(rows: &[&[Datum]], input: &Identifier) -> Vec<bool> {
-    let mut bools = Vec::new();
-    for row in rows {
-        if let Datum::Bool(flag) = row[column(input.as_str())] {
-            bools.push(flag);
-        }
-    }
-    bools
-}
