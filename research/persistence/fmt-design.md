@@ -351,73 +351,72 @@ length from the input and allocates before it reads the payload.
 
 ## Pitfalls for us
 
-1. **Allocation from a file length.** A u64 section length goes into
+1. Allocation from a file length. A u64 section length goes into
    `Vec::with_capacity`. The process aborts, and `catch_unwind` cannot stop
    it. Source: RUSTSEC-2026-0429, RUSTSEC-2026-0431 (layout like ours),
    RUSTSEC-2026-0435 (section 1.1). Defence: before any allocation, check
    `len <= file_len - pos` with checked math, and against a per-tag
    maximum. Allocate with `try_reserve`. Read in bounded steps.
-2. **u64 to usize truncation.** `len as usize` truncates on a 32-bit target.
+2. u64 to usize truncation. `len as usize` truncates on a 32-bit target.
    Source: Rust reference, casts (section 1.3). Defence: use
    `usize::try_from(len)`, and treat the error as a bad file.
-3. **Offset sum overflow.** `pos + len` wraps in a release build and passes
+3. Offset sum overflow. `pos + len` wraps in a release build and passes
    the bounds check. Source: Rust reference, overflow (section 1.3), and my
    inference. Defence: `checked_add` for each sum from file data. Consider
    `overflow-checks = true` in the release profile for the decoder crate.
-4. **Panic on a short slice.** `split_at`, `buf[a..b]` and `unwrap()` panic
+4. Panic on a short slice. `split_at`, `buf[a..b]` and `unwrap()` panic
    on a truncated file. Source: slice docs and calamine RUSTSEC-2026-0436
    (section 1.4). Defence: use `split_first_chunk`, `split_at_checked` and
    `get`. Use a small cursor type that returns `Err` on each short read.
    Deny `clippy::indexing_slicing` and `clippy::unwrap_used` in the decoder
    module (I).
-5. **Count fields that drive a loop.** A cell count of 2^60 makes a loop
+5. Count fields that drive a loop. A cell count of 2^60 makes a loop
    run without end, even with no allocation. Source: calamine DIFAT chain
    (section 1.1). Defence: check `count * min_record_size <= section_len`
    with `checked_mul` before the loop.
-6. **Cycles through offsets.** Source: libtiff IFD loop check (section 1.5).
+6. Cycles through offsets. Source: libtiff IFD loop check (section 1.5).
    Defence: no offsets in the format. Sections are sequential. If an index
    comes later, each offset must point forward.
-7. **Native byte order or struct dumps.** Source: Pike, `to_ne_bytes` docs
+7. Native byte order or struct dumps. Source: Pike, `to_ne_bytes` docs
    and EA IFF 85 (section 2). Defence: little-endian for each field, through
    `to_le_bytes` and `from_le_bytes`. No `repr(C)` dumps and no `unsafe`
    transmute. Floats go through `to_bits`.
-8. **Weak magic and a version field that moves.** Source: PNG rationale
+8. Weak magic and a version field that moves. Source: PNG rationale
    and file(1) `long` vs `lelong` (section 3). Defence: 8-byte magic,
    then u32 version at a fixed offset forever. Optionally give the first
    byte bit 7 set.
    Reject each unknown version: delete the file and reload.
-9. **Non-canonical bytes.** HashMap order, duplicate tags, non-minimal
+9. Non-canonical bytes. HashMap order, duplicate tags, non-minimal
    varints and NaN payloads give many byte strings for one state. Source:
    protobuf "not canonical" page and HashMap docs (section 4). Defence: sort
    the keys, use fixed-width integers and one fixed section order, and
    reject duplicates.
    Test `encode(decode(b)) == b`.
-10. **Unknown critical data that the reader treats as optional.** Source:
+10. Unknown critical data that the reader treats as optional. Source:
     PNG 3 critical chunk rule and ext4 incompat (section 5). Defence: an
     unknown tag with flag bit 0 set means "delete and reload". An unknown
-    flag bit also
-    means "delete and reload". Skip an unknown non-critical section only
-    after its bound and CRC checks.
-11. **Two copies of one fact.** Source: ZIP APPNOTE and the USENIX 2025 ZIP
+    flag bit also means "delete and reload". Skip an unknown non-critical
+    section only after its bound and CRC checks.
+11. Two copies of one fact. Source: ZIP APPNOTE and the USENIX 2025 ZIP
     paper (section 6). Defence: store each length once. Compare the END
     count with the sections seen. Reject bytes after END. Check that the
     file size equals the end of the END frame.
-12. **A CRC as the validity check.** A CRC detects accidental damage,
+12. A CRC as the validity check. A CRC detects accidental damage,
     not a crafted or buggy-writer file. Source: PNG 3 "robust defence
     against accidentally corrupted data" (section 6, I for the threat
     model). Defence: check the section CRC before the payload parse, and
     still run each bound check of items 1 to 5 on the payload.
-13. **Partial apply.** The reader puts half the cells into live state, then
+13. Partial apply. The reader puts half the cells into live state, then
     finds an error. Source: LangSec "scattered" validation (section 1.6).
     Defence: decode the whole file into a new structure. Swap it in only
     after END and the whole-file CRC pass. On any error, drop it all and
     reload from PostgreSQL.
-14. **Untested failure paths.** Source: libFuzzer docs and OSS-Fuzz study
+14. Untested failure paths. Source: libFuzzer docs and OSS-Fuzz study
     (section 7). Defence: a cargo-fuzz target on `decode` with a low
     `-malloc_limit_mb` and a CRC-bypass mode. Seed its corpus from golden
     files. Add round-trip property tests. cargo-fuzz must have nightly, so
     the fuzz crate stays out of the stable build.
-15. **Compression added later.** A small section expands to GiB. Source:
+15. Compression added later. A small section expands to GiB. Source:
     RUSTSEC-2026-0344, CVE-2022-37434 (section 1.1). Defence: store the
     decompressed length, bound it like item 1, and stop the decoder at that
     length.
