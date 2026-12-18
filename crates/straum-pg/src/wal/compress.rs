@@ -32,7 +32,8 @@ const LZ4_OFFSET_SIZE: usize = 2;
 /// A pglz stream: control bytes, each saying which of the next eight
 /// items are literals and which copy from what came out before.
 pub(crate) fn pglz(source: &[u8], size: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(size);
+    // The size is the server's word: a pglz copy gives 273 bytes for 3.
+    let mut out = Vec::with_capacity(size.min(source.len().saturating_mul(91)));
     let mut at = 0;
     while at < source.len() && out.len() < size {
         let mut control = source[at];
@@ -80,7 +81,8 @@ pub(crate) fn pglz(source: &[u8], size: usize) -> Option<Vec<u8>> {
 /// An LZ4 block: sequences of literals then a match, the last with
 /// literals only.
 pub(crate) fn lz4(source: &[u8], size: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(size);
+    // The size is the server's word: an LZ4 byte gives 255 bytes at most.
+    let mut out = Vec::with_capacity(size.min(source.len().saturating_mul(255)));
     let mut at = 0;
     loop {
         let token = *source.get(at)?;
@@ -336,6 +338,12 @@ mod tests {
         // Bytes left over once the page is whole.
         assert_eq!(pglz(&[0, b'a', b'b'], 1), None);
         assert_eq!(pglz(&[0, b'a'], 1), Some(vec![b'a']));
+    }
+
+    #[test]
+    fn a_size_far_past_the_input_is_refused_without_the_memory() {
+        assert_eq!(pglz(&[0, b'a'], usize::MAX), None);
+        assert_eq!(lz4(&[0x10, b'a'], usize::MAX), None);
     }
 
     fn reference_copy_back(out: &mut Vec<u8>, offset: usize, length: usize) {
