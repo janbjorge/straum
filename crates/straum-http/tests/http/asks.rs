@@ -195,6 +195,10 @@ fn accept_picks_the_format_and_each_route_its_default() {
         (Some("text/plain;q=2, application/json"), json, json),
         (Some("text/plain;Q=0"), json, text),
         (Some("*/*"), json, text),
+        (Some("text/*;q=1, application/json;q=0.5"), text, text),
+        (Some("TEXT/*, image/png"), text, text),
+        (Some("image/*"), json, text),
+        (Some("text/*;q=0, application/json"), json, json),
         (None, json, text),
     ] {
         let got = content_type(server.address, "POST", "/ask", accept);

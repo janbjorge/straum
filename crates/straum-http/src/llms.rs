@@ -15,6 +15,7 @@ use straum_app::{App, Held, HeldView};
 use tokio::sync::Semaphore;
 
 use crate::json::quoted;
+use crate::negotiate::negotiate;
 use crate::routes::{self, Format, Reply};
 use crate::time::rfc3339;
 use crate::views;
@@ -165,25 +166,6 @@ fn bound(seconds: i64) -> String {
     }
 }
 
-/// How specific a media range of `Accept` is. A more specific range
-/// gives the weight of a type (RFC 9110, section 12.5.1).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Specificity {
-    /// `*/*`.
-    Any,
-    /// `text/*`, which matches markdown and HTML.
-    AnyText,
-    Exact,
-}
-
-/// The weight that `Accept` gives a media type, from its most specific
-/// range, and where that range is in the list.
-struct Preference {
-    specificity: Specificity,
-    weight: f64,
-    place: usize,
-}
-
 /// Whether `Accept` gives markdown more weight than HTML, or the same
 /// weight from a range before the range of HTML. No `Accept`, or one that
 /// names neither, keeps `/` as it was.
@@ -191,54 +173,8 @@ fn prefers_markdown(accept: Option<&HeaderValue>) -> bool {
     let Some(Ok(accept)) = accept.map(HeaderValue::to_str) else {
         return false;
     };
-    let Some(markdown) = preference(accept, "text/markdown") else {
-        return false;
-    };
-    if markdown.weight <= 0.0 {
-        return false;
-    }
-    let Some(html) = preference(accept, "text/html") else {
-        return true;
-    };
-    match markdown.weight.total_cmp(&html.weight) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => markdown.place < html.place,
-        std::cmp::Ordering::Less => false,
-    }
-}
-
-/// What `accept` says of `wanted`; `None` when no range matches it.
-fn preference(accept: &str, wanted: &str) -> Option<Preference> {
-    let mut found: Option<Preference> = None;
-    for (place, range) in accept.split(',').enumerate() {
-        let Some(specificity) = specificity(routes::media_type(range), wanted) else {
-            continue;
-        };
-        if let Some(earlier) = &found
-            && earlier.specificity >= specificity
-        {
-            continue;
-        }
-        found = Some(Preference {
-            specificity,
-            weight: routes::weight(range),
-            place,
-        });
-    }
-    found
-}
-
-fn specificity(range: &str, wanted: &str) -> Option<Specificity> {
-    if range.eq_ignore_ascii_case(wanted) {
-        return Some(Specificity::Exact);
-    }
-    if range.eq_ignore_ascii_case("text/*") {
-        return Some(Specificity::AnyText);
-    }
-    if range == "*/*" {
-        return Some(Specificity::Any);
-    }
-    None
+    // HTML first: at the same weight from the same range, HTML wins.
+    negotiate(accept, &["text/html", "text/markdown"]) == Some(1)
 }
 
 #[cfg(test)]

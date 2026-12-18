@@ -254,6 +254,10 @@ under the same statuses. Its `Server-Timing` has `text` where the
 JSON's has `json`; [`straum shell`](cli.md#straum-shell) prints it
 under the table. The layout may change; a program reads the JSON.
 
+`Accept` may name a media range such as `text/*` or `*/*`, and a
+weight (`q`), as RFC 9110 says. A request with no `Accept`, or with
+one that names neither format, gets the format of its route.
+
 ### Seeing your own write
 
 A client that needs its own write in the answer reads

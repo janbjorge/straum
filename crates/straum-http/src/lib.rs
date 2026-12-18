@@ -70,6 +70,7 @@ mod events;
 mod host;
 mod json;
 mod llms;
+mod negotiate;
 mod routes;
 mod status;
 mod time;

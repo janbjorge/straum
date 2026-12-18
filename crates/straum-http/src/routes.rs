@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::events::Events;
 use crate::json::quoted;
+use crate::negotiate::negotiate;
 use crate::{AskSyntax, DescribeAskError, Ends, Served, answer, ask, llms, status, views};
 
 mod subscribe;
@@ -74,51 +75,23 @@ pub(crate) enum Format {
     Text,
 }
 
-/// The format chosen so far from `Accept`, and its weight.
-#[derive(Clone, Copy)]
-struct Chosen {
-    format: Format,
-    weight: f64,
-}
-
 impl Format {
-    /// The format `Accept` gives the highest weight among
-    /// `application/json` and `text/plain`, whatever their parameters or
-    /// case, else the route's own. At the same weight, the range listed
-    /// first wins. A range with `q=0`, or a `q` that is not a number from
-    /// 0 to 1, refuses its format.
+    /// The format that `negotiate` picks from `Accept` among
+    /// `application/json` and `text/plain`, else the route's own. At the
+    /// same weight from the same range, the route's own wins.
     fn of(accept: Option<&HeaderValue>, default: Format) -> Format {
         let Some(Ok(accept)) = accept.map(HeaderValue::to_str) else {
             return default;
         };
-        let mut chosen: Option<Chosen> = None;
-        for range in accept.split(',') {
-            let media_type = media_type(range);
-            let format = if media_type.eq_ignore_ascii_case(JSON) {
-                Format::Json
-            } else if media_type.eq_ignore_ascii_case("text/plain") {
-                Format::Text
-            } else {
-                continue;
-            };
-            let range_weight = weight(range);
-            if range_weight == 0.0 {
-                continue;
-            }
-            if let Some(best) = chosen
-                && best.weight >= range_weight
-            {
-                continue;
-            }
-            chosen = Some(Chosen {
-                format,
-                weight: range_weight,
-            });
-        }
-        match chosen {
-            Some(best) => best.format,
-            None => default,
-        }
+        let formats = match default {
+            Format::Json => [Format::Json, Format::Text],
+            Format::Text => [Format::Text, Format::Json],
+        };
+        let offered = formats.map(|format| match format {
+            Format::Json => JSON,
+            Format::Text => "text/plain",
+        });
+        negotiate(accept, &offered).map_or(default, |chosen| formats[chosen])
     }
 
     fn content_type(self) -> &'static str {
