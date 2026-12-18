@@ -153,6 +153,10 @@ pub struct Resolved {
     /// The startup options, `options`.
     pub options: Option<String>,
     pub connect_timeout: Option<String>,
+    /// `sslmode`, as libpq resolved it.
+    pub sslmode: Option<String>,
+    /// `hostaddr` if set, else `host`: each host or address that libpq tries.
+    pub hosts: Option<String>,
 }
 
 /// A key and a value that libpq refuses only after it has read every
@@ -238,17 +242,40 @@ impl Conninfo {
             password: set(owned(unsafe { pq::PQpass(raw) })),
             options: None,
             connect_timeout: None,
+            sslmode: None,
+            hosts: None,
         };
         // SAFETY: as above; libpq allocates the array.
         for option in options(unsafe { pq::PQconninfo(raw) }) {
             match option.key.as_str() {
                 "options" => resolved.options = set(option.value),
                 "connect_timeout" => resolved.connect_timeout = set(option.value),
+                "sslmode" => resolved.sslmode = set(option.value),
+                "host" if resolved.hosts.is_none() => resolved.hosts = set(option.value),
+                "hostaddr" if option.value.as_deref().is_some_and(|text| !text.is_empty()) => {
+                    resolved.hosts = set(option.value);
+                }
                 _ => {}
             }
         }
         Ok(resolved)
     }
+}
+
+/// Whether a connection can fall back to plain text, with no warning from
+/// libpq: `sslmode` is `prefer` or `allow`, and a host is a TCP host that is
+/// not a loopback address. A Unix socket directory starts with `/`.
+#[must_use]
+pub fn can_fall_back_to_plain_text(sslmode: &str, hosts: &str) -> bool {
+    matches!(sslmode, "prefer" | "allow")
+        && hosts.split(',').map(str::trim).any(|host| {
+            !host.is_empty()
+                && !host.starts_with('/')
+                && host != "localhost"
+                && !host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
 }
 
 /// libpq's message about a connection string, cut at the first part of

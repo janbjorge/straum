@@ -416,6 +416,7 @@ fn plan_setup(specs: &[Spec], plan: &Plan, replication: Replication) -> Result<(
 fn check(check: &Check) -> Result<(), Failure> {
     let SpecFile { spec, .. } = read_spec(&check.spec)?;
     let dsn = read_dsn(check.dsn_file.as_deref())?.unwrap_or_default();
+    warn_plain_text(&dsn);
     let checked = straum_pg::check(dsn, &spec, &check.publication, check.replication);
     checked.map_err(Failure::Check)?;
     print(&format!(
@@ -641,6 +642,8 @@ fn run(
     let saved = lock_save_directory(save_dir)?;
     let app = App::new(spec, limits);
     start_memory_watch(max_memory, app.memory_readings())?;
+    // Before the first connect, so a usage or bind error stands alone.
+    warn_plain_text(&dsn);
     let mut writer = Writer::new(
         app.clone(),
         Postgres::new(
@@ -853,6 +856,23 @@ fn watch_memory(
         _ => log(&stop.to_string()),
     }
     limit.is_some()
+}
+
+/// Logs one warning when libpq can fall back to plain text for `dsn`. A DSN
+/// that libpq refuses gets no warning: the start fails on it.
+fn warn_plain_text(dsn: &Dsn) {
+    let Ok(resolved) = dsn.resolve() else {
+        return;
+    };
+    let (Some(mode), Some(hosts)) = (&resolved.sslmode, &resolved.hosts) else {
+        return;
+    };
+    if straum_pg::can_fall_back_to_plain_text(mode, hosts) {
+        log(&format!(
+            "the connection can fall back to plain text, as sslmode is {mode}: \
+             give sslmode=verify-full, or give sslmode=disable on purpose for a private network"
+        ));
+    }
 }
 
 /// `message` to stderr, as `write_logged` words it. A stderr nobody reads

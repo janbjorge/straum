@@ -361,3 +361,37 @@ fn the_environment_reaches_the_resolve() {
     passes_alone(test, &home, &set);
     passes_alone(test, &home, &set[..1]);
 }
+
+/// A TCP host that is not a loopback address can fall back to plain text
+/// with `prefer` and `allow`.
+#[test]
+fn plain_text_fallback_for_a_remote_host() {
+    assert!(can_fall_back_to_plain_text("prefer", "db.example"));
+    assert!(can_fall_back_to_plain_text("allow", "10.0.0.5"));
+    assert!(can_fall_back_to_plain_text(
+        "prefer",
+        "/run/postgresql,db.example"
+    ));
+}
+
+/// A stricter or explicit mode, a loopback host and a Unix socket get no
+/// warning.
+#[test]
+fn no_plain_text_fallback_otherwise() {
+    for mode in ["disable", "require", "verify-ca", "verify-full"] {
+        assert!(!can_fall_back_to_plain_text(mode, "db.example"));
+    }
+    for host in ["localhost", "127.0.0.1", "::1", "/var/run/postgresql", ""] {
+        assert!(!can_fall_back_to_plain_text("prefer", host));
+    }
+}
+
+/// The resolve gives the `sslmode` and the hosts, and `hostaddr` wins.
+#[test]
+fn resolve_gives_sslmode_and_hosts() {
+    let resolved = explicit("host=db.example hostaddr=127.0.0.1 sslmode=prefer")
+        .resolve()
+        .unwrap();
+    assert_eq!(resolved.sslmode.as_deref(), Some("prefer"));
+    assert_eq!(resolved.hosts.as_deref(), Some("127.0.0.1"));
+}

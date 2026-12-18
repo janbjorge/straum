@@ -51,3 +51,6 @@ pub use source::{Postgres, Replication, check};
 /// The DSN: a connection string as psql takes it, which libpq checks and
 /// reads.
 pub use straum_libpq::Conninfo as Dsn;
+/// True when libpq can fall back to plain text for this `sslmode` and
+/// these hosts.
+pub use straum_libpq::can_fall_back_to_plain_text;

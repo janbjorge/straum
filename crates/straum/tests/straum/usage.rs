@@ -122,3 +122,20 @@ fn says_what_is_wrong() {
         assert!(!stderr.contains("secret"), "{stderr}");
     }
 }
+
+/// The plain-text warning comes once, before the connect.
+/// A DSN with `sslmode=disable` gets none.
+#[test]
+fn warns_once_that_the_connection_can_be_plain_text() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let stderr = |dsn: &str| {
+        let mut command = straum(&["check", "--wal", "physical", &spec]);
+        output(command.env("STRAUM_DSN", dsn)).2
+    };
+    let warned = stderr("postgres://straum@db.invalid/straum");
+    let count = warned.matches("can fall back to plain text").count();
+    assert_eq!(count, 1, "{warned}");
+    let quiet = stderr("postgres://straum@db.invalid/straum?sslmode=disable");
+    assert!(!quiet.contains("plain text"), "{quiet}");
+}

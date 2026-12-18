@@ -295,6 +295,11 @@ key go to libpq as they are.
 > `sslmode`. Give each DSN in production `sslmode=verify-full` and
 > `sslrootcert`.
 
+At start, Straum writes one warning to its log when `sslmode` is `prefer`
+or `allow`, and a host is a TCP host that is not a loopback address.
+Give `sslmode=verify-full`, or give `sslmode=disable` on purpose for a
+private network, to stop the warning.
+
 `verify-ca` and `verify-full` need roots. Without `sslrootcert`, libpq
 reads `~/.postgresql/root.crt`, and fails as psql does when that file
 does not exist. When the root file exists, `allow`, `prefer` and
