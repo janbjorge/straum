@@ -186,11 +186,7 @@ impl Level {
             state.remove(cell, rows, &row[input.column.0])?;
         }
         cells.rows.sub(cell, 1);
-        if rows > 1 {
-            return Ok(Shift::Same);
-        }
-        drop_cell(bucket, cell);
-        Ok(Shift::Removed)
+        Ok(drop_if_empty(bucket, cell))
     }
 
     /// Moves one keyed cell into or out of the bound cell `key` names, in
@@ -226,11 +222,7 @@ impl Level {
         if !cells.shift(cell, count, source, source_cell, direction) {
             return Err(RowError::Missing);
         }
-        if cells.rows.get(cell) != 0 {
-            return Ok(Shift::Same);
-        }
-        drop_cell(bucket, cell);
-        Ok(Shift::Removed)
+        Ok(drop_if_empty(bucket, cell))
     }
 
     /// Whether `start` falls before the horizon, in a bucket this level
@@ -340,6 +332,16 @@ fn add_row(cells: &mut Cells, row: &[Datum], key: &[u32], inputs: &[Input]) -> b
         state.add(cell, &row[input.column.0]);
     }
     entry.new
+}
+
+/// Takes out `cell` once it holds no row, and its bucket with it once the
+/// bucket holds no cell.
+fn drop_if_empty(bucket: OccupiedEntry<'_, Option<i64>, Cells>, cell: usize) -> Shift {
+    if bucket.get().rows.get(cell) != 0 {
+        return Shift::Same;
+    }
+    drop_cell(bucket, cell);
+    Shift::Removed
 }
 
 /// Takes out `cell`, whose last row went, and its bucket with it once
