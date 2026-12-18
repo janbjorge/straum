@@ -26,7 +26,7 @@ README.md (R, U, I).
   beside the cells; inner, left, semi and anti joins, any cardinality,
   chains and `WHERE`. `RIGHT` and `FULL` are refused. The cost is cells
   keyed by join ids, which the warehouse copy makes about a cell a task
-  (§3). That is the question's cost, not a shortcut's. Bound cells
+  (§3). That cost comes from the question itself. Bound cells
   came that evening: today a fact whose join adds a key keeps them
   beside the keyed cells, asks read them and a dim change moves them
   (ADR-0006).
@@ -52,7 +52,7 @@ does since, it names ADR-0006.
    index](https://www.feldera.com/blog/turns-out-we-didnt-need-that-second-index),
    U; the post names no author and says the rule "has been known for a
    long time"). Any engine that joins outside the database holds the
-   dims. Straum's held copies of M9 and M11 were this, not a mistake.
+   dims. Straum's held copies of M9 and M11 were required by this rule.
 2. **The floor.** Quass, Gupta, Mumick and Widom, "Making views
    self-maintainable for data warehousing", PDIS 1996
    ([DOI](https://doi.org/10.1109/PDIS.1996.568677),
