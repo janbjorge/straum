@@ -41,6 +41,13 @@ default, which the chart passes as `--health-listen`. That port has
 connections of its own, so idle connections that fill port 8080 cannot
 fail a probe and restart the pod. The Service does not expose it.
 
+Any pod that reaches port 8081 can hold its 16 connections and fail
+the probes. Set `networkPolicy.enabled: true` to admit port 8080 and
+no pod to port 8081, so only the kubelet probes reach it. It is off
+by default. Set `networkPolicy.from` to the peers that may reach
+port 8080; empty admits every source. Most CNIs let kubelet probes
+through a NetworkPolicy. Check that yours does.
+
 With `wal: physical`, set `maxPageMemory` well under
 `resources.limits.memory`. The rows it bounds come on top of the
 cells, and so do up to three times `maxStreamMemory`. At the defaults,

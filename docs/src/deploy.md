@@ -225,6 +225,10 @@ answer, and Kubernetes restarts the pod. `--health-listen ADDRESS`
 serves `/livez`, `/readyz` and `/status` on a second port, with 16
 connections of its own and the same 5 s cut. That port gives 404 to
 every other path.
+A client that opens 3.2 connections each second holds all 16 of them
+(16 connections, 5 s each). Keep clients away from this port. The
+chart value `networkPolicy.enabled` admits no pod to it
+([Kubernetes](#kubernetes)).
 Its own address decides the `Host` names that it answers, as in
 [Who can ask](#who-can-ask); `--allow-hosts` does not apply to it.
 

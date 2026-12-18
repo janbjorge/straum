@@ -176,6 +176,18 @@ service:
   # service.port is the Service's port.
   port: 8080
 
+# networkPolicy is a NetworkPolicy for the pod, off by default. When on,
+# it admits the HTTP port, and admits no pod to the health port, so only
+# the kubelet probes reach it. Most CNIs let kubelet probes through;
+# check yours.
+networkPolicy:
+  # networkPolicy.enabled makes the NetworkPolicy.
+  enabled: false
+  # networkPolicy.from are the NetworkPolicy peers (podSelector,
+  # namespaceSelector, ipBlock) that may reach the HTTP port; empty
+  # means every source.
+  from: []
+
 # resources are the pod's CPU and memory. straum holds every rollup in
 # memory; with the memory request equal to the limit it never uses more than
 # it asked for, so a node short of memory evicts pods that do first.
