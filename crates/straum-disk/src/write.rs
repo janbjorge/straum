@@ -12,7 +12,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use crate::crc::{Crc32c, combine_payload};
 use crate::format::{
     CRITICAL, END, FRAME_MAX, FileId, HEADER, HEADER_LENGTH, Header, MAGIC, VERSION, end_seed,
-    frame_seed, section_seed,
+    frame_crc, section_head, section_seed,
 };
 
 /// Whether a reader that does not know the tag of a section can use the
@@ -124,18 +124,6 @@ struct OpenSection {
     frame: u64,
     seed: Crc32c,
     crc: Crc32c,
-}
-
-/// Encodes one 20-byte section head with its CRC.
-fn section_head(seed: &Crc32c, tag: u32, flags: u32, length: u64) -> [u8; 20] {
-    let mut head = [0; 20];
-    head[0..4].copy_from_slice(&tag.to_le_bytes());
-    head[4..8].copy_from_slice(&flags.to_le_bytes());
-    head[8..16].copy_from_slice(&length.to_le_bytes());
-    let mut crc = seed.clone();
-    crc.update(&head[0..16]);
-    head[16..20].copy_from_slice(&crc.finish().to_le_bytes());
-    head
 }
 
 /// Validates a caller section tag and returns its flag bits.
@@ -275,11 +263,8 @@ impl<W: Write> FileWriter<W> {
                 left,
             });
         }
-        let mut frame_crc = frame_seed(&open.seed, open.frame);
-        frame_crc.update(&length.to_le_bytes());
-        let frame_pre = frame_crc.clone();
-        frame_crc.update(payload);
-        open.crc = combine_payload(&open.crc, &frame_pre, &frame_crc, payload.len());
+        let (frame_pre, frame_post) = frame_crc(&open.seed, open.frame, length, payload);
+        open.crc = combine_payload(&open.crc, &frame_pre, &frame_post, payload.len());
         match &mut open.mode {
             SectionMode::Fixed { left } => *left -= u64::from(length),
             SectionMode::Seekable { written, .. } => *written += u64::from(length),
@@ -287,7 +272,7 @@ impl<W: Write> FileWriter<W> {
         open.frame += 1;
         self.out.write_all(&length.to_le_bytes())?;
         self.out.write_all(payload)?;
-        self.out.write_all(&frame_crc.finish().to_le_bytes())?;
+        self.out.write_all(&frame_post.finish().to_le_bytes())?;
         Ok(())
     }
 

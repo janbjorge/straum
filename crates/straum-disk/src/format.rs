@@ -114,10 +114,38 @@ pub(crate) fn section_seed(file_id: &FileId, section: u32) -> Crc32c {
 }
 
 /// The CRC of a frame starts with the section seed and the frame index.
-pub(crate) fn frame_seed(seed: &Crc32c, frame: u64) -> Crc32c {
+fn frame_seed(seed: &Crc32c, frame: u64) -> Crc32c {
     let mut crc = seed.clone();
     crc.update(&frame.to_le_bytes());
     crc
+}
+
+/// The CRC of one frame, as two states for `combine_payload`: the first
+/// has the frame seed and the length, the second has the payload too.
+pub(crate) fn frame_crc(
+    seed: &Crc32c,
+    frame: u64,
+    length: u32,
+    payload: &[u8],
+) -> (Crc32c, Crc32c) {
+    let mut pre = frame_seed(seed, frame);
+    pre.update(&length.to_le_bytes());
+    let mut post = pre.clone();
+    post.update(payload);
+    (pre, post)
+}
+
+/// One 20-byte section head: the tag, the flags and the length, then
+/// their CRC with the section seed.
+pub(crate) fn section_head(seed: &Crc32c, tag: u32, flags: u32, length: u64) -> [u8; 20] {
+    let mut head = [0; 20];
+    head[0..4].copy_from_slice(&tag.to_le_bytes());
+    head[4..8].copy_from_slice(&flags.to_le_bytes());
+    head[8..16].copy_from_slice(&length.to_le_bytes());
+    let mut crc = seed.clone();
+    crc.update(&head[0..16]);
+    head[16..20].copy_from_slice(&crc.finish().to_le_bytes());
+    head
 }
 
 /// The CRC of END starts with the file id.

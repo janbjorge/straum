@@ -14,7 +14,7 @@ use std::io::{self, BufReader, Read};
 use crate::crc::{Crc32c, combine_payload};
 use crate::format::{
     CRITICAL, END, END_ENTRY_LENGTH, FRAME_MAX, FileId, HEADER, HEADER_LENGTH, Header, MAGIC,
-    VERSION, end_seed, frame_seed, section_seed, take,
+    VERSION, end_seed, frame_crc, section_head, section_seed, take,
 };
 use crate::inspect::{EndReport, FrameReport, Report, SectionReport};
 use crate::write::EndEntry;
@@ -446,11 +446,9 @@ impl<R: Read> FileReader<R> {
         self.input.read_exact(&mut self.frame[..frame_len])?;
         self.offset += u64::from(length);
         let stored = u32::from_le_bytes(self.read_array()?);
-        let mut frame_crc = frame_seed(&open.seed, open.frame);
-        frame_crc.update(&length.to_le_bytes());
-        let frame_pre = frame_crc.clone();
-        frame_crc.update(&self.frame[..frame_len]);
-        let matches = frame_crc.finish() == stored;
+        let (frame_pre, frame_post) =
+            frame_crc(&open.seed, open.frame, length, &self.frame[..frame_len]);
+        let matches = frame_post.finish() == stored;
         if let Some(section) = self.log.as_mut().and_then(|log| log.sections.last_mut()) {
             let frame = FrameReport {
                 index: open.frame,
@@ -464,7 +462,7 @@ impl<R: Read> FileReader<R> {
         if !matches {
             return Err(self.corrupt(Problem::FrameCrc, offset));
         }
-        open.crc = combine_payload(&open.crc, &frame_pre, &frame_crc, frame_len);
+        open.crc = combine_payload(&open.crc, &frame_pre, &frame_post, frame_len);
         open.left -= u64::from(length);
         open.frame += 1;
         Ok(open)
@@ -492,12 +490,8 @@ impl<R: Read> FileReader<R> {
         }
         let flags_bytes: [u8; 4] = self.read_array()?;
         let length_bytes: [u8; 8] = self.read_array()?;
-        let stored = u32::from_le_bytes(self.read_array()?);
+        let stored: [u8; 4] = self.read_array()?;
         let seed = section_seed(&self.file_id, index);
-        let mut head_crc = seed.clone();
-        head_crc.update(&tag_bytes);
-        head_crc.update(&flags_bytes);
-        head_crc.update(&length_bytes);
         let flags = u32::from_le_bytes(flags_bytes);
         let length = u64::from_le_bytes(length_bytes);
         let info = SectionInfo {
@@ -510,7 +504,7 @@ impl<R: Read> FileReader<R> {
         if let Some(log) = self.log.as_mut() {
             log.sections.push(SectionReport::new(info, &self.known));
         }
-        if head_crc.finish() != stored {
+        if section_head(&seed, tag, flags, length)[16..] != stored {
             return Err(self.corrupt(Problem::HeadCrc, offset));
         }
         self.need(length)?;
