@@ -1,34 +1,8 @@
 # Try Straum on a local Kubernetes cluster (1.30 or newer).
 # Starts PostgreSQL 18, creates the straum-dsn Secret, and loads one month
 # of New York taxi trips with the setup SQL for logical and physical WAL.
-# `just k8s` runs these steps in one command (`just k8s --help` lists flags).
-#
-#   kubectl create namespace straum
-#   kubectl -n straum apply -f docs/k8s/postgres.yaml
-#   kubectl -n straum wait --for=condition=complete job/load-taxi-trips --timeout=300s
-#
-# Install the chart with the official image (pass --tag X.Y.Z for a release):
-#
-#   helm -n straum upgrade --install straum deploy/helm/straum \
-#     -f <(docs/k8s/values.py) --wait
-#
-# Or install the chart with a local image from `just image`
-# (or set STRAUM_LOCAL=1):
-#
-#   just image
-#   helm -n straum upgrade --install straum deploy/helm/straum \
-#     -f <(docs/k8s/values.py --local) --wait
-#
-# Add `--wal physical --persistent` to test the physical WAL with a PVC.
-#
-# Open the shell inside the pod, or forward port 8080:
-#
-#   kubectl -n straum exec -it deploy/straum -- /straum shell
-#   kubectl -n straum port-forward svc/straum 8080:8080
-#
-# Remove everything when done:
-#
-#   kubectl delete namespace straum
+# Run `just k8s` to apply this file and install the chart. Run
+# `just k8s --help` for the flags, and `just k8s --down` to remove all.
 apiVersion: v1
 kind: Secret
 metadata:
