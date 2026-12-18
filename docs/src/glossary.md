@@ -295,8 +295,9 @@ open.
   ([What Straum costs the server](postgresql.md#what-straum-costs-the-server)).
 - **Memory watch** (`memory.rs`): the thread that reads Straum's
   resident memory, `VmRSS` on Linux or `ps` elsewhere, each second for
-  `/status`, and ends Straum when it passes `--max-memory` or can no
-  longer read a figure ([straum run](cli.md#straum-run)).
+  `/status`. It ends Straum when memory passes `--max-memory`, or when
+  it can no longer read a figure and `--max-memory` is set
+  ([straum run](cli.md#straum-run)).
 - **Status** (`Status`): what `GET /status` and `straum status` show;
   not the stream's status report (`StreamThread::report`).
 - **Held** (`App::held`): what `GET /views` and `straum views` show

@@ -824,24 +824,35 @@ fn start_memory_watch(limit: Option<u64>, readings: MemoryReadings) -> Result<()
     }
     thread::Builder::new()
         .name("straum-memory".into())
-        .spawn(move || watch_memory(&resident, limit, &readings))
+        .spawn(move || {
+            if watch_memory(&resident, limit, &readings) {
+                process::exit(MEMORY_WATCH_ENDED);
+            }
+        })
         .map_err(Failure::StartingWatch)?;
     Ok(())
 }
 
 /// Watches resident memory until it passes `limit`, or until a figure
-/// can no longer be read, then ends the process, as a failed writer does.
-/// Without a limit, an unread figure ends it too: `/status` would show a
-/// figure that no longer changes.
-fn watch_memory(resident: &memory::Resident, limit: Option<u64>, readings: &MemoryReadings) {
+/// can no longer be read, and returns whether Straum must end, as a
+/// failed writer does. A set limit that can't be checked ends it. With
+/// no limit, an unread figure only ends the watch: nothing was
+/// promised, and `/status` shows the last figure.
+fn watch_memory(
+    resident: &memory::Resident,
+    limit: Option<u64>,
+    readings: &MemoryReadings,
+) -> bool {
     let stop = memory::watch(resident, limit, readings);
     match (limit, &stop) {
         (None, MemoryError::Unreadable { source, error }) => {
-            log(&format!("reading resident memory from {source}: {error}"));
+            log(&format!(
+                "reading resident memory from {source}: {error}; Straum stops the memory watch"
+            ));
         }
         _ => log(&stop.to_string()),
     }
-    process::exit(MEMORY_WATCH_ENDED);
+    limit.is_some()
 }
 
 /// `message` to stderr, as `write_logged` words it. A stderr nobody reads
@@ -1186,6 +1197,22 @@ mod tests {
                 .to_string()
                 .starts_with("DSN has an @ past its host")
         );
+    }
+
+    /// With no limit, a watch that can't read memory ends only itself.
+    /// With a limit, it ends Straum.
+    #[test]
+    fn an_unreadable_figure_ends_straum_only_with_a_limit() {
+        let path = env::temp_dir().join(format!("straum-watch-{}", process::id()));
+        fs::write(&path, "Name:\tstraum\n").unwrap();
+        let status = || memory::Resident::Status {
+            path: path.to_str().unwrap().to_owned(),
+            file: fs::File::open(&path).unwrap(),
+        };
+        let readings = MemoryReadings::default();
+        assert!(!watch_memory(&status(), None, &readings));
+        assert!(watch_memory(&status(), Some(1 << 20), &readings));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

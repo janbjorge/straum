@@ -80,7 +80,8 @@ the resident memory of the process every second. On Linux it reads
 `/proc/self/status`, and where that file is missing, as on macOS, it
 reads `ps`. The watch records each reading in the app's
 `MemoryReadings` for `/status`. It exits 1 past `--max-memory` when
-that flag is set, or when a figure can no longer be read. The watch
+that flag is set, or when that flag is set and a figure can no longer
+be read. With no limit, an unread figure only ends the watch. The watch
 keeps the status file open, so it reads on when the connections hold
 every file descriptor. It reads once before the thread starts: a limit
 it can't read fails the start, and without a limit a system with

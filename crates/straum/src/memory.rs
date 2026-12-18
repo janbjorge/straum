@@ -182,7 +182,10 @@ pub(crate) fn ps_resident_bytes(output: &str) -> Result<u64, ReadError> {
 }
 
 fn read_ps(pid: u32) -> Result<u64, ReadError> {
-    let output = Command::new("ps")
+    // The full path and an empty environment: the child must not find a
+    // `ps` on `PATH`, and must not inherit `STRAUM_DSN` or `PGPASSWORD`.
+    let output = Command::new("/bin/ps")
+        .env_clear()
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output();
     match output {

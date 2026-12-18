@@ -227,6 +227,13 @@ fn reads_resident_memory_from_ps_output() {
     }
 }
 
+/// `ps` runs by its full path with an empty environment, and still reads.
+#[test]
+fn ps_reads_this_process_with_an_empty_environment() {
+    let held = read_ps(std::process::id()).unwrap();
+    assert!(held > MEBIBYTE, "{held} bytes");
+}
+
 /// `ps` of a process that is not there gives no figure.
 #[test]
 fn ps_of_no_process_is_unreadable() {
