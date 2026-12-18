@@ -200,6 +200,13 @@ read a part of the password as the host or the database. Straum does
 not find each raw `?`: a `?` before a `/` hides a later `@` from its
 check. Percent-encode all three in each password.
 
+The role has the `REPLICATION` attribute, so its DSN gives more than the
+`SELECT` grants show. A holder of the DSN can open a slot of its own and
+read every change in the database, past each grant and each row-level
+security policy. With `--wal physical` it reads the WAL of every
+database on the server. Protect the DSN as you protect a superuser
+secret.
+
 An empty `STRAUM_DSN` counts as unset, but an empty DSN file fails: a
 secret that is mounted empty does not fall back to libpq's variables.
 With neither the file nor `STRAUM_DSN`, Straum connects as psql does

@@ -19,6 +19,12 @@ reaches the port can ask and read every row of every view. This is not a
 vulnerability. Put a proxy or a network policy in front
 ([Who can ask](https://janbjorge.github.io/straum/deploy.html#who-can-ask)).
 
+The role of Straum has the `REPLICATION` attribute. A holder
+of the DSN can read every change in the database, past each grant and
+each row-level security policy. With `--wal physical` it can read every
+database on the server. Protect the DSN as you protect a superuser
+secret. This is not a vulnerability.
+
 These are in scope:
 
 - A way to read data that no spec declares.
