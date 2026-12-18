@@ -50,7 +50,7 @@ Rejected:
   the server ended an idle session and a session that sent data 62 s to
   68 s after a cut. The test used PostgreSQL 18 on Linux. With the
   defaults of the server, both sessions were still there after 7
-minutes. The script that measured this is in git history. Its last
-commit is ebb19183: `git show ebb19183:bench/tcp_cut.py`.
+  minutes. The script that measured this is in git history. Its last
+  commit is ebb19183: `git show ebb19183:bench/tcp_cut.py`.
 - No reply comes between a failure and the next start. The last log
   lines say why Straum stopped.
