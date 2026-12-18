@@ -34,7 +34,7 @@ use straum_domain::{
 use super::calls::{BUCKETS, is_call, other_bucket_call};
 use super::{
     MAX_OPERATORS, NOT_IN_STRAUM_SQL, Names, Offsets, PARENTHESES, Reported, SqlError, Walker,
-    and_parts, check_spelling_token, is_operator, line, parse_tokens, tokenize,
+    and_parts, check_spelling_token, cut, is_operator, line, parse_tokens, tokenize,
     too_many_operators_error, without_leading_zeros, written_between,
 };
 use crate::ask_error::comparison_text;
@@ -183,13 +183,16 @@ impl fmt::Display for InstantError {
             InstantError::NotWholeSecond { text } => {
                 write!(formatter, "{text} is not a whole second")
             }
-            InstantError::NotRfc3339 { text, error } => write!(formatter, "{text:?}: {error}"),
+            InstantError::NotRfc3339 { text, error } => {
+                write!(formatter, "{:?}: {error}", cut(text))
+            }
             InstantError::NotItsForm { text } => write!(
                 formatter,
-                "{text:?}: write YYYY-MM-DDTHH:MM:SS, then Z or an offset such as +01:00"
+                "{:?}: write YYYY-MM-DDTHH:MM:SS, then Z or an offset such as +01:00",
+                cut(text)
             ),
             InstantError::ZeroOffset { text } => {
-                write!(formatter, "{text:?}: write Z for a zero offset")
+                write!(formatter, "{:?}: write Z for a zero offset", cut(text))
             }
         }
     }
@@ -817,6 +820,29 @@ fn bucket_bound(expression: &sql::Expr) -> Option<BucketBound<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error quotes the start of a long parameter, not all of it.
+    #[test]
+    fn an_instant_error_cuts_a_long_text() {
+        let text = "x".repeat(1_000);
+        let shown = InstantError::NotItsForm { text }.to_string();
+        assert!(shown.len() < 200, "{shown}");
+    }
+
+    #[test]
+    fn an_rfc3339_error_cuts_a_long_text() {
+        let text = "x".repeat(1_000);
+        let error = "x".parse::<Timestamp>().unwrap_err();
+        let shown = InstantError::NotRfc3339 { text, error }.to_string();
+        assert!(shown.len() < 200, "{shown}");
+    }
+
+    #[test]
+    fn a_zero_offset_error_cuts_a_long_text() {
+        let text = "x".repeat(1_000);
+        let shown = InstantError::ZeroOffset { text }.to_string();
+        assert!(shown.len() < 200, "{shown}");
+    }
 
     #[test]
     fn check_ask_tokens_preserves_error_precedence() {

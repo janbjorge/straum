@@ -212,6 +212,18 @@ fn value_errors_display() {
     }
 }
 
+/// An error quotes the start of a long text, not all of it.
+#[test]
+fn an_error_cuts_a_long_text() {
+    let error = AskError::WrongType {
+        key: id("pay"),
+        column: ColumnType::Date,
+        value: Literal::Text("\u{85}".repeat(1_000)),
+    };
+    let shown = describe_ask_error(&error);
+    assert!(shown.len() < 1_000, "{shown}");
+}
+
 #[test]
 fn comparisons_are_written_as_an_ask_writes_them() {
     let comparisons = [

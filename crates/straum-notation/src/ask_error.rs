@@ -10,7 +10,7 @@ use straum_domain::{
     AskError, ColumnType, Comparison, Identifier, Instead, Literal, MAX_SCALE, Width, decimal,
 };
 
-use crate::sql::comma_list;
+use crate::sql::{comma_list, cut};
 
 /// The line a client reads for `error`.
 pub fn describe_ask_error(error: &AskError) -> String {
@@ -194,7 +194,7 @@ fn time_text(seconds: i64) -> String {
 fn described(value: &Literal) -> String {
     match value {
         Literal::Int(integer) => format!("the integer {integer}"),
-        Literal::Text(text) => format!("the text {text:?}"),
+        Literal::Text(text) => format!("the text {:?}", cut(text)),
         Literal::Bool(boolean) => format!("the boolean {boolean}"),
         Literal::Decimal { units, scale } => format!("the number {}", decimal(*units, *scale)),
     }

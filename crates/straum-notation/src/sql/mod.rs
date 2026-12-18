@@ -118,7 +118,7 @@ fn parser_error(error: &ParserError) -> Vec<SqlError> {
 
 /// `text` cut after [`QUOTE_CHARACTERS`] characters: a name or a value
 /// of an ask may be a mebibyte long, and an error quotes only its start.
-fn cut(text: &str) -> String {
+pub(crate) fn cut(text: &str) -> String {
     match text.char_indices().nth(QUOTE_CHARACTERS) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
