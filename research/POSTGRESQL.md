@@ -249,24 +249,24 @@ Nothing to persist, and the temporary slot is what makes that safe: a
 crashed, OOM-killed or deleted pod leaves no slot behind, so it can't
 fill the server's disk. The costs:
 
-- **Every start is a full load**, one binary `COPY` per dim and per
+- Every start is a full load, one binary `COPY` per dim and per
   fact table under one snapshot. A warm start from a snapshot file would need
   a persistent
   slot to resume from, which brings the WAL risk back. Not built.
-- **The load pins xmin** for the whole database while it runs (§1).
-- **No slot failover.** "cannot enable failover for a temporary
+- The load pins xmin for the whole database while it runs (§1).
+- No slot failover. "cannot enable failover for a temporary
   replication slot" (`replication/slot.c:411-420`, R). Failover slots
   need `sync_replication_slots`, `hot_standby_feedback` and a synced,
   persistent slot (`doc/src/sgml/logicaldecoding.sgml:415-427`,
   `:486-497`, R); none of that is needed. An HA failover drops the
   connection, Straum stops, and the next start loads again.
-- **Lag still holds WAL while connected.** `max_slot_wal_keep_size`
+- Lag still holds WAL while connected. `max_slot_wal_keep_size`
   defaults to unlimited (`utils/misc/guc_parameters.dat:2136-2143`, R)
   and Azure fixes it at `-1` (§7). A writer behind by more than the
   stream's queue stops the stream reading, so the acks stand still.
   Straum reads the WAL held for its slot every second and stops past
   `--max-retained-wal` (4Gi).
-- **Each replica is a slot plus a walsender**, and each walsender reads
+- Each replica is a slot plus a walsender, and each walsender reads
   and decodes all WAL itself (`walsender.c:3729-3745`, R), so N slots
   cost about N times the decode (I). Default is one replica.
 
@@ -306,18 +306,18 @@ what a customer can do alone (console, parameters, SQL). The guide's
 Aurora, Cloud SQL, AlloyDB and Neon. Every page cited below was read
 again on 2026-11-21, and what had changed since is marked.
 
-- **Ingest is covered** on RDS, Aurora, Cloud SQL, AlloyDB, Azure
+- Ingest is covered on RDS, Aurora, Cloud SQL, AlloyDB, Azure
   Flexible Server, Supabase, Neon, Crunchy Bridge, Snowflake Postgres,
   Databricks Lakebase, Aiven and PlanetScale, usually by one static
   parameter and a restart, and on DigitalOcean Standard (U). Not on
   Heroku's classic tiers; unclear on Tiger Cloud, DigitalOcean Advanced
   and ClickHouse Managed Postgres (U).
-- **Bounded WAL is partial.** `max_slot_wal_keep_size` is a parameter
+- Bounded WAL is partial. `max_slot_wal_keep_size` is a parameter
   on RDS and Aurora, read-only `-1` on Azure, settable on Cloud SQL
   between 100 GiB and 10 TiB
   ([flags](https://docs.cloud.google.com/sql/docs/postgres/flags)),
   absent on AlloyDB. Hence `--max-retained-wal` in Straum.
-- **Slot survival is weak** and irrelevant to a temporary slot. A major
+- Slot survival is weak and irrelevant to a temporary slot. A major
   upgrade deletes logical slots on Cloud SQL, wants them dropped first
   on AlloyDB, on Supabase
   ([upgrading](https://supabase.com/docs/guides/platform/upgrading))
@@ -326,29 +326,29 @@ again on 2026-11-21, and what had changed since is marked.
   PlanetScale a slot made without `failover = true` "will not survive
   a switchover or failover on its own". "Slot gone, load again" is
   Straum's normal path anyway.
-- **Connections.** Use the direct endpoint, never the provider's
+- Connections. Use the direct endpoint, never the provider's
   pooler. Most default to 10 slots and 10 WAL senders; RDS from 16 has
   35 senders, Aurora 20 slots
   ([parameters](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Reference.ParameterGroups.html)),
   AlloyDB 50 of each. They are shared with the provider's own HA and
   CDC; Azure HA uses 4 of each.
-- **No custom code anywhere.** No provider was found that loads
+- No custom code anywhere. No provider was found that loads
   customer C code (U);
   [pg_tle](https://github.com/aws/pg_tle/blob/main/docs/04_hooks.md)
   exposes only `passcheck` and `clientauth` hooks;
   [PL/Rust](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.Using.PL_Rust.html)
   left RDS at 18. That is why Straum needs no extension.
-- **`synchronous_standby_names`** is read-only on Azure
+- `synchronous_standby_names` is read-only on Azure
   ([parameter](https://learn.microsoft.com/en-us/azure/postgresql/parameters/parameters-replication-master-server))
   and absent from the Cloud SQL and AlloyDB flag lists, so the
   sync-standby barrier of §3 is not an option there.
-- **Versions.** PostgreSQL 18 is GA on every major service. 19 is GA on
+- Versions. PostgreSQL 18 is GA on every major service. 19 is GA on
   none; on 2026-11-21 Azure had 19.0 in preview, in one region
   ([versions](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-supported-versions)).
 
 Provider notes with the sources:
 
-- **AWS.** `rds.logical_replication=1`, static, reboot; slots need
+- AWS. `rds.logical_replication=1`, static, reboot; slots need
   `rds_replication` ([RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.LogicalReplication.html)).
   Aurora takes the same parameter and a reboot of the writer
   ([Aurora](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Replication.Logical.Configure.html)).
@@ -359,7 +359,7 @@ Provider notes with the sources:
   ([doc](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/USER_UpgradeDBInstance.PostgreSQL.MajorVersion.html),
   as read on 2026-11-21; the note of 2026-11-08 had every slot
   dropped).
-- **Google Cloud.** `cloudsql.logical_decoding=on` with a restart; the
+- Google Cloud. `cloudsql.logical_decoding=on` with a restart; the
   user needs the REPLICATION attribute, and `cloudsqlsuperuser` only
   for pglogical
   ([doc](https://docs.cloud.google.com/sql/docs/postgres/replication/configure-logical-replication)).
@@ -369,7 +369,7 @@ Provider notes with the sources:
   ([Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/upgrade-major-db-version-inplace))
   and wants them dropped first on AlloyDB
   ([AlloyDB](https://docs.cloud.google.com/alloydb/docs/upgrade-db-inplace-major-version)).
-- **Azure Flexible Server.** `wal_level` defaults to `replica` and is
+- Azure Flexible Server. `wal_level` defaults to `replica` and is
   static ([WAL settings](https://learn.microsoft.com/en-us/azure/postgresql/parameters/parameters-write-ahead-log-settings)).
   Set `logical`, restart, then
   `ALTER ROLE <admin> WITH REPLICATION` ([logical](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-logical)).
@@ -378,7 +378,7 @@ Provider notes with the sources:
   Unused slots are dropped past an unpublished storage threshold
   ([limits](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-limits)).
   `pg_ivm` is allowed in `shared_preload_libraries` ([preload](https://learn.microsoft.com/en-us/azure/postgresql/parameters/parameters-client-connection-defaults-shared-library-preloading)).
-- **Others.** Supabase: `postgres` connects for replication and can
+- Others. Supabase: `postgres` connects for replication and can
   make a role `WITH REPLICATION` (I, from the page's example), direct
   connection only ([doc](https://supabase.com/docs/guides/database/postgres/setup-replication-external)).
   Neon: enabling is irreversible and restarts every compute, 10 slots,
