@@ -157,81 +157,81 @@ sequential numbers. Bursts (1.2) can make short runs faster.
 
 ## Optimizations and pitfalls for us
 
-1. **Peak disk use is two file sizes.** The temp file and the old file
+1. Peak disk use is two file sizes. The temp file and the old file
    exist together during a save (3.8). Defence: set the ephemeral-storage
    limit or the PVC size to at least 2 x the largest file plus logs. Check
    free space with `statvfs` before a save. Skip the save when space is
    short. Make sure that the save does not push the node below
    `nodefs.available<10%` (3.6). Hard eviction kills all Pods at once (3.7).
-2. **Default AKS nodes give a slow emptyDir.** On Dsv5 the emptyDir is on
+2. Default AKS nodes give a slow emptyDir. On Dsv5 the emptyDir is on
    a managed OS disk at 100 to 200 MB/s. Images and logs use the same disk
    (1.11, 1.13, 1.16). Defence: for large files, use a PVC or a node pool
    with an ephemeral OS disk on temp or NVMe placement (1.14, 1.15).
    Another option is `kubeletDiskType: Temporary` (1.12). Document the expected MB/s per
    option in the operator guide.
-3. **The VM size caps the disk.** A fast disk on a small VM gives the VM
+3. The VM size caps the disk. A fast disk on a small VM gives the VM
    cap, for example 290 MBps on D8s_v5 (1.8, 1.9). Defence: calculate the
    save time from min(disk MB/s, VM uncached MB/s). Log the measured MB/s of
    each save and load.
-4. **Save time must fit the interval.** A 250 GiB file takes 926 s at
+4. Save time must fit the interval. A 250 GiB file takes 926 s at
    290 MB/s and 2684 s at 100 MB/s (1.6). Defence: never start a save
    while another save runs. Measure the last save time and keep the interval well
    above it. Expose save duration and bytes as metrics.
-5. **Premium SSD v2 is the best value disk, but it is LRS only.** It gives
+5. Premium SSD v2 is the best value disk, but it is LRS only. It gives
    125 MB/s free and up to 2,000 MB/s (1.3). It has no ZRS (5.4) and no host
    cache (5.5). Defence: choose per deployment between ZRS Premium SSD,
    which can move zones (5.2, 5.3), and Premium SSD v2. Premium SSD v2 is
    faster and cheaper but pins the Pod to one zone. A cache can accept the
    LRS case, because a file that is not there only causes a reload.
-6. **Dirty page cache counts against the memory limit.** A buffered save
+6. Dirty page cache counts against the memory limit. A buffered save
    of many GiB fills `file_dirty` in the cgroup (2.1, 2.3, 2.4). Defence:
    call `File::sync_data` after each fixed chunk, so that dirty pages
    stay bounded (2.11, 2.12). Tune the chunk size by test (for example
    every 64 to 256 MiB). This uses only std. It also spreads the I/O and makes the final
    fsync short.
-7. **Clean cache pages can still trigger node eviction.** Pages that the
+7. Clean cache pages can still trigger node eviction. Pages that the
    process touches twice go to `active_file`. The kubelet counts
    `active_file` as used (2.8). Defence: write and checksum in one pass. Do not read the
    new file back to verify it. Set memory request = limit, as Kubernetes
    advises for I/O-heavy containers (2.8, 2.9).
-8. **Do not use O_DIRECT now.** std gives no constant and no fadvise
+8. Do not use O_DIRECT now. std gives no constant and no fadvise
    (2.13, 2.14). The flag value is not portable (2.15). Alignment rules
    vary (2.16). macOS has no `O_DIRECT` (macOS absence: U). Defence:
    keep buffered I/O plus chunked `sync_data`. Examine this decision
    again only if a measurement shows page cache pressure that chunked
    sync cannot fix.
-9. **Use large I/O sizes.** Small writes reach the disk IOPS cap first
+9. Use large I/O sizes. Small writes reach the disk IOPS cap first
    (1.6, 1.7). Defence: write through a buffer of at least 1 MiB. Read
    with large sequential reads. This is most important if the server uses O_DIRECT
    later.
-10. **A save at SIGTERM rarely fits in 30 s.** (4.2, 4.6.) Defence: the
+10. A save at SIGTERM rarely fits in 30 s. (4.2, 4.6.) Defence: the
     periodic save is the main path. At SIGTERM, start a final save only if
     the estimate (bytes / last measured MB/s) fits in the time left of
     `terminationGracePeriodSeconds`. If not, stop the save that runs and
     delete its temp file. Raise `terminationGracePeriodSeconds` in the
     chart only with that estimate in mind. A deploy then resumes from the
     last periodic file, which is stale but valid.
-11. **SIGKILL and hard eviction leave a temp file.** (4.4, 4.5, 4.7.)
+11. SIGKILL and hard eviction leave a temp file. (4.4, 4.5, 4.7.)
     Defence: use one fixed temp name in the same directory. At start,
     delete any temp file before the first save. Never read a temp file.
-12. **An open deleted file still uses disk.** (3.3.) Defence: close the
+12. An open deleted file still uses disk. (3.3.) Defence: close the
     old file handle after rename and after load. Do not keep a read
     handle on a replaced file.
-13. **Probes can kill a slow load.** (6.1 to 6.3.) Defence: make the
+13. Probes can kill a slow load. (6.1 to 6.3.) Defence: make the
     startup probe check only that the process runs and makes progress.
     Gate the readiness probe on "load done" (6.4). Then a slow file read
     or a full reload from PostgreSQL (6.5) never kills the container.
     Document the probe values in the Helm chart.
-14. **Snapshots can carry the file, but restored disks are slow at
-    first.** (5.6 to 5.9.) Defence: treat a restored volume as a normal
+14. Snapshots can carry the file, but restored disks are slow at
+    first. (5.6 to 5.9.) Defence: treat a restored volume as a normal
     start. The CRC check rejects a torn file (5.10). Expect a slow first
     read during hydration. A snapshot is an option for operators, not a
     feature of the server.
-15. **Do not write the cache to the container writable layer.** It counts
+15. Do not write the cache to the container writable layer. It counts
     as ephemeral storage (3.1). It is also the overlay filesystem, and the
     kernel docs do not list that filesystem for cgroup writeback (2.5). Defence: always
     write to a mounted volume path from configuration.
-16. **Fargate is small.** Fargate gives 20 to 200 GiB of task storage
+16. Fargate is small. Fargate gives 20 to 200 GiB of task storage
     (1.21, k8s.md 6.1). The task storage must hold 2 x the file (item 1).
     Defence: document a max file size for Fargate. The documents give no
     throughput figure, so measure it.
