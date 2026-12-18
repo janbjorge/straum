@@ -492,13 +492,13 @@ so one Straum can be behind another." Each answer carries `Straum-LSN`,
 Behind a Service with N replicas, the status read and the ask can go to
 two pods. Options, from cheapest (I):
 
-1. **Sticky by client IP.** `sessionAffinity: ClientIP`, R: default
+1. Sticky by client IP. `sessionAffinity: ClientIP`, R: default
    timeout "10800, which works out to be 3 hours"
    [website reference/networking/virtual-ips.md:413-415]. No code. It
    gives monotonic reads while the pod lives. It breaks at a deploy and
    behind a NAT or a proxy that hides the client IP (U for the proxy
    case on AKS).
-2. **Server-side wait on a token.** The ask carries an optional header,
+2. Server-side wait on a token. The ask carries an optional header,
    for example `Straum-After: 0/1A2B3C8`. The pod waits until its
    `caught_up` is at or past it, at most a bound (Materialize uses 10 s;
    PostgreSQL 19 a client `TIMEOUT`). Past the bound it answers 503
@@ -507,17 +507,17 @@ two pods. Options, from cheapest (I):
    "same Straum" rule. It is correct across pods because LSNs come from
    one PostgreSQL. A wait holds no lock and no slot, but it must count
    in the ask limits so that waits cannot use all turns.
-3. **Monotonic reads with the same header.** The client sends the
+3. Monotonic reads with the same header. The client sends the
    `Straum-LSN` of its last answer. A pod whose applied LSN is below it
    waits. Note the two meanings (I): for "my write", compare
    `caught_up` (WAL position) with `pg_current_wal_lsn()`; for "not
    older than my last answer", compare the applied LSN with the last
    `Straum-LSN`. `Straum-LSN` can stay below a WAL position on a quiet
    database (asks.md:283-285), so the first case must use `caught_up`.
-4. **Fail fast on staleness.** A header such as `Straum-Max-Lag: 2s`
+4. Fail fast on staleness. A header such as `Straum-Max-Lag: 2s`
    gives 503 at once when the pod is staler (Materialize bounded
    staleness). Optional; `--max-lag` readiness covers most of it.
-5. **Lag-aware load balancing.** vtgate and pgpool-II drop lagging
+5. Lag-aware load balancing. vtgate and pgpool-II drop lagging
    replicas. In Kubernetes the readiness probe does this. Keep the
    Vitess rule in mind: do not drop the last replicas. Straum could keep
    `/readyz` true while lag is under a hard bound, and use the soft
