@@ -341,29 +341,51 @@ fn mark_seen(flags: &mut [u8], groups: &[u32], counts: &Counts, bit: u8) {
     });
 }
 
-/// Folds `mins` into `value` in a local register, checking `maxs` only when
-/// `value` stays at `i64::MAX` and no value was seen yet.
-fn merge_min_into(value: &mut i64, seen: &mut bool, mins: &[i64], maxs: &[i64]) {
-    let mut best = *value;
-    for &min in mins {
-        best = best.min(min);
+/// Which end of a column's values a [`Partials::Extreme`] keeps.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum End {
+    Least,
+    Greatest,
+}
+
+impl End {
+    /// The value of an empty cell set: no value lies beyond it.
+    fn start(self) -> i64 {
+        match self {
+            End::Least => i64::MAX,
+            End::Greatest => i64::MIN,
+        }
     }
-    *value = best;
-    if !*seen {
-        *seen = best < i64::MAX || any_value(mins, maxs);
+
+    /// The one of `kept` and `value` that lies nearer this end.
+    fn fold(self, kept: i64, value: i64) -> i64 {
+        match self {
+            End::Least => kept.min(value),
+            End::Greatest => kept.max(value),
+        }
+    }
+
+    /// The lower or the upper of two bounds, as this end needs.
+    fn bound<T>(self, min: T, max: T) -> T {
+        match self {
+            End::Least => min,
+            End::Greatest => max,
+        }
     }
 }
 
-/// Folds `maxs` into `value` in a local register, checking `mins` only when
-/// `value` stays at `i64::MIN` and no value was seen yet.
-fn merge_max_into(value: &mut i64, seen: &mut bool, mins: &[i64], maxs: &[i64]) {
+/// Folds the cells' bounds at `end` into `value` in a local register,
+/// checking the other bound only when `value` stays at `end.start()` and
+/// no value was seen yet.
+fn merge_extreme_into(end: End, value: &mut i64, seen: &mut bool, mins: &[i64], maxs: &[i64]) {
+    let bounds = end.bound(mins, maxs);
     let mut best = *value;
-    for &max in maxs {
-        best = best.max(max);
+    for &bound in bounds {
+        best = end.fold(best, bound);
     }
     *value = best;
     if !*seen {
-        *seen = best > i64::MIN || any_value(mins, maxs);
+        *seen = best != end.start() || any_value(mins, maxs);
     }
 }
 
@@ -402,13 +424,10 @@ pub(crate) enum Partials<'s> {
         squares: Vec<U256>,
         finish: Finish,
     },
-    /// The least value, or `i64::MAX` while there is none, and whether
-    /// there is one.
-    Min {
-        values: Vec<i64>,
-        seen: Vec<bool>,
-    },
-    Max {
+    /// The least or the greatest value, as `end` says: `end.start()` while
+    /// there is none. `seen` tells whether there is one.
+    Extreme {
+        end: End,
         values: Vec<i64>,
         seen: Vec<bool>,
     },
@@ -457,14 +476,8 @@ impl<'s> Partials<'s> {
             Aggregate::Count | Aggregate::CountNotNull(_) => Partials::Count(Vec::new()),
             Aggregate::Sum(_) => Partials::sums(Finish::Sum),
             Aggregate::Avg(_) => Partials::sums(Finish::Avg),
-            Aggregate::Min(_) => Partials::Min {
-                values: Vec::new(),
-                seen: Vec::new(),
-            },
-            Aggregate::Max(_) => Partials::Max {
-                values: Vec::new(),
-                seen: Vec::new(),
-            },
+            Aggregate::Min(_) => Partials::extreme(End::Least),
+            Aggregate::Max(_) => Partials::extreme(End::Greatest),
             Aggregate::CountDistinct(_) => Partials::distinct(DistinctFinish::Count),
             Aggregate::SumDistinct(_) => Partials::distinct(DistinctFinish::Sum),
             Aggregate::AvgDistinct(_) => Partials::distinct(DistinctFinish::Avg),
@@ -499,6 +512,14 @@ impl<'s> Partials<'s> {
         }
     }
 
+    fn extreme(end: End) -> Partials<'s> {
+        Partials::Extreme {
+            end,
+            values: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+
     fn sums(finish: Finish) -> Partials<'s> {
         Partials::Sum {
             sums: Vec::new(),
@@ -525,12 +546,8 @@ impl<'s> Partials<'s> {
                     squares.resize(lanes, U256::ZERO);
                 }
             }
-            Partials::Min { values, seen } => {
-                values.resize(lanes, i64::MAX);
-                seen.resize(lanes, false);
-            }
-            Partials::Max { values, seen } => {
-                values.resize(lanes, i64::MIN);
+            Partials::Extreme { end, values, seen } => {
+                values.resize(lanes, end.start());
                 seen.resize(lanes, false);
             }
             // A set per lane would cost a merge of sets; one per group.
@@ -585,19 +602,11 @@ impl<'s> Partials<'s> {
                     });
                 }
             }
-            (Partials::Min { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
+            (Partials::Extreme { end, values, seen }, Some(State::Extent { mins, maxs, .. })) => {
                 let cells = groups.iter().zip(mins).zip(maxs);
                 for (cell, ((&group, &min), &max)) in cells.enumerate() {
                     let at = lane(cell, group);
-                    values[at] = values[at].min(min);
-                    seen[at] |= min <= max;
-                }
-            }
-            (Partials::Max { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                let cells = groups.iter().zip(mins).zip(maxs);
-                for (cell, ((&group, &min), &max)) in cells.enumerate() {
-                    let at = lane(cell, group);
-                    values[at] = values[at].max(max);
+                    values[at] = end.fold(values[at], end.bound(min, max));
                     seen[at] |= min <= max;
                 }
             }
@@ -681,12 +690,8 @@ impl<'s> Partials<'s> {
                     squares[at] = squares[at].wrapping_add(cell_squares.get(cell));
                 }
             }
-            (Partials::Min { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                values[at] = values[at].min(mins[cell]);
-                seen[at] |= mins[cell] <= maxs[cell];
-            }
-            (Partials::Max { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                values[at] = values[at].max(maxs[cell]);
+            (Partials::Extreme { end, values, seen }, Some(State::Extent { mins, maxs, .. })) => {
+                values[at] = end.fold(values[at], end.bound(mins[cell], maxs[cell]));
                 seen[at] |= mins[cell] <= maxs[cell];
             }
             (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) if group != 0 => {
@@ -744,11 +749,8 @@ impl<'s> Partials<'s> {
                 counts[at] += rows.total() - nulls.total();
                 merge_squares(squares, at, cell_squares.as_ref());
             }
-            (Partials::Min { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                merge_min_into(&mut values[at], &mut seen[at], mins, maxs);
-            }
-            (Partials::Max { values, seen }, Some(State::Extent { mins, maxs, .. })) => {
-                merge_max_into(&mut values[at], &mut seen[at], mins, maxs);
+            (Partials::Extreme { end, values, seen }, Some(State::Extent { mins, maxs, .. })) => {
+                merge_extreme_into(*end, &mut values[at], &mut seen[at], mins, maxs);
             }
             (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) => {
                 for cell in 0..cells.len() {
@@ -799,24 +801,13 @@ impl<'s> Partials<'s> {
                     Finish::Spread(_) => unreachable!("a spread answers before the match"),
                 }
             }
-            Partials::Min { seen, .. } | Partials::Max { seen, .. }
-                if !seen[lanes.clone()].contains(&true) =>
-            {
-                Value::Null
-            }
-            Partials::Min { values, .. } => {
-                let mut least = i64::MAX;
+            Partials::Extreme { seen, .. } if !seen[lanes.clone()].contains(&true) => Value::Null,
+            Partials::Extreme { end, values, .. } => {
+                let mut kept = end.start();
                 for &value in &values[lanes] {
-                    least = least.min(value);
+                    kept = end.fold(kept, value);
                 }
-                Value::Int(least.into())
-            }
-            Partials::Max { values, .. } => {
-                let mut most = i64::MIN;
-                for &value in &values[lanes] {
-                    most = most.max(value);
-                }
-                Value::Int(most.into())
+                Value::Int(kept.into())
             }
             Partials::Distinct { finish, .. } => {
                 let finish = *finish;
