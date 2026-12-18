@@ -86,7 +86,20 @@ TOOLS = [
         r"kubeconform@" + VERSION,
         "just chart",
     ),
-    Tool("uv", ["uv", "--version"], VERSION, None, "the scripts and the crate recipes"),
+    Tool(
+        "just",
+        ["just", "--version"],
+        VERSION,
+        r"just@" + VERSION,
+        "every recipe",
+    ),
+    Tool(
+        "uv",
+        ["uv", "--version"],
+        VERSION,
+        r"uv@" + VERSION,
+        "the scripts and the crate recipes",
+    ),
     Tool(
         "docker compose",
         ["docker", "compose", "version"],

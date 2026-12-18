@@ -44,7 +44,7 @@ jobs:
       # sum in the action's manifest, instead of a build from source.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just,uv,cargo-audit@0.23.0
+          tool: just@1.59.0,uv@0.13.14,cargo-audit@0.23.0
       - run: just fmt --check
       - run: just lint all
       - run: just scripts
@@ -82,7 +82,7 @@ jobs:
       # scripts need uv.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just,uv
+          tool: just@1.59.0,uv@0.13.14
       - if: ${{ !matrix.coverage }}
         run: just test all
       # The release binary, checked against the sum in the action's manifest,
@@ -123,7 +123,7 @@ jobs:
       # scripts need uv.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just,uv
+          tool: just@1.59.0,uv@0.13.14
       - run: echo "STRAUM_TEST_SEED_FROM=$((GITHUB_RUN_NUMBER * 1000))" >> "$GITHUB_ENV"
       - run: just correctness
 
@@ -155,7 +155,7 @@ jobs:
       # scripts need uv.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just,uv
+          tool: just@1.59.0,uv@0.13.14
       - run: just chart
 
   image:
@@ -165,7 +165,7 @@ jobs:
       # just runs every check, as it does locally; this one needs no uv.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just
+          tool: just@1.59.0
       - run: just image
 
   # Only a release publishes. It fails unless its tag is vX.Y.Z on a
@@ -389,7 +389,7 @@ jobs:
       # just runs every check, as it does locally; this one needs no uv.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just
+          tool: just@1.59.0
       - run: just docs
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

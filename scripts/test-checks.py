@@ -890,7 +890,7 @@ class Doctor(unittest.TestCase):
     def test_reads_each_pin_of_ci_yml(self):
         workflow = self.workflow()
         unpinned = [t.name for t in doctor.TOOLS if doctor.pin(t, workflow) is None]
-        self.assertEqual(unpinned, ["uv", "docker compose", "cc", "perl", "make"])
+        self.assertEqual(unpinned, ["docker compose", "cc", "perl", "make"])
         self.assertEqual(self.failed(workflow, self.pinned()), [])
 
     def test_a_tool_missing_or_at_another_version_fails(self):
@@ -904,7 +904,7 @@ class Doctor(unittest.TestCase):
             [
                 f"differs  cargo-llvm-cov 0.0.1, for just cov; CI pins {cov}",
                 f"missing  kubeconform, for just chart; CI pins {kube}",
-                "missing  uv, for the scripts and the crate recipes",
+                f"missing  uv, for the scripts and the crate recipes; CI pins {self.pinned()['uv']}",
             ],
         )
 
@@ -925,6 +925,16 @@ class Doctor(unittest.TestCase):
         self.assertEqual(
             self.failed(workflow, self.pinned()),
             ["no pin   kubeconform: ci.yml names no version"],
+        )
+
+    def test_a_just_or_uv_pin_gone_from_ci_yml_fails(self):
+        workflow = re.sub(r"(just|uv)@v?[\d.]+", r"\1@latest", self.workflow())
+        self.assertEqual(
+            self.failed(workflow, self.pinned()),
+            [
+                "no pin   just: ci.yml names no version",
+                "no pin   uv: ci.yml names no version",
+            ],
         )
 
     def test_reads_the_version_that_a_tool_prints(self):
