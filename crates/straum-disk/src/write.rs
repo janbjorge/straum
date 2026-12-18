@@ -173,7 +173,13 @@ impl<W: Write> FileWriter<W> {
             tags: HashSet::new(),
             open: None,
         };
-        writer.open_section(HEADER, CRITICAL, HEADER_LENGTH)?;
+        writer.open_section(
+            HEADER,
+            CRITICAL,
+            SectionMode::Fixed {
+                left: HEADER_LENGTH,
+            },
+        )?;
         writer.write_frame(&header.encode())?;
         Ok(writer)
     }
@@ -187,7 +193,7 @@ impl<W: Write> FileWriter<W> {
         length: u64,
     ) -> Result<(), WriteError> {
         let flags = section_flags(tag, criticality)?;
-        self.open_section(tag, flags, length)
+        self.open_section(tag, flags, SectionMode::Fixed { left: length })
     }
 
     /// Writes a section whole, in frames of `frame_size` bytes; the last
@@ -219,21 +225,31 @@ impl<W: Write> FileWriter<W> {
         Ok(count - 1)
     }
 
-    fn open_section(&mut self, tag: u32, flags: u32, length: u64) -> Result<(), WriteError> {
+    /// Closes the open section and starts the next one. A fixed section
+    /// writes its head now. A seekable section writes 20 zero bytes in its
+    /// place, and `end_section_seekable` patches them.
+    fn open_section(&mut self, tag: u32, flags: u32, mode: SectionMode) -> Result<(), WriteError> {
         self.close_section()?;
         let index = self.next_section_index(tag)?;
         let seed = section_seed(&self.file_id, index);
-        let head = section_head(&seed, tag, flags, length);
-        self.out.write_all(&head)?;
-        let entry = EndEntry {
-            tag,
-            flags,
-            length,
-            crc: 0,
+        let length = match mode {
+            SectionMode::Fixed { left } => {
+                self.out.write_all(&section_head(&seed, tag, flags, left))?;
+                left
+            }
+            SectionMode::Seekable { .. } => {
+                self.out.write_all(&[0; 20])?;
+                0
+            }
         };
         self.open = Some(OpenSection {
-            entry,
-            mode: SectionMode::Fixed { left: length },
+            entry: EndEntry {
+                tag,
+                flags,
+                length,
+                crc: 0,
+            },
+            mode,
             frame: 0,
             seed: seed.clone(),
             crc: seed,
@@ -298,12 +314,19 @@ impl<W: Write> FileWriter<W> {
             }
             SectionMode::Fixed { .. } => {}
         }
+        let length = open.entry.length;
+        self.record(&open, length);
+        Ok(())
+    }
+
+    /// Adds a closed section to the list of END.
+    fn record(&mut self, open: &OpenSection, length: u64) {
         self.tags.insert(open.entry.tag);
         self.written.push(EndEntry {
+            length,
             crc: open.crc.finish(),
             ..open.entry
         });
-        Ok(())
     }
 
     /// Writes END, flushes, and gives the writer back.
@@ -337,28 +360,13 @@ impl<W: Write + Seek> FileWriter<W> {
         criticality: Criticality,
     ) -> Result<(), WriteError> {
         let flags = section_flags(tag, criticality)?;
-        self.close_section()?;
-        let index = self.next_section_index(tag)?;
+        // `close_section` writes nothing, so the position is the same before it.
         let head_offset = self.out.stream_position()?;
-        self.out.write_all(&[0; 20])?;
-        let seed = section_seed(&self.file_id, index);
-        let entry = EndEntry {
-            tag,
-            flags,
-            length: 0,
-            crc: 0,
+        let mode = SectionMode::Seekable {
+            head_offset,
+            written: 0,
         };
-        self.open = Some(OpenSection {
-            entry,
-            mode: SectionMode::Seekable {
-                head_offset,
-                written: 0,
-            },
-            frame: 0,
-            seed: seed.clone(),
-            crc: seed,
-        });
-        Ok(())
+        self.open_section(tag, flags, mode)
     }
 
     /// Writes the real head of the open seekable section and moves it to
@@ -381,12 +389,7 @@ impl<W: Write + Seek> FileWriter<W> {
         self.out.seek(SeekFrom::Start(head_offset))?;
         self.out.write_all(&head)?;
         self.out.seek(SeekFrom::Start(end_position))?;
-        self.tags.insert(open.entry.tag);
-        self.written.push(EndEntry {
-            length: written,
-            crc: open.crc.finish(),
-            ..open.entry
-        });
+        self.record(&open, written);
         Ok(())
     }
 }
