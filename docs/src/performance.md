@@ -136,14 +136,14 @@ again](how-it-works.md#following).
 
 ## Subscriptions
 
-`just subscribe` opens 100 [subscriptions](asks.md#subscriptions) to
+`just taxi subscribe` opens 100 [subscriptions](asks.md#subscriptions) to
 the ask "Trips per hour by borough, one month" on the taxi month. A
 writer commits 10 times a second. Subscriptions to the same ask share
 one feed: an event came 134 ms after its commit at the median, for
 1.4% of a core. 100 subscriptions to different ranges have a feed each:
 173 ms at the median, 1.4 s at the 99th percentile, for 14.1% of a
 core. A patch held about 1 KB, and a `POST /ask` of the same ask
-287 KB. Runs on 2026-12-02; `just subscribe --help` lists the flags.
+287 KB. Runs on 2026-12-02; `just taxi subscribe --help` lists the flags.
 
 <details>
 <summary>Each measure</summary>
@@ -297,7 +297,7 @@ just taxi materialized  # and the materialized views
 just taxi continuous    # and the continuous aggregates
 just taxi transactions  # one large transaction
 just taxi retention     # widths kept for a time
-just subscribe          # subscriptions
+just taxi subscribe     # subscriptions
 just wal-bench          # the physical WAL
 just taxi-month         # the wide key
 ```

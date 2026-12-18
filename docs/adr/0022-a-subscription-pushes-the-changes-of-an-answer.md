@@ -1,6 +1,6 @@
 # ADR-0022: A subscription pushes the changes of an answer
 
-Status: Accepted 2026-11-30; revised 2026-12-07
+Status: Accepted 2026-11-30; revised 2026-12-18
 
 ## Context
 
@@ -165,7 +165,7 @@ events:
   (ADR-0024). Equal asks share the cost of a run, and different asks do
   not. In the bench at 10 commits a second, 100 subscriptions to one ask
   used 1.4% of a core, and 100 to different asks used 14.1%
-  (`just subscribe`, `docs/src/performance.md`).
+  (`just taxi subscribe`, `docs/src/performance.md`).
 - On a host with one core, the one turn of the subscriptions is also the only
   ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
   subscriptions, this can occur often.

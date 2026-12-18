@@ -14,7 +14,7 @@ and after each change.
 | Rank | Optimization | Crate | Effort | Effect | Benchmark |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Zero-alloc join resolution for bound rows ✅ done (e593f2ec) | `straum-domain` | Small | Very High | `just taxi` |
-| 2 | Hash typed `AnswerRow` directly in `/subscribe` | `straum-http` | Small | High | `just subscribe` |
+| 2 | Hash typed `AnswerRow` directly in `/subscribe` | `straum-http` | Small | High | `just taxi subscribe` |
 | 3 | Specialize `Sparse1` and `Sparse2` in `Groups` ✅ done (0f2f2c6) | `straum-domain` | Small | High | `just cost-bench` |
 | 4 | Dense histogram and sharing for `percentile_disc` and `mode` ✅ done (4222eaff) | `straum-domain` | Medium | Very High | `just cost-bench` |
 | 5 | Zero-copy and scratch-buffer FPI restore | `straum-pg` | Small | Medium-High | `just wal-bench` |
@@ -85,7 +85,7 @@ and after each change.
 
 ## 2. Hash typed `AnswerRow` directly in `/subscribe`
 
-**Status:** skipped: no measurable gain. Implemented and tested (hash_row over the typed row, `send_part` in `subscribe.rs` also needed it so the two hashes stay comparable), but `just subscribe` shows the same numbers: commit to event median 133.7 ms before, 130.4 ms after (noise); Straum CPU of the subscriptions 1.0% of a core both times. Not committed.
+**Status:** skipped: no measurable gain. Implemented and tested (hash_row over the typed row, `send_part` in `subscribe.rs` also needed it so the two hashes stay comparable), but `just taxi subscribe` shows the same numbers: commit to event median 133.7 ms before, 130.4 ms after (noise); Straum CPU of the subscriptions 1.0% of a core both times. Not committed.
 
 - **Files:** `crates/straum-http/src/routes/subscribe/patch.rs`,
   `crates/straum-http/src/answer.rs`
@@ -127,7 +127,7 @@ and after each change.
   for equivalent `Avg` pairs (`(1, 2)` vs `(2, 4)`), inequality across all
   `Datum` and `Value` variants, and end-to-end `patch()` output parity.
 - **Check:** `just check straum-http`
-- **Measure:** `just subscribe`.
+- **Measure:** `just taxi subscribe`.
 
 ---
 

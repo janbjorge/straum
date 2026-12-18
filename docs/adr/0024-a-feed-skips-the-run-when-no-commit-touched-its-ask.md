@@ -1,6 +1,6 @@
 # ADR-0024: A feed skips the run when no commit touched its ask
 
-Status: Accepted 2026-12-01; revised 2026-12-02
+Status: Accepted 2026-12-01; revised 2026-12-18
 
 ## Context
 
@@ -13,7 +13,7 @@ an ask turn.
 A feed whose range holds the touched buckets also reads each cell of its
 range, and writes the JSON of each row, to find the few rows that
 changed. On 2026-12-02, 100 feeds of different asks of 4,454 rows used
-118.9% of a core at 10 commits a second (`just subscribe`).
+118.9% of a core at 10 commits a second (`just taxi subscribe`).
 
 A client must get the exact answer from the `rows` event and the patches.
 So a feed can skip a run only when it knows that the answer is the same. A

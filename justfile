@@ -132,11 +132,6 @@ cost-bench: (test "straum-domain" "--release" "--test" "cost" "--" "--ignored" "
 agent-eval *args:
     bench/agent_eval.py "$@"
 
-# Time the patches of POST /subscribe on the taxi trips; --help lists the flags
-[group('bench')]
-subscribe *args:
-    bench/subscribe.py "$@"
-
 # Build the release binary at target/release/straum; STRAUM_VERSION overrides its version
 [group('try')]
 build *args:
