@@ -62,16 +62,12 @@ impl std::error::Error for Error {}
 /// PostgreSQL then ends the session, and its temporary slot, at once.
 pub struct Connection {
     raw: NonNull<pq::PGconn>,
-    /// The socket descriptor cached at connect time.
-    socket: c_int,
-    /// OpenSSL's SSL handle owned by `raw`, cached at connect time.
-    tls: Option<NonNull<c_void>>,
     /// How long one wait for the server may take; `None` waits for as
     /// long as the server takes.
     read_timeout: Cell<Option<Duration>>,
 }
 
-// SAFETY: libpq lets a PGconn move between threads; `tls` belongs to `raw`
+// SAFETY: libpq lets a PGconn move between threads; its OpenSSL handle belongs to `raw`
 // and moves with it, and `&mut self` keeps each call on one thread at a time.
 unsafe impl Send for Connection {}
 
@@ -227,8 +223,6 @@ impl Conninfo {
         // A connection that never started: Drop only frees it.
         let stopped = Connection {
             raw: NonNull::new(raw).expect("libpq allocates a connection"),
-            socket: -1,
-            tls: None,
             read_timeout: Cell::new(None),
         };
         let (key, value) = STOP;
@@ -290,19 +284,13 @@ pub fn connect(info: &Conninfo) -> Result<Connection, Error> {
     // 1 reads the first dbname as a connection string.
     let raw = unsafe { pq::PQconnectdbParams(arrays.keys.as_ptr(), arrays.values.as_ptr(), 1) };
     let raw = NonNull::new(raw).expect("libpq allocates a connection");
-    let mut connection = Connection {
+    let connection = Connection {
         raw,
-        socket: -1,
-        tls: None,
         read_timeout: Cell::new(None),
     };
     if connection.status() != ConnStatusType::CONNECTION_OK {
         return Err(connection.libpq_error());
     }
-    // SAFETY: a live PGconn; the socket and OpenSSL handle stay fixed until Drop.
-    connection.socket = unsafe { pq::PQsocket(raw.as_ptr()) };
-    // SAFETY: a live PGconn, and a name that ends in NUL.
-    connection.tls = NonNull::new(unsafe { pq::PQsslStruct(raw.as_ptr(), c"OpenSSL".as_ptr()) });
     // libpq writes a notice of the start to stderr, as for psql; this
     // keeps the notices after it silent.
     // SAFETY: a live PGconn; `silent` keeps no state.
@@ -462,9 +450,23 @@ impl Connection {
         self.read_timeout.set(timeout);
     }
 
+    /// The socket of the server, or -1 once libpq closed it. libpq closes it
+    /// on a failed read, so each use asks again.
+    fn socket(&self) -> c_int {
+        // SAFETY: a live PGconn.
+        unsafe { pq::PQsocket(self.raw.as_ptr()) }
+    }
+
+    /// OpenSSL's SSL handle, or none once libpq freed it. libpq frees it
+    /// on a failed read, so each use asks again.
+    fn tls(&self) -> Option<NonNull<c_void>> {
+        // SAFETY: a live PGconn, and a name that ends in NUL.
+        NonNull::new(unsafe { pq::PQsslStruct(self.raw.as_ptr(), c"OpenSSL".as_ptr()) })
+    }
+
     /// A handle that can shut the socket from another thread.
     pub fn closer(&self) -> io::Result<Closer> {
-        let socket = self.socket;
+        let socket = self.socket();
         if socket < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -554,12 +556,13 @@ impl Connection {
         if self.tls_pending() {
             return Ok(());
         }
-        if self.socket < 0 {
+        let socket = self.socket();
+        if socket < 0 {
             return Err(self.libpq_error());
         }
         let ready = loop {
-            // SAFETY: plain values, and a socket that libpq keeps open.
-            let ready = unsafe { pq::PQsocketPoll(self.socket, 1, 0, end) };
+            // SAFETY: plain values, and a socket that libpq has not closed.
+            let ready = unsafe { pq::PQsocketPoll(socket, 1, 0, end) };
             if ready >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break ready;
             }
@@ -576,10 +579,11 @@ impl Connection {
     /// This is a guard only. In libpq 19.0, each `pqReadData` that returns
     /// bytes moves all of them into libpq's buffer (fe-misc.c:634, 916).
     fn tls_pending(&self) -> bool {
-        let Some(tls) = self.tls else {
+        let Some(tls) = self.tls() else {
             return false;
         };
-        // SAFETY: libpq names it OpenSSL's SSL, which lives as long as the connection.
+        // SAFETY: libpq names it OpenSSL's SSL, which stays until the next
+        // call that can fail a read; none runs in this call.
         unsafe { openssl_sys::SSL_pending(tls.as_ptr().cast()) > 0 }
     }
 
@@ -946,8 +950,8 @@ mod wire_tests {
             stream.flush().unwrap();
         });
         let mut connection = connect_local(port);
-        assert!(connection.socket >= 0);
-        assert!(connection.tls.is_none());
+        assert!(connection.socket() >= 0);
+        assert!(connection.tls().is_none());
         let rows = connection.rows("SELECT 1").unwrap();
         assert_eq!(rows.len(), 4);
         assert!(rows.capacity() >= 4);
@@ -1002,6 +1006,22 @@ mod wire_tests {
         assert!(connection.try_read().unwrap().is_none());
         drop(connection);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_leaves_no_socket_to_use() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+        });
+        let mut connection = connect_local(port);
+        assert!(connection.socket() >= 0);
+        server.join().unwrap();
+        assert!(connection.rows("SELECT 1").is_err());
+        assert!(connection.socket() < 0);
+        assert!(!connection.tls_pending());
     }
 
     #[test]
