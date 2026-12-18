@@ -104,6 +104,9 @@ enum Failure {
     /// A raw `@` or `/` in the password of a URL, which libpq would read
     /// as a part of the host or the database.
     StrayAt,
+    /// A URL with no sign-in part whose port is no number, as when a
+    /// password stands where libpq reads the port.
+    BadPort,
     /// A DSN file that holds nothing, as a secret mounted empty does.
     EmptyDsnFile(String),
     /// libpq refused its settings, in its words: those of the DSN, its
@@ -159,6 +162,10 @@ impl Display for Failure {
             Failure::StrayAt => formatter.write_str(
                 "DSN has an @ past its host; percent-encode @, ? and / in the password as \
                  %40, %3F and %2F",
+            ),
+            Failure::BadPort => formatter.write_str(
+                "DSN has a port that is not a number; if it is a password, write \
+                 user:password@host and percent-encode @, ? and / in it",
             ),
             Failure::EmptyDsnFile(path) => write!(formatter, "the DSN file {path} is empty"),
             Failure::Libpq(error) => write!(formatter, "libpq: {error}"),
@@ -528,8 +535,8 @@ fn read_dsn(file: Option<&str>) -> Result<Option<Dsn>, Failure> {
         (None, _) => return Ok(None),
     };
     let text = text.trim();
-    if stray_at(text) {
-        return Err(Failure::StrayAt);
+    if let Some(failure) = stray_at(text) {
+        return Err(failure);
     }
     Ok(Some(
         Dsn::parse(text).map_err(|error| Failure::Dsn(error.to_string()))?,
@@ -540,19 +547,29 @@ fn read_dsn(file: Option<&str>) -> Result<Option<Dsn>, Failure> {
 /// makes libpq read a part of the password as the host or the database.
 /// libpq ends the user and the password at the first `@`, unless a `/`
 /// comes first. An `@` after that and before the `?` was the password's.
-fn stray_at(dsn: &str) -> bool {
-    let Some(rest) = dsn
+fn stray_at(dsn: &str) -> Option<Failure> {
+    let rest = dsn
         .strip_prefix("postgresql://")
-        .or_else(|| dsn.strip_prefix("postgres://"))
-    else {
-        return false;
-    };
+        .or_else(|| dsn.strip_prefix("postgres://"))?;
     let after_sign_in = match rest.find(['@', '/']) {
         Some(at) if rest[at..].starts_with('@') => &rest[at + 1..],
-        _ => rest,
+        _ => {
+            // No sign-in part: libpq reads a password as the port, and its
+            // error for that port would repeat the password.
+            let hosts = rest.split(['/', '?']).next().unwrap_or(rest);
+            let bad_port = |host: &str| {
+                host.rsplit_once(':').is_some_and(|(_, port)| {
+                    !port.contains(']') && !port.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            };
+            if hosts.split(',').any(bad_port) {
+                return Some(Failure::BadPort);
+            }
+            rest
+        }
     };
     let (before_query, _) = after_sign_in.split_once('?').unwrap_or((after_sign_in, ""));
-    before_query.contains('@')
+    before_query.contains('@').then_some(Failure::StrayAt)
 }
 
 /// The variables of libpq's that name the server or the sign-in.
@@ -1090,6 +1107,11 @@ mod tests {
                  %40, %3F and %2F",
             ),
             (
+                Failure::BadPort,
+                "DSN has a port that is not a number; if it is a password, write \
+                 user:password@host and percent-encode @, ? and / in it",
+            ),
+            (
                 Failure::EmptyDsnFile("/run/secrets/dsn".into()),
                 "the DSN file /run/secrets/dsn is empty",
             ),
@@ -1113,21 +1135,48 @@ mod tests {
             "postgres://straum:p@ss@db.example.com/app",
             "postgresql://u:pa/ss@evil/taxi",
             "postgres://u:a@b/c@h/db",
+            "postgres://straum:S3cretPw/app",
             "postgres://u:p?x@y@h/db",
         ] {
-            assert!(stray_at(refused), "{refused}");
+            assert!(stray_at(refused).is_some(), "{refused}");
         }
         for taken in [
             "postgres://straum:p%40ss%2Fx@db.example.com/app",
             "postgres://u:p?x@h/db",
             "postgres://u@h/db?application_name=a@b",
+            "postgres://h1:5432,h2:5433/db",
             "postgres://u@[::1]:5432/db",
             "postgres://h/db",
             "host=h password='p@ss/x@y'",
             "",
         ] {
-            assert!(!stray_at(taken), "{taken}");
+            assert!(stray_at(taken).is_none(), "{taken}");
         }
+    }
+
+    #[test]
+    fn a_bad_port_with_no_sign_in_never_shows_the_password() {
+        let dsn = "postgres://straum:S3cretPw/app";
+        let failure = stray_at(dsn).unwrap();
+        assert!(matches!(failure, Failure::BadPort));
+        let said = failure.to_string();
+        assert!(
+            said.starts_with("DSN has a port that is not a number"),
+            "{said}"
+        );
+        assert!(!said.contains("S3cretPw"), "{said}");
+    }
+
+    /// A raw `@` past the host keeps its own message, not the port one.
+    #[test]
+    fn a_stray_at_past_the_host_says_so() {
+        let failure = stray_at("postgres://straum:p@ss@db.example.com/app").unwrap();
+        assert!(matches!(failure, Failure::StrayAt));
+        assert!(
+            failure
+                .to_string()
+                .starts_with("DSN has an @ past its host")
+        );
     }
 
     #[test]
