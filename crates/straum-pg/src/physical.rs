@@ -192,9 +192,7 @@ fn reserved(connection: &mut Connection, slot: &str) -> Result<Reserved, Error> 
     ))?;
     let start = (first_row_value(&rows, 0).and_then(parse_lsn))
         .ok_or(Error::Protocol(Unexpected::SlotWithoutRestartLsn))?;
-    let segment_size = (first_row_value(&rows, 1).map(str::parse::<u64>))
-        .and_then(Result::ok)
-        .ok_or(Error::Protocol(Unexpected::NoWalSegmentSize))?;
+    let segment_size = wal_segment_size(first_row_value(&rows, 1))?;
     let version = (first_row_value(&rows, 2).map(str::parse::<u32>))
         .and_then(Result::ok)
         .ok_or(Error::Protocol(Unexpected::NoServerVersion))?;
@@ -206,6 +204,18 @@ fn reserved(connection: &mut Connection, slot: &str) -> Result<Reserved, Error> 
         major: Major::of_version_num(version),
         made,
     })
+}
+
+/// `wal_segment_size` from the server. The reader divides by it, and
+/// PostgreSQL allows only a power of two from 1 MiB to 1 GiB.
+pub(crate) fn wal_segment_size(setting: Option<&str>) -> Result<u64, Error> {
+    let size = (setting.map(str::parse::<u64>))
+        .and_then(Result::ok)
+        .ok_or(Error::Protocol(Unexpected::NoWalSegmentSize))?;
+    if !(1 << 20..=1 << 30).contains(&size) || !size.is_power_of_two() {
+        return Err(Error::Protocol(Unexpected::BadWalSegmentSize));
+    }
+    Ok(size)
 }
 
 /// The slot keeps WAL from the redo point (`GetRedoRecPtr`), which a
@@ -585,5 +595,17 @@ mod tests {
         let mut int = text_column("kept");
         int.type_oid = INT4;
         assert_eq!(spec_use(&[checked()], &int), SpecUse::Reads);
+    }
+
+    #[test]
+    fn a_segment_size_that_is_not_a_power_of_two_from_1_mib_to_1_gib_is_refused() {
+        assert!(matches!(wal_segment_size(Some("16777216")), Ok(16_777_216)));
+        assert!(wal_segment_size(Some("1073741824")).is_ok());
+        for bad in ["0", "524288", "3145728", "2147483648"] {
+            assert!(matches!(
+                wal_segment_size(Some(bad)),
+                Err(Error::Protocol(Unexpected::BadWalSegmentSize))
+            ));
+        }
     }
 }

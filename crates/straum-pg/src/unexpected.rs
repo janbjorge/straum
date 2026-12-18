@@ -16,6 +16,7 @@ pub(crate) enum Unexpected {
     StreamEnded,
     SlotWithoutRestartLsn,
     NoWalSegmentSize,
+    BadWalSegmentSize,
     NoServerVersion,
     NoWalFlushPosition,
     WalNeverFlushed,
@@ -80,6 +81,8 @@ impl fmt::Display for Unexpected {
                 formatter.write_str("a physical slot without a restart LSN")
             }
             Unexpected::NoWalSegmentSize => formatter.write_str("no wal_segment_size"),
+            Unexpected::BadWalSegmentSize => formatter
+                .write_str("a wal_segment_size that is not a power of two from 1 MiB to 1 GiB"),
             Unexpected::NoServerVersion => formatter.write_str("no server_version_num"),
             Unexpected::NoWalFlushPosition => formatter.write_str("no WAL flush position"),
             Unexpected::WalNeverFlushed => {

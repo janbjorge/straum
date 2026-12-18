@@ -1092,16 +1092,7 @@ fn read_wal_cached(
         };
         (inserted, restart, cached)
     } else {
-        let [inserted, restart, segment_bytes] = row.as_slice() else {
-            return Err(no_wal_position(slot));
-        };
-        let (Some(inserted), Some(restart), Some(segment_bytes)) = (
-            inserted.as_deref().and_then(parse_lsn),
-            restart.as_deref().and_then(parse_lsn),
-            whole_number(segment_bytes.as_deref()),
-        ) else {
-            return Err(no_wal_position(slot));
-        };
+        let (inserted, restart, segment_bytes) = uncached_wal_row(slot, row)?;
         *wal_segment_size = Some(segment_bytes);
         (inserted, restart, segment_bytes)
     };
@@ -1125,9 +1116,19 @@ fn no_wal_position(slot: &str) -> Error {
     Error::Protocol(Unexpected::NoWalPositionForSlot(slot.to_owned()))
 }
 
-/// A column's whole number, if it holds one.
-fn whole_number(value: Option<&str>) -> Option<u64> {
-    value?.parse().ok()
+/// The first reading of a slot's row: both positions and a checked `wal_segment_size`.
+fn uncached_wal_row(slot: &str, row: &[Option<String>]) -> Result<(Lsn, Lsn, u64), Error> {
+    let [inserted, restart, segment_bytes] = row else {
+        return Err(no_wal_position(slot));
+    };
+    let (Some(inserted), Some(restart)) = (
+        inserted.as_deref().and_then(parse_lsn),
+        restart.as_deref().and_then(parse_lsn),
+    ) else {
+        return Err(no_wal_position(slot));
+    };
+    let size = physical::wal_segment_size(segment_bytes.as_deref())?;
+    Ok((inserted, restart, size))
 }
 
 /// The stream, its snapshot's transaction ended. Tables not loaded yet
@@ -1169,6 +1170,21 @@ mod tests {
         assert_eq!(replication_literal("a'b"), "'a''b'");
         // A replication command has no E'...' form: a backslash stays.
         assert_eq!(replication_literal(r"a\b"), r"'a\b'");
+    }
+
+    #[test]
+    fn the_first_wal_row_refuses_a_segment_size_that_is_not_a_power_of_two() {
+        let row = |size: &str| vec![Some("0/1000".into()), Some("0/0".into()), Some(size.into())];
+        assert!(matches!(
+            uncached_wal_row("s", &row("16777216")),
+            Ok((_, _, 16_777_216))
+        ));
+        for bad in ["0", "524288", "3145728", "2147483648"] {
+            assert!(matches!(
+                uncached_wal_row("s", &row(bad)),
+                Err(Error::Protocol(Unexpected::BadWalSegmentSize))
+            ));
+        }
     }
 
     #[test]
