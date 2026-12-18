@@ -542,3 +542,11 @@ fn reads_the_views_json_of_a_real_straum() {
     };
     assert_eq!(read_views(served), Some(vec![trips]));
 }
+
+#[test]
+fn a_name_that_is_no_identifier_is_not_offered() {
+    let evil = VIEWS.replacen(r#""revenue""#, r#""rev\\u001b]52;c;x\u0007""#, 1);
+    assert_eq!(read_views(&evil).unwrap()[0].measures, ["orders"]);
+    let evil = VIEWS.replacen(r#""name":"logins""#, r#""name":"log\u001bins""#, 1);
+    assert_eq!(read_views(&evil).unwrap().len(), held().len() - 1);
+}

@@ -362,6 +362,10 @@ control character print as JSON writes them, `\\`, `\n` or `\u001b`, so
 data can't break a table line or reach the terminal as an escape
 sequence. The text `null` prints as `\null`.
 
+At a terminal, `straum` also writes each other control character of a
+server reply as `\xNN`, but not a newline or a tab. A pipe or a file
+gets the bytes as they are.
+
 `--json` prints the JSON answer itself. Errors go to stderr either
 way, and stdout stays empty: a line naming the URL and the reply's
 status, then the reply as Straum sent it, `{"errors": [...]}` with

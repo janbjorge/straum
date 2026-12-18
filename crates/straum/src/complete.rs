@@ -12,6 +12,7 @@
 use std::fmt;
 
 use serde_json::Value;
+use straum_domain::Identifier;
 
 use crate::line::{has_open_quote, parameter_words};
 
@@ -86,6 +87,14 @@ pub(crate) fn read_views(json: &str) -> Option<Vec<View>> {
     let mut views = Vec::new();
     for view in json.get("views")?.as_array()? {
         views.push(read_view(view)?);
+    }
+    // A name a real Straum serves is an identifier. Another could carry
+    // a control character to the terminal, so none is offered.
+    let is_name = |name: &str| Identifier::new(name).is_some();
+    views.retain(|view| is_name(&view.name) && is_name(&view.time));
+    for view in &mut views {
+        view.keys.retain(|key| is_name(&key.name));
+        view.measures.retain(|measure| is_name(measure));
     }
     Some(views)
 }

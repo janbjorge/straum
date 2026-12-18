@@ -25,8 +25,9 @@ mod shell;
 #[cfg(test)]
 mod testing;
 
+use std::borrow::Cow;
 use std::env;
-use std::fmt::{self, Display};
+use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -306,7 +307,7 @@ fn piped_shell(
 
 /// Writes an answer to stdout.
 fn print(text: &str) -> Result<(), Failure> {
-    write_answer(io::stdout().lock(), text)
+    write_answer(io::stdout().lock(), &for_stream(&io::stdout(), text))
 }
 
 /// Writes an answer to `output` and flushes it: stdout holds a line
@@ -879,7 +880,38 @@ fn warn_plain_text(dsn: &Dsn) {
 /// any more is no reason to stop: `eprintln!` would panic, and a panic
 /// aborts.
 fn log(message: &str) {
-    write_logged(io::stderr().lock(), message).ok();
+    write_logged(io::stderr().lock(), &for_stream(&io::stderr(), message)).ok();
+}
+
+/// `text` as `stream` should get it. A terminal reads a control
+/// character as a command, and the text may come from a server, so
+/// the terminal gets each one written out. A pipe or a file gets the
+/// bytes as they are, so `--json` stays exact.
+pub(crate) fn for_stream<'a>(stream: &impl IsTerminal, text: &'a str) -> Cow<'a, str> {
+    if stream.is_terminal() {
+        escape_controls(text)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// `text` with each C0 and C1 control character written as `\xNN`,
+/// but `\n` and `\t`, which a terminal shows as space.
+fn escape_controls(text: &str) -> Cow<'_, str> {
+    let is_escaped = |character: char| character.is_control() && !matches!(character, '\n' | '\t');
+    if !text.contains(is_escaped) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if is_escaped(character) {
+            // Writing to a String cannot fail.
+            let _ = write!(escaped, "\\x{:02x}", u32::from(character));
+        } else {
+            escaped.push(character);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// Writes each line of `message` to `to`, prefixed `straum: `, so a
@@ -899,6 +931,20 @@ mod tests {
     use super::*;
     use crate::client::Output;
     use crate::testing::{GET_VIEWS, POST_ASK, answering, args, server};
+
+    #[test]
+    fn a_terminal_gets_control_characters_written_out() {
+        let text = "a\x1b]52;c;x\x07b\u{9b}";
+        assert_eq!(escape_controls(text), "a\\x1b]52;c;x\\x07b\\x9b");
+    }
+
+    #[test]
+    fn a_terminal_keeps_newline_tab_and_text_and_a_file_keeps_all() {
+        let text = "é\tπ\n日本";
+        assert!(matches!(escape_controls(text), Cow::Borrowed(_)));
+        let file = File::open("/dev/null").unwrap();
+        assert_eq!(for_stream(&file, "a\x1bb"), "a\x1bb");
+    }
 
     #[test]
     fn a_panic_on_an_http_thread_does_not_end_straum() {

@@ -35,7 +35,7 @@ use crate::client::{ClientError, Output, RowWindow, Server, Timed, ask, rows, sp
 use crate::complete::{Completion, View, complete, hint, read_views};
 use crate::help::SHELL_HELP;
 use crate::line::parameter_words;
-use crate::write_logged;
+use crate::{for_stream, write_logged};
 
 const PROMPT: &str = "straum> ";
 // ANSI escapes that dim a hint and end the dimming, so it reads as a note.
@@ -358,11 +358,11 @@ fn prompt_until_leaving(
         keep_entered(editor.history_mut(), line.trim(), history)?;
         match answer(server, line.trim(), Timings::Shown) {
             Outcome::Leave => return Ok(()),
-            Outcome::Print(text) => print!("{text}"),
+            Outcome::Print(text) => print!("{}", for_stream(&io::stdout(), &text)),
             Outcome::Failed(error) => {
                 // A stderr nobody reads any more ends no session, as in
                 // `log`.
-                write_logged(io::stderr(), &error.to_string()).ok();
+                write_logged(io::stderr(), &for_stream(&io::stderr(), &error.to_string())).ok();
             }
         }
     }
