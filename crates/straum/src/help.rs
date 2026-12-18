@@ -83,7 +83,8 @@ variable that names the server or the sign-in, the role is the user
 that libpq signs in as, unless --role names another. Only that user
 gets libpq's password, from the DSN, PGPASSWORD or the password file,
 as a SCRAM-SHA-256 verifier. --out writes the SQL to a file instead of
-stdout.
+stdout. The file can hold a password hash. Straum creates it with
+mode 0600.
 
 --copy writes two psql scripts into DIR that copy the tables of one or
 more specs: export.sql runs on the source and writes their schema and

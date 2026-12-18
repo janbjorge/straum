@@ -27,9 +27,10 @@ mod testing;
 
 use std::env;
 use std::fmt::{self, Display};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic;
 use std::path::Path;
 use std::process::{self, ExitCode};
@@ -499,7 +500,15 @@ fn write_or_print(path: Option<&str>, text: &str) -> Result<(), Failure> {
     let Some(path) = path else {
         return print(text);
     };
-    match fs::write(path, text) {
+    // Mode 0600: the setup SQL can hold a SCRAM-SHA-256 verifier.
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()));
+    match written {
         Ok(()) => Ok(()),
         Err(error) => Err(writing(path, error)),
     }
@@ -1177,6 +1186,18 @@ mod tests {
                 .to_string()
                 .starts_with("DSN has an @ past its host")
         );
+    }
+
+    #[test]
+    fn the_out_file_is_created_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = env::temp_dir().join(format!("straum-out-{}.sql", process::id()));
+        let name = path.to_str().unwrap();
+        write_or_print(Some(name), "PASSWORD 'x'").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(write_or_print(Some("/no/such/dir/out.sql"), "x").is_err());
     }
 
     #[test]

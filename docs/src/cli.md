@@ -173,7 +173,7 @@ with the columns both read.
 | `--dsn-file FILE` | `STRAUM_DSN`, else libpq's variables and service file | Only the user that libpq signs in as gets libpq's password, from the DSN, `PGPASSWORD` or the password file, as a SCRAM-SHA-256 verifier. Another role gets a `\password` line. Straum reads the files and opens no connection. With a list of hosts, the password file gives the password of the first host. |
 | `--copy DIR` | | Write `export.sql` and `load.sql` into `DIR` instead of the SQL. No DSN is read. |
 | `--tables` | | Print the tables the specs name instead of the SQL: one per line, quoted, in the order the setup lists them, for `pg_dump -t`. No DSN is read. |
-| `--out FILE` | stdout | Write the SQL, or the tables, to this file. |
+| `--out FILE` | stdout | Write the SQL, or the tables, to this file. Straum creates a new file with mode 0600, because the SQL can hold a password hash. |
 
 `--copy` goes with neither `--tables` nor `--out`.
 
