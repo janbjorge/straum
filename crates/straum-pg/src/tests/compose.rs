@@ -22,6 +22,15 @@ const HEALTH_RETRIES: u32 = 120;
 /// Numbers the projects this process starts, so their names differ.
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 
+/// The PostgreSQL major to test. CI sets `STRAUM_TEST_POSTGRES` to each
+/// major Straum supports.
+pub(crate) fn tag() -> String {
+    let Ok(tag) = std::env::var("STRAUM_TEST_POSTGRES") else {
+        return "18".to_owned();
+    };
+    tag
+}
+
 /// How a test's PostgreSQL runs: the tag of the postgres image and what
 /// Compose starts it with.
 pub(crate) struct Service {
@@ -44,6 +53,13 @@ impl Service {
             sysctls: Vec::new(),
             shm_size_bytes: None,
         }
+    }
+
+    /// Gives the superuser `password`, which the server asks for over TCP
+    /// with SCRAM.
+    pub(crate) fn with_password(self, password: &str) -> Service {
+        self.with_env_var("POSTGRES_PASSWORD", password)
+            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
     }
 
     /// Runs `arguments` as the container's command.

@@ -148,14 +148,7 @@ impl Drop for TempFile {
     }
 }
 
-/// The PostgreSQL major to test. CI sets `STRAUM_TEST_POSTGRES` to each
-/// major Straum supports.
-pub(crate) fn tag() -> String {
-    let Ok(tag) = std::env::var("STRAUM_TEST_POSTGRES") else {
-        return "18".to_owned();
-    };
-    tag
-}
+pub(crate) use super::compose::tag;
 
 /// The major of [`tag`] as a number.
 pub(crate) fn major() -> u32 {
@@ -262,9 +255,7 @@ pub(crate) fn load_taxi_month(root: &Path, container: &Stack) {
 /// takes connections.
 pub(super) fn start(service: Service) -> Stack {
     environment_is_overridden();
-    let service = service
-        .with_env_var("POSTGRES_PASSWORD", PASSWORD)
-        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256");
+    let service = service.with_password(PASSWORD);
     Stack::start(&service)
 }
 

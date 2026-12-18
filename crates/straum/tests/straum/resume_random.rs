@@ -264,8 +264,7 @@ impl Rng {
 /// point once no slot holds it.
 fn physical_postgres() -> PostgresContainer {
     let service = Service::new(&tag())
-        .with_env_var("POSTGRES_PASSWORD", "postgres")
-        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
+        .with_password("postgres")
         .with_cmd(&["-c", "wal_level=replica"]);
     PostgresContainer {
         container: Stack::start(&service),

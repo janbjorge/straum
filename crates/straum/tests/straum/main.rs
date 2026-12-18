@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 )]
 mod compose;
 
-use compose::{Service, Stack};
+use compose::{Service, Stack, tag};
 
 const STRAUM: &str = env!("CARGO_BIN_EXE_straum");
 
@@ -98,18 +98,9 @@ struct PostgresContainer {
     container: Stack,
 }
 
-/// CI sets `STRAUM_TEST_POSTGRES` to each major Straum supports.
-fn tag() -> String {
-    match std::env::var("STRAUM_TEST_POSTGRES") {
-        Ok(tag) => tag,
-        Err(_) => "18".to_owned(),
-    }
-}
-
 fn postgres() -> PostgresContainer {
     let service = Service::new(&tag())
-        .with_env_var("POSTGRES_PASSWORD", "postgres")
-        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
+        .with_password("postgres")
         .with_cmd(&["-c", "wal_level=logical"]);
     PostgresContainer {
         container: Stack::start(&service),
