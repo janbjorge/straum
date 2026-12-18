@@ -4,15 +4,16 @@ Status: Accepted 2026-11-10; revised 2026-12-01
 
 ## Context
 
-Agents write most of Straum's code, and people read it. It leaned on
+Agents write most of Straum's code, and people read it. The code leaned on
 one-letter names, closures bound to `let`, long `Option` chains and
-100-line functions; a written rule alone didn't hold, and 721
-one-letter names came in after AGENTS.md asked for whole words. Every
-crate forbids `unsafe`. A test that an ask allocates per group and
-never per cell needs a counting allocator. So does a test that the
-physical stream allocates a fixed few times per row, and `GlobalAlloc`
-is an unsafe trait. libpq, the PostgreSQL client (ADR-0007), is a C library,
-and each call into it is `unsafe`.
+100-line functions. A written rule did not hold: 721 one-letter names came
+in after AGENTS.md asked for whole words.
+
+Every crate forbids `unsafe`. A test that an ask allocates per group and
+never per cell needs a counting allocator. A test that the physical stream
+allocates a fixed few times per row needs one too. `GlobalAlloc` is an
+unsafe trait. libpq, the PostgreSQL client (ADR-0007), is a C library, and
+each call into it is `unsafe`.
 
 ## Decision
 
@@ -22,7 +23,7 @@ rules live in `docs/src/reading-the-code.md`: whole words,
 functions over closures bound to `let`, enums over `bool` parameters,
 named structs over tuples, named constants, named index types
 (`FactIndex`) over `usize`. A lifetime, generic or `impl Trait` stays
-only where a plain type won't do, saying why. Dense code stays only
+only where a plain type does not work, saying why. Dense code stays only
 where a benchmark (`tests/cost/main.rs`, `bench/`, the WAL benchmark)
 shows a gain, naming it. Functions stay under 70 lines, files under
 1000.
