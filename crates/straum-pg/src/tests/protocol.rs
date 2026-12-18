@@ -131,6 +131,20 @@ fn nothing_to_read_before_open(db: &Db, spec: &Spec) {
     assert_eq!(error.unwrap_err().to_string(), stopped);
 }
 
+/// A save file never resumes the logical stream: the source refuses, and
+/// it does not connect.
+#[test]
+fn the_logical_stream_refuses_to_resume() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let spec = straum_notation::parse(&SPEC.replace("$S", "p")).unwrap();
+    let mut source = source_over(fake_dsn(&listener), "p", Replication::Logical);
+    let error = source.resume(&spec, Lsn(1), Lsn(1)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the logical stream cannot resume from a save file"
+    );
+}
+
 /// Each startup turns the session's timeouts off in its options, so a
 /// setting on the database or the role never ends the connection before
 /// that. It names Straum, UTF-8 and no replication. The dates follow
