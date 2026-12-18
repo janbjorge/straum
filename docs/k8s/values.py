@@ -25,9 +25,9 @@ OFFICIAL_IMAGE = "ghcr.io/janbjorge/straum"
 LOCAL_IMAGE = "straum"
 TRUTHY = {"1", "true", "yes"}
 
-# The view of bench/demo.sql, from its CREATE VIEW line. The file starts with comments.
-DEMO_SQL = pathlib.Path(__file__).resolve().parents[2] / "bench" / "demo.sql"
-SPEC = DEMO_SQL.read_text()[DEMO_SQL.read_text().index("CREATE VIEW") :]
+# The view of the quick start, as docs/compose/quick-start.yaml holds it.
+TRIPS_SQL = pathlib.Path(__file__).resolve().parent / "trips.sql"
+SPEC = TRIPS_SQL.read_text()
 
 
 def env_flag(environ: Mapping[str, str], name: str) -> bool:

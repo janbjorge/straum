@@ -1,7 +1,8 @@
 //! The spec examples in the README and the guide parse, so an example can't
 //! drift from the grammar without a test saying which one. Each page's
 //! `sql` fences that hold a whole spec are cut out and parsed. The spec
-//! files the benchmarks and the demo run parse whole, and so does the
+//! files the benchmarks and the Kubernetes values run parse whole, and
+//! so does the
 //! trips spec of the quick start's compose file. The asks of the
 //! `usage` view are cut out the same way, parsed, and checked against the
 //! `usage` view of the Spec page.
@@ -37,15 +38,15 @@ const DOCS: [Page; 5] = [
 ];
 
 /// The spec files outside the tests, which nothing else parses before a
-/// benchmark or the demo runs them.
+/// benchmark or the Kubernetes values run them.
 const SPEC_FILES: [Page; 2] = [
     Page {
         name: "bench/trips.sql",
         markdown: include_str!("../../../bench/trips.sql"),
     },
     Page {
-        name: "bench/demo.sql",
-        markdown: include_str!("../../../bench/demo.sql"),
+        name: "docs/k8s/trips.sql",
+        markdown: include_str!("../../../docs/k8s/trips.sql"),
     },
 ];
 
@@ -333,6 +334,8 @@ fn the_quick_start_spec_parses() {
     }
     let spec = lines.join("\n");
     assert!(spec.starts_with("CREATE VIEW trips AS"), "{spec}");
+    let local = include_str!("../../../docs/k8s/trips.sql");
+    assert_eq!(spec.trim_end(), local.trim_end(), "docs/k8s/trips.sql");
     if let Err(error) = straum_notation::parse(&spec) {
         panic!("docs/compose/quick-start.yaml: {error}");
     }

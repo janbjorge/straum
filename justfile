@@ -154,11 +154,6 @@ try *args:
 usage-events *args:
     bench/load_usage_events.py --out bench/data/usage-events "$@"
 
-# Run the published image on January's trips; --tag X.Y.Z picks a release
-[group('try')]
-demo *args:
-    bench/demo.py "$@"
-
 # Start PostgreSQL, load taxi trips, and install Straum on a local cluster; --help lists the flags
 [group('try')]
 k8s *args:

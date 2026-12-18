@@ -1,7 +1,3 @@
--- The view bench/demo.py asks: NYC TLC yellow trips of January, per
--- hour, payment type and pickup zone. Counts, sums and averages.
--- Straum SQL: a PostgreSQL subset made only for Straum specs.
-
 CREATE VIEW trips AS
 SELECT buckets(trips.pickup_at, '1 hour', '1 day', '7 days') AS bucket,
        trips.payment_type AS payment_type,
