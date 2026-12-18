@@ -6,6 +6,7 @@
 
 use crate::aggregate::Reads;
 use crate::column::{Counts, Squares, Sums, put};
+use crate::direction::Direction;
 use crate::value::Datum;
 use crate::value_counts::ValueCounts;
 use crate::wide::U256;
@@ -286,7 +287,7 @@ impl State {
     }
 
     /// Whether the `held` cell holds the `given` cell of `source`, so
-    /// [`State::sub_from`] can take it out.
+    /// [`State::shift_from`] can take it out.
     pub(super) fn covers(&self, held: CellRows, source: &State, given: CellRows) -> bool {
         let (cell, rows) = (held.position, held.rows);
         let (source_cell, source_rows) = (given.position, given.rows);
@@ -333,8 +334,15 @@ impl State {
         }
     }
 
-    /// Adds cell `source_cell` of `source` into `cell`.
-    pub(super) fn add_from(&mut self, cell: usize, source: &State, source_cell: usize) {
+    /// Moves cell `source_cell` of `source` into `cell`, or back out of
+    /// it, which [`State::covers`] found holds it.
+    pub(super) fn shift_from(
+        &mut self,
+        cell: usize,
+        source: &State,
+        source_cell: usize,
+        direction: Direction,
+    ) {
         match (self, source) {
             (
                 State::Count { nulls },
@@ -342,7 +350,7 @@ impl State {
                     nulls: source_nulls,
                 },
             ) => {
-                nulls.add(cell, source_nulls.get(source_cell));
+                nulls.shift(cell, source_nulls.get(source_cell), direction);
             }
             (
                 State::Sum {
@@ -356,10 +364,10 @@ impl State {
                     squares: source_squares,
                 },
             ) => {
-                sums.add(cell, source_sums.get(source_cell));
-                nulls.add(cell, source_nulls.get(source_cell));
+                sums.shift(cell, source_sums.get(source_cell), direction);
+                nulls.shift(cell, source_nulls.get(source_cell), direction);
                 if let (Some(squares), Some(source_squares)) = (squares, source_squares) {
-                    squares.add(cell, source_squares.get(source_cell));
+                    squares.shift(cell, source_squares.get(source_cell), direction);
                 }
             }
             (
@@ -369,11 +377,11 @@ impl State {
                     ..
                 },
             ) => {
-                counts[cell].add_counts(&source_counts[source_cell]);
+                counts[cell].shift_counts(&source_counts[source_cell], direction);
                 refresh_ends(cell, mins, maxs, counts);
             }
             (State::Distinct(cells), State::Distinct(source_cells)) => {
-                cells.add_from(cell, source_cells, source_cell);
+                cells.shift_from(cell, source_cells, source_cell, direction);
             }
             (
                 State::Bools { trues, falses },
@@ -382,66 +390,10 @@ impl State {
                     falses: source_falses,
                 },
             ) => {
-                trues.add(cell, source_trues.get(source_cell));
-                falses.add(cell, source_falses.get(source_cell));
+                trues.shift(cell, source_trues.get(source_cell), direction);
+                falses.shift(cell, source_falses.get(source_cell), direction);
             }
-            _ => unreachable!("Cells::absorb checks the column kinds"),
-        }
-    }
-
-    /// Takes cell `source_cell` of `source` back out of `cell`.
-    pub(super) fn sub_from(&mut self, cell: usize, source: &State, source_cell: usize) {
-        match (self, source) {
-            (
-                State::Count { nulls },
-                State::Count {
-                    nulls: source_nulls,
-                },
-            ) => {
-                nulls.sub(cell, source_nulls.get(source_cell));
-            }
-            (
-                State::Sum {
-                    sums,
-                    nulls,
-                    squares,
-                },
-                State::Sum {
-                    sums: source_sums,
-                    nulls: source_nulls,
-                    squares: source_squares,
-                },
-            ) => {
-                sums.add(cell, -source_sums.get(source_cell));
-                nulls.sub(cell, source_nulls.get(source_cell));
-                if let (Some(squares), Some(source_squares)) = (squares, source_squares) {
-                    squares.sub(cell, source_squares.get(source_cell));
-                }
-            }
-            (
-                State::Extent { mins, maxs, counts },
-                State::Extent {
-                    counts: source_counts,
-                    ..
-                },
-            ) => {
-                counts[cell].sub_counts(&source_counts[source_cell]);
-                refresh_ends(cell, mins, maxs, counts);
-            }
-            (State::Distinct(cells), State::Distinct(source_cells)) => {
-                cells.sub_from(cell, source_cells, source_cell);
-            }
-            (
-                State::Bools { trues, falses },
-                State::Bools {
-                    trues: source_trues,
-                    falses: source_falses,
-                },
-            ) => {
-                trues.sub(cell, source_trues.get(source_cell));
-                falses.sub(cell, source_falses.get(source_cell));
-            }
-            _ => unreachable!("Cells::release checks the column kinds"),
+            _ => unreachable!("Cells::shift checks the column kinds"),
         }
     }
 }

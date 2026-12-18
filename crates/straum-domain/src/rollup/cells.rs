@@ -4,6 +4,7 @@
 //! whole cell's entries move in or out of a bound cell at once.
 
 use crate::column::{Counts, grow};
+use crate::direction::Direction;
 use crate::index::{Index, Keys, Probe};
 
 use super::state::{CellRows, State};
@@ -127,34 +128,33 @@ impl Cells {
     }
 
     /// Folds cell `source_cell` of `source`, which holds `count` rows,
-    /// into `cell`. False when the columns differ.
-    pub(super) fn absorb(
+    /// into `cell`, or takes it back out. False when the columns differ,
+    /// or when it was never there; then the cell is left as it was.
+    pub(super) fn shift(
         &mut self,
         cell: usize,
         count: u64,
         source: &[State],
         source_cell: usize,
+        direction: Direction,
     ) -> bool {
-        if !self.same_kinds(source) {
+        let fits = match direction {
+            Direction::Add => self.same_kinds(source),
+            Direction::Remove => self.holds(cell, count, source, source_cell),
+        };
+        if !fits {
             return false;
         }
-        self.rows.add(cell, count);
+        self.rows.shift(cell, count, direction);
         for (destination, source) in self.states.iter_mut().zip(source) {
-            destination.add_from(cell, source, source_cell);
+            destination.shift_from(cell, source, source_cell, direction);
         }
         true
     }
 
-    /// Takes cell `source_cell` of `source`, which holds `count` rows,
-    /// back out of `cell`. False when it was never there, and the cell is
-    /// left as it was.
-    pub(super) fn release(
-        &mut self,
-        cell: usize,
-        count: u64,
-        source: &[State],
-        source_cell: usize,
-    ) -> bool {
+    /// Whether `cell` holds cell `source_cell` of `source`, which has
+    /// `count` rows.
+    fn holds(&self, cell: usize, count: u64, source: &[State], source_cell: usize) -> bool {
         let rows = self.rows.get(cell);
         if rows < count || source.len() != self.states.len() {
             return false;
@@ -171,10 +171,6 @@ impl Cells {
             if !destination.covers(held, source, given) {
                 return false;
             }
-        }
-        self.rows.sub(cell, count);
-        for (destination, source) in self.states.iter_mut().zip(source) {
-            destination.sub_from(cell, source, source_cell);
         }
         true
     }
@@ -371,7 +367,7 @@ mod tests {
             let before = held(&cells);
             let count = others.len() as u64;
             assert_eq!(
-                cells.release(0, count, &other.states, 0),
+                cells.shift(0, count, &other.states, 0, Direction::Remove),
                 gives,
                 "{others:?}"
             );
@@ -382,7 +378,7 @@ mod tests {
             };
             assert_eq!(cells.rows.get(0), left, "{others:?}");
             // What it gave it takes in again, and is as it was either way.
-            assert!(!gives || cells.absorb(0, count, &other.states, 0));
+            assert!(!gives || cells.shift(0, count, &other.states, 0, Direction::Add));
             assert_eq!(held(&cells), before, "{others:?}");
         }
     }

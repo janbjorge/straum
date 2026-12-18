@@ -211,7 +211,7 @@ impl Level {
         if direction == Direction::Add {
             let cells = self.cells_of(time, key.len(), inputs);
             let entry = cells.entry(key);
-            if !cells.absorb(entry.position, count, source, source_cell) {
+            if !cells.shift(entry.position, count, source, source_cell, direction) {
                 return Err(RowError::Missing);
             }
             return Ok(if entry.new { Shift::New } else { Shift::Same });
@@ -223,7 +223,7 @@ impl Level {
         let Some(cell) = cells.find(key) else {
             return Err(RowError::Missing);
         };
-        if !cells.release(cell, count, source, source_cell) {
+        if !cells.shift(cell, count, source, source_cell, direction) {
             return Err(RowError::Missing);
         }
         if cells.rows.get(cell) != 0 {

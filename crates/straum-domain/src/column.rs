@@ -8,6 +8,7 @@
 
 use std::ops::Add;
 
+use crate::direction::Direction;
 use crate::wide::U256;
 
 // The functions below are generic over the type of a column's entries
@@ -285,6 +286,15 @@ impl Counts {
         }
     }
 
+    /// Raises or lowers the count of `cell` by `number`, as [`Counts::add`]
+    /// or [`Counts::sub`] does.
+    pub(crate) fn shift(&mut self, cell: usize, number: u64, direction: Direction) {
+        match direction {
+            Direction::Add => self.add(cell, number),
+            Direction::Remove => self.sub(cell, number),
+        }
+    }
+
     /// A new cell's count, zero.
     pub(crate) fn push(&mut self) {
         match self {
@@ -475,6 +485,14 @@ impl Sums {
             let sum = self.get(cell) + number;
             *self = self.widen(sum);
             self.add(cell, number);
+        }
+    }
+
+    /// Adds `number` to the sum of `cell`, or takes it out.
+    pub(crate) fn shift(&mut self, cell: usize, number: i128, direction: Direction) {
+        match direction {
+            Direction::Add => self.add(cell, number),
+            Direction::Remove => self.add(cell, -number),
         }
     }
 
@@ -680,6 +698,14 @@ impl Squares {
             unreachable!("widened above")
         };
         column[cell] = column[cell].wrapping_sub(square);
+    }
+
+    /// Adds `square` to the sum of `cell`, or takes it out.
+    pub(crate) fn shift(&mut self, cell: usize, square: U256, direction: Direction) {
+        match direction {
+            Direction::Add => self.add(cell, square),
+            Direction::Remove => self.sub(cell, square),
+        }
     }
 
     pub(crate) fn push(&mut self) {

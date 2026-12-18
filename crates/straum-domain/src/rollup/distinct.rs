@@ -7,6 +7,7 @@
 //! between keyed and bound cells.
 
 use crate::column::put;
+use crate::direction::Direction;
 use crate::hash::{FastMap, give_back_room};
 use crate::value::Datum;
 use crate::value_counts::ValueCounts;
@@ -113,43 +114,26 @@ impl DistinctCells {
         }
     }
 
-    /// Adds cell `given` of `source` into `cell`.
-    pub(super) fn add_from(&mut self, cell: usize, source: &DistinctCells, given: usize) {
-        match (self, source) {
-            (DistinctCells::Numbers(counts), DistinctCells::Numbers(source)) => {
-                counts[cell].add_counts(&source[given]);
+    /// Moves cell `given` of `source` into `cell`, or back out of it,
+    /// which [`DistinctCells::covers`] found holds it.
+    pub(super) fn shift_from(
+        &mut self,
+        cell: usize,
+        source: &DistinctCells,
+        given: usize,
+        direction: Direction,
+    ) {
+        match (self, source, direction) {
+            (DistinctCells::Numbers(counts), DistinctCells::Numbers(source), _) => {
+                counts[cell].shift_counts(&source[given], direction);
             }
-            (DistinctCells::Values(counts), DistinctCells::Numbers(source)) => {
-                for entry in source[given].iter() {
-                    *counts[cell].entry(Datum::Int(entry.value)).or_default() += entry.count;
-                }
-            }
-            (cells, DistinctCells::Values(source)) => {
-                let counts = cells.values();
-                for (value, &count) in &source[given] {
-                    *counts[cell].entry(value.clone()).or_default() += count;
-                }
-            }
-        }
-    }
-
-    /// Takes cell `given` of `source` back out of `cell`, which
-    /// [`DistinctCells::covers`] found holds it.
-    pub(super) fn sub_from(&mut self, cell: usize, source: &DistinctCells, given: usize) {
-        match (self, source) {
-            (DistinctCells::Numbers(counts), DistinctCells::Numbers(source)) => {
-                counts[cell].sub_counts(&source[given]);
-            }
-            (DistinctCells::Values(counts), DistinctCells::Numbers(source)) => {
+            (DistinctCells::Values(counts), DistinctCells::Numbers(source), _) => {
                 for entry in source[given].iter() {
                     let value = Datum::Int(entry.value);
-                    assert!(
-                        take(&mut counts[cell], &value, entry.count),
-                        "covers checked"
-                    );
+                    shift_value(&mut counts[cell], &value, entry.count, direction);
                 }
             }
-            (DistinctCells::Numbers(counts), DistinctCells::Values(source)) => {
+            (DistinctCells::Numbers(counts), DistinctCells::Values(source), Direction::Remove) => {
                 for (value, &count) in &source[given] {
                     let &Datum::Int(number) = value else {
                         unreachable!("covers checked");
@@ -157,9 +141,10 @@ impl DistinctCells {
                     assert!(counts[cell].sub(number, count), "covers checked");
                 }
             }
-            (DistinctCells::Values(counts), DistinctCells::Values(source)) => {
+            (cells, DistinctCells::Values(source), _) => {
+                let counts = cells.values();
                 for (value, &count) in &source[given] {
-                    assert!(take(&mut counts[cell], value, count), "covers checked");
+                    shift_value(&mut counts[cell], value, count, direction);
                 }
             }
         }
@@ -207,12 +192,21 @@ fn take(counts: &mut FastMap<Datum, u64>, value: &Datum, count: u64) -> bool {
     true
 }
 
+/// Counts `count` more of `value`, or takes them out.
+fn shift_value(counts: &mut FastMap<Datum, u64>, value: &Datum, count: u64, direction: Direction) {
+    match direction {
+        Direction::Add => *counts.entry(value.clone()).or_default() += count,
+        Direction::Remove => assert!(take(counts, value, count), "covers checked"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::aggregate::{Aggregate, Partials};
     use crate::column::Counts;
+    use crate::direction::Direction;
     use crate::hash::keeps_its_room;
     use crate::identifier::Identifier;
     use crate::test_rng::Rng;
@@ -353,13 +347,13 @@ mod tests {
         let found = state.covers(cell_rows(to.cell), source, cell_rows(from.cell));
         assert_eq!(found, covered, "{from:?} in {to:?}");
         if covered && rng.below(2) == 0 {
-            state.sub_from(to.cell, source, from.cell);
+            state.shift_from(to.cell, source, from.cell, Direction::Remove);
             for (value, count) in &given {
                 take_from(held, value, *count);
             }
             return;
         }
-        state.add_from(to.cell, source, from.cell);
+        state.shift_from(to.cell, source, from.cell, Direction::Add);
         for (value, count) in given {
             *held.entry(value).or_default() += count;
         }

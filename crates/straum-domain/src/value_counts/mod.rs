@@ -12,6 +12,8 @@ mod tests;
 use std::collections::{BTreeMap, btree_map};
 use std::mem;
 
+use crate::direction::Direction;
+
 use records::{
     Placement, Records, Search, Taken, Widths, byte, count_width, put, record, runs_into, settled,
     signed_width, take, write,
@@ -241,6 +243,15 @@ impl ValueCounts {
         for entry in other.iter() {
             let held = self.sub(entry.value, entry.count);
             assert!(held, "covers checked");
+        }
+    }
+
+    /// Counts every value of `other` here too, or takes them out, which
+    /// [`ValueCounts::covers`] found held.
+    pub(crate) fn shift_counts(&mut self, other: &ValueCounts, direction: Direction) {
+        match direction {
+            Direction::Add => self.add_counts(other),
+            Direction::Remove => self.sub_counts(other),
         }
     }
 
