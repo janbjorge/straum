@@ -4,11 +4,11 @@ Status: Accepted 2026-11-10; revised 2026-11-20
 
 ## Context
 
-PLAN.md held every settled decision as 400 lines of dated bullets. One
-record per decision, never edited, then grew to 57 records in a week,
-most of them amending or superseding another: the joins took five
-records to read, the PostgreSQL floor three. A reader still had to walk
-a chain to learn what holds.
+PLAN.md held every settled decision as 400 lines of dated bullets.
+The first fix was one record per decision, never edited. That grew to
+57 records in a week, and most of them amended or superseded another.
+The joins took five records to read. The PostgreSQL floor took three.
+A reader still had to walk a chain to learn what holds.
 
 ## Decision
 
