@@ -38,6 +38,13 @@ struct FactIndex(usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DimIndex(usize);
 
+/// A table the spec declares: a fact or a dim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Fact(FactIndex),
+    Dim(DimIndex),
+}
+
 /// The cells of every fact, and every dim projected to its key and the
 /// columns the views read. Nothing else: a cell is keyed by the fact's
 /// join columns, and an ask reads a dim's rows through them, as the dim
@@ -286,6 +293,14 @@ impl Store {
             }
         }
         None
+    }
+
+    /// The table `name` names, which the spec declares.
+    fn table(&self, name: &str) -> Table {
+        match self.fact_index(name) {
+            Some(fact) => Table::Fact(fact),
+            None => Table::Dim(self.dim_index(name).expect(IN_SPEC)),
+        }
     }
 
     fn dim_index(&self, name: &str) -> Option<DimIndex> {

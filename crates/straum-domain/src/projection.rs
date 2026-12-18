@@ -4,6 +4,7 @@
 //! join columns up here to find the dim's rows as they are now.
 
 use crate::codes::{Codes, worth_recoding};
+use crate::direction::Direction;
 use crate::encoding::{Fault, Problem, Reader, Stop, Writer};
 use crate::hash::{FastMap, give_back_room};
 use crate::rollup::{RowError, arity, split_rows};
@@ -153,6 +154,14 @@ impl Projection {
         self.held += 1;
         if rows.len() == 2 {
             self.many += 1;
+        }
+    }
+
+    /// Adds one row, or removes one equal to it.
+    pub(crate) fn shift(&mut self, row: &[Datum], direction: Direction) -> Result<(), RowError> {
+        match direction {
+            Direction::Add => self.add(row),
+            Direction::Remove => self.remove(row),
         }
     }
 

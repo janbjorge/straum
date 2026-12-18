@@ -466,6 +466,14 @@ impl Rollup {
         removed
     }
 
+    /// Adds a row, or takes it back out.
+    pub(crate) fn shift(&mut self, row: &[Datum], direction: Direction) -> Result<(), RowError> {
+        match direction {
+            Direction::Add => self.add(row),
+            Direction::Remove => self.remove(row),
+        }
+    }
+
     /// The codes of a row whose every key value was coded before; a value
     /// never coded was never added.
     fn code_known(&self, row: &[Datum], key: &mut Vec<u32>) -> Result<(), RowError> {

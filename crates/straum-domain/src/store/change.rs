@@ -11,7 +11,7 @@ use crate::rollup::{Cells, LevelBucket, LevelIndex, Rollup, RowError};
 use crate::value::{ColumnType, Datum};
 
 use super::bound::{Bound, KeyCodes, KeyedCell, Overlay, cell_holds};
-use super::{DimIndex, FactIndex, IN_SPEC, POURED, Store, Touched};
+use super::{DimIndex, FactIndex, POURED, Store, Table, Touched};
 
 /// One dim row and whether it goes into the projection or out of it.
 #[derive(Clone, Copy)]
@@ -30,11 +30,9 @@ impl Store {
     /// [`Dim::columns`]: crate::spec::Dim::columns
     pub fn set_types(&mut self, table: &str, types: &[ColumnType]) -> Result<(), RowError> {
         self.touch_all();
-        if let Some(fact) = self.fact_index(table) {
-            self.rollups[fact.0].set_types(types)?;
-        } else {
-            let dim = self.dim_index(table).expect(IN_SPEC);
-            self.projections[dim.0].set_types(types)?;
+        match self.table(table) {
+            Table::Fact(fact) => self.rollups[fact.0].set_types(types)?,
+            Table::Dim(dim) => self.projections[dim.0].set_types(types)?,
         }
         self.bind_types();
         Ok(())
@@ -61,76 +59,71 @@ impl Store {
     /// Adds rows laid end to end, as a load reads them, each a row of
     /// `table` wide.
     pub fn add_rows(&mut self, table: &str, rows: &[Datum]) -> Result<(), RowError> {
+        let table = self.table(table);
         let added = self.add_rows_coded(table, rows);
-        if let Some(dim) = self.dim_index(table) {
+        if let Table::Dim(dim) = table {
             self.reclaim_dim(dim);
         }
         self.touch_if_failed(added)
     }
 
-    fn add_rows_coded(&mut self, table: &str, rows: &[Datum]) -> Result<(), RowError> {
-        if let Some(fact) = self.fact_index(table) {
-            self.touched[fact.0] = Touched::All;
-            self.rollups[fact.0].add_rows(rows)?;
-            let Some(bound) = &mut self.bound[fact.0] else {
-                return Ok(());
-            };
-            let row_width = self.rollups[fact.0].column_count();
-            let mut bound_rows = Vec::new();
-            for row in rows.chunks_exact(row_width) {
-                bound.rows(&self.projections, row, &mut bound_rows);
+    fn add_rows_coded(&mut self, table: Table, rows: &[Datum]) -> Result<(), RowError> {
+        match table {
+            Table::Fact(fact) => {
+                self.touched[fact.0] = Touched::All;
+                self.rollups[fact.0].add_rows(rows)?;
+                let Some(bound) = &mut self.bound[fact.0] else {
+                    return Ok(());
+                };
+                let row_width = self.rollups[fact.0].column_count();
+                let mut bound_rows = Vec::new();
+                for row in rows.chunks_exact(row_width) {
+                    bound.rows(&self.projections, row, &mut bound_rows);
+                }
+                bound.rollup.add_rows(&bound_rows)
             }
-            return bound.rollup.add_rows(&bound_rows);
+            Table::Dim(dim) => {
+                self.projections[dim.0].add_rows(rows)?;
+                self.rebuild_dim(dim);
+                Ok(())
+            }
         }
-        let dim = self.dim_index(table).expect(IN_SPEC);
-        self.projections[dim.0].add_rows(rows)?;
-        self.rebuild_dim(dim);
-        Ok(())
     }
 
     /// Adds one row, as the stream brings it.
     pub fn add_row(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
-        let added = self.add_row_coded(table, row);
-        if let Some(dim) = self.dim_index(table) {
+        let table = self.table(table);
+        let added = self.change_row(table, row, Direction::Add);
+        if let Table::Dim(dim) = table {
             self.reclaim_dim(dim);
         }
         self.touch_if_failed(added)
-    }
-
-    fn add_row_coded(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
-        if let Some(fact) = self.fact_index(table) {
-            self.touch_row(fact, row);
-            self.rollups[fact.0].add(row)?;
-            return self.bind(fact, row, Direction::Add);
-        }
-        let dim = self.dim_index(table).expect(IN_SPEC);
-        let change = DimRowChange {
-            row,
-            direction: Direction::Add,
-        };
-        self.change_dim(dim, change, None)
     }
 
     /// Removes one row equal to the one given. A row never added is not
     /// found, so the caller stops.
     pub fn remove_row(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
-        let removed = self.remove_row_coded(table, row);
+        let table = self.table(table);
+        let removed = self.change_row(table, row, Direction::Remove);
         self.reclaim_table(table);
         self.touch_if_failed(removed)
     }
 
-    fn remove_row_coded(&mut self, table: &str, row: &[Datum]) -> Result<(), RowError> {
-        if let Some(fact) = self.fact_index(table) {
-            self.touch_row(fact, row);
-            self.rollups[fact.0].remove(row)?;
-            return self.bind(fact, row, Direction::Remove);
+    /// Adds `row` to `table`, or removes it.
+    fn change_row(
+        &mut self,
+        table: Table,
+        row: &[Datum],
+        direction: Direction,
+    ) -> Result<(), RowError> {
+        match table {
+            Table::Fact(fact) => {
+                self.touch_row(fact, row);
+                self.rollups[fact.0].shift(row, direction)?;
+                self.bind(fact, row, direction)
+            }
+            Table::Dim(dim) => self.change_dim(dim, DimRowChange { row, direction }, None),
         }
-        let dim = self.dim_index(table).expect(IN_SPEC);
-        let change = DimRowChange {
-            row,
-            direction: Direction::Remove,
-        };
-        self.change_dim(dim, change, None)
     }
 
     /// An update: the old row out and the new one in. A dim row that
@@ -142,7 +135,8 @@ impl Store {
         old: &[Datum],
         new: &[Datum],
     ) -> Result<(), RowError> {
-        if let Some(dim) = self.dim_index(table)
+        let table = self.table(table);
+        if let Table::Dim(dim) = table
             && old == new
         {
             let checked = self.projections[dim.0].check(old);
@@ -155,42 +149,40 @@ impl Store {
 
     fn update_row_coded(
         &mut self,
-        table: &str,
+        table: Table,
         old: &[Datum],
         new: &[Datum],
     ) -> Result<(), RowError> {
         // Add checks the new row too, but a failure after the remove
         // would drop `old` and return before the bound cells move.
-        if let Some(fact) = self.fact_index(table) {
-            self.rollups[fact.0].check(new)?;
-        }
-        if let Some(dim) = self.dim_index(table) {
-            self.projections[dim.0].check(new)?;
-            let key_columns = self.projections[dim.0].key_column_count();
-            if old.get(..key_columns) == new.get(..key_columns) {
-                let removed = DimRowChange {
-                    row: old,
-                    direction: Direction::Remove,
-                };
-                let added = DimRowChange {
-                    row: new,
-                    direction: Direction::Add,
-                };
-                return self.change_dim(dim, removed, Some(added));
+        match table {
+            Table::Fact(fact) => self.rollups[fact.0].check(new)?,
+            Table::Dim(dim) => {
+                self.projections[dim.0].check(new)?;
+                let key_columns = self.projections[dim.0].key_column_count();
+                if old.get(..key_columns) == new.get(..key_columns) {
+                    let removed = DimRowChange {
+                        row: old,
+                        direction: Direction::Remove,
+                    };
+                    let added = DimRowChange {
+                        row: new,
+                        direction: Direction::Add,
+                    };
+                    return self.change_dim(dim, removed, Some(added));
+                }
             }
         }
-        self.remove_row_coded(table, old)?;
-        self.add_row_coded(table, new)
+        self.change_row(table, old, Direction::Remove)?;
+        self.change_row(table, new, Direction::Add)
     }
 
     /// Drops dead codes only from the rollup(s) or projection that a change
     /// to `table` mutated.
-    fn reclaim_table(&mut self, table: &str) {
-        if let Some(fact) = self.fact_index(table) {
-            self.reclaim_fact(fact);
-        } else {
-            let dim = self.dim_index(table).expect(IN_SPEC);
-            self.reclaim_dim(dim);
+    fn reclaim_table(&mut self, table: Table) {
+        match table {
+            Table::Fact(fact) => self.reclaim_fact(fact),
+            Table::Dim(dim) => self.reclaim_dim(dim),
         }
     }
 
@@ -212,17 +204,19 @@ impl Store {
 
     /// Drops every row of a table after a truncate.
     pub fn clear(&mut self, table: &str) {
-        if let Some(fact) = self.fact_index(table) {
-            self.touched[fact.0] = Touched::All;
-            self.rollups[fact.0].clear();
-            if let Some(bound) = &mut self.bound[fact.0] {
-                bound.rollup.clear();
+        match self.table(table) {
+            Table::Fact(fact) => {
+                self.touched[fact.0] = Touched::All;
+                self.rollups[fact.0].clear();
+                if let Some(bound) = &mut self.bound[fact.0] {
+                    bound.rollup.clear();
+                }
             }
-            return;
+            Table::Dim(dim) => {
+                self.projections[dim.0].clear();
+                self.rebuild_dim(dim);
+            }
         }
-        let dim = self.dim_index(table).expect(IN_SPEC);
-        self.projections[dim.0].clear();
-        self.rebuild_dim(dim);
     }
 
     /// Applies one or two changes that share a key to `dim`'s projection,
@@ -238,9 +232,9 @@ impl Store {
         // Owned, so the bound cells can leave the rows the key held after
         // the projection has moved on.
         let old = self.projections[dim.0].matches(key).to_vec();
-        apply_dim_change(&mut self.projections[dim.0], first)?;
+        self.projections[dim.0].shift(first.row, first.direction)?;
         if let Some(second) = second {
-            apply_dim_change(&mut self.projections[dim.0], second)?;
+            self.projections[dim.0].shift(second.row, second.direction)?;
         }
         if old == self.projections[dim.0].matches(key) {
             return Ok(());
@@ -267,10 +261,7 @@ impl Store {
         bound.rows(&self.projections, row, &mut bound_rows);
         let mut result = Ok(());
         for row in bound_rows.chunks_exact(bound.width) {
-            result = match direction {
-                Direction::Add => bound.rollup.add(row),
-                Direction::Remove => bound.rollup.remove(row),
-            };
+            result = bound.rollup.shift(row, direction);
             if result.is_err() {
                 break;
             }
@@ -386,13 +377,6 @@ impl Store {
                 (bound.pour(keyed, &self.projections, at, cells)).expect(POURED);
             }
         }
-    }
-}
-
-fn apply_dim_change(projection: &mut Projection, change: DimRowChange<'_>) -> Result<(), RowError> {
-    match change.direction {
-        Direction::Add => projection.add(change.row),
-        Direction::Remove => projection.remove(change.row),
     }
 }
 
