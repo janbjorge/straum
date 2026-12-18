@@ -47,6 +47,9 @@ impl Saved for SaveDirectory {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(at(&path, error)),
         };
+        // Unlink before the decode, so a crash in the decode leaves no file.
+        // The open descriptor still reads the data.
+        self.delete()?;
         match read(file, spec) {
             Ok(read) => Ok(Some(read)),
             Err(error) => Err(at(&path, error)),

@@ -253,3 +253,27 @@ fn a_write_that_cannot_put_the_file_in_place_fails() {
     assert_eq!(saved.read(&spec).unwrap().unwrap().0, save());
     fs::remove_dir_all(path).unwrap();
 }
+
+/// A read deletes the file, so a start never reads it twice.
+#[test]
+fn a_read_deletes_the_file() {
+    let path = directory("read-deletes");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert!(saved.read(&spec).unwrap().is_some());
+    assert!(!path.join(NAME).exists());
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A read that fails leaves no file, so a crash in the decode does not
+/// repeat at each start.
+#[test]
+fn a_read_that_fails_leaves_no_file() {
+    let path = directory("read-fails");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    fs::write(path.join(NAME), b"damaged").unwrap();
+    assert!(saved.read(&spec("1 hour")).is_err());
+    assert!(!path.join(NAME).exists());
+    fs::remove_dir_all(path).unwrap();
+}

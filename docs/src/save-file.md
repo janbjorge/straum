@@ -425,8 +425,10 @@ A start does these steps (`Writer` in `straum-app`):
 2. Read the file. A damaged file, a file of another layout, a store
    that does not decode for the spec and a missing file each count as
    no file. The log says `cannot use the save file:` and the reason.
-3. Delete the file. Thus a resume that fails is never tried again, and
-   the next start loads in full.
+3. Delete the file. The read in step 2 already deleted it: it unlinks
+   the file after it opens the file and before it decodes the file.
+   Thus a crash in the decode does not repeat at each start. A resume
+   that fails is never tried again, and the next start loads in full.
 4. Call `decide`. A full load says its reason in the log, for example
    `loads each table in full: the server is on another timeline than
    the save file`.
