@@ -1,6 +1,6 @@
 # ADR-0010: Every bucket stays in memory
 
-Status: Accepted 2026-11-11; revised 2026-12-08
+Status: Accepted 2026-11-11; revised 2026-12-18
 
 ## Context
 
@@ -49,9 +49,10 @@ figure from Linux's `/proc/self/status`, since `std` has no call for
 it and the file needs no `unsafe`; where it can't be read, a set limit
 fails the start rather than pass for no limit. A system with neither
 the file nor `ps` starts without the watch when no limit is set. A
-figure that can no longer be read while Straum runs ends it, with or
-without a limit: `/status` would show an old figure as the last one,
-and the watch ran on blind until 2026-11-28. A cap on cells was
+figure that can no longer be read while Straum runs ends it when a
+limit is set: a limit that nothing checks would pass for one that
+holds. With no limit, only the watch ends, and `/status` shows the
+last figure. A cap on cells was
 rejected: a cell took from 33 to 177 bytes in the benchmark's runs, so
 a count of cells bounds bytes only loosely.
 

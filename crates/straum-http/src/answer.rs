@@ -918,8 +918,18 @@ mod tests {
         assert_eq!(write(&answered, json.len(), &mut free), Ok(json.clone()));
         assert!(write(&answered, json.len() - 1, &mut free).is_err());
         let text = whole_table(&answered);
-        assert_eq!(table(&answered, text.len(), &mut free), Ok(text.clone()));
-        let Err(Stopped::TooBig(refused)) = table(&answered, text.len() - 1, &mut free) else {
+        // The limit of a table counts each cell of a row as a `Cell` and its
+        // text too, so the least limit is the larger of the two counts.
+        let cells: usize = answered
+            .answer
+            .rows
+            .iter()
+            .flat_map(|row| row_cells(&answered.answer.columns, row))
+            .map(|cell| size_of::<Cell>() + cell.text.len())
+            .sum();
+        let limit = cells.max(text.len());
+        assert_eq!(table(&answered, limit, &mut free), Ok(text.clone()));
+        let Err(Stopped::TooBig(refused)) = table(&answered, limit - 1, &mut free) else {
             panic!("the table writer passed the limit");
         };
         assert_eq!(
@@ -927,8 +937,8 @@ mod tests {
             format!(
                 "the answer has at least {} bytes, past the {} that one answer may hold; \
                  narrow the ask: a shorter range, fewer keys or a filter",
-                text.len(),
-                text.len() - 1
+                refused.written,
+                limit - 1
             )
         );
     }

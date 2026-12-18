@@ -75,6 +75,8 @@ fn a_written_file_reads_back() {
     let (read, decoded) = saved.read(&spec).unwrap().unwrap();
     assert_eq!(read, save());
     assert_eq!(bytes(&decoded), expected);
+    // The read deleted the file: write it again to inspect it.
+    saved.write(&save(), &store(&spec)).unwrap();
     let file = fs::File::open(path.join(NAME)).unwrap();
     let length = file.metadata().unwrap().len();
     let report = straum_disk::inspect(file, length, KNOWN_TAGS);
@@ -101,6 +103,8 @@ fn a_file_that_cannot_be_used_says_why() {
         other.contains("the encoding is of other views than the spec"),
         "{other}"
     );
+    // Each read deletes the file: write it again for the damage.
+    saved.write(&save(), &store(&spec)).unwrap();
     let file = path.join(NAME);
     let mut bytes = fs::read(&file).unwrap();
     let middle = bytes.len() / 2;

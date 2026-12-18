@@ -170,11 +170,15 @@ fn plan_takes_the_password_as_libpq_reads_it() {
 fn plan_refuses_a_raw_at_in_a_url_password() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let refused = "straum: DSN has an @ past its host; percent-encode @, ? and / in the \
-                   password as %40, %3F and %2F\n";
-    for dsn in [
-        "postgres://reader:p@ss@db.example.com/app",
-        "postgres://reader:pa/ss@db.example.com/app",
+    // A `/` in the password ends the host part, so the text after the first
+    // `:` reads as a port; the error says so, and shows no part of the DSN.
+    let stray = "straum: DSN has an @ past its host; percent-encode @, ? and / in the \
+                 password as %40, %3F and %2F\n";
+    let port = "straum: DSN has a port that is not a number; if it is a password, write \
+                user:password@host and percent-encode @, ? and / in it\n";
+    for (dsn, refused) in [
+        ("postgres://reader:p@ss@db.example.com/app", stray),
+        ("postgres://reader:pa/ss@db.example.com/app", port),
     ] {
         let (code, stdout, stderr) = plan_with(&[&spec], &[("STRAUM_DSN", dsn)]);
         assert_eq!(
