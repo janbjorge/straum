@@ -493,32 +493,32 @@ flowchart LR
 
 ### 10.1 The parts
 
-1. **Encode and decode in the domain.** `Store::encode` writes the
+1. Encode and decode in the domain. `Store::encode` writes the
    cells as bytes, and `Store::decode` reads them back. Both are pure
    functions on `Vec<u8>`, so the domain stays free of I/O. They use
    `std` only, with no serde (AGENTS.md: no convenience crate).
-2. **A new port `Saved` in `straum-app`.** It has three methods, in
+2. A new port `Saved` in `straum-app`. It has three methods, in
    the style of `Source`. `read` gives the last whole save or none.
    `write` replaces the save and returns only when it is durable.
    `delete` removes the save. A file that does not read whole gives none,
    not an error. Then the start does a full load (rule D).
-3. **A header type in `straum-app`.** It holds the LSN, the timeline,
+3. A header type in `straum-app`. It holds the LSN, the timeline,
    the `systemid`, the nonce, the spec hash, the format version and
    the schema of each table. The header goes before the cells.
-4. **A pure function `decide` in `straum-app`.** It takes the header
+4. A pure function `decide` in `straum-app`. It takes the header
    and the facts that the server gave at the start. It returns
    `Resume` or `Load` with the reason. It holds rules C1 to C4 of
    [MODEL.md](persistence/MODEL.md).
-5. **Changes to the port `Source`.** A start must give the server
+5. Changes to the port `Source`. A start must give the server
    facts: `systemid`, timeline, the slot and its `confirmed_flush_lsn`,
    the witness and the schema of each table. A resume starts the stream
    at the saved LSN. A new method gives the stream the last durable LSN,
    and the stream confirms that LSN and nothing after it (rule B). Today
    `crates/straum-pg/src/report.rs` confirms what the stream read.
-6. **The writer.** It reads the save at the start, calls `decide`,
+6. The writer. It reads the save at the start, calls `decide`,
    and then resumes or loads. It writes a save at an interval. It tells
    the source the LSN of each durable save.
-7. **The file adapter.** It does the durable write of 4.2. It can live
+7. The file adapter. It does the durable write of 4.2. It can live
    in the `straum` binary, the composition root, with no change to
    `ALLOWED`. A crate of its own, for example `straum-disk`, changes
    `ALLOWED` in `scripts/check-layers.py`. AGENTS.md says to ask jb
@@ -611,7 +611,7 @@ found each one in its source (11.5).
 
 ### 11.4 Decisions for jb
 
-1. **A CRC-32C with no `unsafe`.** jb wants no `unsafe` code. The
+1. A CRC-32C with no `unsafe`. jb wants no `unsafe` code. The
    `crc` crate 3.4.0 has `#![forbid(unsafe_code)]` and no `unsafe` in
    its source. It depends only on `crc-catalog`, and it has CRC-32C as
    `CRC_32_ISCSI`. Measured on 2026-12-07 on one Apple M2 Pro, with
@@ -628,10 +628,10 @@ found each one in its source (11.5).
    **I** The CRC is not the limit, so a crate with `unsafe` inside, such
    as `crc32c` or `crc-fast`, gives no gain that we can use. Nobody
    measured on Linux x86.
-2. **`cargo-fuzz` must have a nightly compiler.** A seeded property
+2. `cargo-fuzz` must have a nightly compiler. A seeded property
    test that flips bits, cuts the file and zeroes 4 KiB blocks works on
    the stable compiler. Start with the property test.
-3. **The frame size.** 4 MiB is a proposal. It must stay below 256 MiB
+3. The frame size. 4 MiB is a proposal. It must stay below 256 MiB
    for pitfall 1, and it sets the step of `sync_data` for K1.
 
 ### 11.5 Claims fetched again on 2026-12-07
