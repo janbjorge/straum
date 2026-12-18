@@ -275,7 +275,7 @@ speaks HTTP/2 to the browser removes this limit.
 *Loading turns Ready once every table is in. Ready turns Lagging past
 `--max-lag` and back when it catches up. Any failure ends the process
 with exit 1, and the new process whatever runs Straum starts loads or
-resumes from a new slot. SIGTERM leads to Stopping.*
+resumes from a new slot. SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 
 | State | `/readyz` | Asks |
 | --- | --- | --- |
@@ -283,7 +283,7 @@ resumes from a new slot. SIGTERM leads to Stopping.*
 | Ready | 200 `ready` | Answered |
 | Lagging | 503 `not ready: 45.6 s behind PostgreSQL` | Answered, each with its `as_of` |
 | Exited | No answer: the port is closed | Refused |
-| Stopping | No answer: the port is closed | Those in flight finish, for at most 10 s; new ones refused |
+| Stopping | No answer: the port is closed | Those in flight finish, for at most 10 s or until a second signal; new ones refused |
 
 Stopping ends with exit 0 ([straum run](cli.md#straum-run)).
 

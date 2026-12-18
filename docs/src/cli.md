@@ -146,11 +146,13 @@ straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
 straum: loads each table in full: the server no longer holds the WAL from the saved redo point
 ```
 
-On SIGTERM or SIGINT it stops accepting, finishes the asks in flight
-for at most 10 seconds and exits; PostgreSQL drops the slot as the
+On SIGTERM, SIGINT or SIGHUP it stops accepting, finishes the asks in
+flight for at most 10 seconds and exits; PostgreSQL drops the slot as the
 connection closes. A second signal ends that wait at once. With
 `--save-dir`, Straum then saves once, in 10 seconds at most
-([Saves while Straum runs](save-file.md#saves-while-straum-runs)).
+([Saves while Straum runs](save-file.md#saves-while-straum-runs)). A
+signal during that save ends Straum at once with exit 0, and the save
+file of the save before stays valid.
 
 ## straum plan
 

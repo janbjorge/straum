@@ -72,7 +72,7 @@ const WRITER_FAILED: i32 = 1;
 
 // How long a clean stop waits for the writer's last save. The chart
 // gives 30 s: 5 s of preStop sleep, 10 s of drain, this, and a margin.
-// A save cut off keeps the old file, as a kill does.
+// A save cut off keeps the old file, as a kill does. A signal cuts it off.
 const LAST_SAVE_DEADLINE: Duration = Duration::from_secs(10);
 
 // What the memory watch ends the process with, past `--max-memory` or

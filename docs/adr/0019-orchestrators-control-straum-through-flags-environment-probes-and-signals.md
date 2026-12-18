@@ -1,6 +1,6 @@
 # ADR-0019: Orchestrators control Straum through flags, the environment, probes and signals
 
-Status: Accepted 2026-11-26; revised 2026-12-01
+Status: Accepted 2026-11-26; revised 2026-12-18
 
 ## Context
 
@@ -39,12 +39,15 @@ With none, libpq takes each key from its variables, the service file
 and its defaults, as for psql. `RUN_VARIABLES` in `command_line.rs` lists each
 variable, and the guide's `cli.md` owns the rules.
 
-The first SIGTERM or SIGINT stops new connections. Straum then finishes
-the asks in flight for at most `DRAIN_DEADLINE`, 10 s, and exits with
-0. At the first signal, each subscription sends its `end` event and
+The first SIGTERM, SIGINT or SIGHUP stops new connections. SIGHUP acts as
+SIGTERM, so a closed terminal does not skip the last save. Straum then
+finishes the asks in flight for at most `DRAIN_DEADLINE`, 10 s, and exits
+with 0. At the first signal, each subscription sends its `end` event and
 ends its reply. So a subscription whose client reads does not hold the
-drain (ADR-0022). A second signal ends Straum at once, for a person
-at a terminal. An orchestrator sends SIGKILL instead.
+drain (ADR-0022). A second signal ends the drain at once, for a person
+at a terminal. A signal during the last save ends Straum at once with
+exit 0, and the save file of the save before stays valid, because a save
+is atomic. An orchestrator sends SIGKILL instead.
 
 `/livez` never reads PostgreSQL. A failed liveness probe restarts the
 container, and a restart cannot repair PostgreSQL. The Kubernetes

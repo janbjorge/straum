@@ -31,7 +31,7 @@ pub(crate) const RUN_HELP: &str = "\
 usage: straum run FILE --wal logical|physical [flags]
 
 Loads every table FILE names, follows their changes and answers asks over
-HTTP. SIGTERM or SIGINT stops it. FILE is the spec. Any failure to load
+HTTP. SIGTERM, SIGINT or SIGHUP stops it. FILE is the spec. Any failure to load
 or follow ends it with exit 1, for whatever runs it to start it again.
 
 Each flag also reads a variable: --max-lag reads STRAUM_MAX_LAG. A flag

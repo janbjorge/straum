@@ -488,14 +488,15 @@ runs then got its xid after the redo point, so a resume reads it whole.
 `Postgres::redo` gives the newest safe redo point for an applied LSN,
 or `None`.
 
-A stop with SIGTERM or SIGINT saves one more time, after the asks in
-flight end. `run` sets the flag of `Writer::stopper`. The next step of
+A stop with SIGTERM, SIGINT or SIGHUP saves one more time, after the
+asks in flight end. `run` sets the flag of `Writer::stopper`. The next step of
 the writer reads the server's WAL, saves as above, gives
 `Step::Stopped` and applies no more commits. Thus a restart catches up
 only on the WAL written after the stop. A WAL reading that fails gives
 no save, and the
 process exits 1 as on each other failure. Straum waits 10 seconds at
-most for this save, also after a second signal. A save that does not
+most for this save. A signal during it ends Straum at once with exit 0,
+and the save file of the save before stays valid. A save that does not
 end in time keeps the file of the last save, and the log says:
 
 ```text

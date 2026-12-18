@@ -432,12 +432,18 @@ fn to_tokio(listener: net::TcpListener) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-/// Serves `app` on `listeners` on a tokio runtime of its own until SIGTERM
-/// or SIGINT, then finishes the requests in flight, for at most
-/// [`DRAIN_DEADLINE`], and returns; a second signal returns at once. The
-/// caller stays synchronous, since only this crate runs tokio (ADR-0002).
-/// `stopping` runs when the first signal arrives; `named_hosts` and
-/// `limits` as for [`serve`].
+/// What Straum exits with on a signal during the last save: 0, as a clean
+/// stop. The save file of the save before stays valid, since a save is
+/// atomic.
+const SAVE_CUT_OFF: i32 = 0;
+
+/// Serves `app` on `listeners` on a tokio runtime of its own until SIGTERM,
+/// SIGINT or SIGHUP, then finishes the requests in flight, for at most
+/// [`DRAIN_DEADLINE`], and returns; a second signal returns at once. A
+/// signal after the return, during the last save of the caller, ends the
+/// process with [`SAVE_CUT_OFF`]. The caller stays synchronous, since only
+/// this crate runs tokio (ADR-0002). `stopping` runs when the first signal
+/// arrives; `named_hosts` and `limits` as for [`serve`].
 pub fn serve_until_signal(
     listeners: Listeners,
     app: App,
@@ -449,24 +455,19 @@ pub fn serve_until_signal(
 ) -> io::Result<()> {
     let runtime = runtime()?;
     // Signals register with the runtime, so they need it entered. Each
-    // pair hears every signal: the first pair stops the server, the
+    // set hears every signal: the first set stops the server, the
     // second counts two.
-    let (mut terminate, mut interrupt, mut terminate_again, mut interrupt_again) = {
+    let (mut first, mut again) = {
         let _entered = runtime.enter();
-        (
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::interrupt())?,
-        )
+        (stop_signals()?, stop_signals()?)
     };
     let shutdown = async move {
-        either_signal(&mut terminate, &mut interrupt).await;
+        either_signal(&mut first).await;
         stopping();
     };
     let second = async move {
-        either_signal(&mut terminate_again, &mut interrupt_again).await;
-        either_signal(&mut terminate_again, &mut interrupt_again).await;
+        either_signal(&mut again).await;
+        either_signal(&mut again).await;
     };
     let served = serve(
         listeners,
@@ -481,8 +482,22 @@ pub fn serve_until_signal(
         second.await;
         Ok(())
     }));
-    // An answer still running on a blocking thread is not waited for.
-    runtime.shutdown_background();
+    // The caller saves now. New streams hear only the signals that come from
+    // here on. The runtime stays on a thread of its own, to hear them.
+    let last = {
+        let _entered = runtime.enter();
+        stop_signals()
+    };
+    match last {
+        Ok(mut last) if result.is_ok() => {
+            thread::spawn(move || {
+                runtime.block_on(either_signal(&mut last));
+                std::process::exit(SAVE_CUT_OFF);
+            });
+        }
+        // An answer still running on a blocking thread is not waited for.
+        _ => runtime.shutdown_background(),
+    }
     result
 }
 
@@ -524,12 +539,24 @@ async fn before_shutdown<T>(
     .await
 }
 
-async fn either_signal(terminate: &mut Signal, interrupt: &mut Signal) {
+/// The signals that stop Straum. SIGHUP acts as SIGTERM: a closed terminal
+/// must not skip the last save. Needs the runtime entered.
+fn stop_signals() -> io::Result<[Signal; 3]> {
+    Ok([
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::hangup())?,
+    ])
+}
+
+async fn either_signal(signals: &mut [Signal]) {
     poll_fn(|context| {
-        // Poll both, so each wakes this task when its signal comes.
-        let terminated = terminate.poll_recv(context).is_ready();
-        let interrupted = interrupt.poll_recv(context).is_ready();
-        if terminated || interrupted {
+        // Poll all, so each wakes this task when its signal comes.
+        let mut heard = false;
+        for signal in signals.iter_mut() {
+            heard |= signal.poll_recv(context).is_ready();
+        }
+        if heard {
             Poll::Ready(())
         } else {
             Poll::Pending

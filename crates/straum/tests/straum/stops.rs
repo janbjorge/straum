@@ -209,6 +209,62 @@ fn a_stop_waits_for_requests_in_flight_at_most_ten_seconds() {
     }
 }
 
+/// SIGHUP, as a closed terminal sends it, stops Straum as SIGTERM does.
+/// Needs no PostgreSQL.
+#[test]
+fn sighup_stops_straum_as_sigterm_does() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let args = ["run", "--wal", "logical", &spec, "--listen", "127.0.0.1:0"];
+    let straum = run(&args, &silent_server());
+    assert_eq!(straum.call("GET", "/livez", "").0, 200);
+    let (code, log) = straum.stop("-HUP");
+    assert_eq!(code, Some(0), "{log}");
+    assert!(
+        log.contains("stopping: finishing the asks in flight"),
+        "{log}"
+    );
+}
+
+/// The last save waits 10 s at most, but a signal during it ends Straum
+/// at once. A silent server holds the writer, as a slow save would. With
+/// no second signal, the wait ends with the writer's failure at 10 s.
+/// Needs no PostgreSQL.
+#[test]
+fn a_signal_during_the_last_save_ends_straum_at_once() {
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    let saves = scratch.path.join("saves");
+    std::fs::create_dir(&saves).unwrap();
+    let saves = saves.to_str().unwrap();
+    for twice in [false, true] {
+        let args = [
+            "run",
+            "--wal",
+            "physical",
+            &spec,
+            "--listen",
+            "127.0.0.1:0",
+            "--save-dir",
+            saves,
+        ];
+        let mut straum = run(&args, &silent_server());
+        assert_eq!(straum.call("GET", "/livez", "").0, 200);
+        let clock = Instant::now();
+        straum.signal("-TERM");
+        thread::sleep(Duration::from_secs(1));
+        assert!(straum.running(), "stopped before the last save ended");
+        if twice {
+            straum.signal("-TERM");
+        }
+        let (code, log) = straum.exited();
+        let waited = clock.elapsed();
+        let (expected, within) = if twice { (0, 1..4) } else { (1, 6..14) };
+        assert_eq!(code, Some(expected), "{twice}: {log}");
+        assert!(within.contains(&waited.as_secs()), "{twice}: {waited:?}");
+    }
+}
+
 /// Output to a reader that has left, as `head` leaves, is no failure:
 /// each command that prints exits 0, and `straum run` keeps running with
 /// no one reading its log.
