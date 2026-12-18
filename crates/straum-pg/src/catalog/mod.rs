@@ -556,6 +556,11 @@ fn check_table(
         (Some(published), _) => Some(published.as_slice()),
         (None, PublicationState::Missing) => None,
         (None, PublicationState::SomeActions | PublicationState::AllActions) => {
+            // The identity fix comes first: PostgreSQL refuses an update of
+            // a published table with no identity.
+            if class.identity != "f" {
+                problems.push(names.table_problem(TableProblem::ReplicaIdentity { kind }));
+            }
             problems.push(names.table_problem(TableProblem::NotPublished {
                 publication: publication.to_owned(),
             }));

@@ -55,11 +55,11 @@ data:
     GRANT SELECT ON "public"."taxi_zones", "public"."yellow_trips" TO "straum";
     -- Lets --wal physical start without waiting for the next checkpoint. This demo runs as a superuser:
     GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
-    CREATE PUBLICATION "straum" FOR TABLE "public"."taxi_zones", "public"."yellow_trips";
     -- fact trips: Straum needs the old row of every update and delete; inserts cost no more.
     ALTER TABLE "public"."yellow_trips" REPLICA IDENTITY FULL;
     -- dim taxi_zones: Straum holds its key and the columns the views read, and follows it.
     ALTER TABLE "public"."taxi_zones" REPLICA IDENTITY FULL;
+    CREATE PUBLICATION "straum" FOR TABLE "public"."taxi_zones", "public"."yellow_trips";
 ---
 apiVersion: apps/v1
 kind: Deployment

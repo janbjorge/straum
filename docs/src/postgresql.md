@@ -93,11 +93,11 @@ GRANT USAGE ON SCHEMA "public" TO "straum";
 GRANT SELECT ON "public"."accounts", "public"."events" TO "straum";
 -- If a policy of row-level security hides rows of a table, a superuser runs:
 -- ALTER ROLE "straum" BYPASSRLS;
-CREATE PUBLICATION "straum" FOR TABLE "public"."accounts", "public"."events";
 -- fact usage: Straum needs the old row of every update and delete; inserts cost no more.
 ALTER TABLE "public"."events" REPLICA IDENTITY FULL;
 -- dim accounts: Straum holds its key and the columns the views read, and follows it.
 ALTER TABLE "public"."accounts" REPLICA IDENTITY FULL;
+CREATE PUBLICATION "straum" FOR TABLE "public"."accounts", "public"."events";
 ```
 
 With `--wal physical`, the `wal_level`, publication and `REPLICA
@@ -345,11 +345,11 @@ Logical decoding adds:
 ```text
 wal_level is replica; Straum needs logical, which takes a restart
 publication straum does not exist; run the SQL straum plan prints
-usage: publication straum leaves out public.events: ALTER PUBLICATION straum ADD TABLE public.events
 usage: column amount of public.events is generated, which pgoutput on PostgreSQL 17 can't publish: read the columns it is computed from, or follow it with --wal physical
 usage: publication straum leaves out generated column amount of public.events: ALTER PUBLICATION straum SET (publish_generated_columns = stored), or name it in the publication's column list
 fact usage: Straum needs the whole old row of every update and delete: ALTER TABLE public.events REPLICA IDENTITY FULL
 dim accounts: Straum needs the whole old row of every update and delete: ALTER TABLE public.accounts REPLICA IDENTITY FULL
+usage: publication straum leaves out public.events: ALTER PUBLICATION straum ADD TABLE public.events
 ```
 
 The physical WAL adds:

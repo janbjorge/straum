@@ -20,7 +20,8 @@ use crate::source::Replication;
 /// one of them as `publication`. The superuser lines, as comments, turn
 /// on logical decoding on 17 and 18 and give the role replication. Each gets `REPLICA IDENTITY FULL`, so an update
 /// or delete carries the old row Straum takes out of its cell or its
-/// projection.
+/// projection. The identities come before the publication: PostgreSQL
+/// refuses an update or delete of a published table with no identity.
 ///
 /// With [`Replication::Physical`] none of that is needed: the physical
 /// WAL `wal_level = replica` writes holds every change and the pages hold
@@ -78,10 +79,10 @@ pub fn plan(
         ]);
         return sql.join("\n") + "\n";
     }
+    sql.extend(replica_identities(spec));
     sql.push(format!(
         "CREATE PUBLICATION {publication} FOR TABLE {list};"
     ));
-    sql.extend(replica_identities(spec));
     sql.join("\n") + "\n"
 }
 

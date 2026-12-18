@@ -15,7 +15,8 @@ use crate::wire::{Connection, ConnectionKind};
 fn plan_sets_up_what_straum_needs() {
     let pg = postgres();
     let mut db = Db::new(&pg, "plan", &TABLES.replace("CREATE PUBLICATION", "-- "));
-    db.run("ALTER TABLE $S.trips REPLICA IDENTITY DEFAULT");
+    // No primary key: a published table without an identity refuses updates.
+    db.run("ALTER TABLE $S.trips DROP CONSTRAINT trips_pkey, REPLICA IDENTITY DEFAULT");
     let spec = db.spec(SPEC);
     let sql = crate::plan(&spec, "plan", "straum_plan", None, Replication::Logical);
     assert_eq!(
@@ -34,13 +35,13 @@ GRANT USAGE ON SCHEMA \"plan\" TO \"straum_plan\";
 GRANT SELECT ON \"plan\".\"zones\", \"plan\".\"trips\", \"plan\".\"logins\" TO \"straum_plan\";
 -- If a policy of row-level security hides rows of a table, a superuser runs:
 -- ALTER ROLE \"straum_plan\" BYPASSRLS;
-CREATE PUBLICATION \"plan\" FOR TABLE \"plan\".\"zones\", \"plan\".\"trips\", \"plan\".\"logins\";
 -- fact trips: Straum needs the old row of every update and delete; inserts cost no more.
 ALTER TABLE \"plan\".\"trips\" REPLICA IDENTITY FULL;
 -- fact logins: Straum needs the old row of every update and delete; inserts cost no more.
 ALTER TABLE \"plan\".\"logins\" REPLICA IDENTITY FULL;
 -- dim zones: Straum holds its key and the columns the views read, and follows it.
 ALTER TABLE \"plan\".\"zones\" REPLICA IDENTITY FULL;
+CREATE PUBLICATION \"plan\" FOR TABLE \"plan\".\"zones\", \"plan\".\"trips\", \"plan\".\"logins\";
 "
     );
     // The statements run as a table owner that is not a superuser, as on
@@ -60,6 +61,7 @@ ALTER TABLE \"plan\".\"zones\" REPLICA IDENTITY FULL;
             owner
                 .execute(statement)
                 .unwrap_or_else(|error| panic!("{error}: {statement}"));
+            db.run("UPDATE $S.trips SET tip = tip");
         }
     }
     db.run("ALTER ROLE straum_plan PASSWORD 'plan'");
@@ -141,6 +143,22 @@ fn a_stored_generated_column_is_followed_once_published() {
     db.run("UPDATE $S.f SET x = 7 WHERE id = 1");
     applied(&mut writer);
     compare_after(&mut db, writer.app(), &totals, "the insert and update");
+}
+
+/// The fixes of the check, run in their order, never leave a published
+/// table with no identity, which refuses each update.
+#[test]
+fn the_identity_fix_comes_before_the_publication_fix() {
+    let pg = postgres();
+    let tables = "CREATE TABLE $S.f (at timestamptz, x int); \
+                  CREATE TABLE $S.g (); CREATE PUBLICATION $S FOR TABLE $S.g;";
+    let mut db = Db::new(&pg, "fixorder", tables);
+    let found = setup_problems("fixorder", db.pg().open(&db.spec(&summed_fact().spec)));
+    for problem in &found {
+        db.run(problem.rsplit_once(": ").unwrap().1);
+        db.run("UPDATE $S.f SET x = x");
+    }
+    assert_eq!(found.len(), 2, "{found:?}");
 }
 
 /// The setup problems an open stopped at; none when it opened.

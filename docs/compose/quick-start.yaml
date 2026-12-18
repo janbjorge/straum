@@ -119,11 +119,11 @@ configs:
       GRANT SELECT ON "public"."taxi_zones", "public"."yellow_trips" TO "straum";
       -- If a policy of row-level security hides rows of a table, a superuser runs:
       -- ALTER ROLE "straum" BYPASSRLS;
-      CREATE PUBLICATION "straum" FOR TABLE "public"."taxi_zones", "public"."yellow_trips";
       -- fact trips: Straum needs the old row of every update and delete; inserts cost no more.
       ALTER TABLE "public"."yellow_trips" REPLICA IDENTITY FULL;
       -- dim taxi_zones: Straum holds its key and the columns the views read, and follows it.
       ALTER TABLE "public"."taxi_zones" REPLICA IDENTITY FULL;
+      CREATE PUBLICATION "straum" FOR TABLE "public"."taxi_zones", "public"."yellow_trips";
 
 volumes:
   taxi:
