@@ -66,6 +66,12 @@ quarter of it. Set it a little under
 `maxStreamMemory` plus the cells, and `maxPageMemory` too with
 `wal: physical`.
 
+`allowHosts`, empty by default, lists the only `Host` names that straum
+answers, each with the port the client writes. The chart passes them
+as `--allow-hosts`. Set it when a `kubectl port-forward` reaches the
+pod: `["localhost:8080", "127.0.0.1:8080"]`. Without it, a page that
+rebinds its name to `127.0.0.1` can read straum through the forward.
+
 With `wal: physical`, the chart passes `--save-dir /var/lib/straum`
 on an `emptyDir` of at most `save.size`, `8Gi` by default. A restart
 of the container resumes from the save file there, but a deploy loads

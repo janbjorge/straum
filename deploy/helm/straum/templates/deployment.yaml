@@ -113,6 +113,10 @@ spec:
             - --max-memory
             - {{ . | quote }}
             {{- end }}
+            {{- with .Values.allowHosts }}
+            - --allow-hosts
+            - {{ join "," . | quote }}
+            {{- end }}
           env:
             - name: STRAUM_DSN
               valueFrom:

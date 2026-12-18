@@ -124,6 +124,21 @@ tests:
       - failedTemplate:
           errorPattern: "maxMemory"
 
+  - it: refuses one Host name that holds a comma
+    set:
+      allowHosts: ["a.example:8080,b.example:8080"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "allowHosts"
+
+  - it: takes a Host name with its port
+    template: deployment.yaml
+    set:
+      allowHosts: ["localhost:8080", "[::1]:8080"]
+    asserts:
+      - isKind:
+          of: Deployment
+
   - it: refuses a WAL limit of nothing
     set:
       maxRetainedWal: "0"

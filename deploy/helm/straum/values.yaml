@@ -93,6 +93,12 @@ maxMemory: ""
 # Service reaches.
 listenAddress: "0.0.0.0"
 
+# allowHosts are the only Host names that straum answers, each with the
+# port the client writes: "localhost:8080", say. The chart passes them as
+# --allow-hosts. Empty passes none, so straum answers every Host. Give
+# them when a port-forward reaches the pod from a machine with a browser.
+allowHosts: []
+
 # healthPort is the port within the pod where straum serves /livez,
 # /readyz and /status alone, on listenAddress. The probes use it. It has
 # its own connections, so idle connections that fill port 8080 cannot

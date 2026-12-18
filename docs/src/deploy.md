@@ -98,9 +98,11 @@ doesn't answer gets 421 Misdirected Request on every endpoint.
 A port published or forwarded to the host's loopback is reached as
 loopback is, but Straum listens on `0.0.0.0` behind it and can't tell.
 So give `--allow-hosts` there, as the Compose files do for their
-`127.0.0.1:8080:8080`. The chart gives none, since pods reach Straum
-by whatever name the Service has; while a `kubectl port-forward` to it
-runs, a rebound page in a browser on that machine can read it.
+`127.0.0.1:8080:8080`. The chart gives none unless you set the value
+`allowHosts`. Set it when you run a `kubectl port-forward` to
+Straum: while it runs, a rebound page in a browser on that machine
+can read Straum. Pods reach Straum by whatever name the Service has,
+so list that name too if you set `allowHosts`.
 
 ### A proxy in front
 

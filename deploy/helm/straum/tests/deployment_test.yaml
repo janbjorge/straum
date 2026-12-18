@@ -256,6 +256,25 @@ tests:
             - --save-every
             - "300"
 
+  - it: passes the Host names it is given
+    template: deployment.yaml
+    set:
+      allowHosts: ["localhost:8080", "127.0.0.1:8080"]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --allow-hosts
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: localhost:8080,127.0.0.1:8080
+
+  - it: passes no Host names unless they are set
+    template: deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --allow-hosts
+
   - it: passes no memory limit unless one is set
     template: deployment.yaml
     asserts:
