@@ -287,6 +287,27 @@ fn a_connection_that_sends_no_head_is_cut() {
     server.stop();
 }
 
+/// A head past `MAX_HEAD_BYTES` is cut, and one within it is served.
+#[test]
+fn a_head_past_the_most_head_bytes_is_cut() {
+    let server = serve_limited(writer().app().clone(), TWO_CONNECTIONS);
+    for (size, served) in [(1024, true), (20 * 1024, false)] {
+        let mut stream = TcpStream::connect(server.address).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let head = livez(server.address, "close");
+        let head = head.replace(
+            "\r\n\r\n",
+            &format!("\r\nx-pad: {}\r\n\r\n", "a".repeat(size)),
+        );
+        // The server may close before it reads all of the head.
+        stream.write_all(head.as_bytes()).ok();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).ok();
+        assert_eq!(reply.starts_with("HTTP/1.1 200"), served, "{size}: {reply}");
+    }
+    server.stop();
+}
+
 /// How long a slow client waits to send its head: 1 s short of
 /// [`HEADER_TIMEOUT`].
 const IN_TIME: Duration = Duration::from_secs(4);

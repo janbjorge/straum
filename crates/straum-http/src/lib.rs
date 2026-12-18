@@ -144,6 +144,12 @@ pub const CONNECTION_GRACE: Duration = Duration::from_secs(60);
 /// and after each reply. hyper's own 30 s let idle connections fill
 /// [`MAX_CONNECTIONS`] and hold `/livez` past a health check's timeout.
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+/// The bytes of a request head that a connection may hold while it is
+/// unfinished. hyper's own 417,792 let a stalled client hold far more
+/// than a request needs. hyper accepts 8,192 at least.
+pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// The header fields that a request head may have. hyper's own is 100.
+pub const MAX_HEADERS: usize = 64;
 /// The connections the health listener serves at once: a few probes, and
 /// apart from [`MAX_CONNECTIONS`], so a flood of the main listener does
 /// not reach them.
@@ -581,6 +587,8 @@ fn spawn_connection(connection: Connection, served: &Arc<Served>) {
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
+        .max_buf_size(MAX_HEAD_BYTES)
+        .max_headers(MAX_HEADERS)
         .serve_connection(TokioIo::new(stream), service);
     // A client that hangs up mid-request is its own problem. A client
     // that never reads its reply is cut at the deadline and its grace,
