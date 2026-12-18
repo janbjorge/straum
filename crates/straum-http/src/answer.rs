@@ -342,7 +342,8 @@ struct Cell {
 /// row count and `as_of`. Values print as in the JSON, text without its
 /// quotes. An answer cut to a window says how many rows there are and
 /// from which row it starts. Past `max_bytes` it stops at the row that
-/// passed them: each cell's text is in the table, so the cells count too.
+/// passed them: each cell is in the table as a `Cell` and its text, and
+/// both count.
 /// `hold` is told the bytes held, as for [`write`].
 // Generic: the caller's reservation and the tests' free memory are closures.
 pub(crate) fn table(
@@ -358,7 +359,7 @@ pub(crate) fn table(
     for row in &answer.rows {
         let cells = row_cells(&answer.columns, row);
         for cell in &cells {
-            cell_bytes += cell.text.len();
+            cell_bytes += size_of::<Cell>() + cell.text.len();
         }
         within(cell_bytes, max_bytes)?;
         holds(hold, cell_bytes)?;
@@ -794,7 +795,8 @@ mod tests {
         assert!(json.written < max_bytes + 2 * key.len(), "{json}");
         // The table stops while it collects the cells, before it pads a
         // line: at the first row whose cells pass the limit.
-        let row_bytes = key.len() + "1970-01-02T00:00:00Z".len() + "0.01".len();
+        let row_bytes =
+            3 * size_of::<Cell>() + key.len() + "1970-01-02T00:00:00Z".len() + "0.01".len();
         let rows_kept = max_bytes / row_bytes + 1;
         assert_eq!(
             text,
@@ -821,6 +823,22 @@ mod tests {
         // The whole table is about 3 MB.
         assert!(too_big.written > max_bytes, "{too_big}");
         assert!(too_big.written < max_bytes + 2 * wide.len(), "{too_big}");
+    }
+
+    /// A cell counts its own size and its text: 1,000 short rows are cells
+    /// that the text of the table does not show.
+    #[test]
+    fn a_table_counts_the_size_of_its_cells() {
+        let rows: Vec<_> = (0..1_000)
+            .map(|_| row(Datum::Bool(true), Value::Int(1)))
+            .collect();
+        let answered = answered(rows);
+        let text = whole_table(&answered).len();
+        let Err(Stopped::TooBig(_)) = table(&answered, 2 * text, &mut free) else {
+            panic!("the cells of the table passed the limit");
+        };
+        let cells = 3_000 * size_of::<Cell>();
+        assert!(table(&answered, 2 * text + cells, &mut free).is_ok());
     }
 
     /// A writer holds the bytes of its body as the body grows, and stops at
