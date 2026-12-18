@@ -94,6 +94,17 @@ impl fmt::Display for BodyError {
     }
 }
 
+/// The bytes that parsing `body` builds, about: each JSON value costs a
+/// parse tree node and a copy as a `Literal`. A value is the root, or
+/// follows a `,`, or opens a container, so those bytes bound the count.
+pub(crate) fn parse_bytes(body: &[u8]) -> usize {
+    let values = 1 + body
+        .iter()
+        .filter(|byte| matches!(byte, b',' | b'[' | b'{'))
+        .count();
+    values.saturating_mul(size_of::<Json>() + size_of::<Literal>())
+}
+
 /// The most errors a body keeps, and the most errors of the app that a
 /// reply says. A 1 MiB body of nulls holds half a million, and printing
 /// each made a 17 MB reply; the rest are counted.
@@ -149,6 +160,7 @@ pub(crate) fn read(body: &[u8]) -> Result<AskBody, Vec<BodyError>> {
                 errors.push(BodyError::QueryNotText { kind });
             }
             ("parameters", Json::Array(items)) => {
+                parameters.reserve_exact(items.len());
                 read_parameters(&items, &mut parameters, &mut errors);
             }
             ("parameters", other) => {
@@ -343,6 +355,18 @@ mod tests {
                 r#""parameters[6]" ($7) 1e-100000000 has more digits than Straum keeps exactly"#,
             ]
         );
+    }
+
+    #[test]
+    fn parse_bytes_grow_with_the_values() {
+        let body = nulls(1000);
+        assert!(parse_bytes(body.as_bytes()) >= 1000 * size_of::<Json>());
+    }
+
+    #[test]
+    fn parse_bytes_of_one_long_text_are_few() {
+        let body = format!(r#"{{"query": "{}"}}"#, "a".repeat(100_000));
+        assert!(parse_bytes(body.as_bytes()) < 1000);
     }
 
     /// A body of `count` null parameters.

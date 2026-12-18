@@ -146,6 +146,22 @@ fn a_reservation_refuses_bytes_that_others_hold() {
     assert!(first.hold(10, 0));
 }
 
+/// A body of many small values holds the bytes of its parse as well, and
+/// is refused when the budget has too few.
+#[test]
+fn a_body_holds_the_bytes_of_its_parse() {
+    let zeros = vec!["0"; 1000].join(",");
+    let body = format!(r#"{{"query": "SELECT", "parameters": [{zeros}]}}"#);
+    let needs = body.len() + ask::parse_bytes(body.as_bytes());
+    let enough = Arc::new(Semaphore::new(needs));
+    let mut bytes = Reservation::new(&enough, needs);
+    assert_eq!(hold_parse(&mut bytes, body.as_bytes()), Ok(()));
+    assert_eq!(bytes.held(), needs);
+    let small = Arc::new(Semaphore::new(body.len()));
+    let mut bytes = Reservation::new(&small, needs);
+    assert_eq!(hold_parse(&mut bytes, body.as_bytes()), Err(needs));
+}
+
 /// An answer of many rows, `need` bytes of JSON in all.
 fn wide_answer() -> Answered {
     let mut rows = Vec::new();

@@ -189,7 +189,11 @@ An ask body of up to 1 MiB holds one byte of the same budget for each
 byte that has come, while Straum reads it. A body holds nothing for the
 length that its `Content-Length` declares and that has not come. An ask
 gets 503 busy at the byte for which too few bytes are free, so slow
-bodies cannot fill the memory and cannot lock out other asks.
+bodies cannot fill the memory and cannot lock out other asks. When
+the body is whole, the ask also holds bytes for its parse, about 80
+for each JSON value that the body can hold. Many small parameters
+hold more than the length of the body. The ask gets 503 busy when
+too few bytes are free, and gives these bytes back once it is parsed.
 
 Straum serves a few subscriptions. Open them from a service that signs
 in its own clients and sends the events to them. Do not open a

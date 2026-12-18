@@ -324,6 +324,17 @@ impl AsRef<[u8]> for Unread {
     }
 }
 
+/// Holds the bytes that parsing `body` builds, on top of the body's own;
+/// else the bytes that it needs in all.
+fn hold_parse(bytes: &mut Reservation, body: &[u8]) -> Result<(), usize> {
+    let total = body.len().saturating_add(ask::parse_bytes(body));
+    if bytes.hold(total, 0) {
+        Ok(())
+    } else {
+        Err(total)
+    }
+}
+
 /// The reply when the asks and answers in flight leave too few bytes for
 /// this ask's body.
 fn no_ask_bytes(format: Format, count: usize) -> Reply {
@@ -540,6 +551,10 @@ async fn receive_ask(
             return Err(format.errors(StatusCode::BAD_REQUEST, &[error]));
         }
     };
+    // The parse of a body of many small values builds far more than its bytes.
+    if let Err(count) = hold_parse(&mut bytes, &body) {
+        return Err(no_ask_bytes(format, count));
+    }
     let Some(turn) = take_turn(&served.turns) else {
         return Err(busy(format));
     };

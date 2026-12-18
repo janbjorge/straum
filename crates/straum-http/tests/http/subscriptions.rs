@@ -13,11 +13,14 @@ use std::num::NonZero;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use straum_app::Step;
+use straum_app::{Change, Step};
+use straum_domain::Identifier;
 use straum_http::ServeLimits;
 
 use crate::connections::{HANG_GUARD, answer_budget, ask_every_row, head_only, many_rows};
-use crate::fake::{COMMIT, Fake, HOUR, JAN_1, LIMITS, fake, loaded, writer, writer_with};
+use crate::fake::{
+    COMMIT, Fake, HOUR, JAN_1, LIMITS, fake, int, loaded, trip, writer, writer_with,
+};
 use crate::{
     Headers, SERVE_LIMITS, STATUS_CODE, ask, call, header, request_with, send, serve,
     serve_at_most, serve_limited, started,
@@ -388,12 +391,24 @@ fn third_hour_by_kind() -> String {
 /// with an `error` event: a retry cannot make it fit.
 #[test]
 fn a_later_event_past_the_most_bytes_of_one_event_ends_the_subscription() {
-    let mut writer = loaded();
-    let patch = concat!(
-        "id: 17/0\nevent: patch\ndata: ",
-        r#"{"upsert":[{"bucket":"2024-01-01T03:00:00Z","kind":1,"trips":1,"fare":1.00}],"delete":[]}"#,
-        "\n\n"
-    );
+    // Five kinds in the commit: a patch of five rows is large enough
+    // that the budget, which an ask body holds bytes of, can hold both.
+    let kinds = 1..=5;
+    let mut source = fake();
+    source.commits[0].changes = (kinds.clone())
+        .map(|kind| Change::Insert {
+            table: Identifier::new("trips").unwrap(),
+            row: trip(3, kind, 1, int(100)),
+        })
+        .collect();
+    let mut writer = writer_with(LIMITS, source);
+    writer.step().unwrap();
+    let rows = (kinds.map(|kind| {
+        format!(r#"{{"bucket":"2024-01-01T03:00:00Z","kind":{kind},"trips":1,"fare":1.00}}"#)
+    }))
+    .collect::<Vec<_>>()
+    .join(",");
+    let patch = format!("id: 17/0\nevent: patch\ndata: {{\"upsert\":[{rows}],\"delete\":[]}}\n\n");
     // One event may hold half of the budget: the `rows` event with no
     // row and its `as_of`, but not the patch.
     let max_bytes = patch.len() - 1;
@@ -480,9 +495,10 @@ fn a_subscription_ends_soon_after_a_stop() {
 }
 
 /// Bytes past one answer of every row that the budget has. They hold the
-/// body of an ask and the change of an `as_of`, but not the rows of
+/// body of an ask with the bytes that its parse builds, and the change
+/// of an `as_of`, but not the rows of
 /// [`by_hour`] and their event.
-const MARGIN: usize = 500;
+const MARGIN: usize = 1_000;
 
 /// The length of an answer of every row of [`many_rows`].
 fn every_row_length(writer: &straum_app::Writer<crate::fake::Fake>) -> usize {

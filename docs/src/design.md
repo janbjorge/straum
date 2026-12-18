@@ -441,8 +441,10 @@ is written, before hyper sends it. The permits go in the body's
 `Bytes`, because hyper drops the body once it queues the last frame.
 They come back when hyper sends the last byte or drops the connection,
 so a client that does not read holds its answer's bytes. An ask's body
-takes its permits from the same semaphore as its bytes come, and gives
-them back once it is parsed.
+takes its permits from the same semaphore as its bytes come. When the
+body is whole, `ask::parse_bytes` counts the values that it can hold,
+and the ask takes permits for the parse of each. The ask gives all
+of them back once it is parsed.
 
 The answer carries `as_of` from the `Lag`, the applied LSN in the
 `Straum-LSN` header, `Cache-Control: no-store` and
