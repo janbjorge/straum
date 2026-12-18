@@ -22,28 +22,17 @@ env:
   RUST: 1.100.0
 
 jobs:
-  format:
+  # The checks that read the source and the lock: fmt, lint, scripts and
+  # audit, in this order. A published advisory against a locked dependency
+  # fails the audit step, and with it a release.
+  static:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST }}
-          components: rustfmt
-      # just runs every check, as it does locally; this one needs no uv.
-      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
-        with:
-          tool: just
-      - run: just fmt --check
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: ${{ env.RUST }}
-          components: clippy
+          components: rustfmt, clippy
       # Dependencies only: rust-cache drops the workspace crates before it
       # saves, and keys on Cargo.lock and rustc. Only main saves, so a pull
       # request can't write what main reads. The image job builds cold.
@@ -51,40 +40,14 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # just runs every check, as it does locally; its crate recipes and
-      # scripts need uv.
+      # scripts need uv. The audit binary is the release, checked against the
+      # sum in the action's manifest, instead of a build from source.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: just,uv
+          tool: just,uv,cargo-audit@0.23.0
+      - run: just fmt --check
       - run: just lint all
-
-  architecture:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: ${{ env.RUST }}
-      # just runs every check, as it does locally; its crate recipes and
-      # scripts need uv.
-      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
-        with:
-          tool: just,uv
       - run: just scripts
-
-  # A published advisory against a locked dependency fails the run, and
-  # with it a release.
-  audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: ${{ env.RUST }}
-      # The release binary, checked against the sum in the action's manifest,
-      # instead of a build from source.
-      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
-        with:
-          tool: just,cargo-audit@0.23.0
       - run: just audit
 
   # The workspace tests on each major. 18, the tests' default, runs them
@@ -264,7 +227,7 @@ jobs:
   # index annotations come from the repository's description and license;
   # provenance and SBOM attestations are signed through GitHub OIDC.
   publish:
-    needs: [gate, format, lint, architecture, audit, test, correctness, chart, image, docs]
+    needs: [gate, static, test, correctness, chart, image, docs]
     if: needs.gate.outputs.publish == 'true'
     uses: docker/github-builder/.github/workflows/build.yml@bb1eb9fb69408ac52395fb21f49c6b52d564529a # v1.20.0
     permissions:
