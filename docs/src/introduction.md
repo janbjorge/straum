@@ -131,13 +131,12 @@ behind](performance.md#transactions).
 ## What it is not
 
 Straum is not a SQL engine, a replica, a cache or a durable store. It
-answers only what its spec declares, so it has no ad hoc queries, keeps
-no table rows and uses [no
-sketch](aggregates.md#median-and-percentiles). It keeps no table rows
-on disk. Each start loads every table again, unless the physical stream
-resumes from its [save file](save-file.md). A crash leaves no slot
-behind that holds write-ahead log (WAL). PostgreSQL stays the source of
-truth.
+answers only what its spec declares, so it has no ad hoc queries and
+uses [no sketch](aggregates.md#median-and-percentiles). It keeps no
+table rows on disk. Each start loads every table again, unless the
+physical stream resumes from its [save file](save-file.md). A crash
+leaves no slot behind that holds write-ahead log (WAL). PostgreSQL
+stays the source of truth.
 
 Straum supports PostgreSQL 17 and newer, and connects as a role that is
 not a superuser. The name is Nynorsk for a stream or current: Straum's
