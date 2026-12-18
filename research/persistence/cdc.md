@@ -1,9 +1,9 @@
 # CDC / stream systems over PostgreSQL: resume without a full re-snapshot
 
-Research date: 2026-12-07. This research examines how systems that read
-PostgreSQL resume after a restart. It examines where they keep state and
-source position, and if they store the two atomically. It also examines what
-forces a full re-snapshot. Last, it examines how they take a large initial
+Research date: 2026-12-07. This research covers how systems that read
+PostgreSQL resume after a restart. It covers where they keep state and
+source position, and if they store the two atomically. It also covers
+what forces a full re-snapshot, and how they take a large initial
 snapshot that does not block.
 
 Tags: **R** = I read it in the fetched primary source (the quote is verbatim).
