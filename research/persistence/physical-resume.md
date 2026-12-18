@@ -17,25 +17,26 @@ Sources:
 - PostgreSQL source: the local tree `/Users/janbjorge/src/postgres` has
   no `REL_18_STABLE` ref. All file:line references are `master` at
   commit `0f3b42ce806a1ed5a5bf9cbe23b9e3fc1bac9095` (2026-10-19;
-  `configure.ac` says `20devel`). The live check ran on PostgreSQL 18.7 and agrees with this source.
+  `configure.ac` says `20devel`). The live check ran on PostgreSQL 18.7
+  and agrees with this source.
 - Microsoft Learn pages for Azure Database for PostgreSQL flexible
   server, fetched 2026-12-07.
 
 ## TL;DR
 
-- **Option 1 works on PostgreSQL 18, with one condition.** A physical
+- Option 1 works on PostgreSQL 18, with one condition. A physical
   start at an LSN older than the new slot streams. A start on WAL that is
   gone fails with SQLSTATE `58P01`. The live check shows both (R).
-- **No WAL bloat is possible.** A temporary slot ends with its session.
+- No WAL bloat is possible. A temporary slot ends with its session.
   While Straum is down, only `wal_keep_size`, the last checkpoint and
   archiving hold WAL (R).
-- **The resume window on the production server is about 29 to 39
-  minutes after a save**, at the average WAL rate. Peaks make it shorter,
+- The resume window on the production server is about 29 to 39
+  minutes after a save, at the average WAL rate. Peaks make it shorter,
   down to about 19 minutes (I, from R settings). A longer outage gives a
   full load.
-- **The decoder must start at a checkpoint redo point.** The save must
+- The decoder must start at a checkpoint redo point. The save must
   record that redo LSN as well as the saved LSN (I, from R).
-- **Azure is the open risk.** No Microsoft Learn page says that an
+- Azure is the open risk. No Microsoft Learn page says that an
   external client can open a physical replication connection. An earlier
   live note saw `28000: no pg_hba.conf entry for replication connection`
   on an Azure test server (N). If that holds, `--wal physical` does not
@@ -603,21 +604,21 @@ After S, the same error is a stream failure, as today.
 
 ## Open points
 
-- **Azure physical replication (Q6).** Test `straum check --wal
+- Azure physical replication (Q6). Test `straum check --wal
   physical` with a `LOGIN REPLICATION` role on the Azure test server.
   This decides if Option 1, and `--wal physical`, run on Azure.
-- **The status update that protects the catch-up (Q1).** It comes from
+- The status update that protects the catch-up (Q1). It comes from
   the source. I did not test it live.
-- **The production values.** `checkpoint_timeout` 600 and
+- The production values. `checkpoint_timeout` 600 and
   `max_wal_size` 20480 MB come from the note of 2026-11-16, not from a
   new read. The WAL rate at peak hours is not measured. The window at peak
   is a model.
-- **`summarize_wal` on Azure.** Not found on Microsoft Learn.
-- **The `XX000` path of `CheckXLogRemoved`.** From the source only. The
+- `summarize_wal` on Azure. Not found on Microsoft Learn.
+- The `XX000` path of `CheckXLogRemoved`. From the source only. The
   live check gave `58P01` each time.
-- **No `REL_18_STABLE` in the local source tree.** The file:line
+- No `REL_18_STABLE` in the local source tree. The file:line
   references are `master` (20devel). The live check on 18.7 agrees on
   the behaviour that Option 1 needs.
-- **ADR-0027 rejects a temporary slot** for the logical stream. Option 1
+- ADR-0027 rejects a temporary slot for the logical stream. Option 1
   changes only the physical consequence. A decision needs its own record
   or a revision of ADR-0027.
