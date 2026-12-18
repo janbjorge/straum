@@ -98,7 +98,8 @@ pub(crate) enum ServerProblem {
     },
     /// The physical stream can't read pages compressed with zstd.
     WalCompressionZstd,
-    /// The physical stream reads text from pages as UTF-8.
+    /// The streams read text as UTF-8: the physical one from pages, the
+    /// logical one from `SQL_ASCII` bytes, which can be any bytes.
     Encoding {
         encoding: String,
     },
@@ -315,7 +316,7 @@ impl fmt::Display for ServerProblem {
                 .write_str("wal_compression is zstd; --wal physical reads off, pglz and lz4"),
             ServerProblem::Encoding { encoding } => write!(
                 formatter,
-                "the database's encoding is {encoding}; --wal physical reads UTF8 text"
+                "the database's encoding is {encoding}; Straum reads UTF8 text"
             ),
         }
     }

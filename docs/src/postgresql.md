@@ -141,6 +141,9 @@ does not support the replication connection.
 Straum's slot is temporary, so a failover of the server drops it.
 Straum then stops. Whatever runs it starts it again, with a new slot.
 
+A `SQL_ASCII` database keeps any byte, also bytes that are not UTF-8.
+Straum refuses it, as it refuses it for the physical WAL.
+
 ### Physical WAL
 
 Straum reads the WAL of PostgreSQL 17 to 19. The server needs
@@ -350,6 +353,7 @@ usage: publication straum leaves out generated column amount of public.events: A
 fact usage: Straum needs the whole old row of every update and delete: ALTER TABLE public.events REPLICA IDENTITY FULL
 dim accounts: Straum needs the whole old row of every update and delete: ALTER TABLE public.accounts REPLICA IDENTITY FULL
 usage: publication straum leaves out public.events: ALTER PUBLICATION straum ADD TABLE public.events
+the database's encoding is SQL_ASCII; Straum reads UTF8 text
 ```
 
 The physical WAL adds:
@@ -358,7 +362,7 @@ The physical WAL adds:
 full_page_writes is off; --wal physical needs on
 wal_compression is zstd; --wal physical reads off, pglz and lz4
 --wal physical reads the WAL of PostgreSQL 17 to 19, not 20; read it through logical decoding
-the database's encoding is LATIN1; --wal physical reads UTF8 text
+the database's encoding is LATIN1; Straum reads UTF8 text
 usage: public.events is unlogged, so the WAL holds none of its changes: ALTER TABLE public.events SET LOGGED
 usage: column kind of public.events is virtual, so the WAL holds no value of it; --wal physical needs it STORED
 ```

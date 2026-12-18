@@ -432,14 +432,16 @@ fn check_server(
             if catalog.wal_compression == "zstd" {
                 problems.push(Problem::Server(ServerProblem::WalCompressionZstd));
             }
-            // Pages hold text in the database's encoding, which the
-            // stream reads as UTF-8; a connection is sent text in it.
-            if catalog.server_encoding != "UTF8" {
-                problems.push(Problem::Server(ServerProblem::Encoding {
-                    encoding: catalog.server_encoding.clone(),
-                }));
-            }
         }
+    }
+    // Pages hold text in the database's encoding, which the physical
+    // stream reads as UTF-8; a connection is sent text in it. SQL_ASCII
+    // keeps any byte, so the logical stream refuses it too.
+    let physical = matches!(replication, Replication::Physical { .. });
+    if catalog.server_encoding == "SQL_ASCII" || (physical && catalog.server_encoding != "UTF8") {
+        problems.push(Problem::Server(ServerProblem::Encoding {
+            encoding: catalog.server_encoding.clone(),
+        }));
     }
 }
 

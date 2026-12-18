@@ -89,9 +89,27 @@ fn a_database_not_in_utf8_is_refused() {
     assert_eq!(
         check_lines(&spec, &catalog, "unpublished", PHYSICAL),
         Some(vec![
-            "the database's encoding is LATIN1; --wal physical reads UTF8 text".to_owned()
+            "the database's encoding is LATIN1; Straum reads UTF8 text".to_owned()
         ])
     );
+}
+
+/// A `SQL_ASCII` database keeps any byte, so the logical stream refuses
+/// it too; another encoding is sent to Straum as UTF8 and passes.
+#[test]
+fn sql_ascii_is_refused_for_the_logical_stream() {
+    let pg = postgres_at_replica(&tag());
+    let mut db = Db::new(&pg, "ascii", &tables("kind text"));
+    let spec = db.spec(SPEC);
+    let mut catalog = catalog::query(&mut db.connection, &spec, "unpublished").unwrap();
+    let refused = |catalog: &catalog::Catalog| {
+        let lines = check_lines(&spec, catalog, "unpublished", Replication::Logical);
+        lines.is_some_and(|lines| lines.iter().any(|line| line.contains("encoding")))
+    };
+    catalog.server_encoding = "LATIN1".into();
+    assert!(!refused(&catalog));
+    catalog.server_encoding = "SQL_ASCII".into();
+    assert!(refused(&catalog));
 }
 
 /// A writer's `wal_compression` can come from its role or its database,
