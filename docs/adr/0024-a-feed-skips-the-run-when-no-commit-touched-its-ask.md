@@ -70,14 +70,8 @@ The decision has these assumptions and limits:
   new ring.
 - Straum records a touch for each view and each `date_bin` bucket, not for
   each key value.
-- A dim change, a truncate, a load, a horizon that moves, a change that
-  fails, or a commit past 256 buckets touches the whole view. Then the
-  ask runs in full.
 - An ask with no time key, or with an open end, runs in full after any
   touch of its range.
-- A row with a null time changes no answer.
-- The ring keeps the last 1024 commits. An LSN before them runs the ask in
-  full.
 - A patch after a part upserts each row of the spans, also a row that did
   not change. So a patch is as large as the rows of the touched buckets.
 - A run in full compares the hashes of the rows, with the limits of
