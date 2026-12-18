@@ -202,3 +202,19 @@ def closing(code: str, opening: int) -> int:
             stack.pop()
         index += 1
     return index
+
+
+class ReadError(Exception):
+    """A file that no check can read: its message names the file."""
+
+
+def read(path: pathlib.Path, name: pathlib.Path) -> Source:
+    """The file `path` lexed. `name` is how a message shows the file.
+    ReadError if the file is not UTF-8, or a comment or literal never
+    closes."""
+    try:
+        return lex(path.read_text())
+    except UnicodeDecodeError:
+        raise ReadError(f"{name}: not UTF-8, so not read") from None
+    except LexError as error:
+        raise ReadError(f"{name}:{error.line}: {error}, so not read") from None

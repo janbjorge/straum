@@ -144,11 +144,9 @@ def check(domain: pathlib.Path, root: pathlib.Path) -> list[str]:
     for path in sorted(domain.rglob("*.rs")):
         name = path.relative_to(root)
         try:
-            sources[path] = rust_source.lex(path.read_text())
-        except UnicodeDecodeError:
-            errors.append(f"{name}: not UTF-8, so not read")
-        except rust_source.LexError as error:
-            errors.append(f"{name}:{error.line}: {error}, so not read")
+            sources[path] = rust_source.read(path, name)
+        except rust_source.ReadError as error:
+            errors.append(str(error))
     skipped = test_files(sources)
     for path, source in sources.items():
         if path in skipped:

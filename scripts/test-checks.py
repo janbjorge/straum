@@ -1082,7 +1082,7 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(doctor.llvm_tools(environ), why)
 
 
-def filter_errors(call: str) -> list[str]:
+def filter_errors(call: str, extra: dict[str, str] | None = None) -> list[str]:
     """The test filter check's errors over a justfile holding `call`, and
     a straum-pg with three tests in `tests::decoding`: two ignored and
     one not. One more test is in the inline module `pgoutput::tests`."""
@@ -1102,7 +1102,7 @@ def filter_errors(call: str) -> list[str]:
     }
     with tempfile.TemporaryDirectory() as folder:
         root = pathlib.Path(folder)
-        for relative, text in files.items():
+        for relative, text in {**files, **(extra or {})}.items():
             path = root / "crates" / "straum-pg" / "src" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
@@ -1118,6 +1118,13 @@ class TestFilterCheck(unittest.TestCase):
     def test_a_module_path_to_a_test_passes(self):
         call = '(test "straum-pg" "--" "tests::decoding::decodes_in_order")'
         self.assertEqual(filter_errors(call), [])
+
+    def test_a_file_that_never_closes_a_comment_is_an_error_not_a_crash(self):
+        call = '(test "straum-pg" "--" "tests::decoding::decodes_in_order")'
+        errors = filter_errors(call, {"broken.rs": "/* never closed\n"})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("broken.rs:1: line 1: block comment never closed", errors[0])
+        self.assertIn("so not read", errors[0])
 
     def test_part_of_a_test_name_passes_as_cargo_matches(self):
         call = '(test "straum-pg" "--lib" "at_random" "--" "--ignored")'

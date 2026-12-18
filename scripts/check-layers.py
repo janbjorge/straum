@@ -337,11 +337,9 @@ def check_file(file, folder, name, crates, root) -> list[str]:
     """The include and I/O rules for one Rust file of crate `name`."""
     shown = display(file, root)
     try:
-        source = rust_source.lex(file.read_text())
-    except UnicodeDecodeError:
-        return [f"{shown}: not UTF-8, so not read"]
-    except rust_source.LexError as error:
-        return [f"{shown}:{error.line}: {error}, so not read"]
+        source = rust_source.read(file, shown)
+    except rust_source.ReadError as error:
+        return [str(error)]
     kind = "dev" if file.relative_to(folder).parts[0] in TEST_FOLDERS else None
     errors = []
     for offset, base, is_code, text in pulled_in(file, source):

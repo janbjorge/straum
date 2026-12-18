@@ -48,13 +48,13 @@ def module_path(file: pathlib.Path, source_root: pathlib.Path) -> list[str]:
     return parts
 
 
-def test_names(crate: pathlib.Path) -> list[tuple[str, bool]]:
+def test_names(crate: pathlib.Path, root: pathlib.Path) -> list[tuple[str, bool]]:
     """The path of each `#[test] fn` under the crate's `src`, as cargo
     lists it, and whether the test is ignored."""
     source_root = crate / "src"
     names = []
     for file in sorted(source_root.rglob("*.rs")):
-        code = rust_source.lex(file.read_text()).code
+        code = rust_source.read(file, file.relative_to(root)).code
         modules = module_path(file, source_root)
         inline_spans = []
         for module in INLINE_MODULE.finditer(code):
@@ -87,7 +87,11 @@ def check(justfile: str, root: pathlib.Path) -> list[str]:
         if not folder.is_dir():
             errors.append(f"test {crate!r}: no crate folder {folder.relative_to(root)}")
             continue
-        names = test_names(folder)
+        try:
+            names = test_names(folder, root)
+        except rust_source.ReadError as error:
+            errors.append(f"test {crate!r}: {error}")
+            continue
         both = "--include-ignored" in arguments
         runs_ignored = "--ignored" in arguments
         kind = "test"
