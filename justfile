@@ -27,6 +27,9 @@ export STRAUM_TEST_POSTGRES := postgres
 # whose tests run their code
 changed := `scripts/changed-crates.py`
 
+# The commit this checkout is at, for local release builds
+git_version := trim_start_match(`git describe --tags --match 'v[0-9]*' --long --always --dirty`, "v")
+
 [private]
 default:
     @just --list --unsorted
@@ -137,10 +140,11 @@ tcp-cut *args:
 subscribe *args:
     bench/subscribe.py "$@"
 
-# Build the release binary at target/release/straum with a local version; --help lists the flags
+# Build the release binary at target/release/straum; STRAUM_VERSION overrides its version
 [group('try')]
 build *args:
-    scripts/build.py "$@"
+    STRAUM_VERSION={{ quote(env("STRAUM_VERSION", git_version)) }} \
+      cargo build --release --locked -p straum "$@"
 
 # Run Straum on a copy from straum plan --copy: just try SPEC --data DIR
 [group('try')]

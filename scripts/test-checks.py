@@ -64,7 +64,6 @@ changed = load("changed-crates")
 filters = load("check-test-filters")
 openapi = load("check-openapi")
 doctor = load("doctor")
-build = load("build")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
@@ -1227,60 +1226,35 @@ class CrateRecipes(unittest.TestCase):
                 self.assertNotIn("-p ", ran.stderr)
 
 
-class BuildScript(unittest.TestCase):
-    def test_local_version_adds_local_before_dirty(self):
-        cases = [
-            ("v0.26.0", "0.26.0-local"),
-            ("v0.26.0-dirty", "0.26.0-local-dirty"),
-            ("v0.26.0-3-gabc1234", "0.26.0-3-gabc1234-local"),
-            ("v0.26.0-3-gabc1234-dirty", "0.26.0-3-gabc1234-local-dirty"),
-            ("abc1234", "abc1234-local"),
-            ("abc1234-dirty", "abc1234-local-dirty"),
-        ]
-        for described, expected in cases:
-            with self.subTest(described=described):
-                self.assertEqual(build.local_version(described), expected)
-
-    def test_build_environment_precedence(self):
-        self.assertEqual(
-            build.build_environment({"PATH": "/bin"}, "v0.26.0"),
-            {"PATH": "/bin", "STRAUM_VERSION": "0.26.0-local"},
-        )
-        self.assertEqual(
-            build.build_environment({"STRAUM_VERSION": "9.9.9"}, "v0.26.0"),
-            {"STRAUM_VERSION": "9.9.9"},
-        )
-        self.assertEqual(
-            build.build_environment({"STRAUM_VERSION": ""}, "v0.26.0"),
-            {"STRAUM_VERSION": "0.26.0-local"},
-        )
-        self.assertEqual(
-            build.build_environment(
-                {"STRAUM_VERSION": "9.9.9"}, "v0.26.0", version="1.2.3-dev"
-            ),
-            {"STRAUM_VERSION": "1.2.3-dev"},
-        )
-        self.assertEqual(
-            build.build_environment({"PATH": "/bin"}, None),
-            {"PATH": "/bin"},
+class BuildRecipe(unittest.TestCase):
+    def just(self, *args: str, environ: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["just", "--justfile", str(SCRIPTS.parent / "justfile"), *args],
+            check=False,
+            text=True,
+            capture_output=True,
+            env=environ,
         )
 
-    def test_parse_args_and_cargo_command(self):
-        version, extra = build.parse_args(["--version", "1.0.0-local", "--offline"])
-        self.assertEqual(version, "1.0.0-local")
-        self.assertEqual(
-            build.cargo_command(extra),
-            ["cargo", "build", "--release", "--locked", "-p", "straum", "--offline"],
+    def test_git_version_uses_git_describe_without_v(self):
+        ran = self.just("--evaluate", "git_version")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertRegex(
+            ran.stdout.strip(),
+            r"^(\d+\.\d+\.\d+-\d+-g[0-9a-f]+|[0-9a-f]{7,})(-dirty)?$",
         )
-        _, forwarded = build.parse_args(["--", "--target", "aarch64-apple-darwin"])
-        self.assertEqual(forwarded, ["--target", "aarch64-apple-darwin"])
 
-    def test_git_describe_in_and_out_of_git(self):
-        described = build.git_describe()
-        self.assertIsNotNone(described)
-        self.assertNotEqual(described.strip(), "")
-        with tempfile.TemporaryDirectory() as folder:
-            self.assertIsNone(build.git_describe(pathlib.Path(folder)))
+    def test_build_passes_straum_version_and_respects_override(self):
+        without = {k: v for k, v in os.environ.items() if k != "STRAUM_VERSION"}
+        ran = self.just("-n", "build", environ=without)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("STRAUM_VERSION=", ran.stderr)
+        self.assertIn("cargo build --release --locked -p straum", ran.stderr)
+
+        with_override = {**os.environ, "STRAUM_VERSION": "9.9.9-custom"}
+        ran = self.just("-n", "build", environ=with_override)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("STRAUM_VERSION='9.9.9-custom'", ran.stderr)
 
 
 if __name__ == "__main__":
