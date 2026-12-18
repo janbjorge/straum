@@ -201,9 +201,9 @@ A single CRC-32C over a 1 GiB payload is past the HD=4 limit. Some 2-bit
 errors then go undetected. **I** from section 1.2. Random multi-bit
 damage still escapes with a probability near 2^-32. **I**.
 
-The rate of corruption in storage is low (section 3). The real risk is
-not a 2-bit pattern. The real risk is stale, misplaced, truncated or
-zeroed data that the CRC cannot see (section 2). **I**.
+The rate of corruption in storage is low (section 3). The main risk is
+stale, misplaced, truncated or zeroed data that the CRC cannot see
+(section 2), and not a 2-bit pattern. **I**.
 
 A section in many frames gives two gains. Each frame keeps HD=4 or
 better. A failed frame also tells which part is bad. **I**. Btrfs, ext4,
