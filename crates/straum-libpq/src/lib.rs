@@ -719,6 +719,8 @@ impl QueryResult {
         if let Some(detail) = self.field(pq::PG_DIAG_MESSAGE_DETAIL) {
             message = format!("{message}: {detail}");
         }
+        // A name in the text can hold a newline, which would fake a log line.
+        let message = one_line(&message);
         Error::Server { code, message }
     }
 
@@ -1004,6 +1006,35 @@ mod wire_tests {
         assert_eq!(received.data(), payload.as_slice());
         connection.set_read_timeout(Some(Duration::from_millis(30)));
         assert!(connection.try_read().unwrap().is_none());
+        drop(connection);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_error_is_one_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            read_query(&mut stream);
+            stream
+                .write_all(&message(
+                    b'E',
+                    b"SERROR\0C42P01\0Mno\nrelation\0Dthe\ndetail\0\0",
+                ))
+                .unwrap();
+            stream.write_all(&message(b'Z', b"I")).unwrap();
+            stream.flush().unwrap();
+        });
+        let mut connection = connect_local(port);
+        match connection.rows("SELECT 1") {
+            Err(Error::Server { code, message }) => {
+                assert_eq!(code, "42P01");
+                assert_eq!(message, "no relation: the detail");
+            }
+            other => panic!("{other:?}"),
+        }
         drop(connection);
         server.join().unwrap();
     }
