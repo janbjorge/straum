@@ -663,6 +663,10 @@ impl<'s> Partials<'s> {
         rows: &Counts,
         state: Option<&'s State>,
     ) {
+        // Group 0 is never finished, and a value set or list costs its merge.
+        if group == 0 {
+            return;
+        }
         let at = lane(cell, group);
         match (self, state) {
             (Partials::Count(counts), None) => counts[at] += rows.get(cell),
@@ -694,20 +698,15 @@ impl<'s> Partials<'s> {
                 values[at] = end.fold(values[at], end.bound(mins[cell], maxs[cell]));
                 seen[at] |= mins[cell] <= maxs[cell];
             }
-            (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) if group != 0 => {
+            (Partials::Distinct { seen, .. }, Some(State::Distinct(cells))) => {
                 seen[group as usize].meet(cells, cell);
             }
-            (Partials::Distinct { seen, .. }, Some(State::Extent { counts, .. })) if group != 0 => {
+            (Partials::Distinct { seen, .. }, Some(State::Extent { counts, .. })) => {
                 seen[group as usize].meet_numbers(&counts[cell]);
             }
-            (Partials::Percentile { values, .. }, Some(State::Extent { counts, .. }))
-                if group != 0 =>
-            {
+            (Partials::Percentile { values, .. }, Some(State::Extent { counts, .. })) => {
                 values[group as usize].meet(&counts[cell]);
             }
-            // Group 0 is never finished, and a value set or list costs its merge.
-            (Partials::Distinct { .. }, Some(State::Distinct(_) | State::Extent { .. }))
-            | (Partials::Percentile { .. }, Some(State::Extent { .. })) => {}
             (
                 Partials::Bools { flags, .. },
                 Some(State::Bools {
