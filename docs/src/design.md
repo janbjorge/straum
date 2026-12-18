@@ -577,43 +577,15 @@ with a check of each part, and makes each save durable (ADR-0026).
 `saved.rs` in the binary implements `Saved` on it, and puts the store
 in one section.
 
-A start first reads the origin from `Source::origin` (`origin.rs` in
-`straum-pg`). Then it reads the save file and deletes it, so that a
-resume that fails is never tried again. `decide` in `straum-app`
-(`resume.rs`) compares the origin of the save with the origin of this
-build, the spec and the server. Only the physical stream resumes, and
-each doubt gives a full load.
+In a start, `Source::origin` (`origin.rs` in `straum-pg`) gives the
+origin, and `decide` in `straum-app` (`resume.rs`) chooses a resume or
+a full load. For a resume, `Postgres::resume` in `straum-pg` streams
+from the saved redo point. `Postgres::redo` (`wal/redo.rs`) gives the
+safe redo point of a save, and the follow loop of the writer saves with
+it. Each step, each failure and each log line is in
+[A start from the save file](save-file.md#a-start-from-the-save-file)
+and [Saves while Straum runs](save-file.md#saves-while-straum-runs).
 
-For a resume, `Postgres::resume` in `straum-pg` makes a new temporary
-physical slot and streams from the saved redo point. A status update
-with that redo point goes to the server at once, so the slot holds the
-WAL of the catch-up. The pipeline skips each commit that ends at or
-below the saved LSN. The writer applies the commits after it to the
-saved store outside the lock, until the stream reaches where the server
-stood. Then it swaps the store in, as after a load, and
-`Step::Resumed` says so. No table loads.
-
-A resume can fail in two ways. A server that no longer holds the WAL
-sends `58P01`, and the source gives a `WalRemoved` error with the LSN
-that the stream reached. Before the saved LSN, `refused` gives a full
-load in the same start. A `WalRemoved` at or after the saved LSN fails
-the writer, as does a commit after the saved LSN that is not whole in
-the WAL read. Then Straum stops, and the next start loads in full,
-because the file is gone.
-
-A save needs a safe redo point, which the stream finds in
-`wal/redo.rs`. The first `RUNNING_XACTS` after a checkpoint record
-gives `next_xid`. A later one with an oldest running xid at or past it
-makes the redo point safe from that record on. Each transaction that
-runs then got its xid after the redo point, so a resume reads it whole.
-`Postgres::redo` gives the newest safe redo point for an applied LSN,
-or `None`.
-
-In the follow loop, the writer saves at each interval with the redo
-point of `Source::redo`, and skips the save on `None`. At a clean
-stop, `run` sets the flag of `Writer::stopper`. The next step reads
-the server's WAL, saves once and gives `Step::Stopped`. A failed
-reading fails the step, and the writer saves nothing.
 
 ## Model
 

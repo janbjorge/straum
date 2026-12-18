@@ -430,17 +430,27 @@ A start does these steps (`Writer` in `straum-app`):
 4. Call `decide`. A full load says its reason in the log, for example
    `loads each table in full: the server is on another timeline than
    the save file`.
-5. For a resume, stream from the saved redo point and skip each commit
-   at or below the saved LSN. Apply the commits after it to the saved
-   store, until the stream reaches where the server stood when the
-   resume began. Then swap the store in.
+   Only the physical stream resumes, and each doubt gives a full load.
+5. For a resume, `Postgres::resume` in `straum-pg` makes a new
+   temporary physical slot and streams from the saved redo point. A
+   status update with that redo point goes to the server at once, so
+   the slot holds the WAL of the catch-up. Skip each commit at or below
+   the saved LSN. Apply the commits after it to the saved store,
+   outside the lock of the store, until the stream reaches where the
+   server stood when the resume began. Then swap the store in, as after a
+   load, and `Step::Resumed` says so. No table loads.
 
 Until step 5 ends, Straum is in the loading state, as during a full
 load. `/readyz` says `not ready: loading`, and asks get 503
-([States](deploy.md#states)). If the server removed the WAL from the
-saved redo point before the stream reached the saved LSN, the same
-start loads in full. Each other failure stops Straum, and the next
-start loads in full because the file is gone.
+([States](deploy.md#states)).
+
+A resume can fail in two ways. A server that no longer holds the WAL
+sends `58P01`, and the source gives a `WalRemoved` error with the LSN
+that the stream reached. Before the saved LSN, `refused` gives a full
+load in the same start. A `WalRemoved` at or after the saved LSN fails
+the writer, as does a commit after the saved LSN that is not whole in
+the WAL read. Then Straum stops, and the next start loads in full,
+because the file is gone. Each other failure stops Straum too.
 
 ### Saves while Straum runs
 
@@ -458,10 +468,20 @@ straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
 straum: skipped a save at 0/17BE3F8: the stream knows no safe redo point yet
 ```
 
+A save needs a safe redo point, which the stream finds in
+`wal/redo.rs`. The first `RUNNING_XACTS` after a checkpoint record
+gives `next_xid`. A later one with an oldest running xid at or past it
+makes the redo point safe from that record on. Each transaction that
+runs then got its xid after the redo point, so a resume reads it whole.
+`Postgres::redo` gives the newest safe redo point for an applied LSN,
+or `None`.
+
 A stop with SIGTERM or SIGINT saves one more time, after the asks in
-flight end. The writer reads the server's WAL, saves as above and
-applies no more commits. Thus a restart catches up only on the WAL
-written after the stop. A WAL reading that fails gives no save, and the
+flight end. `run` sets the flag of `Writer::stopper`. The next step of
+the writer reads the server's WAL, saves as above, gives
+`Step::Stopped` and applies no more commits. Thus a restart catches up
+only on the WAL written after the stop. A WAL reading that fails gives
+no save, and the
 process exits 1 as on each other failure. Straum waits 10 seconds at
 most for this save, also after a second signal. A save that does not
 end in time keeps the file of the last save, and the log says:
