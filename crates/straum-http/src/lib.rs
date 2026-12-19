@@ -124,12 +124,12 @@ pub const OPEN_FILES: usize = 1024;
 /// The open files Straum holds for itself at most. Measured on
 /// 2026-11-28 with PostgreSQL 18 and `--health-listen`, the logical
 /// stream held 19. With `--save-dir`, the lock file adds one for the
-/// life of Straum, and a save or a resume adds two at once: the temp file
-/// or the save file, and the directory (counted in the code on
-/// 2026-12-18, not measured). Two more cover the root certificate file
-/// that a TLS connection reads when it starts, for the writer and the
-/// watchdog, which can connect at the same time. The value keeps a margin
-/// above the measured 19 and these counts.
+/// life of Straum, and a save or a read of the save file adds two at
+/// once: the temp file or the save file, and the directory (counted in
+/// the code on 2026-12-18, not measured). Two more cover the root
+/// certificate file that a TLS connection reads when it starts, for the
+/// writer and the watchdog, which can connect at the same time. The
+/// value keeps a margin above the measured 19 and these counts.
 pub const OWN_FILES: usize = 27;
 /// The connections `straum run` serves at once: each holds a file
 /// descriptor, and its answer within `max_answer_bytes`. With the health

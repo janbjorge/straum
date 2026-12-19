@@ -2,9 +2,7 @@
 //! changes its tables and logs what pgoutput would send. The `Fake`
 //! source reads the database as a slot would: it loads the tables as of
 //! the stream's start, then hands out the logged commits one by one.
-//! Every commit logged and not handed out yet counts as queued. A resume
-//! hands out each logged commit after the saved LSN, unless the database
-//! removed the WAL from the redo point.
+//! Every commit logged and not handed out yet counts as queued.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -16,7 +14,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use straum_app::{
     Change, Commit, Drift, Estimate, LoadCounts, Lsn, Opened, Origin, Source, SourceError, Wal,
-    WalRemoved,
 };
 use straum_domain::{ColumnType, Datum, Identifier, RowError, Spec, Store};
 
@@ -134,12 +131,6 @@ pub struct Database {
     pub clock: Duration,
     /// What a start reads as the origin of the server and the spec.
     pub origin: Origin,
-    /// The WAL before this LSN is gone: a resume from before it fails.
-    pub removed: Lsn,
-    /// The stream knows no redo point, as before its first checkpoint.
-    pub no_redo: bool,
-    /// The resumes that streamed.
-    pub resumes: usize,
 }
 
 /// A source over a shared [`Database`], so a test can write while the app
@@ -203,9 +194,6 @@ impl Database {
                 format: Store::FORMAT_FINGERPRINT,
                 schema: [2; 32],
             },
-            removed: Lsn(0),
-            no_redo: false,
-            resumes: 0,
         }
     }
 
@@ -477,30 +465,5 @@ impl Source for Fake {
         let mut database = self.database.borrow_mut();
         database.connect()?;
         Ok(time(database.lsn()) + database.clock)
-    }
-
-    fn resume(&mut self, _spec: &Spec, from: Lsn, skip_through: Lsn) -> Result<(), SourceError> {
-        let mut database = self.database.borrow_mut();
-        database.connect()?;
-        if from < database.removed {
-            return Err(Box::new(WalRemoved { reached: from }));
-        }
-        database.resumes += 1;
-        let next = database
-            .log
-            .iter()
-            .take_while(|commit| commit.lsn <= skip_through);
-        self.stream = Some(Stream {
-            start: skip_through,
-            next: next.count(),
-            applied: skip_through,
-        });
-        Ok(())
-    }
-
-    /// The commit before `applied`: commits are 10 apart.
-    fn redo(&self, applied: Lsn) -> Option<Lsn> {
-        let database = self.database.borrow();
-        (!database.no_redo).then(|| Lsn(applied.0 - 10))
     }
 }

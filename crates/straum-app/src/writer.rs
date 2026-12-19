@@ -6,15 +6,13 @@
 //! behind the progress's lock, so they never wait on an ask. The store is
 //! advanced to the snapshot's time before the load, and to each commit's
 //! time before its changes, so a width kept only for a time drops what
-//! falls behind it. With a [`Saved`] port, a start resumes from the save
-//! file when [`decide`] allows it, and the writer saves the store at an
-//! interval and once more at a clean stop (ADR-0027). A reloading writer
-//! serves the save when [`serve`] allows it, and saves after each swap.
+//! falls behind it. With a [`Saved`] port, a reloading writer serves
+//! the save file when [`serve`] allows it, and saves the store after
+//! each swap (ADR-0027).
 
 use std::fmt;
 use std::mem;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +23,7 @@ use crate::lag::Lag;
 use crate::loading::{Load, Loading, loaded, loads, planned};
 use crate::memory::Memory;
 use crate::rate::Applying;
-use crate::resume::{Origin, Reason, Save, Start, WalRemoved, decide, refused, serve};
+use crate::resume::{Origin, Reason, Save, serve};
 use crate::saved::{SaveError, Saved};
 use crate::source::{Change, Commit, Drift, Lsn, Opened, Source, SourceError, Wal};
 
@@ -33,7 +31,7 @@ const STARTED: &str = "the writer applies commits only to a started stream";
 
 const FAILED: &str = "a writer that failed takes no more steps: start a new one";
 
-const SAVING: &str = "the writer resumes only with a save file";
+const SAVING: &str = "the writer serves only with a save file";
 
 /// How long after a reading of the server's WAL ends the writer reads it
 /// again. The lag can look up to this much longer than it is.
@@ -44,16 +42,9 @@ const APPLY_BUDGET: Duration = Duration::from_millis(10);
 
 const BYTES_PER_MIB: u32 = 1 << 20;
 
-/// How often a writer that waits for a reload round reads the stop flag.
-const STOP_POLL: Duration = Duration::from_millis(100);
-
 /// How many stores live during a reload round: the served store and
 /// the new store.
 const STORES_IN_A_ROUND: u64 = 2;
-
-/// The redo point of a reload save. A stream that took the file by
-/// mistake would ask for WAL from 0/0, which the server no longer holds.
-const RELOAD_REDO: Lsn = Lsn(0);
 
 /// Reads the source and keeps an [`App`] in step with it: the loop that
 /// does the I/O. One writer per app, and one stream per writer: a writer
@@ -75,8 +66,6 @@ pub struct Writer<S> {
     /// The save file, when the writer saves. `None` loads each start in
     /// full and saves nothing.
     saving: Option<Saving>,
-    /// Set by another thread at a clean stop: see [`Writer::stopper`].
-    stop: Arc<AtomicBool>,
     /// The interval of reload rounds, when the writer reloads in place of
     /// a stream: see [`Writer::reloading`].
     reload: Option<Reload>,
@@ -95,12 +84,9 @@ struct Reload {
     taken: Option<SystemTime>,
 }
 
-/// The save file and when the next save falls due.
+/// The save file of a reloading writer.
 struct Saving {
     saved: Box<dyn Saved + Send>,
-    every: Duration,
-    /// The interval after the last save ends, or after the start.
-    due_at: Instant,
     /// What the start read from the source, written in each save.
     origin: Option<Origin>,
 }
@@ -129,15 +115,8 @@ fn report_nothing(_line: &str) {}
 pub enum Step {
     /// Loaded every table from a new stream that starts here.
     Started(Lsn),
-    /// Took the cells from the save file, and applied each commit after
-    /// it up to here, where the server stood as the resume began.
-    Resumed(Lsn),
     /// Applied the commits queued, the last of which ends here.
     Applied(Lsn),
-    /// Read the server's WAL, saved the store once if saves are on, and
-    /// applied nothing: the stop that [`Writer::stopper`] asked for. A
-    /// reloading writer reads no WAL and saves nothing at a stop.
-    Stopped,
     /// Loaded every table again and swapped in the new store, which
     /// holds each commit up to here.
     Reloaded(Lsn),
@@ -204,16 +183,6 @@ fn apply_commit(
     Ok(())
 }
 
-/// The full load that a refusal of the WAL of a resume gives, when the
-/// stream had not reached the saved LSN `skip_through` (ADR-0027).
-fn removed(error: &Error, skip_through: Lsn) -> Option<Reason> {
-    let Error::Source(error) = error else {
-        return None;
-    };
-    let removed = error.downcast_ref::<WalRemoved>()?;
-    refused(skip_through, removed.reached)
-}
-
 /// `at` in Unix seconds, rounded down, so a time before 1970 falls in the
 /// second it is in; a time past `i64` stops at its end.
 fn unix_seconds(at: SystemTime) -> i64 {
@@ -259,20 +228,18 @@ impl<S: Source> Writer<S> {
             wal_due_at: Instant::now(),
             report: report_nothing,
             saving: None,
-            stop: Arc::default(),
             reload: None,
         }
     }
 
-    /// The writer, with each start reading `saved` and each `every` a
-    /// save to it. The physical stream resumes from the file, and a
-    /// reloading writer serves it. The logical stream cannot resume.
+    /// The writer, with each reload start reading `saved` and each swap
+    /// a save to it. Only a reloading writer reads or writes the file:
+    /// the logical stream cannot resume. On a writer that does not
+    /// reload, it has no effect.
     #[must_use]
-    pub fn saving(self, saved: Box<dyn Saved + Send>, every: Duration) -> Writer<S> {
+    pub fn saving(self, saved: Box<dyn Saved + Send>) -> Writer<S> {
         let saving = Saving {
             saved,
-            every,
-            due_at: Instant::now() + every,
             origin: None,
         };
         Writer {
@@ -307,14 +274,6 @@ impl<S: Source> Writer<S> {
         Writer { report, ..self }
     }
 
-    /// The flag that stops the writer. Set it at a clean stop: the next
-    /// step that follows the stream reads the server's WAL, saves once
-    /// if saves are on, and gives [`Step::Stopped`]. A load or a resume
-    /// in progress ends first. A failed step saves nothing.
-    pub fn stopper(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop)
-    }
-
     /// The app this writer keeps in step, for asks.
     pub fn app(&self) -> &App {
         &self.app
@@ -326,10 +285,9 @@ impl<S: Source> Writer<S> {
     /// queue is empty or a reading of the WAL is due. The wait for the lock
     /// does not count, so a long ask delays the reading and not the batch.
     /// After an error Straum is not ready and the writer is done: Straum
-    /// starts again with a new app and writer, from a new stream. Once the
-    /// flag of [`Writer::stopper`] is set, a step that follows the stream
-    /// gives [`Step::Stopped`]. A writer of [`Writer::reloading`] waits
-    /// for the next round in place of a commit.
+    /// starts again with a new app and writer, from a new stream. A writer
+    /// of [`Writer::reloading`] waits for the next round in place of a
+    /// commit.
     ///
     /// # Panics
     ///
@@ -359,27 +317,19 @@ impl<S: Source> Writer<S> {
     }
 
     /// Loads every dim and fact into a new store outside the lock, then
-    /// swaps it in. A reloading writer then saves it.
+    /// swaps it in. A reloading writer first serves the save file when
+    /// [`serve`] allows it, and saves each new store.
     fn start(&mut self) -> Result<Step, Error> {
         let spec = Spec::clone(&self.app.spec);
-        let every = self.reload.as_ref().map(|reload| reload.every);
-        if self.saving.is_some() {
-            match every {
-                Some(every) => {
-                    if let Some(lsn) = self.served(&spec, every)? {
-                        return Ok(Step::Served(lsn));
-                    }
-                }
-                None => {
-                    if let Some(lsn) = self.resumed(&spec)? {
-                        return Ok(Step::Resumed(lsn));
-                    }
-                }
-            }
+        if let Some(every) = self.reload.as_ref().map(|reload| reload.every)
+            && self.saving.is_some()
+            && let Some(lsn) = self.served(&spec, every)?
+        {
+            return Ok(Step::Served(lsn));
         }
         let lsn = self.load_all(&spec)?;
         if self.reload.is_some() {
-            self.save_swapped();
+            self.save();
             Ok(Step::Reloaded(lsn))
         } else {
             Ok(Step::Started(lsn))
@@ -400,45 +350,6 @@ impl<S: Source> Writer<S> {
         };
         saving.saved.delete().map_err(Error::Save)?;
         Ok(header)
-    }
-
-    /// Reads the save file, then deletes it, so that a resume that fails
-    /// never repeats: the next start loads in full. Resumes when
-    /// [`decide`] allows it, and gives where the stream stands. `None`
-    /// loads each table in full.
-    fn resumed(&mut self, spec: &Spec) -> Result<Option<Lsn>, Error> {
-        let origin = self.source.origin(spec)?;
-        self.saving.as_mut().expect(SAVING).origin = Some(origin);
-        let header = self.header()?;
-        let saving = self.saving.as_mut().expect(SAVING);
-        // The store decodes only after `decide` accepts the header.
-        let reason = match decide(header.as_ref(), &origin) {
-            Start::Resume { from, skip_through } => match saving.saved.store(spec) {
-                Ok(store) => {
-                    (self.report)(&format!(
-                        "resumes from the save file at {skip_through}; streams from the redo point {from}"
-                    ));
-                    match self.resume(spec, store, from, skip_through) {
-                        Ok(lsn) => return Ok(Some(lsn)),
-                        Err(error) => match removed(&error, skip_through) {
-                            Some(reason) => reason,
-                            None => return Err(error),
-                        },
-                    }
-                }
-                Err(error) => {
-                    (self.report)(&format!("cannot use the save file: {error}"));
-                    Reason::NoFile
-                }
-            },
-            Start::Load { reason } => {
-                saving.saved.forget();
-                reason
-            }
-        };
-
-        (self.report)(&format!("loads each table in full: {reason}"));
-        Ok(None)
     }
 
     /// Reads the save file of a reload, then deletes it, and serves its
@@ -499,48 +410,7 @@ impl<S: Source> Writer<S> {
             reload.due_at = opened + every;
             reload.taken = save.taken;
         }
-        self.save_swapped();
-    }
-
-    /// Streams from the redo point `from` and applies each commit after
-    /// `skip_through` to the saved store outside the lock, until the
-    /// stream reaches where the server stood as the resume began. Asks
-    /// get not ready until then, as during a load. Then it swaps the
-    /// store in.
-    fn resume(
-        &mut self,
-        spec: &Spec,
-        mut store: Store,
-        from: Lsn,
-        skip_through: Lsn,
-    ) -> Result<Lsn, Error> {
-        let opened = Instant::now();
-        self.source.resume(spec, from, skip_through)?;
-        let target = self.read_wal()?.written;
-        let mut applied = skip_through;
-        let mut last_advanced = None;
-        // The first reading after the queue is empty is due at once.
-        self.wal_due_at = Instant::now();
-        loop {
-            while let Some(commit) = self.source.next_commit(Duration::ZERO)? {
-                apply_commit(&mut store, &mut last_advanced, &commit)?;
-                applied = commit.lsn;
-            }
-            // Check WAL right away once `applied` reaches `target` so the
-            // resume does not wait out `WAL_EVERY`.
-            if (applied >= target || Instant::now() >= self.wal_due_at)
-                && self.read_wal()?.applied >= target
-            {
-                break;
-            }
-            let wait = self.wal_due_at.saturating_duration_since(Instant::now());
-            if let Some(commit) = self.source.next_commit(wait)? {
-                apply_commit(&mut store, &mut last_advanced, &commit)?;
-                applied = commit.lsn;
-            }
-        }
-        self.follow(store, applied, opened, last_advanced)?;
-        Ok(applied)
+        self.save();
     }
 
     /// Loads every dim and fact into a new store outside the lock, then
@@ -663,19 +533,10 @@ impl<S: Source> Writer<S> {
         Ok(())
     }
 
-    /// Waits until the round falls due at `due_at`, then runs it. A stop
-    /// ends the wait, but not a round in progress.
+    /// Waits until the round falls due at `due_at`, then runs it.
     fn reload_next(&mut self, due_at: Instant) -> Step {
-        loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return Step::Stopped;
-            }
-            let now = Instant::now();
-            if now >= due_at {
-                return self.round();
-            }
-            thread::sleep((due_at - now).min(STOP_POLL));
-        }
+        thread::sleep(due_at.saturating_duration_since(Instant::now()));
+        self.round()
     }
 
     /// Loads every table into a new store beside the served one, then
@@ -709,7 +570,7 @@ impl<S: Source> Writer<S> {
                 if let Some(reload) = &mut self.reload {
                     reload.fitted = true;
                 }
-                self.save_swapped();
+                self.save();
                 Step::Reloaded(lsn)
             }
             Err(error) => {
@@ -727,17 +588,9 @@ impl<S: Source> Writer<S> {
 
     fn apply_next(&mut self) -> Result<Step, Error> {
         loop {
-            let stopping = self.stop.load(Ordering::Relaxed);
-            // At a stop, the reading shows that the stream still works:
-            // a failed reading fails the step and saves nothing.
-            if stopping || Instant::now() >= self.wal_due_at {
+            if Instant::now() >= self.wal_due_at {
                 self.take_wal_reading()?;
             }
-            if stopping {
-                self.save();
-                return Ok(Step::Stopped);
-            }
-            self.save_if_due();
             let wait = self.wal_due_at.saturating_duration_since(Instant::now());
             if let Some(first) = self.source.next_commit(wait)? {
                 return self.apply_batch(first).map(Step::Applied);
@@ -795,30 +648,11 @@ impl<S: Source> Writer<S> {
         Ok(last_lsn)
     }
 
-    /// Saves the store once the interval has passed since the last save
-    /// ended.
-    fn save_if_due(&mut self) {
-        if let Some(saving) = &self.saving
-            && Instant::now() >= saving.due_at
-        {
-            self.save();
-        }
-    }
-
-    /// Saves the store after a swap of a reload, unless a stop came: the
-    /// reload mode makes no last save.
-    fn save_swapped(&mut self) {
-        if !self.stop.load(Ordering::Relaxed) {
-            self.save();
-        }
-    }
-
-    /// Saves the store at the last commit applied, when saves are on. A
-    /// save holds the store's lock for reading: asks go on, and the writer
-    /// applies nothing until it ends. A save of a stream needs a redo
-    /// point from the stream, and the save is skipped without one. A save
-    /// of a reload holds the snapshot time of the store in its place. A
-    /// failed save keeps the old file, and Straum goes on.
+    /// Saves the store of a reload at the last commit applied, with the
+    /// snapshot time of the store, when saves are on. A save holds the
+    /// store's lock for reading: asks go on, and the writer applies
+    /// nothing until it ends. A failed save keeps the old file, and
+    /// Straum goes on.
     fn save(&mut self) {
         let Some(saving) = &mut self.saving else {
             return;
@@ -830,35 +664,16 @@ impl<S: Source> Writer<S> {
         let state = self.app.read();
         let lsn = state.applied.expect(STARTED);
         let taken = self.reload.as_ref().and_then(|reload| reload.taken);
-        let redo = match taken {
-            Some(_) => Some(RELOAD_REDO),
-            None => self.source.redo(lsn),
-        };
-        let line = match redo {
-            None => format!("skipped a save at {lsn}: the stream knows no safe redo point yet"),
-            Some(redo) => {
-                let clock = Instant::now();
-                let save = Save {
-                    lsn,
-                    redo,
-                    origin,
-                    taken,
-                };
-                let point = match taken {
-                    Some(_) => String::new(),
-                    None => format!(" with the redo point {redo}"),
-                };
-                match saving.saved.write(&save, &state.store) {
-                    Ok(()) => format!(
-                        "saved the store at {lsn}{point} in {:.1} s",
-                        clock.elapsed().as_secs_f64()
-                    ),
-                    Err(error) => format!("the save at {lsn} failed: {error}"),
-                }
-            }
+        let clock = Instant::now();
+        let save = Save { lsn, origin, taken };
+        let line = match saving.saved.write(&save, &state.store) {
+            Ok(()) => format!(
+                "saved the store at {lsn} in {:.1} s",
+                clock.elapsed().as_secs_f64()
+            ),
+            Err(error) => format!("the save at {lsn} failed: {error}"),
         };
         drop(state);
-        saving.due_at = Instant::now() + saving.every;
         (self.report)(&line);
     }
 
@@ -908,7 +723,7 @@ pub enum Error {
         retained: u64,
         limit: u64,
     },
-    /// The save file could not be deleted at the start. A resume that
+    /// The save file could not be deleted at the start. A serve that
     /// fails could then repeat, so Straum stops.
     Save(SaveError),
 }
@@ -1146,7 +961,6 @@ mod tests {
         fn header(&mut self) -> Result<Option<Save>, SaveError> {
             Ok(Some(Save {
                 lsn: Lsn(200),
-                redo: Lsn(150),
                 origin: ORIGIN,
                 taken: None,
             }))
@@ -1173,9 +987,8 @@ mod tests {
         fn header(&mut self) -> Result<Option<Save>, SaveError> {
             Ok(Some(Save {
                 lsn: Lsn(200),
-                redo: Lsn(150),
                 origin: self.0,
-                taken: None,
+                taken: Some(SystemTime::UNIX_EPOCH),
             }))
         }
 
@@ -1197,7 +1010,10 @@ mod tests {
         }
     }
 
-    /// A header that `decide` refuses never decodes the store.
+    /// The reload interval of the tests of a save file.
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// A header that `serve` refuses never decodes the store.
     #[test]
     fn a_refused_header_never_reads_the_store() {
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1207,32 +1023,29 @@ mod tests {
         };
         let forgets = Arc::new(AtomicUsize::new(0));
         let saved = Counted(origin, reads.clone(), forgets.clone());
-        let mut writer =
-            Writer::new(app(), Behind { given: Lsn(200) }).saving(Box::new(saved), Duration::ZERO);
-        assert!(matches!(writer.step().unwrap(), Step::Started(_)));
+        let writer = Writer::new(app(), Serving).reloading(EVERY);
+        let mut writer = writer.saving(Box::new(saved));
+        assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         assert_eq!(forgets.load(Ordering::SeqCst), 1);
     }
 
-    /// A header that `decide` accepts reads the store once.
+    /// A header that `serve` accepts reads the store once.
     #[test]
     fn an_accepted_header_reads_the_store_once() {
         let reads = Arc::new(AtomicUsize::new(0));
         let saved = Counted(ORIGIN, reads.clone(), Arc::default());
-        let mut writer =
-            Writer::new(app(), Behind { given: Lsn(200) }).saving(Box::new(saved), Duration::ZERO);
-        assert_eq!(writer.step().unwrap(), Step::Resumed(Lsn(300)));
+        let writer = Writer::new(app(), Serving).reloading(EVERY);
+        let mut writer = writer.saving(Box::new(saved));
+        assert_eq!(writer.step().unwrap(), Step::Served(Lsn(200)));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
-    /// A resume whose stream gives its one commit, at 300, only after a
-    /// wait: the server is at 300, and the stream reaches it only with
-    /// that commit.
-    struct Behind {
-        given: Lsn,
-    }
+    /// A source that reads the origin of the save files of these tests,
+    /// on a server whose clock stands at the epoch.
+    struct Serving;
 
-    impl Source for Behind {
+    impl Source for Serving {
         fn open(&mut self, spec: &Spec) -> Result<Opened, SourceError> {
             StandingStill.open(spec)
         }
@@ -1251,61 +1064,31 @@ mod tests {
         }
 
         fn next_commit(&mut self, wait: Duration) -> Result<Option<Commit>, SourceError> {
-            if wait.is_zero() {
-                return Ok(None);
-            }
-            assert_ne!(
-                self.given,
-                Lsn(300),
-                "resume waited {wait:?} after reaching target"
-            );
-            self.given = Lsn(300);
-            Ok(Some(Commit {
-                lsn: self.given,
-                committed: SystemTime::UNIX_EPOCH,
-                changes: Vec::new(),
-            }))
+            StandingStill.next_commit(wait)
         }
 
         fn wal(&mut self) -> Result<Wal, SourceError> {
-            Ok(Wal {
-                written: Lsn(300),
-                applied: self.given,
-                restart: Lsn(150),
-            })
+            StandingStill.wal()
         }
 
         fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
             Ok(ORIGIN)
         }
 
-        fn resume(&mut self, _spec: &Spec, _from: Lsn, _skip: Lsn) -> Result<(), SourceError> {
-            Ok(())
+        fn clock(&mut self) -> Result<SystemTime, SourceError> {
+            Ok(SystemTime::UNIX_EPOCH)
         }
     }
 
-    /// A resume waits for the stream until it reaches where the server
-    /// stood, and asks stay not ready meanwhile.
+    /// A source that cannot read an origin fails a reload start with a
+    /// save file.
     #[test]
-    fn a_resume_waits_for_the_stream_to_reach_the_server() {
-        let source = Behind { given: Lsn(200) };
-        let mut writer = Writer::new(app(), source).saving(Box::new(Kept), Duration::ZERO);
-        assert!(!writer.app().status().ready);
-        assert_eq!(writer.step().unwrap(), Step::Resumed(Lsn(300)));
-        assert_eq!(writer.app().status().applied, Some(Lsn(300)));
-    }
-
-    /// A source that cannot resume fails a start with a save file, and
-    /// gives no redo point.
-    #[test]
-    fn a_source_without_a_resume_cannot_start_from_a_save_file() {
-        let mut writer = Writer::new(app(), StandingStill).saving(Box::new(Kept), Duration::ZERO);
+    fn a_source_without_an_origin_cannot_start_from_a_save_file() {
+        let writer = Writer::new(app(), StandingStill).reloading(EVERY);
+        let mut writer = writer.saving(Box::new(Kept));
         let error = writer.step().unwrap_err().to_string();
-        assert_eq!(error, "this source cannot resume from a save file");
-        let spec = app().spec.as_ref().clone();
-        let resumed = StandingStill.resume(&spec, Lsn(1), Lsn(2)).unwrap_err();
-        assert_eq!(resumed.to_string(), error);
-        assert_eq!(StandingStill.redo(Lsn(2)), None);
+        assert_eq!(error, "this source cannot use a save file");
+        assert_eq!(StandingStill.clock().unwrap_err().to_string(), error);
     }
 
     /// A source whose server never answers.
@@ -1695,18 +1478,5 @@ mod tests {
             fresh.horizons("trips").unwrap()[0].kept_from,
             Some(11 * i64::try_from(DAY).unwrap())
         );
-    }
-
-    /// `Writer::resume` becomes ready promptly once `applied >= target`
-    /// without waiting out a full `WAL_EVERY` interval.
-    #[test]
-    fn a_resume_finishes_promptly_once_applied_reaches_target() {
-        let source = Behind { given: Lsn(200) };
-        let mut writer = Writer::new(app(), source).saving(Box::new(Kept), Duration::ZERO);
-        let started = Instant::now();
-        assert_eq!(writer.step().unwrap(), Step::Resumed(Lsn(300)));
-        let elapsed = started.elapsed();
-        assert!(elapsed < WAL_EVERY / 2, "resume stalled for {elapsed:?}");
-        assert_eq!(writer.app().applied(), Some(Lsn(300)));
     }
 }

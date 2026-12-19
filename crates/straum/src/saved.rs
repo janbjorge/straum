@@ -201,7 +201,6 @@ fn write(directory: &Directory, save: &Save, store: &Store) -> Result<(), String
 fn save_of(header: &Header) -> Save {
     Save {
         lsn: Lsn(header.lsn),
-        redo: Lsn(header.redo),
         origin: Origin {
             system: header.system_identifier,
             timeline: header.timeline,
@@ -216,7 +215,6 @@ fn save_of(header: &Header) -> Save {
 fn header_of(save: &Save) -> Header {
     Header {
         lsn: save.lsn.0,
-        redo: save.redo.0,
         timeline: save.origin.timeline,
         system_identifier: save.origin.system,
         spec_hash: save.origin.spec_hash,

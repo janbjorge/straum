@@ -1,23 +1,19 @@
-//! The save file against a reference (ADR-0027). Random writes, restarts,
-//! removed WAL, a changed schema, damaged files and failed saves. A
-//! start must resume exactly when the reference rules allow it, and
-//! delete the file in each case. Each step must answer as a fresh load
-//! of the database at the same LSN. Each file must hold the store at its
-//! LSN, with the redo point that the stream gave.
+//! The save file of the reload mode (ADR-0027): a start serves a young
+//! save, and each swap writes a new one. A start deletes the file in
+//! each case. A served store must answer as a fresh load of the
+//! database at the saved LSN.
 
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use straum_app::{App, Error, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
 use straum_domain::{Spec, Store};
 
-use crate::common::{BOROUGHS, LIMITS, ask, database, spec, trip, zone};
+use crate::common::{LIMITS, ask, database, spec, trip, zone};
 use crate::fake::{Database, Fake, time};
-use crate::random::{Rng, random_writes};
 
 /// The bytes of one piece of an encoded store.
 const PIECE: usize = 4_096;
@@ -95,37 +91,6 @@ impl Disk {
     }
 }
 
-/// A new writer over the database that saves at each step.
-fn saving(database: &std::rc::Rc<std::cell::RefCell<Database>>, disk: &Disk) -> Writer<Fake> {
-    let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(database));
-    writer.saving(Box::new(disk.clone()), Duration::ZERO)
-}
-
-/// What the rules of ADR-0027 do with `disk` now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rules {
-    /// No file, or one that `decide` refuses: a full load.
-    Load,
-    /// A resume that the server refuses, as it removed the WAL from the
-    /// redo point: then a full load.
-    Removed,
-    Resume,
-}
-
-fn rules(disk: &Disk, database: &Database) -> Rules {
-    let file = disk.0.lock().unwrap();
-    match &file.save {
-        Some((save, _)) if !file.damaged && save.origin == database.origin => {
-            if save.redo < database.removed {
-                Rules::Removed
-            } else {
-                Rules::Resume
-            }
-        }
-        _ => Rules::Load,
-    }
-}
-
 /// The asks that each check compares with a fresh load.
 fn asks() -> [straum_domain::Ask; 3] {
     [
@@ -149,244 +114,21 @@ fn answers_as_loaded(app: &App, database: &Database, lsn: Lsn) {
     }
 }
 
-/// The file holds the store at its LSN, the redo point that the fake
-/// stream gives for it, and the origin of the database.
-fn file_as_saved(disk: &Disk, database: &Database, applied: Lsn) {
-    let Some(save) = disk.save() else {
-        return;
-    };
-    assert!(save.lsn <= applied, "{save:?} after {applied}");
-    assert_eq!(save.redo, Lsn(save.lsn.0 - 10));
-    let file = disk.0.lock().unwrap();
-    let pieces = file.save.iter().flat_map(|(_, pieces)| pieces.clone());
-    let store = Store::decode(spec(), pieces.map(Ok::<_, Infallible>)).unwrap();
-    let reference = database.store_at(&spec(), save.lsn);
-    for ask in asks() {
-        assert_eq!(store.ask(&ask).unwrap(), reference.ask(&ask).unwrap());
-    }
-}
-
-#[derive(Debug, Default)]
-struct Seen {
-    resumed: usize,
-    /// Starts with a file that the rules refuse.
-    refused: usize,
-    /// Starts that tried a resume and found the WAL removed.
-    removed: usize,
-    saves: usize,
-    failed: usize,
-}
-
-/// One step of `writer`, checked against the rules and a fresh load.
-/// Returns the LSN it reached, or `None` after a failure.
-fn checked_step(
-    writer: &mut Writer<Fake>,
-    database: &std::rc::Rc<std::cell::RefCell<Database>>,
-    disk: &Disk,
-    tally: &mut Seen,
-) -> Option<Lsn> {
-    let rules = rules(disk, &database.borrow());
-    let before = disk.save();
-    let resumes_before = database.borrow().resumes;
-    let lsn = match writer.step() {
-        Ok(Step::Resumed(lsn)) => {
-            assert_eq!(rules, Rules::Resume);
-            assert_eq!(disk.save(), None, "a resume keeps the file");
-            // Not ready until the stream reaches where the server stood.
-            assert_eq!(lsn, database.borrow().lsn());
-            tally.resumed += 1;
-            lsn
-        }
-        Ok(Step::Started(lsn)) => {
-            assert_eq!(database.borrow().resumes, resumes_before);
-            assert_eq!(disk.save(), None, "a load keeps the file");
-            assert_ne!(rules, Rules::Resume);
-            if rules == Rules::Removed {
-                tally.removed += 1;
-            } else if before.is_some() {
-                tally.refused += 1;
-            }
-            lsn
-        }
-        Ok(Step::Applied(lsn)) => {
-            tally.saves += usize::from(disk.save() != before);
-            lsn
-        }
-        Ok(Step::Stopped) => panic!("nothing stops the writer"),
-        Ok(Step::Reloaded(_) | Step::Served(_) | Step::Kept) => panic!("nothing reloads"),
-        Err(error) => {
-            assert!(!matches!(error, Error::Save(_)), "{error}");
-            tally.failed += 1;
-            return None;
-        }
-    };
-    answers_as_loaded(writer.app(), &database.borrow(), lsn);
-    file_as_saved(disk, &database.borrow(), lsn);
-    Some(lsn)
-}
-
-/// Changes what the next start finds, at random. True for a crash: then
-/// a new writer takes the place of the old one.
-fn upset(random: &mut Rng, database: &mut Database, disk: &Disk) -> bool {
-    if random.chance(4) {
-        database.removed = database.lsn();
-    }
-    if random.chance(3) {
-        database.origin.schema[0] ^= 1;
-    }
-    if random.chance(10) {
-        database.no_redo = !database.no_redo;
-    }
-    if random.chance(3) {
-        database.drop_connection = true;
-    }
-    let mut file = disk.0.lock().unwrap();
-    file.damaged |= random.chance(3);
-    file.full = random.chance(5);
-    random.chance(8)
-}
-
-fn case(seed: u64, tally: &mut Seen) {
-    let mut random = Rng(seed);
-    let database = database();
-    let mut zones = Vec::new();
-    for key in 1..=6 {
-        zones.push(zone(key, BOROUGHS[usize::try_from(key).unwrap() % 3]));
-    }
-    database.borrow_mut().commit(zones);
-    let disk = Disk::default();
-    let mut writer = saving(&database, &disk);
-    let mut next_key = 0;
-    let mut position = None;
-    for _ in 0..80 {
-        for _ in 0..random.below(3) {
-            let transaction = random_writes(&mut random, &database.borrow(), &mut next_key);
-            database.borrow_mut().commit(transaction);
-        }
-        if upset(&mut random, &mut database.borrow_mut(), &disk) {
-            // A crash: the file stays for the next writer.
-            writer = saving(&database, &disk);
-            position = None;
-        }
-        let latest = database.borrow().lsn();
-        let mut steps = 0;
-        while position != Some(latest) {
-            steps += 1;
-            assert!(steps < 100, "seed {seed}: stuck");
-            position = checked_step(&mut writer, &database, &disk, tally);
-            if position.is_none() {
-                writer = saving(&database, &disk);
-            }
-        }
-    }
-}
-
-/// A save file that cannot be deleted stops the start: a resume that
+/// A save file that cannot be deleted stops the start: a serve that
 /// fails could repeat at each start.
 #[test]
 fn a_file_that_cannot_be_deleted_stops_the_start() {
     let database = database();
     let disk = Disk::default();
+    saved_once(&database, &disk);
     disk.0.lock().unwrap().stuck = true;
-    let mut writer = saving(&database, &disk);
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     let error = writer.step().unwrap_err();
     assert!(matches!(error, Error::Save(_)), "{error}");
     assert_eq!(error.to_string(), "cannot delete the save file");
     disk.0.lock().unwrap().stuck = false;
-    let mut writer = saving(&database, &disk);
-    assert!(matches!(writer.step(), Ok(Step::Started(_))));
-}
-
-/// A save waits for a redo point from the stream, and then saves the
-/// store at the applied LSN.
-#[test]
-fn a_save_waits_for_a_redo_point() {
-    let database = database();
-    database.borrow_mut().no_redo = true;
-    let disk = Disk::default();
-    let mut writer = saving(&database, &disk);
-    let started = database.borrow().lsn();
-    assert_eq!(writer.step().unwrap(), Step::Started(started));
-    let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(first));
-    assert_eq!(disk.save(), None);
-    database.borrow_mut().no_redo = false;
-    let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(second));
-    // The save comes before the commit that the step applies.
-    let save = disk.save().unwrap();
-    assert_eq!((save.lsn, save.redo), (first, Lsn(first.0 - 10)));
-    assert_eq!(save.origin, database.borrow().origin);
-}
-
-/// No save comes before its interval has passed.
-#[test]
-fn a_save_waits_for_its_interval() {
-    let database = database();
-    let disk = Disk::default();
-    let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(&database));
-    let mut writer = writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600));
-    assert!(matches!(writer.step(), Ok(Step::Started(_))));
-    let lsn = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
-    assert_eq!(disk.save(), None);
-}
-
-/// A writer that saves each hour, and its first step, a full load.
-fn saving_each_hour(database: &Rc<RefCell<Database>>, disk: &Disk) -> Writer<Fake> {
-    let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(database));
-    let mut writer = writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600));
-    assert!(matches!(writer.step(), Ok(Step::Started(_))));
-    writer
-}
-
-/// A clean stop saves the store at the last commit applied, before the
-/// interval has passed, and then the writer applies nothing more.
-#[test]
-fn a_stop_saves_the_latest_applied_state() {
-    let database = database();
-    let disk = Disk::default();
-    let mut writer = saving_each_hour(&database, &disk);
-    let lsn = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
-    assert_eq!(disk.save(), None);
-    // Queued, and not applied: the stop takes no more commits.
-    database.borrow_mut().commit(vec![zone(2, "Bronx")]);
-    writer.stopper().store(true, Ordering::Relaxed);
-    assert_eq!(writer.step().unwrap(), Step::Stopped);
-    let save = disk.save().unwrap();
-    assert_eq!((save.lsn, save.redo), (lsn, Lsn(lsn.0 - 10)));
-    assert_eq!(save.origin, database.borrow().origin);
-    file_as_saved(&disk, &database.borrow(), lsn);
-    assert_eq!(writer.app().status().applied, Some(lsn));
-}
-
-/// A stop on a stream that failed saves nothing: the step fails, and the
-/// old file stays.
-#[test]
-fn a_failed_stream_does_not_save_at_a_stop() {
-    let database = database();
-    let disk = Disk::default();
-    let mut writer = saving_each_hour(&database, &disk);
-    let lsn = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
-    database.borrow_mut().drop_connection = true;
-    writer.stopper().store(true, Ordering::Relaxed);
-    assert!(writer.step().is_err());
-    assert_eq!(disk.save(), None);
-}
-
-#[test]
-fn a_start_resumes_only_as_the_rules_allow_and_saves_the_store() {
-    let mut seen = Seen::default();
-    for seed in 0..24 {
-        case(seed, &mut seen);
-    }
-    assert!(seen.resumed > 20, "{seen:?}");
-    assert!(seen.refused > 20, "{seen:?}");
-    assert!(seen.removed > 5, "{seen:?}");
-    assert!(seen.saves > 100, "{seen:?}");
-    assert!(seen.failed > 5, "{seen:?}");
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert!(matches!(writer.step(), Ok(Step::Served(_))));
 }
 
 /// The reload interval of the tests of a reload save: long, so that
@@ -409,7 +151,7 @@ const TWO_ROUNDS: usize = 2 * ONE_ROUND;
 /// which saves to `disk`.
 fn reloading_saved(database: &Rc<RefCell<Database>>, disk: &Disk, every: Duration) -> Writer<Fake> {
     let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(database)).reloading(every);
-    writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600))
+    writer.saving(Box::new(disk.clone()))
 }
 
 /// A commit, then a first writer that loads it and saves the store.
@@ -471,13 +213,33 @@ fn a_reload_save_whose_store_does_not_decode_loads_in_full() {
     );
 }
 
+/// A header that cannot be read, as of a damaged file or of another
+/// version, counts as no file: the start says why and loads in full.
+#[test]
+fn a_header_that_cannot_be_read_loads_in_full() {
+    let database = database();
+    let disk = Disk::default();
+    saved_once(&database, &disk);
+    disk.0.lock().unwrap().damaged = true;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY).reporting(record);
+    REPORTED.take();
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    assert_eq!(database.borrow().loads.len(), TWO_ROUNDS);
+    let reported = REPORTED.take();
+    assert_eq!(reported[0], "cannot use the save file: damaged");
+    assert_eq!(
+        reported[1],
+        "loads each table in full: no save file reads whole"
+    );
+}
+
 #[test]
 fn a_young_reload_save_serves_before_any_round() {
     let database = database();
     let disk = Disk::default();
     let lsn = saved_once(&database, &disk);
     let save = disk.save().unwrap();
-    assert_eq!((save.redo, save.origin), (Lsn(0), database.borrow().origin));
+    assert_eq!(save.origin, database.borrow().origin);
     database.borrow_mut().clock = Duration::from_secs(59);
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     assert_eq!(writer.step().unwrap(), Step::Served(lsn));
@@ -551,7 +313,6 @@ fn each_swap_of_a_reload_saves_with_its_snapshot_time() {
                 taken: Some(time(lsn) + clock)
             }
         );
-        assert_eq!(disk.save().unwrap().redo, Lsn(0));
     }
 }
 
@@ -614,30 +375,4 @@ fn the_memory_guard_checks_the_first_round_after_a_serve() {
     });
     assert_eq!(writer.step().unwrap(), Step::Kept);
     assert_eq!(database.borrow().loads.len(), ONE_ROUND, "no round loaded");
-}
-
-/// The stop comes in the middle of the load of a round. The round
-/// swaps in its store and saves nothing, and the next step stops.
-#[test]
-fn a_stop_during_a_round_saves_nothing_and_stops() {
-    let database = database();
-    let disk = Disk::default();
-    let stopper: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::default();
-    let armed = Rc::clone(&stopper);
-    let mut fake = Fake::new(&database);
-    fake.on_load = Some(Box::new(move |_table| {
-        if let Some(stop) = &*armed.borrow() {
-            stop.store(true, Ordering::Relaxed);
-        }
-    }));
-    let writer = Writer::new(App::new(spec(), LIMITS), fake).reloading(Duration::ZERO);
-    let mut writer = writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600));
-    let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
-    *stopper.borrow_mut() = Some(writer.stopper());
-    let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
-    assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
-    assert_eq!(saved_at(&disk).lsn, first);
-    assert_eq!(writer.step().unwrap(), Step::Stopped);
-    assert_eq!(saved_at(&disk).lsn, first);
 }

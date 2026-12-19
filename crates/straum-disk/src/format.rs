@@ -10,7 +10,7 @@ use crate::crc::Crc32c;
 /// The first eight bytes of each file. They never change.
 pub const MAGIC: [u8; 8] = *b"STRAUM\0\0";
 /// The version of the layout. A reader reads only its own version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The tag of END. No section has it.
 pub const END: u32 = 0;
 /// The tag of the HEADER section, the first section of each file.
@@ -21,7 +21,7 @@ pub const CRITICAL: u32 = 1;
 /// asks for less than 256 MiB under one CRC-32C.
 pub const FRAME_MAX: u32 = 4 * 1024 * 1024;
 /// The bytes of the HEADER payload.
-pub const HEADER_LENGTH: u64 = 100;
+pub const HEADER_LENGTH: u64 = 92;
 /// The bytes of one entry of END: tag, flags, length and section CRC.
 pub(crate) const END_ENTRY_LENGTH: u64 = 20;
 
@@ -51,9 +51,6 @@ pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 pub struct Header {
     /// The LSN that the saved state is complete up to.
     pub lsn: u64,
-    /// A checkpoint redo point that a resume streams from. The reader
-    /// does not compare it with `lsn`: the start check does.
-    pub redo: u64,
     /// The timeline of that LSN.
     pub timeline: u32,
     /// The system identifier of the PostgreSQL cluster.
@@ -69,24 +66,22 @@ pub struct Header {
 
 impl Header {
     /// The payload: each field in order, little-endian.
-    pub(crate) fn encode(&self) -> [u8; 100] {
-        let mut bytes = [0; 100];
+    pub(crate) fn encode(&self) -> [u8; 92] {
+        let mut bytes = [0; 92];
         bytes[0..8].copy_from_slice(&self.lsn.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.redo.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.timeline.to_le_bytes());
-        bytes[20..28].copy_from_slice(&self.system_identifier.to_le_bytes());
-        bytes[28..60].copy_from_slice(&self.spec_hash);
-        bytes[60..92].copy_from_slice(&self.schema_hash);
-        bytes[92..100].copy_from_slice(&self.format_fingerprint.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.timeline.to_le_bytes());
+        bytes[12..20].copy_from_slice(&self.system_identifier.to_le_bytes());
+        bytes[20..52].copy_from_slice(&self.spec_hash);
+        bytes[52..84].copy_from_slice(&self.schema_hash);
+        bytes[84..92].copy_from_slice(&self.format_fingerprint.to_le_bytes());
         bytes
     }
 
-    /// The header in `bytes`, or `None` if they are not exactly 100.
+    /// The header in `bytes`, or `None` if they are not exactly 92.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Header> {
         let mut rest = bytes;
         let header = Header {
             lsn: u64::from_le_bytes(take(&mut rest)?),
-            redo: u64::from_le_bytes(take(&mut rest)?),
             timeline: u32::from_le_bytes(take(&mut rest)?),
             system_identifier: u64::from_le_bytes(take(&mut rest)?),
             spec_hash: take(&mut rest)?,

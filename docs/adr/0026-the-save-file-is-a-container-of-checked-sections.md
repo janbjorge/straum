@@ -1,6 +1,6 @@
 # ADR-0026: The save file is a container of checked sections
 
-Status: Accepted 2026-12-07; revised 2026-12-09
+Status: Accepted 2026-12-07; revised 2026-12-19
 
 ## Context
 
@@ -25,7 +25,7 @@ Each integer is little-endian and has a fixed width:
 ```text
 file    = magic | version | file id | section* | END
 magic   = "STRAUM\0\0"
-version = u32 at offset 8, now 1
+version = u32 at offset 8, now 2
 file id = 16 random bytes, new for each save
 section = tag u32 | flags u32 | length u64 | head CRC u32 | frame*
 frame   = length u32 | payload of 1 byte to 4 MiB | frame CRC u32
@@ -46,14 +46,13 @@ frame length and the payload. The section CRC covers the payload, and
 only END holds it. The END CRC covers END. No CRC value turns off the
 check.
 
-HEADER is section 0, with tag 1. It is critical and has exactly 100
+HEADER is section 0, with tag 1. It is critical and has exactly 92
 bytes, in this order. The caller computes each field. The reader does
 not compare the fields: the start check of ADR-0027 does.
 
 | Field | Bytes |
 | --- | --- |
 | LSN | 8 (u64) |
-| Redo point | 8 (u64) |
 | Timeline | 4 (u32) |
 | System identifier | 8 (u64) |
 | Spec hash | 32 |
@@ -62,7 +61,7 @@ not compare the fields: the start check of ADR-0027 does.
 
 The reader checks the magic, then the version, before any CRC. Flag
 bit 0 marks a critical section. Bit 1 is for compressed save frames
-later, and version 1 does not set it. Each other bit is zero. Each tag
+later, and version 2 does not set it. Each other bit is zero. Each tag
 occurs one time. END lists each section, and no byte follows END.
 
 The reader gives one of three outcomes, and each has its own log text.
@@ -157,6 +156,9 @@ Straum does not take these alternatives:
 - On 2026-12-08, HEADER of version 1 got the redo point and the schema
   hash of ADR-0027, and lost the witness. No program wrote a save file
   before that change, so the version stayed at 1.
+- On 2026-12-19, version 2 removed the redo point from HEADER, with
+  the physical stream (ADR-0008). A reader of version 2 finds a file
+  of version 1 unsupported, so the start loads in full.
 - A CRC does not stop an attacker. Only Straum may write the directory
   (pitfall 20).
 - A whole file can be old. The start check compares HEADER with

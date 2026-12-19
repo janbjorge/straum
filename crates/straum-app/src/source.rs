@@ -15,8 +15,8 @@ use straum_domain::{Datum, Identifier, Spec, Store};
 
 use crate::resume::Origin;
 
-/// What a source that cannot resume gives for each call of a resume.
-const CANNOT_RESUME: &str = "this source cannot resume from a save file";
+/// What a source that cannot read an origin or a clock gives.
+pub const NO_SAVE_FILE: &str = "this source cannot use a save file";
 
 /// Whatever the source can't work around: the connection dropped, the setup
 /// is missing, a table no longer fits the spec. Straum stops after one.
@@ -63,35 +63,17 @@ pub trait Source {
 
     /// What the cells of a start agree with: the server's system
     /// identifier and timeline, and the hashes of the spec and of its
-    /// tables as the server has them now (ADR-0027). A start reads it
-    /// before it opens or resumes a stream, or before a reload serves
-    /// a save.
+    /// tables as the server has them now (ADR-0027). A reload start
+    /// reads it before it serves a save.
     fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
-        Err(CANNOT_RESUME.into())
+        Err(NO_SAVE_FILE.into())
     }
 
     /// The server's clock now, which the snapshot time of a reload reads
     /// too. A reload start compares it with the time of a save, so that
     /// the clock of the host that runs Straum does not count.
     fn clock(&mut self) -> Result<SystemTime, SourceError> {
-        Err(CANNOT_RESUME.into())
-    }
-
-    /// Starts a new stream at the redo point `from` of a save, which
-    /// skips each commit at or below `skip_through`, the saved LSN. No
-    /// table loads: the save holds the cells. A [`WalRemoved`] error
-    /// says that the server no longer holds the WAL from `from`.
-    ///
-    /// [`WalRemoved`]: crate::WalRemoved
-    fn resume(&mut self, _spec: &Spec, _from: Lsn, _skip_through: Lsn) -> Result<(), SourceError> {
-        Err(CANNOT_RESUME.into())
-    }
-
-    /// The newest redo point that a save at `applied` can resume from,
-    /// if the stream knows one. `applied` is a commit that the writer
-    /// applied.
-    fn redo(&self, _applied: Lsn) -> Option<Lsn> {
-        None
+        Err(NO_SAVE_FILE.into())
     }
 }
 
@@ -151,8 +133,7 @@ pub struct Wal {
     pub written: Lsn,
     /// Every commit up to here is applied by Straum.
     pub applied: Lsn,
-    /// The slot's retained WAL counts from here: its `restart_lsn`, or
-    /// where a physical slot was made if that is later.
+    /// The slot's retained WAL counts from here: its `restart_lsn`.
     pub restart: Lsn,
 }
 

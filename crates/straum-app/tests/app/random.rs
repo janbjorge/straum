@@ -449,8 +449,7 @@ fn follow(seed: u64, tally: &mut Seen) {
 /// One step: the LSN it reached, or `None` after counting its failure.
 fn step(writer: &mut Writer<Fake>, tally: &mut Seen) -> Option<Lsn> {
     match writer.step() {
-        Ok(Step::Started(lsn) | Step::Applied(lsn) | Step::Resumed(lsn)) => Some(lsn),
-        Ok(Step::Stopped) => panic!("nothing stops the writer"),
+        Ok(Step::Started(lsn) | Step::Applied(lsn)) => Some(lsn),
         Ok(Step::Reloaded(_) | Step::Served(_) | Step::Kept) => panic!("nothing reloads"),
         Err(error) => {
             tally.failed += 1;

@@ -16,7 +16,7 @@ fn reports_each_part_of_a_whole_file() {
     let report = inspect(bytes.as_slice(), bytes.len() as u64, SAMPLE_KNOWN);
     assert!(report.problem.is_none(), "{:?}", report.problem);
     assert_eq!(report.length, bytes.len() as u64);
-    assert_eq!((report.version, report.file_id), (Some(1), Some(ID)));
+    assert_eq!((report.version, report.file_id), (Some(2), Some(ID)));
     assert_eq!(report.header, Some(header()));
     let tags: Vec<(u32, bool, bool)> = report
         .sections
@@ -30,14 +30,14 @@ fn reports_each_part_of_a_whole_file() {
     let skipped = &report.sections[1];
     assert_eq!(
         (skipped.index, skipped.offset, skipped.flags, skipped.length),
-        (1, 156, 0, 40)
+        (1, 148, 0, 40)
     );
     assert_eq!(skipped.frames, 6);
     assert_eq!(
         skipped.last_frame,
         Some(FrameReport {
             index: 5,
-            offset: 176 + 5 * 15,
+            offset: 168 + 5 * 15,
             length: 5,
             crc_matches: true
         })
@@ -57,8 +57,8 @@ fn reports_each_part_of_a_whole_file() {
 #[test]
 fn reports_the_first_problem_and_where() {
     let mut bytes = sample();
-    // A payload byte of frame 1 of section 1, which starts at byte 191.
-    bytes[196] ^= 0x01;
+    // A payload byte of frame 1 of section 1, which starts at byte 183.
+    bytes[188] ^= 0x01;
     let expected = corrupt(&bytes, SAMPLE_KNOWN);
     let report = inspect(bytes.as_slice(), bytes.len() as u64, SAMPLE_KNOWN);
     let Some(ReadError::Corrupt(found)) = report.problem else {
@@ -67,7 +67,7 @@ fn reports_the_first_problem_and_where() {
     assert_eq!(found, expected);
     assert_eq!(
         (found.problem, found.offset, found.section, found.frame),
-        (Problem::FrameCrc, 191, Some(1), Some(1))
+        (Problem::FrameCrc, 183, Some(1), Some(1))
     );
     let section = report.sections.last().expect("a section");
     assert_eq!(section.frames, 2);
@@ -75,7 +75,7 @@ fn reports_the_first_problem_and_where() {
         section
             .last_frame
             .map(|frame| (frame.index, frame.offset, frame.crc_matches)),
-        Some((1, 191, false))
+        Some((1, 183, false))
     );
     assert_eq!(section.crc, None);
     assert_eq!(report.sections.len(), 2);
@@ -103,7 +103,7 @@ fn reports_a_count_of_many_frames() {
         section.last_frame,
         Some(FrameReport {
             index: last,
-            offset: 176 + last * 9,
+            offset: 168 + last * 9,
             length: 1,
             crc_matches: true
         })
@@ -114,14 +114,14 @@ fn reports_a_count_of_many_frames() {
 #[test]
 fn reports_another_version() {
     let mut raw = RawFile::new(ID, &header());
-    raw.version = 2;
+    raw.version = 1;
     let bytes = raw.encode();
     let report = inspect(bytes.as_slice(), bytes.len() as u64, &[]);
-    assert_eq!(report.version, Some(2));
+    assert_eq!(report.version, Some(1));
     assert_eq!(report.file_id, None);
     assert!(matches!(
         report.problem,
-        Some(ReadError::Unsupported(Unsupported::Version { found: 2 }))
+        Some(ReadError::Unsupported(Unsupported::Version { found: 1 }))
     ));
 }
 

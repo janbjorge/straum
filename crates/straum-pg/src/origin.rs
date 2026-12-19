@@ -1,8 +1,8 @@
-//! The origin of a start (ADR-0027): the system identifier and the
-//! timeline from `IDENTIFY_SYSTEM`, or from SQL functions in the reload
-//! mode, and the hashes of the spec and of its tables, which the server
-//! computes with SHA-256. A save file holds the origin of the start that
-//! wrote it. A start uses only a file whose origin agrees with its own.
+//! The origin of a reload start (ADR-0027): the system identifier and
+//! the timeline from SQL functions, and the hashes of the spec and of
+//! its tables, which the server computes with SHA-256. A save file holds
+//! the origin of the start that wrote it. A start uses only a file whose
+//! origin agrees with its own.
 
 use postgres_protocol::escape::escape_literal;
 use straum_app::Origin;
@@ -15,7 +15,6 @@ use crate::problem::{Problem, ServerProblem};
 use crate::unexpected::Unexpected;
 use crate::wire::{Connection, ConnectionKind, first_row_value};
 
-const IDENTIFY: &str = "IDENTIFY_SYSTEM";
 const HASHES: &str = "the hashes of the spec and its tables";
 /// The system identifier, and the timeline as the first 8 hex digits
 /// of the name of the WAL file that PostgreSQL writes now.
@@ -24,23 +23,11 @@ const IDENTITY: &str = "SELECT (pg_control_system()).system_identifier,
 /// The SQLSTATE of an action that the role may not do.
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
-/// The origin of a start now, read on a replication connection of its
-/// own, and `dsn` kept on the server that the connection reached. It
-/// makes no slot. With a list of hosts, the stream of the start must
-/// reach this server, or the origin can name another server.
-pub(crate) fn read(dsn: &Dsn, spec: &Spec) -> Result<(Origin, Dsn), Error> {
-    let mut connection = Connection::connect(dsn, ConnectionKind::Replication)?;
-    let server = connection.same_server(dsn);
-    let identified = connection.rows(IDENTIFY)?;
-    let system = first_row_value(&identified, 0).and_then(|value| value.parse().ok());
-    let timeline = first_row_value(&identified, 1).and_then(|value| value.parse().ok());
-    let origin = hashed(&mut connection, spec, system, timeline, IDENTIFY)?;
-    Ok((origin, server))
-}
-
-/// As [`read`], on a plain connection, which a role with only `SELECT`
-/// may open: the reload mode reads it so. [`refused`] gives the fix of
-/// an error.
+/// The origin of a start now, read on a plain connection of its own,
+/// which a role with only `SELECT` may open, and `dsn` kept on the
+/// server that the connection reached. It makes no slot. With a list of
+/// hosts, the snapshot of the start must reach this server, or the
+/// origin can name another server. [`refused`] gives the fix of an error.
 pub(crate) fn read_plain(dsn: &Dsn, spec: &Spec) -> Result<(Origin, Dsn), Error> {
     let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
     let server = connection.same_server(dsn);

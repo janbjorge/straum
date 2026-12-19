@@ -184,14 +184,14 @@ fn a_file_without_header_first_is_damage() {
     assert_eq!(quick(&raw, &[]).problem, Problem::HeaderMissing);
 }
 
-/// HEADER must be critical and exactly 100 bytes long. The 76 bytes of
-/// the HEADER before the redo point and the schema hash are damage too.
+/// HEADER must be critical and exactly 92 bytes long. A HEADER cut in
+/// the middle of the schema hash is damage too.
 #[test]
 fn a_header_of_the_wrong_form_is_damage() {
     let mut raw = raw();
     raw.sections[0].flags = 0;
     assert_eq!(quick(&raw, &[]).problem, Problem::HeaderNotCritical);
-    for length in [76, 99, 101] {
+    for length in [68, 91, 93] {
         let mut raw = self::raw();
         let mut payload = header_bytes(&header());
         payload.resize(length, 0);
@@ -339,10 +339,10 @@ fn each_outcome_has_its_own_words() {
             "damaged file: the CRC of the frame does not match at byte {SECOND_FRAME}, section 1, frame 0"
         )
     );
-    let unsupported = ReadError::Unsupported(Unsupported::Version { found: 2 });
+    let unsupported = ReadError::Unsupported(Unsupported::Version { found: 1 });
     assert_eq!(
         unsupported.to_string(),
-        "unsupported file layout, not damage: the file has version 2, and this build reads 1"
+        "unsupported file layout, not damage: the file has version 1, and this build reads 2"
     );
     let io = ReadError::Io(std::io::Error::other("disk gone"));
     assert_eq!(io.to_string(), "cannot read the file: disk gone");
@@ -371,7 +371,7 @@ fn each_problem_has_its_own_words() {
         (Problem::DuplicateTag(5), "tag 5 occurs two times"),
         (Problem::HeaderMissing, "the first section is not HEADER"),
         (Problem::HeaderNotCritical, "HEADER is not critical"),
-        (Problem::HeaderLength(75), "HEADER has 75 bytes, not 100"),
+        (Problem::HeaderLength(75), "HEADER has 75 bytes, not 92"),
         (
             Problem::EndCount {
                 found: 1,

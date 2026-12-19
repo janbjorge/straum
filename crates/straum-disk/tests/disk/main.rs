@@ -3,7 +3,7 @@
 //! which the tests compare with the crate and use to build broken files.
 //! The tests are split by subject: `attack.rs` the attacks after the
 //! first tests, `crc.rs` the CRC, `round_trip.rs`
-//! write then read, `golden.rs` the frozen bytes of version 1,
+//! write then read, `golden.rs` the frozen bytes of version 2,
 //! `sweep.rs` each bit, cut and block of a file, `random.rs` random
 //! damage, `cross.rs` parts moved between and inside files,
 //! `hostile.rs` each problem the reader names, `unsupported.rs` the
@@ -76,7 +76,6 @@ pub(crate) fn header() -> Header {
     }
     Header {
         lsn: 0x0000_0001_6b37_4d48,
-        redo: 0x0000_0001_6b37_1c20,
         timeline: 3,
         system_identifier: 0x7300_1234_5678_9abc,
         spec_hash,
@@ -200,7 +199,6 @@ pub(crate) fn random_sections(random: &mut Rng) -> Vec<Section> {
 pub(crate) fn random_header(random: &mut Rng) -> Header {
     Header {
         lsn: random.next(),
-        redo: random.next(),
         timeline: u32::try_from(random.next() >> 32).expect("32 bits"),
         system_identifier: random.next(),
         spec_hash: random.bytes(32).try_into().expect("32 bytes"),

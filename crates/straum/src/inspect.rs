@@ -30,7 +30,6 @@ pub(crate) fn text(path: &str, report: &Report) -> String {
     match &report.header {
         Some(header) => {
             lines.push(format!("LSN:                {}", Lsn(header.lsn)));
-            lines.push(format!("redo point:         {}", Lsn(header.redo)));
             lines.push(format!("timeline:           {}", header.timeline));
             let system = header.system_identifier;
             lines.push(format!("system identifier:  {system}"));

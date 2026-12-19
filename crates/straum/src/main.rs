@@ -648,9 +648,7 @@ fn run(
     if let Replication::Reload { every } = replication {
         writer = writer.reloading(every);
         if let Some(saved) = saved {
-            // A reload saves after each swap: the writer does not read
-            // this interval.
-            writer = writer.saving(Box::new(saved), every);
+            writer = writer.saving(Box::new(saved));
         }
     }
     // Before the writer, whose failure may end the process at once.
@@ -767,16 +765,12 @@ fn run_writer(mut writer: Writer<Postgres>) {
     loop {
         match writer.step() {
             Ok(Step::Started(lsn)) => log(&format!("loaded every table; streaming from {lsn}")),
-            Ok(Step::Resumed(lsn)) => {
-                log(&format!("resumed from the save file; streaming from {lsn}"));
-            }
             Ok(Step::Reloaded(lsn)) => log(&format!("loaded every table; serving {lsn}")),
             Ok(Step::Served(lsn)) => {
                 let age = writer.app().status().lag.unwrap_or_default().as_secs();
                 log(&format!("served the save file; serving {lsn}, {age} s old"));
             }
             Ok(Step::Applied(_) | Step::Kept) => {}
-            Ok(Step::Stopped) => return,
             Err(error) => {
                 log(&error.to_string());
                 process::exit(WRITER_FAILED);

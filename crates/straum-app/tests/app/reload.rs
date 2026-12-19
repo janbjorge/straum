@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -282,30 +281,7 @@ fn rounds_wait_the_interval() {
     assert!(waited >= every / 2, "{waited:?}");
 }
 
-#[test]
-fn a_stop_between_rounds_ends_the_writer() {
-    let database = database();
-    let mut writer = reloading(&database, LONG);
-    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
-    writer.stopper().store(true, Ordering::Relaxed);
-    let asked = Instant::now();
-    assert_eq!(writer.step().unwrap(), Step::Stopped);
-    assert!(asked.elapsed() < LONG / 10, "{:?}", asked.elapsed());
-    assert_eq!(database.borrow().loads.len(), 3, "no round ran");
-}
-
-#[test]
-fn a_stop_when_a_round_is_due_runs_no_round() {
-    let database = database();
-    let mut writer = reloading(&database, SHORT);
-    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
-    thread::sleep(SHORT * 2);
-    writer.stopper().store(true, Ordering::Relaxed);
-    assert_eq!(writer.step().unwrap(), Step::Stopped);
-    assert_eq!(database.borrow().loads.len(), 3, "no round ran");
-}
-
-/// The stop comes from another thread while the writer waits.
+/// Between rounds the writer reads nothing, so the lag grows.
 #[test]
 fn the_lag_grows_between_rounds() {
     let database = database();
@@ -314,16 +290,7 @@ fn the_lag_grows_between_rounds() {
     let waited = Duration::from_millis(500);
     let lag = writer.app().status().lag.unwrap();
     assert!(lag < waited, "{lag:?}");
-
-    let stopper = writer.stopper();
-    thread::spawn(move || {
-        thread::sleep(waited);
-        stopper.store(true, Ordering::Relaxed);
-    });
-    let asked = Instant::now();
-    assert_eq!(writer.step().unwrap(), Step::Stopped);
-    let returned = asked.elapsed();
-    assert!(returned < waited + LONG / 10, "{returned:?}");
+    thread::sleep(waited);
     let lag = writer.app().status().lag.unwrap();
     assert!(lag >= waited, "{lag:?}");
 }

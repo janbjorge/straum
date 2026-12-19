@@ -14,11 +14,12 @@ fn unsupported(raw: &RawFile, known: &[u32]) -> Unsupported {
     }
 }
 
-/// Version 2, and version 0, are unsupported. The reader checks the
-/// version before any CRC, so the bytes after it do not matter.
+/// Version 1, which had a redo point in HEADER, version 3 and version 0
+/// are unsupported. The reader checks the version before any CRC, so
+/// the bytes after it do not matter.
 #[test]
 fn another_version_is_unsupported() {
-    for version in [0, 2, u32::MAX] {
+    for version in [0, 1, 3, u32::MAX] {
         let mut raw = RawFile::new(ID, &header());
         raw.version = version;
         assert_eq!(
@@ -70,7 +71,7 @@ fn a_skipped_section_is_still_checked() {
 }
 
 /// Flag bit 1, the bit for compressed frames, and the reserved bit 31 are
-/// unknown to version 1: unsupported on an unknown tag, a known tag and
+/// unknown to version 2: unsupported on an unknown tag, a known tag and
 /// HEADER.
 #[test]
 fn an_unknown_flag_bit_is_unsupported() {
@@ -99,8 +100,8 @@ fn an_unknown_flag_bit_is_unsupported() {
 fn each_reason_has_its_own_words() {
     let reasons = [
         (
-            Unsupported::Version { found: 2 },
-            "the file has version 2, and this build reads 1",
+            Unsupported::Version { found: 1 },
+            "the file has version 1, and this build reads 2",
         ),
         (
             Unsupported::CriticalSection { index: 1, tag: 9 },

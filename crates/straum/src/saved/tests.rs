@@ -40,7 +40,6 @@ fn store(spec: &Spec) -> Store {
 fn save() -> Save {
     Save {
         lsn: Lsn(0x1_6B37_4D48),
-        redo: Lsn(0x1_6B37_1C20),
         origin: Origin {
             system: 7,
             timeline: 3,
@@ -100,7 +99,6 @@ fn a_reload_save_reads_back_with_its_snapshot_time() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     let reload = Save {
-        redo: Lsn(0),
         taken: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
         ..save()
     };
@@ -124,7 +122,6 @@ fn an_older_build_refuses_a_reload_save() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     let reload = Save {
-        redo: Lsn(0),
         taken: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
         ..save()
     };
@@ -182,7 +179,7 @@ fn a_header_read_decodes_no_store() {
     fs::remove_dir_all(path).unwrap();
 }
 
-/// A header that the start does not resume from leaves no open file.
+/// A header that the start does not serve leaves no open file.
 #[test]
 fn a_forgotten_header_holds_no_open_file() {
     let path = directory("forget");
@@ -402,5 +399,26 @@ fn an_existing_save_directory_keeps_its_mode() {
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o755);
     drop(saved);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A file of version 1, which had a redo point in HEADER, is of another
+/// layout. The header read says so and deletes the file, so the start
+/// loads in full.
+#[test]
+fn a_file_of_version_1_cannot_be_used() {
+    let path = directory("version-1");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    let file = path.join(NAME);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&file, &bytes).unwrap();
+    let error = saved.header().unwrap_err().to_string();
+    let said = "unsupported file layout, not damage: the file has version 1, \
+                and this build reads 2";
+    assert!(error.ends_with(said), "{error}");
+    assert!(!file.exists());
     fs::remove_dir_all(path).unwrap();
 }

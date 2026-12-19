@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Source, SourceError, Wal};
+use straum_app::{
+    Commit, Estimate, LoadCounts, Lsn, NO_SAVE_FILE, Opened, Origin, Source, SourceError, Wal,
+};
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
@@ -43,12 +45,6 @@ pub enum Replication {
     Reload { every: Duration },
 }
 
-/// Why a logical source refuses [`Source::resume`]: a new logical slot
-/// cannot decode older WAL.
-const LOGICAL_CANNOT_RESUME: &str = "the logical stream cannot resume from a save file";
-/// Why a reload source refuses [`Source::resume`]: a reload has no
-/// stream to resume.
-const RELOAD_CANNOT_RESUME: &str = "a reload does not resume";
 /// The server's clock as the load's transaction began, in whole
 /// seconds: `now()` holds still through a transaction.
 const SNAPSHOT_TIME: &str = "SELECT floor(extract(epoch FROM now()))::int8";
@@ -120,11 +116,11 @@ pub struct Postgres {
     /// Reads the server's WAL, since the stream's connection is busy
     /// streaming. Connects again after an error.
     plain: Option<Connection>,
-    /// Cached `wal_segment_size` from the first WAL reading on this open/resume.
+    /// Cached `wal_segment_size` from the first WAL reading on this open.
     wal_segment_size: Option<u64>,
     /// The DSN of the last [`Source::origin`], kept on the server that it
-    /// reached. The next open or resume takes it, so that the stream
-    /// comes from the server of the origin (ADR-0027).
+    /// reached. The next open takes it, so that the snapshot comes from
+    /// the server of the origin (ADR-0027).
     pinned: Option<Dsn>,
 }
 
@@ -717,16 +713,16 @@ impl Source for Postgres {
         }
     }
 
-    /// Read on a connection of its own, with no slot: a replication
-    /// connection for a stream, a plain one for a reload. The next open
-    /// or resume connects to the server that it reached.
+    /// Read on a plain connection of its own, with no slot, in the reload
+    /// mode. The next open connects to the server that it reached. The
+    /// logical stream reads no origin: no save file serves it.
     fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
-        let (origin, server) = match self.settings.replication {
-            Replication::Reload { .. } => match origin::read_plain(&self.settings.dsn, spec) {
-                Ok(read) => read,
-                Err(error) => return Err(self.refused_origin(spec, error).into()),
-            },
-            Replication::Logical => origin::read(&self.settings.dsn, spec)?,
+        let Replication::Reload { .. } = self.settings.replication else {
+            return Err(NO_SAVE_FILE.into());
+        };
+        let (origin, server) = match origin::read_plain(&self.settings.dsn, spec) {
+            Ok(read) => read,
+            Err(error) => return Err(self.refused_origin(spec, error).into()),
         };
         self.pinned = Some(server);
         Ok(origin)
@@ -741,20 +737,6 @@ impl Source for Postgres {
             .unwrap_or_else(|| self.settings.dsn.clone());
         let mut connection = Connection::connect(&dsn, ConnectionKind::Sql)?;
         Ok(server_time(&mut connection, CLOCK)?)
-    }
-
-    /// No stream resumes: a new logical slot cannot decode older WAL, and
-    /// a reload has no stream. Drops any stream before it.
-    fn resume(&mut self, _spec: &Spec, _from: Lsn, _skip_through: Lsn) -> Result<(), SourceError> {
-        self.guard.stop();
-        self.state = State::Closed;
-        self.plain = None;
-        self.wal_segment_size = None;
-        self.pinned = None;
-        match self.settings.replication {
-            Replication::Reload { .. } => Err(RELOAD_CANNOT_RESUME.into()),
-            Replication::Logical => Err(LOGICAL_CANNOT_RESUME.into()),
-        }
     }
 }
 

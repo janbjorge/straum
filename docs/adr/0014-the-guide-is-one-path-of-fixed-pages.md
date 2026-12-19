@@ -66,8 +66,9 @@ Off the path, looked up rather than read:
   `save-file.md` is the save file: why Straum has its own format, the
   layout from the file to the byte, the CRCs, the reader's outcomes,
   the durable save, how a later version extends it. It also owns the
-  file of `straum run`: the origin, the steps of a start that resumes,
-  and when Straum saves. It owns the byte maps and the example of
+  file of `straum run`: the origin, the steps of a start that serves
+  the file, and when Straum saves. It owns the byte maps and the
+  example of
   `straum inspect`. ADR-0026 and ADR-0027 own the decisions and the
   reasons; `cli.md` owns the command, its flags and its exit codes.
 

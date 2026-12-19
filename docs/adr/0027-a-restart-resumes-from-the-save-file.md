@@ -62,7 +62,7 @@ Rejected:
   rarely fits in the grace period of 30 s (PERSISTENCE.md, K6).
 - The clock of the host that runs Straum for the age of a save. It can
   differ from the clock of the server.
-- A header version 2 for the snapshot time. A new critical section
+- A new header version for the snapshot time. A new critical section
   makes an older build load in full, and the container stays as it is.
 - A read of the origin in each round. It adds a statement to each
   round, and the next start finds a change anyway.

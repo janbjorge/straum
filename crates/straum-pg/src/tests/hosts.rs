@@ -140,13 +140,13 @@ fn a_wait_for_the_slot_stays(
     holder.run("COMMIT");
 }
 
-/// The origin over the hosts A and B, in that order. A refuses the first
-/// connection, so the origin comes from B. The open after it reaches B
-/// too, though A takes connections by then. Thus the stream and the
-/// origin come from one server. An open with no origin before it picks
-/// the server again, and reaches A.
+/// The origin of a reload over the hosts A and B, in that order. A
+/// refuses the first connection, so the origin comes from B. The open
+/// after it reaches B too, though A takes connections by then. Thus the
+/// snapshot and the origin come from one server. An open with no origin
+/// before it picks the server again, and reaches A.
 #[test]
-fn a_start_streams_from_the_server_of_its_origin() {
+fn a_start_reads_from_the_server_of_its_origin() {
     let (first_server, second_server) = (postgres(), postgres());
     let mut dbs = [
         Db::new(&first_server, NAME, TABLES),
@@ -155,7 +155,10 @@ fn a_start_streams_from_the_server_of_its_origin() {
     let spec = dbs[0].spec(SPEC);
     let first = Proxy::new(first_server.container.port, 1);
     let second = Proxy::new(second_server.container.port, 0);
-    let mut source = source_over(listed(&first, &second, ""), NAME, Replication::Logical);
+    let reload = Replication::Reload {
+        every: Duration::from_secs(60),
+    };
+    let mut source = source_over(listed(&first, &second, ""), NAME, reload);
     let origin = source.origin(&spec).unwrap();
     let systems = dbs.each_mut().map(|db| {
         let rows = db.rows("SELECT system_identifier::text FROM pg_control_system()");
@@ -170,13 +173,10 @@ fn a_start_streams_from_the_server_of_its_origin() {
     assert_eq!(
         first.taken(),
         1,
-        "the stream reached A, the origin came from B"
+        "the snapshot reached A, the origin came from B"
     );
-    wait_for_slots(&mut dbs, [0, 1]);
     source.open(&spec).unwrap();
-    wait_for_slots(&mut dbs, [1, 0]);
-    drop(source);
-    wait_for_slots(&mut dbs, [0, 0]);
+    assert!(first.taken() > 1, "an open with no origin did not reach A");
 }
 
 /// With `load_balance_hosts=random`, libpq shuffles the hosts for each

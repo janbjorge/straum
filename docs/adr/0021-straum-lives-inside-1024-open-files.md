@@ -57,14 +57,15 @@ With `--save-dir` Straum holds more files. The lock file stays open
 for the life of Straum: one file. A save opens the temp file. It
 reads `/dev/urandom` for the file id, and closes it again. Then it
 opens the directory to sync it, while the temp file is still open.
-A resume holds the save file, and opens the directory to delete the
-file. So the peak is the lock file and two more: 22 + 3 = 25. The
-two files for libpq stay. So `OWN_FILES` is 25 + 2 = 27, and
+A start that serves the save holds the save file, and opens the
+directory to delete the file. So the peak is the lock file and two
+more: 22 + 3 = 25. The two files for libpq stay. So `OWN_FILES` is
+25 + 2 = 27, and
 `MAX_CONNECTIONS` is 1024 - 16 - 27 = 981.
 
 On 2026-12-18 Straum did not run on Linux for this. The 3 files come
 from the code of `straum-disk` and of `saved.rs`. A run with
-`--save-dir` that counts `/proc/self/fd` during a save and a resume
+`--save-dir` that counts `/proc/self/fd` during a save and a serve
 can confirm the 25.
 
 libpq waits for its socket with `PQsocketPoll`, and so does

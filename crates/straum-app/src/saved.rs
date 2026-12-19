@@ -1,7 +1,7 @@
 //! The port to the save file (ADR-0026, ADR-0027). The binary keeps the
 //! file in a directory, and tests keep it in memory. A start reads the
-//! file once and deletes it, and the writer writes a new one at an
-//! interval, or after each swap of a reload.
+//! file once and deletes it, and a reloading writer writes a new one
+//! after each swap.
 
 use std::error;
 
@@ -16,7 +16,7 @@ pub type SaveError = Box<dyn error::Error + Send + Sync>;
 pub trait Saved {
     /// The header of the file, as a [`Save`], or `None` when there is
     /// no file. It opens the file, deletes it, and decodes nothing, so
-    /// that [`decide`](crate::decide) runs before any store decode. An
+    /// that [`serve`](crate::serve) runs before any store decode. An
     /// error says why a file cannot be used: it is damaged or of
     /// another layout.
     fn header(&mut self) -> Result<Option<Save>, SaveError>;

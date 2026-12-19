@@ -350,7 +350,6 @@ open.
 - **Replication** (`Replication`, `--reload-every`): logical decoding,
   or the reload mode. `Reload` reads no WAL: each **reload round**
   reads every table again.
-- **Redo point**: where a checkpoint's recovery starts.
 - **xid** (`Xid`): a transaction id.
 - **Replication connection**: the session that creates the slot and
   streams; the load reads the slot's snapshot on a plain connection.
@@ -376,8 +375,8 @@ open.
   file starts with it, so a part from another file fails (ADR-0026).
 - **Section**: a part of a save file, with a tag, flags and a length,
   in save frames. The container does not read its payload (ADR-0026).
-- **HEADER**: section 0: the LSN, the redo point, the timeline, the
-  system identifier, the spec hash, the schema hash and the format
+- **HEADER**: section 0: the LSN, the timeline, the system
+  identifier, the spec hash, the schema hash and the format
   fingerprint (ADR-0026).
 - **Schema hash**: a SHA-256 hash of each spec table, its file node and
   each column and type, which PostgreSQL computes. HEADER holds it, and

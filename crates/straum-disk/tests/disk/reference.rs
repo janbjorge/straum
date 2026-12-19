@@ -75,7 +75,6 @@ pub(crate) struct RawFile {
 pub(crate) fn header_bytes(header: &Header) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&header.lsn.to_le_bytes());
-    bytes.extend_from_slice(&header.redo.to_le_bytes());
     bytes.extend_from_slice(&header.timeline.to_le_bytes());
     bytes.extend_from_slice(&header.system_identifier.to_le_bytes());
     bytes.extend_from_slice(&header.spec_hash);
@@ -89,7 +88,7 @@ impl RawFile {
     pub(crate) fn new(file_id: FileId, header: &Header) -> RawFile {
         let raw = RawFile {
             magic: *b"STRAUM\0\0",
-            version: 1,
+            version: 2,
             file_id: file_id.0,
             sections: Vec::new(),
             end_count: None,
