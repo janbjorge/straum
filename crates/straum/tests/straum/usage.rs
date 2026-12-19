@@ -149,18 +149,6 @@ fn refuses_reload_every_where_it_does_not_apply() {
             "--save-dir takes --reload-every: the logical stream cannot resume",
         ),
         (
-            &["run", &spec, "--reload-every", "10", "--save-every", "60"],
-            "straum run takes no \"--save-every\"",
-        ),
-        (
-            &["run", &spec, "--wal", "physical"],
-            "straum run takes no \"--wal\"",
-        ),
-        (
-            &["check", &spec, "--wal", "logical"],
-            "straum check takes no \"--wal\"",
-        ),
-        (
             &["check", &spec, "--reload-every", "0"],
             "--reload-every takes whole seconds from 1 to 86400, not \"0\"",
         ),

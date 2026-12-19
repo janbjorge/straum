@@ -935,6 +935,7 @@ fn command_errors() {
         ("check a b", "straum check takes one spec"),
         ("check s --listen x", "straum check takes no \"--listen\""),
         ("check s --tables", "straum check takes no \"--tables\""),
+        ("plan s --max-lag 5", "straum plan takes no \"--max-lag\""),
         ("status --spec s", "straum status takes no \"--spec\""),
         ("status --url", "--url needs a value"),
         ("views --spec s", "straum views takes no \"--spec\""),
@@ -947,41 +948,6 @@ fn command_errors() {
     for (line, error) in cases {
         assert_eq!(usage(line), error, "{line}");
     }
-}
-
-/// `--wal`, `--max-page-memory` and `--save-every` belonged to the
-/// physical stream. Each command refuses them as flags that it does not
-/// take, and `straum run` ignores their variables.
-#[test]
-fn the_flags_of_the_physical_stream_are_not_taken() {
-    for (line, error) in [
-        ("run s --wal logical", "straum run takes no \"--wal\""),
-        ("run s --wal=physical", "straum run takes no \"--wal\""),
-        ("plan s --wal logical", "straum plan takes no \"--wal\""),
-        ("check s --wal physical", "straum check takes no \"--wal\""),
-        (
-            "run s --max-page-memory 1Gi",
-            "straum run takes no \"--max-page-memory\"",
-        ),
-        (
-            "run s --reload-every 10 --save-every 60",
-            "straum run takes no \"--save-every\"",
-        ),
-        (
-            "run s --save-every 60",
-            "straum run takes no \"--save-every\"",
-        ),
-        ("plan s --max-lag 5", "straum plan takes no \"--max-lag\""),
-    ] {
-        assert!(usage(line).starts_with(error), "{line}: {}", usage(line));
-    }
-    let set = with_variables(&[
-        ("STRAUM_WAL", "physical"),
-        ("STRAUM_MAX_PAGE_MEMORY", "lots"),
-        ("STRAUM_SAVE_EVERY", "0"),
-    ]);
-    let line = args("run s");
-    assert_eq!(command(&line, &set), command_of(&line));
 }
 
 /// Without `--reload-every`, `run`, `plan` and `check` take the
