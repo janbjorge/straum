@@ -8,7 +8,8 @@ recipes when no crate is named.
 
 It prints their names on one line, space separated: every crate with a
 file git sees changed against HEAD, staged or not, or untracked and not
-ignored, and each crate whose tests run its code (TESTED_BY). Nothing
+ignored, and each crate whose tests run its code (TESTED_BY). A change
+to Cargo.toml, Cargo.lock or rust-toolchain.toml prints "all". Nothing
 changed prints an empty line, which the justfile refuses.
 """
 
@@ -23,11 +24,16 @@ CRATES = "crates"
 # own tests have none. Without them its coverage stays under the 98% that
 # just cov asks for.
 TESTED_BY = {"straum-libpq": "straum-pg"}
+# A change to one of these files can change every crate.
+ROOT_FILES = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"}
 
 
 def crate_names(paths: list[str]) -> list[str]:
     """The sorted crates that `paths`, relative to the root, fall in, and
-    the crates whose tests run their code."""
+    the crates whose tests run their code. A root build file in "paths"
+    gives "all", as the justfile reads it."""
+    if ROOT_FILES.intersection(paths):
+        return ["all"]
     names = set()
     for path in paths:
         parts = path.split("/")
@@ -40,10 +46,14 @@ def crate_names(paths: list[str]) -> list[str]:
 
 
 def changed_paths() -> list[str]:
-    """The paths under crates/ that differ from HEAD or are untracked."""
+    """The paths under crates/ and the root build files that differ from
+    HEAD or are untracked."""
     commands = [
-        ["git", "diff", "--name-only", "HEAD", "--", CRATES],
-        ["git", "ls-files", "--others", "--exclude-standard", "--", CRATES],
+        ["git", "diff", "--name-only", "HEAD", "--", CRATES, *ROOT_FILES],
+        [
+            *["git", "ls-files", "--others", "--exclude-standard"],
+            *["--", CRATES, *ROOT_FILES],
+        ],
     ]
     paths = []
     for command in commands:

@@ -875,6 +875,20 @@ class ChangedCrates(unittest.TestCase):
             self.assertEqual(changed.crate_names(libpq), ["straum-libpq"])
 
 
+class ChangedRootFiles(unittest.TestCase):
+    def test_a_root_build_file_names_all(self):
+        for path in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]:
+            with self.subTest(path=path):
+                self.assertEqual(changed.crate_names([path]), ["all"])
+        # A crate file beside it does not hide it.
+        both = ["crates/straum-pg/src/lib.rs", "Cargo.lock"]
+        self.assertEqual(changed.crate_names(both), ["all"])
+
+    def test_a_file_that_only_looks_like_a_root_file_names_none(self):
+        paths = ["docs/Cargo.toml", "crates/Cargo.lock", "Cargo.toml.bak"]
+        self.assertEqual(changed.crate_names(paths), [])
+
+
 class Doctor(unittest.TestCase):
     def workflow(self) -> str:
         return doctor.WORKFLOW.read_text()
