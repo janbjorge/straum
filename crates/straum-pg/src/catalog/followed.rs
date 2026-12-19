@@ -17,8 +17,8 @@ use crate::problem::{Problem, ServerProblem, TableProblem};
 use crate::value::Oid;
 use crate::wire::{APPLICATION_NAME, Connection, Row};
 
-/// What only a logical stream follows. A reload reads no publication.
-#[derive(Debug, Clone)]
+/// What only a logical stream follows. A reload follows no stream.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Logical {
     /// The versions of the columns read, as loaded.
     pub(crate) versions: Vec<ColumnVersions>,
@@ -33,8 +33,8 @@ pub(crate) struct Followed {
     pub(crate) tables: Vec<Checked>,
     /// The labels of their enums, as loaded.
     pub(crate) labels: Vec<EnumLabel>,
-    /// The facts of a logical stream; none in a reload.
-    pub(crate) logical: Option<Logical>,
+    /// The facts of the logical stream.
+    pub(crate) logical: Logical,
 }
 
 /// Fails once a table the stream follows is gone from under its name,
@@ -186,14 +186,8 @@ fn publication_changed(
     followed: &Followed,
     publication: &str,
 ) -> Result<Option<Problem>, Error> {
-    let Some(Logical {
-        publication: loaded,
-        ..
-    }) = &followed.logical
-    else {
-        return Ok(None);
-    };
-    if *loaded == publication_version(connection, &followed.tables, publication)? {
+    let loaded = &followed.logical.publication;
+    if loaded == &publication_version(connection, &followed.tables, publication)? {
         return Ok(None);
     }
     Ok(Some(Problem::Server(ServerProblem::PublicationChanged {
@@ -392,13 +386,10 @@ fn altered(
     followed: &Followed,
     problems: &mut Vec<Problem>,
 ) -> Result<(), Error> {
-    let Some(logical) = followed
-        .logical
-        .as_ref()
-        .filter(|logical| !logical.versions.is_empty())
-    else {
+    let logical = &followed.logical;
+    if logical.versions.is_empty() {
         return Ok(());
-    };
+    }
     let now = column_versions(connection, &followed.tables)?;
     for table in &followed.tables {
         let loaded = versions_of(&logical.versions, table.oid);

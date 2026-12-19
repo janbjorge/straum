@@ -106,11 +106,12 @@ pub struct Postgres {
     /// whatever the stream and the writer are doing.
     pub(crate) guard: SlotGuard,
     state: State,
-    /// The slot of the last [`Source::open`].
+    /// The slot of the last logical [`Source::open`]; empty in a reload.
     slot: String,
-    /// The spec's tables as the last [`Source::open`] checked them, which
-    /// each reading of the WAL checks are still those tables.
-    followed: Followed,
+    /// The spec's tables as the last logical [`Source::open`] checked them,
+    /// which each reading of the WAL checks are still those tables. A
+    /// reload reads no WAL and has none.
+    followed: Option<Followed>,
     /// The DSN of the last [`Source::open`], kept on the server that its
     /// first connection reached.
     server: Dsn,
@@ -183,19 +184,25 @@ struct Snapshot {
     /// The DSN, kept on the server of the slot.
     /// A reload has no slot and keeps it on the server it reached.
     server: Dsn,
-    slot: String,
     at: Lsn,
     /// The server's clock as the transaction began.
     taken: SystemTime,
     tables: Tables,
-    /// What only a logical stream follows, as the snapshot sees it.
-    logical: Option<Logical>,
     /// Tables not loaded yet. The transaction ends with the last load, so
     /// it pins xmin and blocks DDL on the tables no longer than it must.
     unloaded: Vec<Identifier>,
-    /// The stream, which reads on while the tables load. A reload has
+    /// The slot and the stream that a logical start made. A reload has
     /// none.
-    stream: Option<Stream>,
+    logical: Option<LogicalStart>,
+}
+
+/// What only a logical start makes, beside its snapshot.
+struct LogicalStart {
+    slot: String,
+    /// The tables and the versions that the stream follows, as loaded.
+    followed: Followed,
+    /// The stream, which reads on while the tables load.
+    stream: Stream,
 }
 
 impl Postgres {
@@ -223,7 +230,7 @@ impl Postgres {
             }),
             state: State::Closed,
             slot: String::new(),
-            followed: Followed::default(),
+            followed: None,
             server: Dsn::default(),
             plain: None,
             wal_segment_size: None,
@@ -276,9 +283,10 @@ fn snapshot(
     begin_in_snapshot(&mut connection, exported)?;
     let taken = snapshot_time(&mut connection)?;
     let tables = read_in_time(&mut connection, spec, settings, AfterRead::HoldTables)?;
-    let versions = catalog::column_versions(&mut connection, &checked(&tables))?;
+    let checked = checked(&tables);
+    let versions = catalog::column_versions(&mut connection, &checked)?;
     let publication =
-        catalog::publication_version(&mut connection, &checked(&tables), &settings.publication)?;
+        catalog::publication_version(&mut connection, &checked, &settings.publication)?;
     // After the import: the slot's connection keeps its snapshot only
     // until its next command.
     let names = replication_literal(&escape_identifier(&settings.publication));
@@ -286,25 +294,32 @@ fn snapshot(
         "START_REPLICATION SLOT {slot} LOGICAL {at} (proto_version '1', publication_names {names})"
     ))?;
     let decoder = Decoder::new(
-        checked(&tables),
+        checked.clone(),
         settings.max_transaction_rows,
         settings.max_stream_memory,
     );
     let stream = Stream::start(replication, decoder, at, settings.max_stream_memory)?;
+    let followed = Followed {
+        tables: checked,
+        labels: tables.labels.clone(),
+        logical: Logical {
+            versions,
+            publication,
+        },
+    };
     let unloaded = unloaded(&tables);
     Ok(Snapshot {
         connection,
         server,
-        slot,
         at,
         taken,
         tables,
-        logical: Some(Logical {
-            versions,
-            publication,
-        }),
         unloaded,
-        stream: Some(stream),
+        logical: Some(LogicalStart {
+            slot,
+            followed,
+            stream,
+        }),
     })
 }
 
@@ -378,13 +393,11 @@ fn reload_snapshot(settings: &Settings, dsn: &Dsn, spec: &Spec) -> Result<Snapsh
     Ok(Snapshot {
         connection,
         server,
-        slot: String::new(),
         at,
         taken,
         tables,
-        logical: None,
         unloaded,
-        stream: None,
+        logical: None,
     })
 }
 
@@ -627,12 +640,13 @@ impl Source for Postgres {
         let start = snapshot.at;
         let at = snapshot.taken;
         self.server.clone_from(&snapshot.server);
-        self.slot.clone_from(&snapshot.slot);
-        self.followed = Followed {
-            tables: checked(&snapshot.tables),
-            labels: snapshot.tables.labels.clone(),
-            logical: snapshot.logical.clone(),
-        };
+        if let Some(logical) = &snapshot.logical {
+            self.slot.clone_from(&logical.slot);
+            self.followed = Some(logical.followed.clone());
+        } else {
+            self.slot.clear();
+            self.followed = None;
+        }
         self.state = State::Loading(Box::new(snapshot));
         Ok(Opened { start, at })
     }
@@ -779,19 +793,22 @@ impl Postgres {
         // Taken before the server's position, so the lag a reading gives
         // is never shorter than it is.
         let applied = match &self.state {
-            State::Loading(snapshot) => match &snapshot.stream {
-                Some(stream) => stream.caught_up(),
+            State::Loading(snapshot) => match &snapshot.logical {
+                Some(logical) => logical.stream.caught_up(),
                 None => return Err(Error::Stopped),
             },
             State::Streaming(stream) => stream.caught_up(),
             State::Closed => return Err(Error::Stopped),
+        };
+        let Some(followed) = &self.followed else {
+            return Err(Error::Stopped);
         };
         let wal = match plain(&mut self.plain, &self.server) {
             Ok(connection) => read_wal_and_check(
                 connection,
                 &self.slot,
                 applied,
-                &self.followed,
+                followed,
                 &self.settings,
                 &mut self.wal_segment_size,
             ),
@@ -806,7 +823,7 @@ impl Postgres {
     /// The stream's error, if the stream thread failed.
     fn stream_error(&mut self) -> Option<Error> {
         match &mut self.state {
-            State::Loading(snapshot) => snapshot.stream.as_mut()?.check().err(),
+            State::Loading(snapshot) => snapshot.logical.as_mut()?.stream.check().err(),
             State::Streaming(stream) => stream.check().err(),
             State::Closed => None,
         }
@@ -862,7 +879,7 @@ fn load_tables(
         &mut snapshot.connection,
         &checked,
         store,
-        snapshot.stream.as_mut(),
+        snapshot.logical.as_mut().map(|logical| &mut logical.stream),
         counts,
         max_stream_memory,
     )?;
@@ -1021,7 +1038,10 @@ fn stream(mut snapshot: Snapshot) -> Result<Stream, Error> {
     if !snapshot.unloaded.is_empty() {
         snapshot.connection.execute("COMMIT")?;
     }
-    snapshot.stream.ok_or(Error::Stopped)
+    snapshot
+        .logical
+        .map(|logical| logical.stream)
+        .ok_or(Error::Stopped)
 }
 
 /// `16/B374D848`, as PostgreSQL prints an LSN.
