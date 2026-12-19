@@ -29,7 +29,9 @@ These steps remain:
 step remains:
 
 1. A time bound of the load, so that a round reads only the rows that
-   the store keeps.
+   the store keeps. This step needs "keeping the widest width for a
+   time" first (ADR-0010). The widest width keeps every bucket, so
+   each load needs each row.
 
 ## Next: the frame of an answer
 
