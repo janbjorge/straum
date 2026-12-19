@@ -147,10 +147,15 @@ jobs:
           SUMS
           gpg --dearmor < key.asc > keyring.gpg
           helm plugin install unittest-1.2.1.tgz --keyring keyring.gpg
+      # kubeconform's release binary, checked against its sum when it was pinned.
       - name: Install kubeconform
         run: |
-          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          tarball=kubeconform-linux-amd64.tar.gz
+          curl -fsSLO "https://github.com/yannh/kubeconform/releases/download/v0.8.0/$tarball"
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  $tarball" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/kubeconform"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/kubeconform"
+          echo "$RUNNER_TEMP/kubeconform" >> "$GITHUB_PATH"
       # just runs every check, as it does locally; its crate recipes and
       # scripts need uv.
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10

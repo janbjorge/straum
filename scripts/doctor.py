@@ -83,7 +83,7 @@ TOOLS = [
         "kubeconform",
         ["kubeconform", "-v"],
         VERSION,
-        r"kubeconform@" + VERSION,
+        r"kubeconform/releases/download/" + VERSION,
         "just chart",
     ),
     Tool(

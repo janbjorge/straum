@@ -889,6 +889,16 @@ class ChangedRootFiles(unittest.TestCase):
         self.assertEqual(changed.crate_names(paths), [])
 
 
+class CiDownloads(unittest.TestCase):
+    def test_kubeconform_is_checked_against_a_sum(self):
+        text = doctor.WORKFLOW.read_text()
+        step = text.split("Install kubeconform")[1].split("\n      - ")[0]
+        self.assertNotIn("go install", step)
+        self.assertIn("sha256sum -c", step)
+        # Planted break: a step that only installs from source.
+        self.assertNotIn("sha256sum -c", "go install x@v1")
+
+
 class Doctor(unittest.TestCase):
     def workflow(self) -> str:
         return doctor.WORKFLOW.read_text()
@@ -934,7 +944,9 @@ class Doctor(unittest.TestCase):
 
     def test_a_pin_gone_from_ci_yml_fails(self):
         workflow = re.sub(
-            r"kubeconform@v?[\d.]+", "kubeconform@latest", self.workflow()
+            r"kubeconform/releases/download/v?[\d.]+",
+            "kubeconform/releases/download/latest",
+            self.workflow(),
         )
         self.assertEqual(
             self.failed(workflow, self.pinned()),
