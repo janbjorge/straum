@@ -107,43 +107,27 @@ impl Shared {
 
 impl Stream {
     /// Takes over a connection on which `START_REPLICATION` has begun,
-    /// streaming from `start`. Past `max_stream_memory` bytes of commits
-    /// queued while the tables load, the stream fails.
+    /// streaming from `start`, which the thread reports until it reads
+    /// past it. Past `max_stream_memory` bytes of commits queued while the
+    /// tables load, the stream fails.
     pub(crate) fn start(
         connection: Connection,
         decoder: Decoder,
         start: Lsn,
         max_stream_memory: usize,
     ) -> Result<Stream, Error> {
-        let shared = Shared::new(start);
-        Stream::spawn(connection, decoder, start, shared, max_stream_memory)
-    }
-
-    /// Starts the thread, which reports `from` until it reads past it.
-    fn spawn(
-        connection: Connection,
-        decoder: Decoder,
-        from: Lsn,
-        shared: Shared,
-        max_stream_memory: usize,
-    ) -> Result<Stream, Error> {
         connection.set_read_timeout(POLL);
         let closer = connection.closer()?;
         let (commits, receiver) = mpsc::channel();
-        let applied = Lsn(shared.applied.load(Ordering::Acquire));
-        let loading = shared.loading.load(Ordering::Acquire);
-        let shared = Arc::new(shared);
+        let shared = Arc::new(Shared::new(start));
         let thread = StreamThread {
             connection,
             decoder,
             commits,
             shared: Arc::clone(&shared),
-            sent: from,
-            idle: from,
-            reported: Reported {
-                applied,
-                ..Reported::at(from)
-            },
+            sent: start,
+            idle: start,
+            reported: Reported::at(start),
             last_report: Instant::now(),
             max_stream_memory,
         };
@@ -155,8 +139,8 @@ impl Stream {
             shared,
             closer,
             thread: Some(thread),
-            applied,
-            loaded: !loading,
+            applied: start,
+            loaded: false,
         })
     }
 

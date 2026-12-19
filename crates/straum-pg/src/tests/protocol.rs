@@ -19,7 +19,7 @@ use super::support::*;
 use crate::Dsn;
 use crate::decode::Decoder;
 use crate::source::{Replication, WAL_READ_TIMEOUT, plain, read_wal};
-use crate::stream::Stream;
+use crate::stream::{REPORT_INTERVAL, Stream};
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind, TCP_TIMES};
 
 #[test]
@@ -810,4 +810,20 @@ fn the_stream_waits_at_most_the_wait() {
     let clock = Instant::now();
     assert_eq!(fake.next(Duration::from_millis(200)).unwrap(), None);
     assert!(clock.elapsed() >= Duration::from_millis(200));
+}
+
+/// A new stream is still loading, with all before its start applied. A
+/// keepalive past the start moves the report only after the first `next`.
+#[test]
+fn a_new_stream_reports_no_progress_before_its_first_next() {
+    let mut fake = scripted_stream(vec![now(keepalive(0x18)), later(LONG, Vec::new())]);
+    assert_eq!(fake.caught_up(), Lsn(0x10));
+    // The thread reports at least once in this time.
+    thread::sleep(REPORT_INTERVAL * 2 + SLACK);
+    assert_eq!(fake.caught_up(), Lsn(0x10));
+    assert_eq!(fake.next(Duration::ZERO).unwrap(), None);
+    let wait = Wait::new("the report to pass the keepalive");
+    while fake.caught_up() != Lsn(0x18) {
+        wait.poll();
+    }
 }
