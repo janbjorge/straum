@@ -307,7 +307,7 @@ pub(crate) fn check(
     let mut problems = Vec::new();
     check_server(catalog, publication, replication, &mut problems);
     // A replication connection it names may confirm commits alone.
-    let streams = !matches!(replication, Replication::Reload { .. });
+    let streams = replication.streams();
     if streams && standby::names_standby(&catalog.synchronous_standby_names, APPLICATION_NAME) {
         problems.push(Problem::Server(ServerProblem::SynchronousStandby {
             setting: catalog.synchronous_standby_names.clone(),
@@ -386,34 +386,36 @@ fn check_server(
             major: catalog.major(),
         }));
     }
-    // From 19, a logical slot turns logical decoding on under replica.
-    let enough: &'static [&'static str] = match replication {
-        Replication::Logical if !catalog.major().slot_turns_decoding_on() => &["logical"],
-        _ => &["replica", "logical"],
-    };
-    // A reload reads no WAL, so any level serves.
-    let reload = matches!(replication, Replication::Reload { .. });
-    if !reload && !enough.contains(&catalog.wal_level.as_str()) {
-        problems.push(Problem::Server(ServerProblem::WalLevel {
-            wal_level: catalog.wal_level.clone(),
-            enough,
-        }));
-    }
-    let publication = publication.to_owned();
     match replication {
-        Replication::Logical => match catalog.publication {
-            PublicationState::Missing => {
-                problems.push(Problem::Server(ServerProblem::NoPublication {
-                    publication,
+        Replication::Logical => {
+            // From 19, a logical slot turns logical decoding on under replica.
+            let enough: &'static [&'static str] = if catalog.major().slot_turns_decoding_on() {
+                &["replica", "logical"]
+            } else {
+                &["logical"]
+            };
+            if !enough.contains(&catalog.wal_level.as_str()) {
+                problems.push(Problem::Server(ServerProblem::WalLevel {
+                    wal_level: catalog.wal_level.clone(),
+                    enough,
                 }));
             }
-            PublicationState::SomeActions => {
-                problems.push(Problem::Server(ServerProblem::PublicationActions {
-                    publication,
-                }));
+            let publication = publication.to_owned();
+            match catalog.publication {
+                PublicationState::Missing => {
+                    problems.push(Problem::Server(ServerProblem::NoPublication {
+                        publication,
+                    }));
+                }
+                PublicationState::SomeActions => {
+                    problems.push(Problem::Server(ServerProblem::PublicationActions {
+                        publication,
+                    }));
+                }
+                PublicationState::AllActions => {}
             }
-            PublicationState::AllActions => {}
-        },
+        }
+        // A reload reads no WAL, so any level serves, and no publication.
         Replication::Reload { .. } => {}
     }
     // A connection is sent text in the database's encoding. SQL_ASCII
@@ -516,7 +518,7 @@ fn check_table(
     replication: Replication,
     problems: &mut Vec<Problem>,
 ) -> Option<Checked> {
-    let logical = replication == Replication::Logical;
+    let logical = replication.streams();
     let names = TableNames {
         name: name.clone(),
         qualified: qualified(&table.schema, &table.name),
@@ -586,7 +588,7 @@ fn check_reads(
     replication: Replication,
     problems: &mut Vec<Problem>,
 ) {
-    let logical = replication == Replication::Logical;
+    let logical = replication.streams();
     // A query of the table reads its children's rows too, the load
     // included, but their changes come under their own names.
     if class.scope.children {

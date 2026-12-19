@@ -67,14 +67,14 @@ pub fn plan(
         ),
     }
     sql.extend(role_lines(&role, password));
-    if !matches!(replication, Replication::Reload { .. }) {
+    if replication.streams() {
         sql.extend([
             "-- The role needs replication to read the stream; a superuser runs:".to_owned(),
             format!("-- ALTER ROLE {role} REPLICATION;"),
         ]);
     }
     sql.extend(grants(&schemas, &list, &role));
-    if replication != Replication::Logical {
+    if !replication.streams() {
         return sql.join("\n") + "\n";
     }
     sql.extend(replica_identities(spec));

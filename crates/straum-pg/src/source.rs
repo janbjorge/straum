@@ -43,6 +43,14 @@ pub enum Replication {
     Reload { every: Duration },
 }
 
+impl Replication {
+    /// Whether the source reads the logical stream, which needs a slot, a
+    /// publication and the WAL settings. A reload needs none of them.
+    pub(crate) fn streams(self) -> bool {
+        matches!(self, Replication::Logical)
+    }
+}
+
 /// The server's clock as the load's transaction began, in whole
 /// seconds: `now()` holds still through a transaction.
 const SNAPSHOT_TIME: &str = "SELECT floor(extract(epoch FROM now()))::int8";
@@ -413,7 +421,7 @@ pub fn check(
     let mut connection = Connection::connect(&settings.dsn, ConnectionKind::Sql)?;
     read_in_time(&mut connection, spec, &settings, AfterRead::Nothing)?;
     let server = connection.same_server(&settings.dsn);
-    if !matches!(replication, Replication::Reload { .. }) {
+    if replication.streams() {
         drop(Connection::connect(&server, ConnectionKind::Replication)?);
     }
     Ok(())

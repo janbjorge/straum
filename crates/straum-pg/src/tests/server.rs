@@ -13,7 +13,7 @@ use straum_domain::Spec;
 use super::references::*;
 use super::support::*;
 use crate::Dsn;
-use crate::catalog::{self, Catalog};
+use crate::catalog::{self, Catalog, PublicationState};
 use crate::source::Replication;
 use crate::wire::{Connection, ConnectionKind};
 
@@ -270,6 +270,7 @@ fn reports_the_server_version_and_wal_level() {
     assert!(catalog::check(&spec, &catalog, "access", Replication::Logical).is_ok());
     assert_eq!(catalog.server_version / 10_000, major());
     the_wal_level_each_major_needs(&spec, &mut catalog);
+    a_reload_needs_no_wal_setting(&spec, &mut catalog);
     too_old_and_standby_say_so_alone(&spec, &mut catalog);
 }
 
@@ -300,6 +301,28 @@ fn the_wal_level_each_major_needs(spec: &Spec, catalog: &mut Catalog) {
             "{version} {wal_level}"
         );
     }
+}
+
+/// A reload reads no WAL and no publication: no `wal_level`, missing
+/// publication or `synchronous_standby_names` stops it, as each stops the
+/// logical stream.
+fn a_reload_needs_no_wal_setting(spec: &Spec, catalog: &mut Catalog) {
+    let (version, level) = (catalog.server_version, catalog.wal_level.clone());
+    let (publication, names) = (
+        catalog.publication,
+        catalog.synchronous_standby_names.clone(),
+    );
+    catalog.server_version = 180_000;
+    catalog.wal_level = "minimal".into();
+    catalog.publication = PublicationState::Missing;
+    catalog.synchronous_standby_names = "ANY 1 (*)".into();
+    assert_eq!(check_lines(spec, catalog, "access", RELOAD), None);
+    let logical = check_lines(spec, catalog, "access", Replication::Logical).unwrap();
+    assert_eq!(logical.len(), 3, "{logical:?}");
+    catalog.server_version = version;
+    catalog.wal_level = level;
+    catalog.publication = publication;
+    catalog.synchronous_standby_names = names;
 }
 
 /// A server too old, or a standby, is all the check says.
