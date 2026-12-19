@@ -200,7 +200,14 @@ and the continuous aggregates 519 MiB on disk.
 In the [reload mode](how-it-works.md#the-reload-mode), two stores are
 in memory during a round: the served store and the new one. Size
 `--max-memory` and the memory limit of the pod above two times the
-store ([Reload mode](deploy.md#reload-mode)).
+store ([Reload mode](deploy.md#reload-mode)). In the Linux image, a
+round held approximately 2.00 times the resident memory after the
+first load
+([A reload round on the trips](#a-reload-round-on-the-trips)). Leave
+a margin: 2.2 times covered each measured round. Size from the
+resident memory after the first load, which `straum status` shows.
+Over many rounds, the resident memory between rounds increases toward
+the peak.
 
 ### A reload round on the trips
 
@@ -218,11 +225,31 @@ MiB. A restart that served a save younger than the interval was ready
 0.51 to 0.52 s after the start, in three restarts. Other work ran on
 the machine during the runs.
 
-The memory numbers are the resident set that `ps` gave on macOS on
-this machine, not on the Linux image. Before a round, Straum held 153
-to 175 MiB. During each round it held at most 394 MiB, because two
-stores were in memory. One to five seconds after the swap, it held 181
-to 271 MiB. 30 to 40 s after two of the swaps, it held 167 and 175 MiB.
+The memory numbers come from the Linux image of `just image` (musl),
+on the same day. The image ran in Docker on an Apple M2 Pro (arm64),
+with PostgreSQL 18. Each measured round peaked at 400 to 407 MiB of
+resident memory, because two stores were in memory. The longest run
+had 255 rounds. The binary of `just build` on macOS peaked at 2.25 to
+2.58 times the resident memory before a round, because macOS gives
+memory back late.
+
+Between rounds, the resident memory increased over the rounds. After
+the first load, Straum held about 203 MiB. After 60 rounds at an
+interval of 30 s, it held 304 MiB. After 255 rounds at an interval of
+10 s, it held 382 MiB at its lowest point between two rounds. The peak
+of a round did not increase.
+
+Some runs had a container memory limit of 2.05 to 2.3 times the
+resident memory after the first load. Their save directory was on a
+volume. Straum completed the first load, four rounds and each save.
+At the limit, the kernel freed the page cache of the save file and
+stopped no process.
+
+A run had 60 rounds, a limit of 2.3 times, `--max-memory` at 2.2
+times and a save directory. It skipped no round and stopped no
+process. With `--max-memory` at 1.9 times, Straum skipped each round
+and served the store of the first load. At 2.1 times and above, each
+round completed.
 
 ### Keeping widths for a time
 

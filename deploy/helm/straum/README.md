@@ -37,7 +37,9 @@ needs only `SELECT`. Leave `wal` empty with it. Without it, `wal` is
 required. `maxLag` must be longer than `reloadEvery`: set it above
 the interval plus the time of a round. A round holds two stores in
 memory, so size `maxMemory` and `resources` above two times the
-store. `save` applies in the reload mode too.
+store, with a margin
+([Memory](https://janbjorge.github.io/straum/performance.html#memory)).
+`save` applies in the reload mode too.
 
 On an IPv6-only cluster set `listenAddress` to `[::]`. The chart
 always passes `--listen`: on its own straum listens on `127.0.0.1`,

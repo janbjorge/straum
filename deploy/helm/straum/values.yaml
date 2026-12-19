@@ -58,7 +58,9 @@ wal: ""
 # setup. Keep wal "" with it. Set maxLag above the interval plus the
 # time of a round, or /readyz turns off before each swap. A round holds
 # two stores in memory, so size maxMemory and resources.limits.memory
-# above two times the store. save applies in this mode too. 0,
+# above two times the store, with a margin. The Memory section of the
+# guide's performance page gives the margin. save applies in this mode
+# too. 0,
 # the default, is off.
 reloadEvery: 0
 
