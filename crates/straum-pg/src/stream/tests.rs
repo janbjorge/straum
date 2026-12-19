@@ -541,3 +541,15 @@ fn zero_wait_next_drains_and_caches_loaded() {
     drop(thread);
     assert!(matches!(stream.next(Duration::ZERO), Err(Error::Stopped)));
 }
+
+/// A stream thread that ends without `fail`, as after a panic, makes
+/// the load's check give an error: a closed channel alone must not let
+/// the load go on.
+#[test]
+fn a_check_gives_an_error_when_the_thread_ends_without_failing() {
+    let (mut stream, thread) = ends(STREAM_MEMORY);
+    assert!(stream.check().is_ok());
+    drop(thread);
+    assert!(!stream.shared.failed.load(Ordering::Acquire));
+    assert!(matches!(stream.check(), Err(Error::Stopped)));
+}

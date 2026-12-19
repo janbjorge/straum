@@ -148,7 +148,9 @@ impl Stream {
     /// before it dropped: a load checks between batches, so a stream that
     /// fails while the tables load stops the load then, not at its end.
     pub(crate) fn check(&mut self) -> Result<(), Error> {
-        if !self.shared.failed.load(Ordering::Acquire) {
+        // A thread that ended without `fail`, as after a panic, dropped its
+        // handle of `shared`.
+        if !self.shared.failed.load(Ordering::Acquire) && Arc::strong_count(&self.shared) > 1 {
             return Ok(());
         }
         loop {
