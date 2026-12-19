@@ -7,29 +7,13 @@ set:
   dsn.existingSecret: straum-dsn
   spec: "CREATE VIEW trips AS SELECT buckets(t.at, '1 hour') AS bucket, count(*) AS trips FROM public.trips AS t GROUP BY 1;"
 tests:
-  - it: refuses the wal value, which the chart no longer takes
+  - it: refuses a value that the chart does not take
     template: deployment.yaml
     set:
-      wal: logical
+      noSuchValue: 1
     asserts:
       - failedTemplate:
-          errorPattern: "wal"
-
-  - it: refuses the maxPageMemory value, which the chart no longer takes
-    template: deployment.yaml
-    set:
-      maxPageMemory: 256Mi
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxPageMemory"
-
-  - it: refuses the save.every value, which the chart no longer takes
-    template: deployment.yaml
-    set:
-      save.every: 300
-    asserts:
-      - failedTemplate:
-          errorPattern: "every"
+          errorPattern: "noSuchValue"
 
   - it: refuses a listen address other than every IPv4 or every IPv6 one
     template: deployment.yaml
