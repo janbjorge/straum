@@ -15,9 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_app::{
-    Commit, Estimate, LoadCounts, Lsn, NO_SAVE_FILE, Opened, Origin, Source, SourceError, Wal,
-};
+use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Source, SourceError, Wal};
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
@@ -702,12 +700,8 @@ impl Source for Postgres {
     }
 
     /// Read on a plain connection of its own, with no slot, in the reload
-    /// mode. The next open connects to the server that it reached. The
-    /// logical stream reads no origin: no save file serves it.
+    /// mode. The next open connects to the server that it reached.
     fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
-        let Replication::Reload { .. } = self.settings.replication else {
-            return Err(NO_SAVE_FILE.into());
-        };
         let (origin, server) = match origin::read_plain(&self.settings.dsn, spec) {
             Ok(read) => read,
             Err(error) => return Err(self.refused_origin(spec, error).into()),

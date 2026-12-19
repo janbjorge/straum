@@ -131,17 +131,6 @@ fn nothing_to_read_before_open(db: &Db, spec: &Spec) {
     assert_eq!(error.unwrap_err().to_string(), stopped);
 }
 
-/// The logical stream reads no origin, as no save file serves it: the
-/// source refuses, and it does not connect.
-#[test]
-fn the_logical_stream_reads_no_origin() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let spec = straum_notation::parse(&SPEC.replace("$S", "p")).unwrap();
-    let mut source = source_over(fake_dsn(&listener), "p", Replication::Logical);
-    let error = source.origin(&spec).unwrap_err();
-    assert_eq!(error.to_string(), "this source cannot use a save file");
-}
-
 /// Each startup turns the session's timeouts off in its options, so a
 /// setting on the database or the role never ends the connection before
 /// that. It names Straum, UTF-8 and no replication. The dates follow
