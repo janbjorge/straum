@@ -202,6 +202,28 @@ in memory during a round: the served store and the new one. Size
 `--max-memory` and the memory limit of the pod above two times the
 store ([Reload mode](deploy.md#reload-mode)).
 
+### A reload round on the trips
+
+On 2026-12-19, `straum run bench/trips.sql --reload-every 60` ran on
+the six months, with `--max-lag 3600` and `--save-dir`. `just taxi
+shell` started PostgreSQL with the trips, and the binary of `just
+build` ran by hand beside it. Each load and each round read 20,332,093
+rows. A start with no save was ready 12.43 to 12.75 s after the start,
+in five starts. In three later rounds, the load took 12.7, 12.7 and
+12.9 s, and the time from the snapshot to the end of the save was 13.1
+to 13.3 s.
+
+Each of four saves after a swap took 0.4 s, and the save file had 406
+MiB. A restart that served a save younger than the interval was ready
+0.51 to 0.52 s after the start, in three restarts. Other work ran on
+the machine during the runs.
+
+The memory numbers are the resident set that `ps` gave on macOS on
+this machine, not on the Linux image. Before a round, Straum held 153
+to 175 MiB. During each round it held at most 394 MiB, because two
+stores were in memory. One to five seconds after the swap, it held 181
+to 271 MiB. 30 to 40 s after two of the swaps, it held 167 and 175 MiB.
+
 ### Keeping widths for a time
 
 The narrowest width holds most cells. Keep it for a recent window only,
