@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -63,7 +63,8 @@ struct Live {
     /// `true` while a stream has a lag bound.
     has_caught_up: AtomicBool,
     /// Nanoseconds after `epoch` when Straum was last known to be caught up.
-    caught_up_nanos: AtomicU64,
+    /// Negative for a time before `epoch`.
+    caught_up_nanos: AtomicI64,
 }
 
 impl Live {
@@ -74,7 +75,7 @@ impl Live {
             applied_lsn: AtomicU64::new(0),
             epoch: Instant::now(),
             has_caught_up: AtomicBool::new(false),
-            caught_up_nanos: AtomicU64::new(0),
+            caught_up_nanos: AtomicI64::new(0),
         }
     }
 
@@ -89,8 +90,15 @@ impl Live {
         if !self.has_caught_up.load(Ordering::Acquire) {
             return None;
         }
-        let offset = Duration::from_nanos(self.caught_up_nanos.load(Ordering::Acquire));
-        Some(self.epoch + offset)
+        let nanos = self.caught_up_nanos.load(Ordering::Acquire);
+        let offset = Duration::from_nanos(nanos.unsigned_abs());
+        // A negative offset is a save older than the process.
+        let at = if nanos < 0 {
+            self.epoch.checked_sub(offset)
+        } else {
+            self.epoch.checked_add(offset)
+        };
+        Some(at.unwrap_or(self.epoch))
     }
 
     fn set_applied(&self, lsn: Lsn) {
@@ -102,8 +110,9 @@ impl Live {
         let now = Instant::now();
         let behind = lag.behind(now);
         let since_epoch = now.saturating_duration_since(self.epoch);
-        let offset = since_epoch.saturating_sub(behind);
-        let nanos = u64::try_from(offset.as_nanos()).unwrap_or(u64::MAX);
+        let offset = i128::try_from(since_epoch.as_nanos()).unwrap_or(i128::MAX)
+            - i128::try_from(behind.as_nanos()).unwrap_or(i128::MAX);
+        let nanos = i64::try_from(offset).unwrap_or(if offset < 0 { i64::MIN } else { i64::MAX });
         self.caught_up_nanos.store(nanos, Ordering::Release);
         self.has_caught_up.store(true, Ordering::Release);
     }

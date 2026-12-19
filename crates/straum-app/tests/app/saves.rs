@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::convert::Infallible;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use straum_app::{App, Error, HeaderError, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
 use straum_domain::{Spec, Store};
@@ -323,6 +323,29 @@ fn the_lag_after_a_serve_is_the_age_of_the_save() {
     let lag = writer.app().status().lag.unwrap();
     assert!(lag >= age, "{lag:?}");
     assert!(lag < age + Duration::from_secs(5), "{lag:?}");
+}
+
+/// A save older than the uptime of the process still gives an answer
+/// that is as old as the save, and the status says the same.
+#[test]
+fn the_answer_after_a_serve_is_as_old_as_the_save() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    let age = Duration::from_secs(30);
+    database.borrow_mut().clock = age;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+    let answered = writer.app().ask(&ask("trips", &["trips"], &[])).unwrap();
+    let old = SystemTime::now().duration_since(answered.as_of).unwrap();
+    assert!(old >= age, "{old:?}");
+    assert!(old < age + Duration::from_secs(5), "{old:?}");
+    let status = writer.app().status().as_of.unwrap();
+    let apart = answered
+        .as_of
+        .duration_since(status)
+        .unwrap_or_else(|earlier| earlier.duration());
+    assert!(apart < Duration::from_millis(100), "{apart:?}");
 }
 
 /// The save is 9 s old and the interval is 10 s: the round falls due
