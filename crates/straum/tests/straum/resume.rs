@@ -306,3 +306,72 @@ fn a_reload_restart_serves_the_save_until_it_is_too_old() {
                interval or older";
     assert!(third.log().contains(old), "{}\n{log}", third.log());
 }
+
+/// The role `straum` as one line: superuser, replication, BYPASSRLS,
+/// member of `pg_monitor`, CREATE on the schema, then each table grant.
+const ROLE_SHAPE: &str = "
+SELECT rolsuper, rolreplication, rolbypassrls, pg_has_role(oid, 'pg_monitor', 'MEMBER'),
+       has_schema_privilege(oid, 'shop', 'CREATE'),
+       (SELECT string_agg(table_schema || '.' || table_name || ' ' || privilege_type, ','
+                          ORDER BY table_name, privilege_type)
+          FROM information_schema.role_table_grants WHERE grantee = 'straum')
+  FROM pg_roles WHERE rolname = 'straum'
+";
+
+/// The first major where logical decoding runs at `wal_level = replica`.
+const LOGICAL_AT_REPLICA: u32 = 19;
+
+/// The problems `straum check --wal logical` names for a reload setup at
+/// `wal_level = replica`: no publication, and before 19 the level.
+fn logical_problems() -> Vec<&'static str> {
+    let mut problems = vec!["publication straum does not exist"];
+    let digits: String = tag().chars().take_while(char::is_ascii_digit).collect();
+    if digits.parse::<u32>().unwrap() < LOGICAL_AT_REPLICA {
+        problems.push("wal_level is replica; Straum needs logical, which takes a restart");
+    }
+    problems
+}
+
+/// The shape of a managed server: PostgreSQL at `wal_level = replica`
+/// and a role with only USAGE and SELECT, no superuser, no replication
+/// and no monitor role. A reload passes the check, loads, serves and
+/// saves, and a restart serves the save. The logical stream refuses it.
+#[test]
+fn a_reload_needs_only_select_at_wal_level_replica() {
+    let pg = physical_postgres();
+    assert_eq!(pg.psql("SHOW wal_level"), "replica");
+    pg.psql(TABLES);
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    set_up_reload(&pg, &spec);
+    let shape = "f|f|f|f|f|shop.trips SELECT,shop.zones SELECT";
+    assert_eq!(pg.psql(ROLE_SHAPE), shape);
+    let dsn = pg.dsn("straum");
+
+    let mut check = straum(&["check", &spec, "--reload-every", "60"]);
+    let passed = format!("{spec}: the setup check found no problem\n");
+    let reply = output(check.env("STRAUM_DSN", &dsn));
+    assert_eq!(reply, (Some(0), passed, String::new()));
+    let mut logical = straum(&["check", &spec, "--wal", "logical"]);
+    let (code, stdout, stderr) = output(logical.env("STRAUM_DSN", &dsn));
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    for problem in logical_problems() {
+        assert!(stderr.contains(problem), "{problem}: {stderr}");
+    }
+
+    let directory = scratch.path.join("save");
+    let directory = directory.to_str().unwrap();
+    let mut first = run(&reload_args(&spec, directory, "30"), &dsn);
+    first.wait_for_rows(&pg, "the load");
+    until_saves(&first, 1);
+    until_logged(&first, "straum: loaded every table; serving ", 1);
+    first.stop("-KILL");
+    let mut second = run(&reload_args(&spec, directory, "30"), &dsn);
+    until_logged(&second, "straum: served the save file; serving ", 1);
+    second.wait_for_rows(&pg, "the served store");
+    assert!(
+        !second.log().contains("loaded every table"),
+        "{}",
+        second.log()
+    );
+}
