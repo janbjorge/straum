@@ -98,6 +98,11 @@ pub(crate) enum ServerProblem {
     },
     /// The physical stream can't read pages compressed with zstd.
     WalCompressionZstd,
+    /// `role` may not run a function that reads the system identifier
+    /// or the timeline, which the save file of a reload holds.
+    NoIdentity {
+        role: String,
+    },
     /// The streams read text as UTF-8: the physical one from pages, the
     /// logical one from `SQL_ASCII` bytes, which can be any bytes.
     Encoding {
@@ -314,6 +319,12 @@ impl fmt::Display for ServerProblem {
             ),
             ServerProblem::WalCompressionZstd => formatter
                 .write_str("wal_compression is zstd; --wal physical reads off, pglz and lz4"),
+            ServerProblem::NoIdentity { role } => write!(
+                formatter,
+                "Straum's role can't read the system identifier and the timeline for the \
+                 save file: GRANT EXECUTE ON FUNCTION pg_control_system(), \
+                 pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO {role}"
+            ),
             ServerProblem::Encoding { encoding } => write!(
                 formatter,
                 "the database's encoding is {encoding}; Straum reads UTF8 text"

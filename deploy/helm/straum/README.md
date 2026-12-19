@@ -2,8 +2,8 @@
 
 Runs straum on Kubernetes: a Deployment, the spec in a ConfigMap, a
 ClusterIP Service and a ServiceAccount. straum keeps everything in
-memory. With `wal: physical` it keeps a save file too, so that a
-restart of the container resumes instead of a full load.
+memory. With `wal: physical` or `reloadEvery` it keeps a save file
+too, so that a restart of the container skips the full load.
 The [user guide](https://janbjorge.github.io/straum/deploy.html#kubernetes)
 says what that means. `values.yaml` documents every value, and
 `values.schema.json` refuses what straum can't take. It takes the
@@ -37,7 +37,7 @@ needs only `SELECT`. Leave `wal` empty with it. Without it, `wal` is
 required. `maxLag` must be longer than `reloadEvery`: set it above
 the interval plus the time of a round. A round holds two stores in
 memory, so size `maxMemory` and `resources` above two times the
-store. The chart saves nothing in the reload mode.
+store. `save` applies in the reload mode too.
 
 On an IPv6-only cluster set `listenAddress` to `[::]`. The chart
 always passes `--listen`: on its own straum listens on `127.0.0.1`,
@@ -87,13 +87,15 @@ as `--allow-hosts`. Set it when a `kubectl port-forward` reaches the
 pod: `["localhost:8080", "127.0.0.1:8080"]`. Without it, a page that
 rebinds its name to `127.0.0.1` can read straum through the forward.
 
-With `wal: physical`, the chart passes `--save-dir /var/lib/straum`
-on an `emptyDir` of at most `save.size`, `8Gi` by default. A restart
-of the container resumes from the save file there, but a deploy loads
-in full. `save.enabled: false` saves nothing. Each start checks the
-file against PostgreSQL, and loads in full when a check fails.
-`save.every` passes `--save-every`: the seconds from the end of a
-save, or from the start, to the next save, `300` by default.
+With `wal: physical` or `reloadEvery`, the chart passes `--save-dir
+/var/lib/straum` on an `emptyDir` of at most `save.size`, `8Gi` by
+default. A restart of the container starts from the save file there,
+but a deploy loads in full. `save.enabled: false` saves nothing. Each
+start checks the file against PostgreSQL, and loads in full when a
+check fails. With `wal: physical`, `save.every` passes
+`--save-every`: the seconds from the end of a save, or from the start,
+to the next save, `300` by default. The reload mode saves after each
+swap, so the chart passes no `--save-every` with `reloadEvery`.
 
 `save.persistent: true` puts the save file on a PersistentVolumeClaim
 of `save.size`, so that a deploy resumes too. The claim is

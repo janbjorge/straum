@@ -165,9 +165,14 @@ fn refuses_reload_every_where_it_does_not_apply() {
             "--max-lag must be longer than --reload-every",
         ),
         (
-            &["run", &spec, "--reload-every", "10", "--save-dir", "/data"],
+            &["run", &spec, "--reload-every", "10", "--save-every", "60"],
             None,
-            "--save-dir takes --wal physical: a reload does not resume",
+            "--save-every and --reload-every don't go together",
+        ),
+        (
+            &["run", &spec, "--wal", "logical", "--save-dir", "/data"],
+            None,
+            "--save-dir takes --wal physical or --reload-every: the logical stream cannot resume",
         ),
         (
             &["check", &spec, "--reload-every", "0"],

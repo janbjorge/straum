@@ -104,8 +104,8 @@ spec:
             - {{ .Values.maxPageMemory | quote }}
             {{- end }}
             {{- if .Values.save.persistent }}
-            {{- if ne .Values.wal "physical" }}
-            {{- fail "save.persistent: takes wal physical: only the physical stream resumes" }}
+            {{- if and (ne .Values.wal "physical") (le (int .Values.reloadEvery) 0) }}
+            {{- fail "save.persistent: takes wal physical or reloadEvery: the logical stream cannot resume" }}
             {{- end }}
             {{- if not .Values.save.enabled }}
             {{- fail "save.persistent: takes save.enabled" }}
@@ -114,11 +114,13 @@ spec:
             {{- fail "save.persistent: takes replicaCount 1 at most, because the pods would share one save directory" }}
             {{- end }}
             {{- end }}
-            {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
+            {{- if and .Values.save.enabled (or (eq .Values.wal "physical") (gt (int .Values.reloadEvery) 0)) }}
             - --save-dir
             - /var/lib/straum
+            {{- if eq .Values.wal "physical" }}
             - --save-every
             - {{ .Values.save.every | int64 | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.maxMemory }}
             - --max-memory
@@ -185,7 +187,7 @@ spec:
               mountPath: /etc/straum-tls
               readOnly: true
             {{- end }}
-            {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
+            {{- if and .Values.save.enabled (or (eq .Values.wal "physical") (gt (int .Values.reloadEvery) 0)) }}
             - name: save
               mountPath: /var/lib/straum
             {{- end }}
@@ -201,7 +203,7 @@ spec:
               - key: {{ $.Values.rootCert.key | quote }}
                 path: ca.pem
         {{- end }}
-        {{- if and .Values.save.enabled (eq .Values.wal "physical") }}
+        {{- if and .Values.save.enabled (or (eq .Values.wal "physical") (gt (int .Values.reloadEvery) 0)) }}
         - name: save
           {{- if .Values.save.persistent }}
           persistentVolumeClaim:

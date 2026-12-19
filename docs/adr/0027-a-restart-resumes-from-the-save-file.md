@@ -1,6 +1,6 @@
 # ADR-0027: A restart resumes from the save file
 
-Status: Accepted 2026-12-08; revised 2026-12-08
+Status: Accepted 2026-12-08; revised 2026-12-19
 
 ## Context
 
@@ -37,6 +37,23 @@ and Straum never keeps WAL on the server while it is down. The logical
 stream keeps a full load on each start, because a new logical slot
 cannot decode older WAL (Q8).
 
+The reload mode (ADR-0028) uses the save file too. It saves after each
+swap, the first load included, and makes no save at a stop: the save
+of the last swap is already on disk. A save holds the snapshot time of
+the store in a critical section before the store, and no redo point.
+A start serves the saved store in place of the first load only when
+the checks below pass, a reload wrote the file, the snapshot time is
+not after the clock of the server, and the age is below the interval.
+
+The age is the clock of the server minus the snapshot time, so one
+clock gives both times. The start reads the origin one time, in one
+SQL statement with `pg_control_system()` and `pg_walfile_name(pg_lsn)`
+on a plain connection. Each save of the run writes that origin, so a
+change during the run gives a full load at the next start. The start
+still deletes the file when it reads it. After a serve, Straum writes
+the save again, so that a second restart before the next swap finds
+it.
+
 A start resumes only when each check passes:
 
 - The file reads whole, and its format and spec hash agree with the
@@ -68,6 +85,14 @@ Rejected:
   rarely fits in the grace period of 30 s (PERSISTENCE.md, K6).
 - A witness row or a check of WAL records. Each adds parts that can
   fail, for one rare event.
+- The clock of the host that runs Straum for the age of a reload save.
+  It can differ from the clock of the server.
+- A header version 2 for the snapshot time. A new critical section
+  makes an older build load in full, and the container stays as it is.
+- A read of the origin in each round. It adds a statement to each
+  round, and the next start finds a change anyway.
+- No delete on read in the reload mode. A decode that crashes would
+  then crash each start.
 
 ## Consequences
 
@@ -89,3 +114,8 @@ Rejected:
   from outside.
 - The file holds cells and no rows, so it is not a log of changes
   (ADR-0003).
+- In the reload mode, a restart inside the interval is ready at once.
+  A restore from a disk snapshot, or a clone, inside the interval is
+  not found. The next round corrects the store.
+- In the reload mode, a schema change or a failover during the run
+  makes the next start load in full. A stop during a save does too.

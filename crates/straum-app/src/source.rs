@@ -64,8 +64,16 @@ pub trait Source {
     /// What the cells of a start agree with: the server's system
     /// identifier and timeline, and the hashes of the spec and of its
     /// tables as the server has them now (ADR-0027). A start reads it
-    /// before it opens or resumes a stream.
+    /// before it opens or resumes a stream, or before a reload serves
+    /// a save.
     fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
+        Err(CANNOT_RESUME.into())
+    }
+
+    /// The server's clock now, which the snapshot time of a reload reads
+    /// too. A reload start compares it with the time of a save, so that
+    /// the clock of the host that runs Straum does not count.
+    fn clock(&mut self) -> Result<SystemTime, SourceError> {
         Err(CANNOT_RESUME.into())
     }
 

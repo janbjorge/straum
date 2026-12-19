@@ -26,7 +26,8 @@ it.
    trait the save file sits behind; `lag.rs` keeps the write-ahead log
    (WAL) readings `as_of` comes from. `resume.rs` holds `decide`,
    which chooses at a start if Straum resumes from the save file or
-   loads in full.
+   loads in full, and `serve`, which makes that choice for a serve of
+   the reload mode.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
    `lib.rs` is all of it but its tests, and holds every `unsafe` block
    of the client.

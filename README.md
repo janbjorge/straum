@@ -155,8 +155,9 @@ out that stream
 ([setup](https://janbjorge.github.io/straum/postgresql.html)).
 
 Straum keeps no table rows on disk. Each start loads the tables again,
-unless `--save-dir` lets the physical stream resume from a save file. A
-crash leaves no slot behind that holds WAL. Straum is not a SQL engine,
+unless `--save-dir` lets the physical stream resume, or the reload
+mode serve the store, from a save file. A crash leaves no slot behind
+that holds WAL. Straum is not a SQL engine,
 a replica or a cache, and answers only what its spec declares.
 
 > [!WARNING]

@@ -454,7 +454,8 @@ pub(crate) enum UsageError {
     HelpTakesOneCommand,
     VersionTakesNothing,
     AskNeedsQuery,
-    /// A flag on the line that needs `--wal physical`.
+    /// A flag on the line that needs `--wal physical`, or for `--save-dir`
+    /// that or `--reload-every`.
     NeedsPhysical {
         flag: &'static str,
         /// Why the flag needs it, when the flag name does not say.
@@ -505,6 +506,9 @@ impl Display for UsageError {
             UsageError::AskNeedsQuery => formatter.write_str("straum ask needs a query"),
             UsageError::NeedsPhysical { flag, why } => {
                 write!(formatter, "{flag} takes --wal physical")?;
+                if *flag == SAVE_DIR_FLAG {
+                    formatter.write_str(" or --reload-every")?;
+                }
                 match why {
                     Some(why) => write!(formatter, ": {why}"),
                     None => Ok(()),
@@ -793,10 +797,7 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     };
     let replication = flags.replication(Name::Run)?;
     let is_physical = matches!(replication, Replication::Physical { .. });
-    let cannot_resume = match replication {
-        Replication::Reload { .. } => "a reload does not resume",
-        Replication::Logical | Replication::Physical { .. } => "the logical stream cannot resume",
-    };
+    let is_reload = matches!(replication, Replication::Reload { .. });
     // Straum ignores the variable when it does not apply, so that one set
     // of variables can serve both WALs. It refuses the flag.
     let on_line = |flag| {
@@ -806,10 +807,12 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     };
     let needing_physical = [
         (MAX_PAGE_MEMORY_FLAG, None),
-        (SAVE_DIR_FLAG, Some(cannot_resume)),
+        (SAVE_DIR_FLAG, Some("the logical stream cannot resume")),
     ];
     for (flag, why) in needing_physical {
-        if on_line(flag) && !is_physical {
+        // A reload takes a save directory too.
+        let taken = is_physical || (is_reload && flag == SAVE_DIR_FLAG);
+        if on_line(flag) && !taken {
             return Err(UsageError::NeedsPhysical { flag, why });
         }
     }
@@ -856,7 +859,9 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
         max_transaction_rows,
         max_answer_rows,
         max_memory: flags.parsed_if_given(MAX_MEMORY_FLAG, bytes, BYTE_LIMIT_TAKES)?,
-        save_dir: flags.text(SAVE_DIR_FLAG).filter(|_| is_physical),
+        save_dir: flags
+            .text(SAVE_DIR_FLAG)
+            .filter(|_| is_physical || is_reload),
         save_every: flags.parsed(SAVE_EVERY_FLAG, SAVE_EVERY, seconds, SAVE_EVERY_TAKES)?,
     }))
 }
@@ -1094,6 +1099,15 @@ impl Flags {
         // The writer adds the interval to the clock, as a client adds its
         // timeout, so the two take the same range.
         if let Some(every) = self.parsed_if_given(RELOAD_EVERY_FLAG, timeout, TIMEOUT_TAKES)? {
+            // A reload saves after each swap, not at an interval. The
+            // variable is ignored, as where any variable does not apply.
+            let save_every = self.given(SAVE_EVERY_FLAG);
+            if save_every.is_some_and(|given| given.variable.is_none()) {
+                return Err(UsageError::Together {
+                    flag: SAVE_EVERY_FLAG,
+                    other: RELOAD_EVERY_FLAG,
+                });
+            }
             return Ok(Replication::Reload { every });
         }
         let Some(given) = self.given(WAL_FLAG) else {

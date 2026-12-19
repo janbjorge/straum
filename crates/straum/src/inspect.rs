@@ -10,10 +10,10 @@ use std::fmt::Write;
 use straum_app::Lsn;
 use straum_disk::{HEADER, Report, SectionReport};
 
-use crate::saved::STORE;
+use crate::saved::{STORE, TAKEN};
 
 /// The tags that this build knows, other than HEADER.
-pub(crate) const KNOWN_TAGS: &[u32] = &[STORE];
+pub(crate) const KNOWN_TAGS: &[u32] = &[TAKEN, STORE];
 
 /// The report as lines, with the problem last.
 pub(crate) fn text(path: &str, report: &Report) -> String {

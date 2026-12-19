@@ -26,7 +26,7 @@ pub use held::{Held, HeldDim, HeldKept, HeldKey, HeldView, ViewKey};
 pub use loading::Loading;
 pub use memory::{Memory, MemoryReadings};
 pub use rate::Rate;
-pub use resume::{Origin, Reason, Save, Start, WalRemoved, decide, refused};
+pub use resume::{Origin, Reason, Save, Start, WalRemoved, decide, refused, serve};
 pub use saved::{SaveError, Saved};
 pub use source::{
     Change, Commit, Drift, Estimate, LoadCounts, Lsn, Opened, Source, SourceError, Wal,

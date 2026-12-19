@@ -8,7 +8,8 @@
 //! time before its changes, so a width kept only for a time drops what
 //! falls behind it. With a [`Saved`] port, a start resumes from the save
 //! file when [`decide`] allows it, and the writer saves the store at an
-//! interval and once more at a clean stop (ADR-0027).
+//! interval and once more at a clean stop (ADR-0027). A reloading writer
+//! serves the save when [`serve`] allows it, and saves after each swap.
 
 use std::fmt;
 use std::mem;
@@ -24,7 +25,7 @@ use crate::lag::Lag;
 use crate::loading::{Load, Loading, loaded, loads, planned};
 use crate::memory::Memory;
 use crate::rate::Applying;
-use crate::resume::{Origin, Reason, Save, Start, WalRemoved, decide, refused};
+use crate::resume::{Origin, Reason, Save, Start, WalRemoved, decide, refused, serve};
 use crate::saved::{SaveError, Saved};
 use crate::source::{Change, Commit, Drift, Lsn, Opened, Source, SourceError, Wal};
 
@@ -49,6 +50,10 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 /// How many stores live during a reload round: the served store and
 /// the new store.
 const STORES_IN_A_ROUND: u64 = 2;
+
+/// The redo point of a reload save. A stream that took the file by
+/// mistake would ask for WAL from 0/0, which the server no longer holds.
+const RELOAD_REDO: Lsn = Lsn(0);
 
 /// Reads the source and keeps an [`App`] in step with it: the loop that
 /// does the I/O. One writer per app, and one stream per writer: a writer
@@ -86,6 +91,8 @@ struct Reload {
     /// Set when a round succeeds: from then on, the memory guard
     /// checks no round.
     fitted: bool,
+    /// The snapshot time of the served store, which each save writes.
+    taken: Option<SystemTime>,
 }
 
 /// The save file and when the next save falls due.
@@ -134,6 +141,9 @@ pub enum Step {
     /// Loaded every table again and swapped in the new store, which
     /// holds each commit up to here.
     Reloaded(Lsn),
+    /// Took the store from the save file of a reload, at this saved
+    /// position. The next round loads every table again.
+    Served(Lsn),
     /// A reload round failed or was skipped: the last store stays in
     /// service.
     Kept,
@@ -255,8 +265,8 @@ impl<S: Source> Writer<S> {
     }
 
     /// The writer, with each start reading `saved` and each `every` a
-    /// save to it. Only the physical stream can resume, so the binary
-    /// gives a writer a save file only for that stream.
+    /// save to it. The physical stream resumes from the file, and a
+    /// reloading writer serves it. The logical stream cannot resume.
     #[must_use]
     pub fn saving(self, saved: Box<dyn Saved + Send>, every: Duration) -> Writer<S> {
         let saving = Saving {
@@ -274,13 +284,15 @@ impl<S: Source> Writer<S> {
     /// The writer, loading every table again each `every` in place of
     /// a stream, and swapping in each new store. A failed round keeps the
     /// last store in service, and the next round tries again (ADR-0009).
-    /// Do not combine it with [`Writer::saving`]: a reload does not resume.
+    /// With [`Writer::saving`], each swap saves the store, and a start
+    /// serves a save younger than `every` (ADR-0027).
     #[must_use]
     pub fn reloading(self, every: Duration) -> Writer<S> {
         let reload = Reload {
             every,
             due_at: Instant::now() + every,
             fitted: false,
+            taken: None,
         };
         Writer {
             reload: Some(reload),
@@ -347,30 +359,38 @@ impl<S: Source> Writer<S> {
     }
 
     /// Loads every dim and fact into a new store outside the lock, then
-    /// swaps it in.
+    /// swaps it in. A reloading writer then saves it.
     fn start(&mut self) -> Result<Step, Error> {
         let spec = Spec::clone(&self.app.spec);
-        if self.saving.is_some()
-            && let Some(lsn) = self.resumed(&spec)?
-        {
-            return Ok(Step::Resumed(lsn));
+        let every = self.reload.as_ref().map(|reload| reload.every);
+        if self.saving.is_some() {
+            match every {
+                Some(every) => {
+                    if let Some(lsn) = self.served(&spec, every)? {
+                        return Ok(Step::Served(lsn));
+                    }
+                }
+                None => {
+                    if let Some(lsn) = self.resumed(&spec)? {
+                        return Ok(Step::Resumed(lsn));
+                    }
+                }
+            }
         }
         let lsn = self.load_all(&spec)?;
         if self.reload.is_some() {
+            self.save_swapped();
             Ok(Step::Reloaded(lsn))
         } else {
             Ok(Step::Started(lsn))
         }
     }
 
-    /// Reads the save file, then deletes it, so that a resume that fails
-    /// never repeats: the next start loads in full. Resumes when
-    /// [`decide`] allows it, and gives where the stream stands. `None`
-    /// loads each table in full.
-    fn resumed(&mut self, spec: &Spec) -> Result<Option<Lsn>, Error> {
-        let origin = self.source.origin(spec)?;
+    /// Reads the header of the save file, then deletes the file, so that
+    /// a start that fails on it never repeats: the next start loads in
+    /// full. A header that cannot be used counts as no file.
+    fn header(&mut self) -> Result<Option<Save>, Error> {
         let saving = self.saving.as_mut().expect(SAVING);
-        saving.origin = Some(origin);
         let header = match saving.saved.header() {
             Ok(header) => header,
             Err(error) => {
@@ -379,6 +399,18 @@ impl<S: Source> Writer<S> {
             }
         };
         saving.saved.delete().map_err(Error::Save)?;
+        Ok(header)
+    }
+
+    /// Reads the save file, then deletes it, so that a resume that fails
+    /// never repeats: the next start loads in full. Resumes when
+    /// [`decide`] allows it, and gives where the stream stands. `None`
+    /// loads each table in full.
+    fn resumed(&mut self, spec: &Spec) -> Result<Option<Lsn>, Error> {
+        let origin = self.source.origin(spec)?;
+        self.saving.as_mut().expect(SAVING).origin = Some(origin);
+        let header = self.header()?;
+        let saving = self.saving.as_mut().expect(SAVING);
         // The store decodes only after `decide` accepts the header.
         let reason = match decide(header.as_ref(), &origin) {
             Start::Resume { from, skip_through } => match saving.saved.store(spec) {
@@ -407,6 +439,67 @@ impl<S: Source> Writer<S> {
 
         (self.report)(&format!("loads each table in full: {reason}"));
         Ok(None)
+    }
+
+    /// Reads the save file of a reload, then deletes it, and serves its
+    /// store when [`serve`] allows it, with the age of the save as the
+    /// lag. The next round falls due one interval after the saved
+    /// snapshot. Gives the saved position, or `None` to load each table
+    /// in full. Both times come from the clock of the server.
+    fn served(&mut self, spec: &Spec, every: Duration) -> Result<Option<Lsn>, Error> {
+        let origin = self.source.origin(spec)?;
+        let clock = self.source.clock()?;
+        let checked_at = Instant::now();
+        self.saving.as_mut().expect(SAVING).origin = Some(origin);
+        let header = self.header()?;
+        let saving = self.saving.as_mut().expect(SAVING);
+        // The store decodes only after `serve` accepts the header.
+        let reason = match serve(header.as_ref(), &origin, clock, every) {
+            Ok(age) => {
+                let opened = checked_at.checked_sub(age);
+                if let (Some(save), Some(opened)) = (header, opened) {
+                    match saving.saved.store(spec) {
+                        Ok(store) => {
+                            self.swap_saved(store, &save, opened, every);
+                            return Ok(Some(save.lsn));
+                        }
+                        Err(error) => {
+                            (self.report)(&format!("cannot use the save file: {error}"));
+                            Reason::NoFile
+                        }
+                    }
+                } else {
+                    saving.saved.forget();
+                    Reason::Uptime
+                }
+            }
+            Err(reason) => {
+                saving.saved.forget();
+                reason
+            }
+        };
+        (self.report)(&format!("loads each table in full: {reason}"));
+        Ok(None)
+    }
+
+    /// Swaps in `store` of the reload save `save`, whose snapshot the
+    /// monotonic clock places at `opened`, and writes the save again, so
+    /// that a second start before the next swap still finds it.
+    fn swap_saved(&mut self, store: Store, save: &Save, opened: Instant, every: Duration) {
+        let lsn = save.lsn;
+        // No reading exists: the store is as of the saved position.
+        let wal = Wal {
+            written: lsn,
+            applied: lsn,
+            restart: lsn,
+        };
+        let advanced = save.taken.map(unix_seconds);
+        self.swap(store, lsn, Lag::new(opened), wal, advanced);
+        if let Some(reload) = &mut self.reload {
+            reload.due_at = opened + every;
+            reload.taken = save.taken;
+        }
+        self.save_swapped();
     }
 
     /// Streams from the redo point `from` and applies each commit after
@@ -495,6 +588,9 @@ impl<S: Source> Writer<S> {
             self.load(load, loading, &mut store)?;
         }
         self.follow(store, start, opened, Some(advanced))?;
+        if let Some(reload) = &mut self.reload {
+            reload.taken = Some(at);
+        }
         Ok(start)
     }
 
@@ -504,7 +600,7 @@ impl<S: Source> Writer<S> {
     /// A reload gives a label, not this: see [`Opened::start`].
     fn follow(
         &mut self,
-        mut store: Store,
+        store: Store,
         start: Lsn,
         opened: Instant,
         last_advanced: Option<i64>,
@@ -512,6 +608,20 @@ impl<S: Source> Writer<S> {
         let wal = self.read_wal()?;
         let mut lag = Lag::new(opened);
         lag.read(&wal, self.wal_read_at);
+        self.swap(store, start, lag, wal, last_advanced);
+        Ok(())
+    }
+
+    /// Swaps `store` in at `start`, with `lag` and the reading `wal`,
+    /// then drops the old store outside the lock.
+    fn swap(
+        &mut self,
+        mut store: Store,
+        start: Lsn,
+        lag: Lag,
+        wal: Wal,
+        last_advanced: Option<i64>,
+    ) {
         let mut state = self.app.write();
         // The load touched every view before any ask could read it.
         store.take_touched();
@@ -535,7 +645,6 @@ impl<S: Source> Writer<S> {
         drop(state);
         // Outside the lock: a large store takes long to free.
         drop(old);
-        Ok(())
     }
 
     /// Loads one dim, or the views of one fact table together, showing
@@ -600,6 +709,7 @@ impl<S: Source> Writer<S> {
                 if let Some(reload) = &mut self.reload {
                     reload.fitted = true;
                 }
+                self.save_swapped();
                 Step::Reloaded(lsn)
             }
             Err(error) => {
@@ -695,11 +805,20 @@ impl<S: Source> Writer<S> {
         }
     }
 
+    /// Saves the store after a swap of a reload, unless a stop came: the
+    /// reload mode makes no last save.
+    fn save_swapped(&mut self) {
+        if !self.stop.load(Ordering::Relaxed) {
+            self.save();
+        }
+    }
+
     /// Saves the store at the last commit applied, when saves are on. A
     /// save holds the store's lock for reading: asks go on, and the writer
-    /// applies nothing until it ends. A save needs a redo point from the
-    /// stream, and the save is skipped without one. A failed save keeps
-    /// the old file, and Straum goes on.
+    /// applies nothing until it ends. A save of a stream needs a redo
+    /// point from the stream, and the save is skipped without one. A save
+    /// of a reload holds the snapshot time of the store in its place. A
+    /// failed save keeps the old file, and Straum goes on.
     fn save(&mut self) {
         let Some(saving) = &mut self.saving else {
             return;
@@ -710,14 +829,28 @@ impl<S: Source> Writer<S> {
         };
         let state = self.app.read();
         let lsn = state.applied.expect(STARTED);
-        let line = match self.source.redo(lsn) {
+        let taken = self.reload.as_ref().and_then(|reload| reload.taken);
+        let redo = match taken {
+            Some(_) => Some(RELOAD_REDO),
+            None => self.source.redo(lsn),
+        };
+        let line = match redo {
             None => format!("skipped a save at {lsn}: the stream knows no safe redo point yet"),
             Some(redo) => {
                 let clock = Instant::now();
-                let save = Save { lsn, redo, origin };
+                let save = Save {
+                    lsn,
+                    redo,
+                    origin,
+                    taken,
+                };
+                let point = match taken {
+                    Some(_) => String::new(),
+                    None => format!(" with the redo point {redo}"),
+                };
                 match saving.saved.write(&save, &state.store) {
                     Ok(()) => format!(
-                        "saved the store at {lsn} with the redo point {redo} in {:.1} s",
+                        "saved the store at {lsn}{point} in {:.1} s",
                         clock.elapsed().as_secs_f64()
                     ),
                     Err(error) => format!("the save at {lsn} failed: {error}"),
@@ -1015,6 +1148,7 @@ mod tests {
                 lsn: Lsn(200),
                 redo: Lsn(150),
                 origin: ORIGIN,
+                taken: None,
             }))
         }
 
@@ -1041,6 +1175,7 @@ mod tests {
                 lsn: Lsn(200),
                 redo: Lsn(150),
                 origin: self.0,
+                taken: None,
             }))
         }
 

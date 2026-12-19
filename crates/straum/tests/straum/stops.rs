@@ -297,3 +297,57 @@ fn a_reloading_straum_stops_on_sigterm() {
     assert!(log.ends_with("straum: stopped\n"), "{log}");
     assert!(waited < Duration::from_secs(20), "{waited:?}");
 }
+
+/// A reloading Straum with a save directory makes no last save: a
+/// SIGTERM during a round that waits for a lock ends it at once. The
+/// lock stays until Straum has ended, so a stop that waited for the
+/// round would log the failed round, or not end in time.
+#[test]
+fn a_reloading_straum_with_saves_stops_during_a_round() {
+    let pg = postgres();
+    pg.psql(TABLES);
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    set_up_reload(&pg, &spec);
+    let saves = scratch.path.join("saves");
+    let args = [
+        "run",
+        "--reload-every",
+        "1",
+        &spec,
+        "--listen",
+        "127.0.0.1:0",
+        "--save-dir",
+        saves.to_str().unwrap(),
+    ];
+    let mut straum = run(&args, &pg.dsn("straum"));
+    straum.wait_for("ready", &Until::Ready);
+    thread::scope(|scope| {
+        // The session ends only when the test ends it, after Straum.
+        scope.spawn(|| pg.container.exec(&["psql", HOLDER, "-c", HOLD]));
+        let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted";
+        let start = Instant::now();
+        while pg.psql(waiting) == "0" {
+            assert!(start.elapsed() < Duration::from_secs(30), "no round waits");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let clock = Instant::now();
+        straum.signal("-TERM");
+        let (code, log) = straum.exited();
+        let waited = clock.elapsed();
+        pg.psql(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE query = '{HOLD}'"
+        ));
+        assert_eq!(code, Some(0), "{log}");
+        assert!(!log.contains("the last save did not end in time"), "{log}");
+        // A round waits LOCK_WAIT (5 s, straum-pg source.rs): the stop ends Straum first.
+        assert!(!log.contains("the reload failed"), "{log}");
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
+    });
+}
+
+/// The superuser connection of the session that holds a spec table.
+const HOLDER: &str = "postgres://postgres:postgres@127.0.0.1/postgres";
+/// Holds a spec table against every round, until the session ends.
+const HOLD: &str = "BEGIN; LOCK TABLE shop.trips IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60)";

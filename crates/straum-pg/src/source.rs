@@ -57,9 +57,15 @@ pub enum Replication {
 /// Why a logical source refuses [`Source::resume`]: a new logical slot
 /// cannot decode older WAL.
 const LOGICAL_CANNOT_RESUME: &str = "the logical stream cannot resume from a save file";
-/// Why a reload source refuses [`Source::origin`] and [`Source::resume`]:
-/// a reload has no stream to resume.
+/// Why a reload source refuses [`Source::resume`]: a reload has no
+/// stream to resume.
 const RELOAD_CANNOT_RESUME: &str = "a reload does not resume";
+/// The server's clock as the load's transaction began, in whole
+/// seconds: `now()` holds still through a transaction.
+const SNAPSHOT_TIME: &str = "SELECT floor(extract(epoch FROM now()))::int8";
+/// The server's clock now, rounded up to the second, so that the age
+/// of a save from [`SNAPSHOT_TIME`] is never too short.
+const CLOCK: &str = "SELECT ceil(extract(epoch FROM clock_timestamp()))::int8";
 
 /// How long a physical stream waits for PostgreSQL to log which
 /// transactions run, which the background writer does every 15 seconds
@@ -327,7 +333,12 @@ fn snapshot(
 /// `now()` holds still through a transaction, and reads the clock each
 /// commit's time is stamped by.
 fn snapshot_time(connection: &mut Connection) -> Result<SystemTime, Error> {
-    let rows = connection.rows("SELECT floor(extract(epoch FROM now()))::int8")?;
+    server_time(connection, SNAPSHOT_TIME)
+}
+
+/// The time in Unix seconds that `sql` reads on `connection`.
+fn server_time(connection: &mut Connection, sql: &str) -> Result<SystemTime, Error> {
+    let rows = connection.rows(sql)?;
     let Some(Ok(seconds)) = first_row_value(&rows, 0).map(str::parse::<i64>) else {
         return Err(Error::Protocol(Unexpected::SnapshotShape));
     };
@@ -903,15 +914,32 @@ impl Source for Postgres {
         }
     }
 
-    /// Read on a replication connection of its own, with no slot. The
-    /// next open or resume connects to the server that it reached.
+    /// Read on a connection of its own, with no slot: a replication
+    /// connection for a stream, a plain one for a reload. The next open
+    /// or resume connects to the server that it reached.
     fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
-        if let Replication::Reload { .. } = self.settings.replication {
-            return Err(RELOAD_CANNOT_RESUME.into());
-        }
-        let (origin, server) = origin::read(&self.settings.dsn, spec)?;
+        let (origin, server) = match self.settings.replication {
+            Replication::Reload { .. } => match origin::read_plain(&self.settings.dsn, spec) {
+                Ok(read) => read,
+                Err(error) => return Err(self.refused_origin(spec, error).into()),
+            },
+            Replication::Logical | Replication::Physical { .. } => {
+                origin::read(&self.settings.dsn, spec)?
+            }
+        };
         self.pinned = Some(server);
         Ok(origin)
+    }
+
+    /// Read on a plain connection of its own, to the server of the last
+    /// origin.
+    fn clock(&mut self) -> Result<SystemTime, SourceError> {
+        let dsn = self
+            .pinned
+            .clone()
+            .unwrap_or_else(|| self.settings.dsn.clone());
+        let mut connection = Connection::connect(&dsn, ConnectionKind::Sql)?;
+        Ok(server_time(&mut connection, CLOCK)?)
     }
 
     /// Starts a physical stream from `from`, a redo point of a save, that
@@ -968,6 +996,23 @@ impl Source for Postgres {
 }
 
 impl Postgres {
+    /// The error of a reload origin that failed with `error`. The setup
+    /// check of a reload comes first, as on a refused position: a standby
+    /// or a table that the role may not read names its own fix.
+    fn refused_origin(&self, spec: &Spec, error: Error) -> Error {
+        let Ok(mut connection) = Connection::connect(&self.settings.dsn, ConnectionKind::Sql)
+        else {
+            return error;
+        };
+        connection.set_read_timeout(self.settings.reload_read_timeout);
+        if let Err(problems) =
+            read_in_time(&mut connection, spec, &self.settings, AfterRead::Nothing)
+        {
+            return problems;
+        }
+        origin::refused(&mut connection, error)
+    }
+
     /// The DSN of a new stream: the server of the last origin once, else
     /// the DSN of the settings, from which libpq picks a server.
     fn dsn(&mut self) -> Dsn {

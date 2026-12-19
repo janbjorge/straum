@@ -502,7 +502,7 @@
           },
           "wal_written": {
             "type": ["string", "null"],
-            "description": "The LSN PostgreSQL has written to. In the reload mode, Straum reads it only at each swap."
+            "description": "The LSN PostgreSQL has written to. In the reload mode, Straum reads it only at each swap. After a start that serves the save file, it is the saved position until the next swap."
           },
           "wal_retained_bytes": { "type": ["integer", "null"], "minimum": 0 },
           "max_retained_wal_bytes": { "type": "integer", "minimum": 0 },

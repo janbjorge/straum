@@ -472,6 +472,13 @@ impl Source for Fake {
         Ok(database.origin)
     }
 
+    /// The time of the last commit on the fake's clock.
+    fn clock(&mut self) -> Result<SystemTime, SourceError> {
+        let mut database = self.database.borrow_mut();
+        database.connect()?;
+        Ok(time(database.lsn()) + database.clock)
+    }
+
     fn resume(&mut self, _spec: &Spec, from: Lsn, skip_through: Lsn) -> Result<(), SourceError> {
         let mut database = self.database.borrow_mut();
         database.connect()?;

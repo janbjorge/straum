@@ -9,7 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::compose::{Service, Stack};
-use super::{PostgresContainer, Running, SPEC, Scratch, TABLES, Until, output, run, straum, tag};
+use super::{
+    PostgresContainer, Running, SPEC, Scratch, TABLES, Until, output, postgres, run, set_up_reload,
+    straum, tag,
+};
 
 /// PostgreSQL with `wal_level = replica`, which the physical stream reads.
 /// `wal_keep_size` is 0, so a checkpoint removes the WAL before its redo
@@ -224,4 +227,82 @@ fn a_restart_resumes_from_the_save_file_until_the_wal_is_gone() {
         "{log}"
     );
     assert!(!exists(&saved), "{log}");
+}
+
+/// The marker of a save in the log.
+const SAVED: &str = "straum: saved the store at ";
+
+/// Waits until Straum logs `text` at least `count` times.
+fn until_logged(straum: &Running, text: &str, count: usize) {
+    let start = Instant::now();
+    while straum.log().matches(text).count() < count {
+        let log = straum.log();
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no {text}:\n{log}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Waits until Straum logs at least `saves` saves.
+fn until_saves(straum: &Running, saves: usize) {
+    until_logged(straum, SAVED, saves);
+}
+
+/// The line of a run over `spec` that reloads each `every` seconds
+/// and saves to `directory`.
+fn reload_args<'a>(spec: &'a str, directory: &'a str, every: &'a str) -> Vec<&'a str> {
+    let mut args = vec!["run", spec, "--save-dir", directory];
+    args.extend("--max-lag 60 --listen 127.0.0.1:0 --reload-every".split(' '));
+    args.push(every);
+    args
+}
+
+/// A reload with a save directory saves after each swap. After a kill,
+/// the restart serves the save: ready before any round, with the same
+/// answer, and a change in PostgreSQL shows after the next round. A
+/// start after more than the interval loads in full and says why.
+#[test]
+fn a_reload_restart_serves_the_save_until_it_is_too_old() {
+    let pg = postgres();
+    pg.psql(TABLES);
+    let scratch = Scratch::new();
+    let spec = scratch.file("spec.sql", SPEC);
+    set_up_reload(&pg, &spec);
+    let directory = scratch.path.join("save");
+    let directory = directory.to_str().unwrap();
+    let dsn = pg.dsn("straum");
+    // Long, so that the second start comes well inside the interval.
+    let every = "30";
+
+    let mut first = run(&reload_args(&spec, directory, every), &dsn);
+    first.wait_for_rows(&pg, "the first load");
+    until_saves(&first, 1);
+    let (_, log) = first.stop("-KILL");
+    assert!(
+        log.contains("loads each table in full: no save file reads whole"),
+        "{log}"
+    );
+
+    let mut second = run(&reload_args(&spec, directory, every), &dsn);
+    second.wait_for("the serve", &Until::Ready);
+    until_logged(&second, "straum: served the save file; serving ", 1);
+    let log = second.log();
+    assert!(!log.contains("loaded every table"), "{log}");
+    second.wait_for_rows(&pg, "the served store");
+    trip(&pg, 100);
+    second.wait_for_rows(&pg, "the next round");
+    until_logged(&second, "loaded every table", 1);
+    // The save of the serve, then the save of the round.
+    until_saves(&second, 2);
+    let (_, log) = second.stop("-KILL");
+
+    // The save is now older than an interval of 1 s.
+    thread::sleep(Duration::from_secs(2));
+    let mut third = run(&reload_args(&spec, directory, "1"), &dsn);
+    third.wait_for_rows(&pg, "the full load");
+    let old = "loads each table in full: the saved snapshot is as old as the reload \
+               interval or older";
+    assert!(third.log().contains(old), "{}\n{log}", third.log());
 }

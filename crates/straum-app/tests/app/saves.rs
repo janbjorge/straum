@@ -8,15 +8,15 @@
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use straum_app::{App, Error, Lsn, Save, SaveError, Saved, Step, Writer};
+use straum_app::{App, Error, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
 use straum_domain::{Spec, Store};
 
-use crate::common::{BOROUGHS, LIMITS, ask, database, spec, zone};
-use crate::fake::{Database, Fake};
+use crate::common::{BOROUGHS, LIMITS, ask, database, spec, trip, zone};
+use crate::fake::{Database, Fake, time};
 use crate::random::{Rng, random_writes};
 
 /// The bytes of one piece of an encoded store.
@@ -213,7 +213,7 @@ fn checked_step(
             lsn
         }
         Ok(Step::Stopped) => panic!("nothing stops the writer"),
-        Ok(Step::Reloaded(_) | Step::Kept) => panic!("nothing reloads"),
+        Ok(Step::Reloaded(_) | Step::Served(_) | Step::Kept) => panic!("nothing reloads"),
         Err(error) => {
             assert!(!matches!(error, Error::Save(_)), "{error}");
             tally.failed += 1;
@@ -387,4 +387,257 @@ fn a_start_resumes_only_as_the_rules_allow_and_saves_the_store() {
     assert!(seen.removed > 5, "{seen:?}");
     assert!(seen.saves > 100, "{seen:?}");
     assert!(seen.failed > 5, "{seen:?}");
+}
+
+/// The reload interval of the tests of a reload save: long, so that
+/// no round falls due unless a test asks for one.
+const RELOAD_EVERY: Duration = Duration::from_secs(60);
+
+/// A mebibyte, for readings of memory.
+const MIB: u64 = 1 << 20;
+
+/// A memory limit, and a resident size above half of it, so that two
+/// stores do not fit.
+const LIMIT: u64 = 1000 * MIB;
+const RESIDENT: u64 = 501 * MIB;
+
+/// The loads of one round: one for each of the three tables.
+const ONE_ROUND: usize = 3;
+const TWO_ROUNDS: usize = 2 * ONE_ROUND;
+
+/// A reloading writer over `database` with a round due each `every`,
+/// which saves to `disk`.
+fn reloading_saved(database: &Rc<RefCell<Database>>, disk: &Disk, every: Duration) -> Writer<Fake> {
+    let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(database)).reloading(every);
+    writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600))
+}
+
+/// A commit, then a first writer that loads it and saves the store.
+/// Gives the position of the save.
+fn saved_once(database: &Rc<RefCell<Database>>, disk: &Disk) -> Lsn {
+    let lsn = database
+        .borrow_mut()
+        .commit(vec![zone(1, "Bronx"), trip(1, 1, 1, 10)]);
+    let mut writer = reloading_saved(database, disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(lsn));
+    lsn
+}
+
+/// The position and the snapshot time of a save.
+#[derive(Debug, PartialEq, Eq)]
+struct SavedAt {
+    lsn: Lsn,
+    taken: Option<std::time::SystemTime>,
+}
+
+/// The position and the snapshot time of the save on `disk`.
+fn saved_at(disk: &Disk) -> SavedAt {
+    let save = disk.save().unwrap();
+    SavedAt {
+        lsn: save.lsn,
+        taken: save.taken,
+    }
+}
+
+thread_local! {
+    /// What the writer under test reported, line by line.
+    static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record(line: &str) {
+    REPORTED.with_borrow_mut(|lines| lines.push(line.to_owned()));
+}
+
+/// A save that `serve` accepts, whose store does not decode: the start
+/// says so and loads in full.
+#[test]
+fn a_reload_save_whose_store_does_not_decode_loads_in_full() {
+    let database = database();
+    let disk = Disk::default();
+    saved_once(&database, &disk);
+    disk.0.lock().unwrap().save.as_mut().unwrap().1 = vec![vec![1, 2, 3]];
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY).reporting(record);
+    REPORTED.take();
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    assert_eq!(database.borrow().loads.len(), TWO_ROUNDS);
+    let reported = REPORTED.take();
+    assert!(
+        reported[0].starts_with("cannot use the save file: "),
+        "{reported:?}"
+    );
+    assert_eq!(
+        reported[1],
+        "loads each table in full: no save file reads whole"
+    );
+}
+
+#[test]
+fn a_young_reload_save_serves_before_any_round() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    let save = disk.save().unwrap();
+    assert_eq!((save.redo, save.origin), (Lsn(0), database.borrow().origin));
+    database.borrow_mut().clock = Duration::from_secs(59);
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+    assert_eq!(
+        database.borrow().loads.len(),
+        ONE_ROUND,
+        "only the first writer loads"
+    );
+    answers_as_loaded(writer.app(), &database.borrow(), lsn);
+}
+
+#[test]
+fn a_reload_save_as_old_as_the_interval_loads_in_full() {
+    let database = database();
+    let disk = Disk::default();
+    saved_once(&database, &disk);
+    database.borrow_mut().clock = RELOAD_EVERY;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    assert_eq!(database.borrow().loads.len(), TWO_ROUNDS, "two loads");
+}
+
+#[test]
+fn the_lag_after_a_serve_is_the_age_of_the_save() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    let age = Duration::from_secs(30);
+    database.borrow_mut().clock = age;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+    let lag = writer.app().status().lag.unwrap();
+    assert!(lag >= age, "{lag:?}");
+    assert!(lag < age + Duration::from_secs(5), "{lag:?}");
+}
+
+/// The save is 9 s old and the interval is 10 s: the round falls due
+/// about 1 s after the serve, not at once and not 10 s after it.
+#[test]
+fn the_first_round_after_a_serve_is_due_one_interval_after_the_snapshot() {
+    let every = Duration::from_secs(10);
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    database.borrow_mut().clock = Duration::from_secs(9);
+    let mut writer = reloading_saved(&database, &disk, every);
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+    let asked = Instant::now();
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(500), "{waited:?}");
+    assert!(waited < every / 2, "{waited:?}");
+}
+
+#[test]
+fn each_swap_of_a_reload_saves_with_its_snapshot_time() {
+    let database = database();
+    let disk = Disk::default();
+    let mut writer = reloading_saved(&database, &disk, Duration::ZERO);
+    for seconds in [0, 7] {
+        let clock = Duration::from_secs(seconds);
+        database.borrow_mut().clock = clock;
+        let lsn = database
+            .borrow_mut()
+            .commit(vec![zone(seconds.cast_signed(), "Bronx")]);
+        assert_eq!(writer.step().unwrap(), Step::Reloaded(lsn));
+        assert_eq!(
+            saved_at(&disk),
+            SavedAt {
+                lsn,
+                taken: Some(time(lsn) + clock)
+            }
+        );
+        assert_eq!(disk.save().unwrap().redo, Lsn(0));
+    }
+}
+
+#[test]
+fn a_failed_reload_save_keeps_serving_and_the_next_swap_saves() {
+    let database = database();
+    let disk = Disk::default();
+    let mut writer = reloading_saved(&database, &disk, Duration::ZERO);
+    let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
+    disk.0.lock().unwrap().full = true;
+    let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
+    assert_eq!(saved_at(&disk).lsn, first);
+    answers_as_loaded(writer.app(), &database.borrow(), second);
+    disk.0.lock().unwrap().full = false;
+    let third = database.borrow_mut().commit(vec![zone(3, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(third));
+    assert_eq!(saved_at(&disk).lsn, third);
+}
+
+#[test]
+fn a_second_restart_before_the_next_swap_serves_the_save() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    let save = disk.save();
+    for _ in 0..2 {
+        let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+        assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+        assert_eq!(disk.save(), save, "the serve writes the save again");
+    }
+}
+
+#[test]
+fn an_origin_that_cannot_be_read_fails_a_reload_start() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    database.borrow_mut().drop_connection = true;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap_err().to_string(), "connection dropped");
+    assert_eq!(saved_at(&disk).lsn, lsn, "the file stays");
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+}
+
+/// A serve is no round that fits, so the memory guard checks the next
+/// round.
+#[test]
+fn the_memory_guard_checks_the_first_round_after_a_serve() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    let mut writer = reloading_saved(&database, &disk, Duration::from_secs(1));
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+    writer.app().memory_readings().record(Memory {
+        resident_bytes: RESIDENT,
+        limit_bytes: Some(LIMIT),
+    });
+    assert_eq!(writer.step().unwrap(), Step::Kept);
+    assert_eq!(database.borrow().loads.len(), ONE_ROUND, "no round loaded");
+}
+
+/// The stop comes in the middle of the load of a round. The round
+/// swaps in its store and saves nothing, and the next step stops.
+#[test]
+fn a_stop_during_a_round_saves_nothing_and_stops() {
+    let database = database();
+    let disk = Disk::default();
+    let stopper: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::default();
+    let armed = Rc::clone(&stopper);
+    let mut fake = Fake::new(&database);
+    fake.on_load = Some(Box::new(move |_table| {
+        if let Some(stop) = &*armed.borrow() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }));
+    let writer = Writer::new(App::new(spec(), LIMITS), fake).reloading(Duration::ZERO);
+    let mut writer = writer.saving(Box::new(disk.clone()), Duration::from_secs(3_600));
+    let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
+    *stopper.borrow_mut() = Some(writer.stopper());
+    let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
+    assert_eq!(saved_at(&disk).lsn, first);
+    assert_eq!(writer.step().unwrap(), Step::Stopped);
+    assert_eq!(saved_at(&disk).lsn, first);
 }

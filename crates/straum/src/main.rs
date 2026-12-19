@@ -657,7 +657,8 @@ fn run(
     if let Replication::Reload { every } = replication {
         writer = writer.reloading(every);
     }
-    let saves_at_stop = saved.is_some();
+    // The reload mode makes no last save, so a stop ends Straum at once.
+    let saves_at_stop = saved.is_some() && !matches!(replication, Replication::Reload { .. });
     if let Some(saved) = saved {
         writer = writer.saving(Box::new(saved), save_every);
     }
@@ -805,6 +806,10 @@ fn run_writer(mut writer: Writer<Postgres>) {
                 log(&format!("resumed from the save file; streaming from {lsn}"));
             }
             Ok(Step::Reloaded(lsn)) => log(&format!("loaded every table; serving {lsn}")),
+            Ok(Step::Served(lsn)) => {
+                let age = writer.app().status().lag.unwrap_or_default().as_secs();
+                log(&format!("served the save file; serving {lsn}, {age} s old"));
+            }
             Ok(Step::Applied(_) | Step::Kept) => {}
             Ok(Step::Stopped) => return,
             Err(error) => {

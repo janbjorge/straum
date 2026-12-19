@@ -88,6 +88,18 @@ connection. It still refuses a standby: give Straum the DSN of the
 primary. [What Straum checks at start](#what-straum-checks-at-start)
 gives the other checks of this mode.
 
+With `--save-dir`, the start reads the system identifier and the
+timeline with `pg_control_system()`, `pg_walfile_name(pg_lsn)` and
+`pg_current_wal_insert_lsn()`
+([A start in the reload mode](save-file.md#a-start-in-the-reload-mode)).
+Stock PostgreSQL gives `EXECUTE` on them to `PUBLIC`. We did not test
+this on a managed service. A role that may not run them fails the
+start with this setup problem:
+
+```text
+Straum's role can't read the system identifier and the timeline for the save file: GRANT EXECUTE ON FUNCTION pg_control_system(), pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO straum
+```
+
 ## 1. Run the setup SQL
 
 `straum plan` prints the SQL to run once, as an owner of the tables

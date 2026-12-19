@@ -3,9 +3,9 @@
 //! needs only `SELECT`. Each round opens a new snapshot.
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use straum_app::{App, LoadCounts, Lsn, Source, SourceError, Step, Writer};
+use straum_app::{App, LoadCounts, Lsn, Origin, Source, SourceError, Step, Writer};
 use straum_domain::{Spec, Store};
 
 use super::references::*;
@@ -13,6 +13,7 @@ use super::support::*;
 use crate::Dsn;
 use crate::error::Error;
 use crate::source::{Postgres, Replication};
+use crate::wire::{Connection, ConnectionKind};
 
 /// Whether `error` is [`Error::Stopped`].
 fn stopped(error: &SourceError) -> bool {
@@ -401,10 +402,12 @@ fn a_reload_counts_its_rows() {
     assert_eq!(Some(counts.rows.load(Ordering::Relaxed).to_string()), trips);
 }
 
-/// A reload reads no origin and resumes nothing, so it opens no
-/// replication connection, which a role with only `SELECT` may not.
+/// A reload reads its origin on a plain connection, which a role with
+/// only `SELECT` may open, and it resumes nothing. The origin names the
+/// server as a superuser reads it, and an added column changes only the
+/// schema hash.
 #[test]
-fn reload_origin_and_resume_open_nothing() {
+fn the_origin_of_a_reload_is_the_identity_of_the_server() {
     let pg = postgres();
     let mut db = Db::new(&pg, "reloadorigin", &unpublished_tables());
     db.run(
@@ -413,12 +416,114 @@ fn reload_origin_and_resume_open_nothing() {
     );
     let spec = db.spec(SPEC);
     let mut source = reload_source(&db, pg.dsn_as("reloadorigin", "r"));
-    let Err(origin) = source.origin(&spec) else {
-        panic!("a reload read an origin");
-    };
-    assert_eq!(origin.to_string(), "a reload does not resume");
+    let origin = source.origin(&spec).unwrap();
+    let identity = db.rows(IDENTITY);
+    let system = identity[0][0].as_deref().unwrap().parse().unwrap();
+    let timeline = u32::from_str_radix(identity[0][1].as_deref().unwrap(), 16).unwrap();
+    assert_eq!((origin.system, origin.timeline), (system, timeline));
+    assert_eq!(origin.timeline, 1);
+    db.run("ALTER TABLE $S.trips ADD COLUMN note text");
+    let altered = source.origin(&spec).unwrap();
+    assert_ne!(altered.schema, origin.schema);
+    assert_eq!(
+        altered,
+        Origin {
+            schema: altered.schema,
+            ..origin
+        }
+    );
+    no_replication(&mut db);
     let resumed = source.resume(&spec, Lsn(1), Lsn(1)).unwrap_err();
     assert_eq!(resumed.to_string(), "a reload does not resume");
+}
+
+/// The clock of a reload is the clock of the server.
+#[test]
+fn the_clock_of_a_reload_is_the_clock_of_the_server() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloadclock", TABLES);
+    let mut source = reload_source(&db, db.dsn.clone());
+    let clock = source.clock().unwrap();
+    let now = db.rows("SELECT extract(epoch FROM now())::float8")[0][0].clone();
+    let now: f64 = now.unwrap().parse().unwrap();
+    let clock = clock.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    assert!((clock - now).abs() < 5.0, "{clock} and {now}");
+}
+
+/// A role that may not run `pg_control_system()` gets the fix, and
+/// with the grant the origin reads.
+#[test]
+fn a_refused_identity_gives_the_setup_problem() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloadrevoked", &unpublished_tables());
+    db.run(
+        "REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC;
+         CREATE ROLE reloadrevoked LOGIN PASSWORD 'r';
+         GRANT USAGE ON SCHEMA $S TO reloadrevoked;
+         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadrevoked",
+    );
+    let spec = db.spec(SPEC);
+    let mut source = reload_source(&db, pg.dsn_as("reloadrevoked", "r"));
+    let error = source.origin(&spec).unwrap_err().to_string();
+    let fix = "Straum's role can't read the system identifier and the timeline for the \
+               save file: GRANT EXECUTE ON FUNCTION pg_control_system(), \
+               pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO reloadrevoked";
+    assert_eq!(error, fix);
+    db.run("GRANT EXECUTE ON FUNCTION pg_control_system() TO reloadrevoked");
+    assert!(source.origin(&spec).is_ok());
+}
+
+/// When the server refuses the identity, the setup check of a reload
+/// comes first: a table the role may not read names its own fix. With
+/// the setup whole, the identity grant is the fix.
+#[test]
+fn a_refused_identity_gives_the_setup_problem_first() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloadidcheck", &unpublished_tables());
+    db.run(
+        "REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC;
+         CREATE ROLE reloadidpart LOGIN PASSWORD 'r'; CREATE ROLE reloadidall LOGIN PASSWORD 'r';
+         GRANT USAGE ON SCHEMA $S TO reloadidpart, reloadidall;
+         GRANT SELECT ON $S.zones, $S.trips TO reloadidpart;
+         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadidall",
+    );
+    let spec = db.spec(SPEC);
+    let identity = "GRANT EXECUTE ON FUNCTION pg_control_system()";
+    let mut part = reload_source(&db, pg.dsn_as("reloadidpart", "r"));
+    let error = part.origin(&spec).unwrap_err().to_string();
+    assert!(
+        error.contains("GRANT SELECT ON reloadidcheck.logins"),
+        "{error}"
+    );
+    assert!(!error.contains(identity), "{error}");
+    let mut whole = reload_source(&db, pg.dsn_as("reloadidall", "r"));
+    let error = whole.origin(&spec).unwrap_err().to_string();
+    assert!(error.contains(identity), "{error}");
+}
+
+/// The SQL that reads the system identifier and the timeline of the
+/// server on a plain connection.
+const IDENTITY: &str = "SELECT (pg_control_system()).system_identifier,
+    substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)";
+
+/// A role with only `SELECT` reads the system identifier and the
+/// timeline in one `SELECT` on a plain connection, and they agree with
+/// what a superuser reads.
+#[test]
+fn a_select_role_reads_the_identity_of_the_server() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloadidentity", &unpublished_tables());
+    db.run(
+        "CREATE ROLE reloadidentity LOGIN PASSWORD 'r';
+         GRANT USAGE ON SCHEMA $S TO reloadidentity;
+         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadidentity",
+    );
+    let dsn = pg.dsn_as("reloadidentity", "r");
+    let mut connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    let read = connection.rows(IDENTITY).unwrap();
+    let expected = db.rows(IDENTITY);
+    assert_eq!(read, expected);
+    assert!(read[0][0].is_some() && read[0][1].is_some(), "{read:?}");
 }
 
 /// A server that sends nothing fails the round at the read timeout, and

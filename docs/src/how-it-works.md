@@ -19,7 +19,9 @@ into cells as rows arrive, so Straum never holds a table's rows. A table
 two views read is copied once, with the columns of both. It installs
 nothing in PostgreSQL. The slot is temporary, so a start loads again.
 With `--save-dir`, a start of the physical stream can resume from a
-save file instead ([The physical stream](#the-physical-stream)).
+save file instead ([The physical stream](#the-physical-stream)). A
+start of the reload mode can serve the saved store
+([The reload mode](#the-reload-mode)).
 
 ## Cells
 
@@ -256,6 +258,11 @@ is a label of the store. A commit below it can be absent from the
 store until the next round. So a client must not use the position to
 read its own write. Each feed reads its whole ask at its first run
 after a swap.
+
+With `--save-dir`, Straum saves the store after each swap. A start
+serves that save when it agrees with the server and is younger than
+the interval. Straum is then ready at once
+([A start in the reload mode](save-file.md#a-start-in-the-reload-mode)).
 
 Lag, memory and the choice of the interval are in [Reload
 mode](deploy.md#reload-mode).

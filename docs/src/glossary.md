@@ -445,6 +445,13 @@ open.
   from the save file and streams from the saved redo point. It skips
   each commit at or below the saved LSN. Only the physical stream
   resumes (ADR-0027).
+- **Serve** (`serve`, `Step::Served`): a start of the reload mode
+  that takes the store from the save file in place of the first load.
+  The save must be younger than the interval on the clock of the
+  server. It holds the **snapshot time** of the store in place of a
+  redo point
+  ([A start in the reload mode](save-file.md#a-start-in-the-reload-mode),
+  ADR-0027).
 
 ## Testing
 

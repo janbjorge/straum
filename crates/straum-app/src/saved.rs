@@ -1,7 +1,7 @@
 //! The port to the save file (ADR-0026, ADR-0027). The binary keeps the
 //! file in a directory, and tests keep it in memory. A start reads the
 //! file once and deletes it, and the writer writes a new one at an
-//! interval.
+//! interval, or after each swap of a reload.
 
 use std::error;
 

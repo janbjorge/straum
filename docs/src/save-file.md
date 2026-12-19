@@ -6,6 +6,9 @@ physical` saves its cells to a save file, at an interval and at a clean
 stop. A start resumes from that file when each check passes, and skips
 the full load
 ([ADR-0027](https://github.com/janbjorge/straum/blob/main/docs/adr/0027-a-restart-resumes-from-the-save-file.md)).
+In the reload mode, `straum run --reload-every` saves after each swap.
+A start then serves the saved store when the save is younger than the
+interval ([A start in the reload mode](#a-start-in-the-reload-mode)).
 Without `--save-dir`, each start loads each table from PostgreSQL.
 
 This page tells how Straum writes the file, and how it knows that the
@@ -130,8 +133,9 @@ offset  size  part
 
 The LSN is the write-ahead log (WAL) position that the saved state is
 complete up to. The redo point is a checkpoint redo point that a resume
-streams from. The timeline is the timeline of that LSN. The spec hash
-and the schema hash are SHA-256 hashes
+streams from. A save of the reload mode writes 0 there. The timeline
+is the timeline of that LSN. The spec hash and the schema hash are
+SHA-256 hashes
 ([The origin](#the-origin)). The format fingerprint changes when the
 encoding of the store changes.
 
@@ -386,17 +390,23 @@ the bytes for each row, and the time to encode and decode it.
 
 ## The file of straum run
 
-`straum run --wal physical --save-dir DIRECTORY` keeps one file,
-`DIRECTORY/straum.save`. The binary makes the directory if it is not
-there, and holds its lock while it runs. A second Straum on the same
-directory stops at its start. `saved.rs` in `crates/straum` is the
-adapter of the `Saved` port of `straum-app`.
+`straum run --save-dir DIRECTORY`, with `--wal physical` or
+`--reload-every`, keeps one file, `DIRECTORY/straum.save`. The binary
+makes the directory if it is not there, and holds its lock while it
+runs. A second Straum on the same directory stops at its start.
+`saved.rs` in `crates/straum` is the adapter of the `Saved` port of
+`straum-app`.
 
-The file holds HEADER and one critical section with tag 2, the encoding
-of the store. Each save frame holds one piece of `Store::encode`. The
-section head needs the length before the first save frame, so a save
-encodes the store two times. The first time counts the bytes, and the
-second time writes them. Thus no copy of the store is in memory.
+The file holds HEADER, then one critical section with tag 2, the
+encoding of the store. A save of the reload mode puts one more
+critical section with tag 3 before the store: the snapshot time of the
+store, in Unix seconds on the clock of the server, a u64 in 8 bytes.
+An older build finds that file unsupported, and loads in full. The
+version stays 1. Each save frame of the store holds one piece of
+`Store::encode`. The section head needs the length before the first
+save frame, so a save encodes the store two times. The first time
+counts the bytes, and the second time writes them. Thus no copy of the
+store is in memory.
 
 A save holds the lock of the store for reading. Asks go on during a
 save, but the writer applies no commit until the save ends. The encode
@@ -413,7 +423,7 @@ another:
 
 | Field | From |
 | --- | --- |
-| System identifier, timeline | `IDENTIFY_SYSTEM` on a replication connection |
+| System identifier, timeline | `IDENTIFY_SYSTEM` on a replication connection. In the reload mode, one SQL statement on a plain connection ([A start in the reload mode](#a-start-in-the-reload-mode)) |
 | Spec hash | SHA-256 of the spec as Straum parsed it, so a change of a comment or of white space keeps it |
 | Schema hash | SHA-256 of each spec table in the order of the spec: its OID, its file node, its replica identity, and each column with its number, name and type, dropped columns too |
 | Format fingerprint | `Store::FORMAT_FINGERPRINT` of this build |
@@ -464,10 +474,62 @@ the writer, as does a commit after the saved LSN that is not whole in
 the WAL read. Then Straum stops, and the next start loads in full,
 because the file is gone. Each other failure stops Straum too.
 
+### A start in the reload mode
+
+With `--reload-every`, a start serves the saved store in place of the
+first load when each check passes (`serve` in `resume.rs`):
+
+1. The file reads whole. The format, the spec hash, the system
+   identifier, the timeline and the schema hash agree, as for a resume.
+2. A reload wrote the file. A save of a stream gives a full load, and
+   a stream gives a full load for the save of a reload.
+3. The snapshot time is not after the clock of the server.
+4. The age of the save is below the interval. The age is the clock of
+   the server minus the snapshot time.
+
+Both times come from the clock of the server, so the clock of the
+host that runs Straum has no effect. The start reads the origin one
+time, on a plain connection, with this statement:
+
+```sql
+SELECT (pg_control_system()).system_identifier,
+       substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)
+```
+
+A role that may not run these functions fails the start with a setup
+problem that names the `GRANT` ([Reload
+mode](postgresql.md#reload-mode)).
+
+The start reads the file, then deletes it, as for a resume. After a
+serve, Straum is ready at once. The lag is the age of the save, and
+the next round falls due one interval after the saved snapshot.
+Straum then writes the save again, so that a second restart before
+the next swap finds it. The log says:
+
+```text
+straum: served the save file; serving 0/17BE3F8, 12 s old
+```
+
+Else the log says `loads each table in full:` and the reason, for
+example `the saved snapshot is as old as the reload interval or
+older`. Then the first round loads each table.
+
+The checks have these limits:
+
+- A restore of PostgreSQL from a disk snapshot, or a clone, keeps the
+  system identifier and the timeline. A start inside the interval does
+  not find it, and serves the save. The next round corrects the store.
+- Each save of a run writes the origin of its start. So a schema
+  change or a failover during the run makes the next start load in
+  full.
+- A stop during a save leaves no save that is younger than the
+  interval, so the next start loads in full.
+
 ### Saves while Straum runs
 
-The writer saves each `--save-every` seconds, 300 by default. The
-interval counts from the end of the last save, or from the start. A
+On a stream, the writer saves each `--save-every` seconds, 300 by
+default. The interval counts from the end of the last save, or from
+the start. A
 save writes the store, the LSN of the last commit that the writer
 applied, and the newest safe redo point that the stream gives for that
 LSN (`Source::redo`). Without a safe redo point, the writer skips the
@@ -488,7 +550,13 @@ runs then got its xid after the redo point, so a resume reads it whole.
 `Postgres::redo` gives the newest safe redo point for an applied LSN,
 or `None`.
 
-A stop with SIGTERM, SIGINT or SIGHUP saves one more time, after the
+In the reload mode, the writer saves after each swap, the first load
+included, and not at an interval. The save holds the snapshot time in
+place of a redo point, and its log line names no redo point.
+`--save-every` with `--reload-every` on the command line is an error.
+
+On a stream, a stop with SIGTERM, SIGINT or SIGHUP saves one more
+time, after the
 asks in flight end. `run` sets the flag of `Writer::stopper`. The next step of
 the writer reads the server's WAL, saves as above, gives
 `Step::Stopped` and applies no more commits. Thus a restart catches up
@@ -506,7 +574,8 @@ straum: the last save did not end in time: the next start uses the save before i
 The same 10 seconds also cover a load or a resume that is in
 progress at the stop. The writer saves only after it ends, so a long
 load or resume saves nothing. A kill or a crash saves nothing, and the
-file of the last save stays.
+file of the last save stays. The reload mode makes no save at a stop:
+the save of the last swap stays.
 
 ## Test the format
 

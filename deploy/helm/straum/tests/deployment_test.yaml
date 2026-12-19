@@ -716,6 +716,8 @@ tests:
             - 256Mi
             - --reload-every
             - "60"
+            - --save-dir
+            - /var/lib/straum
 
   - it: refuses a WAL with the reload mode
     template: deployment.yaml
@@ -758,12 +760,38 @@ tests:
           path: spec.template.spec.containers[0].args
           content: "61"
 
-  - it: saves nothing in the reload mode
+  - it: saves to an emptyDir after each swap, with no interval, in the reload mode
     template: deployment.yaml
     set:
       wal: ""
       reloadEvery: 60
       maxLag: 120
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --save-dir
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --save-every
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value:
+            name: save
+            emptyDir:
+              sizeLimit: 8Gi
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[1]
+          value:
+            name: save
+            mountPath: /var/lib/straum
+
+  - it: saves nothing in the reload mode when saves are off
+    template: deployment.yaml
+    set:
+      wal: ""
+      reloadEvery: 60
+      maxLag: 120
+      save.enabled: false
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].args
@@ -774,7 +802,7 @@ tests:
             name: save
           any: true
 
-  - it: refuses a claim in the reload mode
+  - it: saves to a claim in the reload mode, when persistent
     template: deployment.yaml
     set:
       wal: ""
@@ -782,5 +810,12 @@ tests:
       maxLag: 120
       save.persistent: true
     asserts:
-      - failedTemplate:
-          errorPattern: "save.persistent: takes wal physical"
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value:
+            name: save
+            persistentVolumeClaim:
+              claimName: demo-straum-save
+      - equal:
+          path: spec.strategy.type
+          value: Recreate

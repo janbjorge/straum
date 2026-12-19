@@ -1,5 +1,5 @@
 {{- if .Values.save.persistent }}
-# The save file. It survives a deploy, and the next pod resumes from it.
+# The save file. It survives a deploy, and the next pod starts from it.
 # Helm deletes the claim with the release: PostgreSQL holds the data, and
 # a start without a save file loads in full.
 apiVersion: v1

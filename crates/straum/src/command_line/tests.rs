@@ -261,7 +261,7 @@ fn the_save_directory_applies_only_to_the_physical_wal() {
             "run s --wal logical --save-dir /data",
             &Environment::default()
         ),
-        "--save-dir takes --wal physical: the logical stream cannot resume"
+        "--save-dir takes --wal physical or --reload-every: the logical stream cannot resume"
     );
     assert_eq!(
         usage_with(
@@ -1169,7 +1169,7 @@ fn run_takes_reload_every() {
     assert_eq!(run.limits, LIMITS);
     assert_eq!(run.save_dir, None);
     let line = "run s --reload-every 10 --max-retained-wal 1Gi --max-stream-memory 1Gi \
-                --max-transaction-rows 5 --publication p --save-every 60";
+                --max-transaction-rows 5 --publication p";
     let Ok(Command::Run(run)) = command_of(&args(line)) else {
         panic!("{line}");
     };
@@ -1297,14 +1297,15 @@ fn max_lag_at_reload_every_is_refused() {
     }
 }
 
-/// A reload has no save file. The flags are refused and their variables
-/// ignored, as with `--wal logical`.
+/// A reload takes a save directory. `--max-page-memory` is refused and
+/// its variable ignored, as with `--wal logical`.
 #[test]
-fn save_dir_with_reload_every_is_refused() {
-    assert_eq!(
-        usage("run s --reload-every 10 --save-dir /data"),
-        "--save-dir takes --wal physical: a reload does not resume"
-    );
+fn save_dir_with_reload_every_is_taken() {
+    let Ok(Command::Run(run)) = command_of(&args("run s --reload-every 10 --save-dir /data"))
+    else {
+        panic!("--save-dir /data");
+    };
+    assert_eq!(run.save_dir.as_deref(), Some("/data"));
     assert_eq!(
         usage("run s --reload-every 10 --max-page-memory 1Gi"),
         "--max-page-memory takes --wal physical"
@@ -1316,7 +1317,22 @@ fn save_dir_with_reload_every_is_refused() {
     let Ok(Command::Run(run)) = command(&args("run s --reload-every 10"), &set) else {
         panic!("STRAUM_SAVE_DIR=/data");
     };
-    assert_eq!(run.save_dir, None);
+    assert_eq!(run.save_dir.as_deref(), Some("/data"));
+    assert_eq!(run.replication, reload(10));
+}
+
+/// A reload saves after each swap. `--save-every` on the line is
+/// refused, and its variable is ignored.
+#[test]
+fn save_every_with_reload_every_is_refused() {
+    assert_eq!(
+        usage("run s --reload-every 10 --save-every 60"),
+        "--save-every and --reload-every don't go together"
+    );
+    let set = with_variables(&[("STRAUM_SAVE_EVERY", "60")]);
+    let Ok(Command::Run(run)) = command(&args("run s --reload-every 10"), &set) else {
+        panic!("STRAUM_SAVE_EVERY=60");
+    };
     assert_eq!(run.replication, reload(10));
 }
 

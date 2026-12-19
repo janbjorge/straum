@@ -395,7 +395,10 @@ serves the store of the first load. `/readyz` turns off past
 `--max-lag`, and `/livez` stays on. To correct this, raise
 `--max-memory` and the memory limit of the container.
 
-The reload mode takes no `--save-dir`, so each start loads in full.
+With `--save-dir`, a restart inside the interval serves the saved
+store and is ready at once
+([A start in the reload mode](save-file.md#a-start-in-the-reload-mode)).
+Else each start loads in full.
 The chart takes the reload mode through the value `reloadEvery`
 (its
 [README](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/README.md)).
@@ -474,13 +477,15 @@ postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/e
 
 For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
 
-With `--wal physical`, `--save-dir` lets a restart resume from a save
-file instead of a full load ([straum run](cli.md#straum-run)). With
-`wal: physical`, the chart passes `--save-dir /var/lib/straum` on an
+With `--wal physical` or `--reload-every`, `--save-dir` lets a restart
+start from a save file instead of a full load
+([straum run](cli.md#straum-run)). With `wal: physical` or
+`reloadEvery`, the chart passes `--save-dir /var/lib/straum` on an
 `emptyDir`. An `emptyDir` survives a restart of the container, but it
 goes with the pod, so a deploy still loads in full. With
-`save.enabled: false`, the chart saves nothing. The chart passes
-`save.every`, `300` seconds by default, as `--save-every`.
+`save.enabled: false`, the chart saves nothing. With `wal: physical`,
+the chart passes `save.every`, `300` seconds by default, as
+`--save-every`.
 
 Set `save.persistent` to put the save file on a PersistentVolumeClaim,
 so that a deploy resumes too. The claim is ReadWriteOnce and attaches

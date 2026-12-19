@@ -94,12 +94,13 @@ exits 1; an
 accept that fails for one client's connection is passed by.
 
 `run_writer` logs a failed step's error and exits 1, and PostgreSQL
-drops the temporary slot as the connection closes. With `--save-dir`,
-`run` sets the flag of `Writer::stopper` after the asks in flight
-end, and waits 10 s at most for the writer thread to return. Except in
-a reload round ([A reload round](#a-reload-round)), Straum never
-retries inside the process: whatever runs it starts it again, and the
-new process loads afresh or resumes from the save file
+drops the temporary slot as the connection closes. With `--save-dir`
+on a stream, `run` sets the flag of `Writer::stopper` after the asks
+in flight end, and waits 10 s at most for the writer thread to return.
+Except in a reload round ([A reload round](#a-reload-round)), Straum
+never retries inside the process: whatever runs it starts it again,
+and the new process loads afresh, resumes from the save file or serves
+it
 ([States](deploy.md#states)).
 
 `straum plan --copy` writes the psql scripts that copy the spec's
@@ -631,22 +632,25 @@ answer can, for at most the 10 s of the drain.
 
 A start without a save file loads each table again. With `--save-dir`,
 the binary gives the `Writer` a `Saved` port, and the writer saves the
-store and resumes from it (ADR-0027).
+store and resumes from it, or serves it in the reload mode (ADR-0027).
 [The save file](save-file.md) tells why Straum has its own format,
 gives the layout to the byte and gives each step of a start.
 
 `straum-disk` writes the save file in checked sections, reads it back
 with a check of each part, and makes each save durable (ADR-0026).
 `saved.rs` in the binary implements `Saved` on it, and puts the store
-in one section.
+in one section. A save of a reload puts its snapshot time in a second.
 
 In a start, `Source::origin` (`origin.rs` in `straum-pg`) gives the
 origin, and `decide` in `straum-app` (`resume.rs`) chooses a resume or
 a full load. For a resume, `Postgres::resume` in `straum-pg` streams
 from the saved redo point. `Postgres::redo` (`wal/redo.rs`) gives the
 safe redo point of a save, and the follow loop of the writer saves with
-it. Each step, each failure and each log line is in
-[A start from the save file](save-file.md#a-start-from-the-save-file)
+it. In the reload mode, `serve` in `resume.rs` chooses a serve or a
+full load, with the clock of the server from `Source::clock`. Each
+step, each failure and each log line is in
+[A start from the save file](save-file.md#a-start-from-the-save-file),
+[A start in the reload mode](save-file.md#a-start-in-the-reload-mode)
 and [Saves while Straum runs](save-file.md#saves-while-straum-runs).
 
 

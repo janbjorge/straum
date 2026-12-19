@@ -1,10 +1,12 @@
 //! The choice at a start: resume from the save file, or load each table
 //! in full (ADR-0027). PostgreSQL stays the source of truth, so each
 //! doubt gives a full load. Only the physical stream can resume: a new
-//! logical slot cannot decode older WAL.
+//! logical slot cannot decode older WAL. The reload mode serves a young
+//! save of a reload, and then reloads at its next round.
 
 use std::error;
 use std::fmt;
+use std::time::{Duration, SystemTime};
 
 use crate::source::Lsn;
 
@@ -31,6 +33,9 @@ pub struct Save {
     /// transaction open at `lsn`.
     pub redo: Lsn,
     pub origin: Origin,
+    /// The snapshot time of a reload save, on the server's clock. A
+    /// save of a stream has none.
+    pub taken: Option<SystemTime>,
 }
 
 /// What a start does.
@@ -54,6 +59,34 @@ pub enum Reason {
     Schema,
     Redo,
     Removed,
+    /// A stream found the save of a reload.
+    Reload,
+    /// A reload found the save of a stream.
+    Stream,
+    /// The snapshot time is after the clock of the server.
+    Ahead,
+    /// The save is as old as the reload interval, or older.
+    Old,
+    /// The save is older than the monotonic clock of this host.
+    Uptime,
+}
+
+/// The first field of the five that is not the same in `was` and
+/// `now`, in the order of ADR-0027.
+fn differs(was: &Origin, now: &Origin) -> Option<Reason> {
+    if was.format != now.format {
+        Some(Reason::Format)
+    } else if was.spec_hash != now.spec_hash {
+        Some(Reason::Spec)
+    } else if was.system != now.system {
+        Some(Reason::System)
+    } else if was.timeline != now.timeline {
+        Some(Reason::Timeline)
+    } else if was.schema != now.schema {
+        Some(Reason::Schema)
+    } else {
+        None
+    }
 }
 
 /// Chooses a resume only when each check of ADR-0027 passes. `saved`
@@ -61,17 +94,10 @@ pub enum Reason {
 /// WAL only after the stream starts: [`refused`] gives that choice.
 pub fn decide(saved: Option<&Save>, now: &Origin) -> Start {
     let reason = if let Some(save) = saved {
-        let was = &save.origin;
-        if was.format != now.format {
-            Reason::Format
-        } else if was.spec_hash != now.spec_hash {
-            Reason::Spec
-        } else if was.system != now.system {
-            Reason::System
-        } else if was.timeline != now.timeline {
-            Reason::Timeline
-        } else if was.schema != now.schema {
-            Reason::Schema
+        if let Some(reason) = differs(&save.origin, now) {
+            reason
+        } else if save.taken.is_some() {
+            Reason::Reload
         } else if save.redo > save.lsn {
             Reason::Redo
         } else {
@@ -84,6 +110,27 @@ pub fn decide(saved: Option<&Save>, now: &Origin) -> Start {
         Reason::NoFile
     };
     Start::Load { reason }
+}
+
+/// Serves a reload save only when its origin agrees with `now`, a
+/// reload wrote it, and it is younger than `every` on the server's
+/// `clock`. Gives the age of the save, or why the start loads in full.
+pub fn serve(
+    saved: Option<&Save>,
+    now: &Origin,
+    clock: SystemTime,
+    every: Duration,
+) -> Result<Duration, Reason> {
+    let save = saved.ok_or(Reason::NoFile)?;
+    if let Some(reason) = differs(&save.origin, now) {
+        return Err(reason);
+    }
+    let taken = save.taken.ok_or(Reason::Stream)?;
+    let age = clock.duration_since(taken).map_err(|_| Reason::Ahead)?;
+    if age >= every {
+        return Err(Reason::Old);
+    }
+    Ok(age)
 }
 
 /// The server no longer holds WAL that a physical stream asks for. The
@@ -129,6 +176,11 @@ impl fmt::Display for Reason {
             Reason::Schema => "a spec table, column or type is not as saved",
             Reason::Redo => "the saved redo point is after the saved LSN",
             Reason::Removed => "the server no longer holds the WAL from the saved redo point",
+            Reason::Reload => "the save file holds the store of a reload, not of a stream",
+            Reason::Stream => "the save file holds the store of a stream, not of a reload",
+            Reason::Ahead => "the saved snapshot time is after the clock of the server",
+            Reason::Old => "the saved snapshot is as old as the reload interval or older",
+            Reason::Uptime => "the saved snapshot is older than the time since this host started",
         })
     }
 }
@@ -153,6 +205,7 @@ mod tests {
             lsn: Lsn(200),
             redo: Lsn(150),
             origin: origin(),
+            taken: None,
         }
     }
 
@@ -198,7 +251,19 @@ mod tests {
     #[test]
     fn each_check_that_fails_loads_and_names_its_check() {
         let now = origin();
-        let cases = [
+        for (was, reason) in differing(now) {
+            let save = Save {
+                origin: was,
+                ..save()
+            };
+            assert_eq!(decide(Some(&save), &now), load(reason), "{reason}");
+        }
+    }
+
+    /// An origin for each of the five fields that differs from `now`
+    /// in that field alone, with the reason it gives.
+    fn differing(now: Origin) -> [(Origin, Reason); 5] {
+        [
             (Origin { format: 8, ..now }, Reason::Format),
             (
                 Origin {
@@ -216,14 +281,85 @@ mod tests {
                 },
                 Reason::Schema,
             ),
-        ];
-        for (was, reason) in cases {
+        ]
+    }
+
+    /// The reload interval of the serve tests.
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// The clock of the server in the serve tests.
+    fn clock() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)
+    }
+
+    /// A reload save that is `age` old on [`clock`].
+    fn reload_save(age: Duration) -> Save {
+        Save {
+            redo: Lsn(0),
+            taken: clock().checked_sub(age),
+            ..save()
+        }
+    }
+
+    #[test]
+    fn a_young_reload_save_that_agrees_serves_at_its_age() {
+        let age = Duration::from_secs(59);
+        let served = serve(Some(&reload_save(age)), &origin(), clock(), EVERY);
+        assert_eq!(served, Ok(age));
+        let fresh = serve(
+            Some(&reload_save(Duration::ZERO)),
+            &origin(),
+            clock(),
+            EVERY,
+        );
+        assert_eq!(fresh, Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn serve_refuses_each_field_of_the_origin_that_differs() {
+        let now = origin();
+        for (was, reason) in differing(now) {
             let save = Save {
                 origin: was,
-                ..save()
+                ..reload_save(Duration::ZERO)
             };
-            assert_eq!(decide(Some(&save), &now), load(reason), "{reason}");
+            let served = serve(Some(&save), &now, clock(), EVERY);
+            assert_eq!(served, Err(reason), "{reason}");
         }
+    }
+
+    #[test]
+    fn serve_refuses_no_file_and_the_save_of_a_stream() {
+        assert_eq!(serve(None, &origin(), clock(), EVERY), Err(Reason::NoFile));
+        let stream = serve(Some(&save()), &origin(), clock(), EVERY);
+        assert_eq!(stream, Err(Reason::Stream));
+    }
+
+    #[test]
+    fn serve_refuses_a_snapshot_time_after_the_clock() {
+        let save = Save {
+            taken: Some(clock() + Duration::from_secs(1)),
+            ..reload_save(Duration::ZERO)
+        };
+        let served = serve(Some(&save), &origin(), clock(), EVERY);
+        assert_eq!(served, Err(Reason::Ahead));
+    }
+
+    #[test]
+    fn serve_refuses_a_save_as_old_as_the_interval() {
+        for age in [EVERY, EVERY + Duration::from_secs(1)] {
+            let served = serve(Some(&reload_save(age)), &origin(), clock(), EVERY);
+            assert_eq!(served, Err(Reason::Old), "{age:?}");
+        }
+    }
+
+    #[test]
+    fn decide_refuses_the_save_of_a_reload() {
+        let save = Save {
+            redo: Lsn(150),
+            ..reload_save(Duration::ZERO)
+        };
+        assert_eq!(decide(Some(&save), &origin()), load(Reason::Reload));
     }
 
     #[test]
@@ -266,6 +402,11 @@ mod tests {
             Reason::Schema,
             Reason::Redo,
             Reason::Removed,
+            Reason::Reload,
+            Reason::Stream,
+            Reason::Ahead,
+            Reason::Old,
+            Reason::Uptime,
         ];
         let texts: std::collections::BTreeSet<String> =
             reasons.iter().map(ToString::to_string).collect();
@@ -294,19 +435,66 @@ mod tests {
         };
         let was = &save.origin;
         match reason {
-            Reason::NoFile | Reason::Removed => false,
+            Reason::NoFile
+            | Reason::Removed
+            | Reason::Stream
+            | Reason::Ahead
+            | Reason::Old
+            | Reason::Uptime => false,
             Reason::Format => was.format != now.format,
             Reason::Spec => was.spec_hash != now.spec_hash,
             Reason::System => was.system != now.system,
             Reason::Timeline => was.timeline != now.timeline,
             Reason::Schema => was.schema != now.schema,
+            Reason::Reload => save.taken.is_some(),
             Reason::Redo => save.redo > save.lsn,
         }
+    }
+
+    /// What [`serve`] gives by the rules of a reload save, one by one.
+    fn served_by_rules(
+        saved: Option<&Save>,
+        now: &Origin,
+        clock: SystemTime,
+        every: Duration,
+    ) -> Result<Duration, Reason> {
+        let Some(save) = saved else {
+            return Err(Reason::NoFile);
+        };
+        let was = &save.origin;
+        let reason = if was.format != now.format {
+            Reason::Format
+        } else if was.spec_hash != now.spec_hash {
+            Reason::Spec
+        } else if was.system != now.system {
+            Reason::System
+        } else if was.timeline != now.timeline {
+            Reason::Timeline
+        } else if was.schema != now.schema {
+            Reason::Schema
+        } else if let Some(taken) = save.taken {
+            if taken > clock {
+                Reason::Ahead
+            } else if clock.duration_since(taken).unwrap() >= every {
+                Reason::Old
+            } else {
+                return Ok(clock.duration_since(taken).unwrap());
+            }
+        } else {
+            Reason::Stream
+        };
+        Err(reason)
+    }
+
+    /// A time a few seconds after the epoch, drawn from `random`.
+    fn seconds(random: &mut Rng) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(random.below(4))
     }
 
     #[test]
     fn matches_the_rules_of_adr_0027() {
         let mut resumes = 0;
+        let mut serves = 0;
         for seed in 0..5_000 {
             let mut random = Rng::new(seed);
             let now = random.origin();
@@ -318,14 +506,17 @@ mod tests {
             };
             let lsn = Lsn(random.below(4));
             let redo = Lsn(random.below(4));
+            // A quarter of the saves come from a reload.
+            let taken = (random.below(4) == 0).then(|| seconds(&mut random));
             let save = Save {
                 lsn,
                 redo,
                 origin: was,
+                taken,
             };
             let saved = (random.below(8) != 0).then_some(&save);
             // The reference: each rule of ADR-0027, one by one.
-            let agrees = saved.is_some() && was == now && redo <= lsn;
+            let agrees = saved.is_some() && was == now && taken.is_none() && redo <= lsn;
             match decide(saved, &now) {
                 Start::Resume { from, skip_through } => {
                     resumes += 1;
@@ -337,7 +528,14 @@ mod tests {
                     assert!(holds(reason, saved, &now), "seed {seed}: {reason}");
                 }
             }
+            let clock = seconds(&mut random);
+            let every = Duration::from_secs(1 + random.below(3));
+            let answer = serve(saved, &now, clock, every);
+            let expected = served_by_rules(saved, &now, clock, every);
+            assert_eq!(answer, expected, "seed {seed}");
+            serves += usize::from(answer.is_ok());
         }
         assert!(resumes > 100, "{resumes}");
+        assert!(serves > 50, "{serves}");
     }
 }

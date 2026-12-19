@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
 use straum_app::{Lsn, Origin, Save, Saved};
 use straum_disk::{Criticality, FileId, FileWriter, LockError};
 use straum_domain::{ColumnType, Datum, Spec, Store};
 
-use super::{NAME, STORE, SaveDirectory, header_of};
+use super::{NAME, STORE, SaveDirectory, TAKEN, header_of};
 use crate::inspect::KNOWN_TAGS;
 
 /// An empty directory of the test's own.
@@ -47,6 +48,7 @@ fn save() -> Save {
             format: Store::FORMAT_FINGERPRINT,
             schema: [2; 32],
         },
+        taken: None,
     }
 }
 
@@ -87,6 +89,50 @@ fn a_written_file_reads_back() {
         .find(|section| section.tag == STORE)
         .expect("a STORE section");
     assert_eq!(store_section.length, expected.len() as u64);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A save of a reload reads back with its snapshot time, and
+/// `straum inspect` finds the file whole.
+#[test]
+fn a_reload_save_reads_back_with_its_snapshot_time() {
+    let path = directory("reload");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    let reload = Save {
+        redo: Lsn(0),
+        taken: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        ..save()
+    };
+    saved.write(&reload, &store(&spec)).unwrap();
+    let (read, decoded) = saved.read(&spec).unwrap().unwrap();
+    assert_eq!(read, reload);
+    assert_eq!(bytes(&decoded), bytes(&store(&spec)));
+    saved.write(&reload, &store(&spec)).unwrap();
+    let file = fs::File::open(path.join(NAME)).unwrap();
+    let length = file.metadata().unwrap().len();
+    let report = straum_disk::inspect(file, length, KNOWN_TAGS);
+    assert!(report.problem.is_none(), "{:?}", report.problem);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A build that knows only the store section refuses a reload save:
+/// the section of the snapshot time is critical.
+#[test]
+fn an_older_build_refuses_a_reload_save() {
+    let path = directory("older");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    let reload = Save {
+        redo: Lsn(0),
+        taken: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        ..save()
+    };
+    saved.write(&reload, &store(&spec)).unwrap();
+    let file = fs::File::open(path.join(NAME)).unwrap();
+    let length = file.metadata().unwrap().len();
+    let report = straum_disk::inspect(file, length, &[STORE]);
+    assert!(report.problem.is_some());
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -184,6 +230,8 @@ enum Section {
     Store,
     /// A section with a tag that Straum does not know.
     Other(Criticality),
+    /// The section of the snapshot time, with these bytes.
+    Taken(Vec<u8>),
 }
 
 /// Writes the save file in `path` with `sections`, in that order.
@@ -201,6 +249,11 @@ fn write_by_hand(path: &std::path::Path, spec: &Spec, sections: &[Section]) {
             Section::Other(criticality) => {
                 writer
                     .write_section(9, *criticality, b"other", 1_024)
+                    .unwrap();
+            }
+            Section::Taken(bytes) => {
+                writer
+                    .write_section(TAKEN, Criticality::Critical, bytes, 1_024)
                     .unwrap();
             }
         }
@@ -236,6 +289,15 @@ fn a_section_of_another_tag_is_skipped_only_if_optional() {
             vec![Section::Other(Criticality::Optional)],
             "the file holds no store",
         ),
+        (
+            vec![Section::Taken(vec![1; 4]), Section::Store],
+            "the snapshot time is not 8 bytes",
+        ),
+        (
+            vec![Section::Taken(vec![0xff; 8]), Section::Store],
+            "the snapshot time is past the end of the clock",
+        ),
+        (vec![Section::Taken(vec![1; 8])], "the file holds no store"),
     ];
     for (sections, said) in cases {
         write_by_hand(&path, &spec, &sections);

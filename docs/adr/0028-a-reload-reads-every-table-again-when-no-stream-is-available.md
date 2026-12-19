@@ -1,6 +1,6 @@
 # ADR-0028: A reload reads every table again when no stream is available
 
-Status: Accepted 2026-12-18; revised 2026-12-18
+Status: Accepted 2026-12-18; revised 2026-12-19
 
 ## Context
 
@@ -47,8 +47,10 @@ Two stores are in memory during a round. The guard of ADR-0010 checks
 only the rounds before the first round that succeeds. Size
 `--max-memory` and the container above two times the store.
 
-The reload mode does not take `--save-dir` now: a reload does not
-resume. A standby is refused as the source, as for the streams. A
+With `--save-dir`, the reload mode saves after each swap, and a start
+serves a save that is younger than the interval (ADR-0027).
+`--save-every` does not go together with `--reload-every`. A standby
+is refused as the source, as for the streams. A
 `SQL_ASCII` database is refused, as for the streams.
 
 Rejected:

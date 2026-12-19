@@ -25,11 +25,10 @@ These steps remain:
 ## Now: the reload mode
 
 `straum run`, `straum check` and `straum plan` take
-`--reload-every` (ADR-0028). These steps remain:
+`--reload-every` (ADR-0028), and a restart serves the save file. This
+step remains:
 
-1. A save file in the reload mode, so that a restart serves the last
-   store. Straum refuses `--save-dir` with `--reload-every` now.
-2. A time bound of the load, so that a round reads only the rows that
+1. A time bound of the load, so that a round reads only the rows that
    the store keeps.
 
 ## Next: the frame of an answer
