@@ -716,15 +716,17 @@ const HAS_VIEW: &str = "the view is in the spec";
 
 async fn get_rows(served: &Served, view: &str, query: Option<&str>) -> Reply {
     let start = Instant::now();
-    let Some(turn) = take_turn(&served.turns) else {
-        return busy(Format::Text);
-    };
+    // A wrong name or query string is refused before a turn is taken: a
+    // retry never clears it, so it must not get 503 busy.
     if !served.app.has_view(view) {
         return no_view(view);
     }
     let window = match rows_window(query.unwrap_or("")) {
         Ok(window) => window,
         Err(error) => return Format::Text.errors(StatusCode::BAD_REQUEST, &[error]),
+    };
+    let Some(turn) = take_turn(&served.turns) else {
+        return busy(Format::Text);
     };
     let named = view.to_owned();
     // One take of the store's lock reads the horizon and answers, so no

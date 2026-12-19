@@ -192,6 +192,36 @@ fn a_view_shows_its_spec_while_the_tables_load() {
     server.stop();
 }
 
+/// With every turn taken, a request that is wrong whatever the load gets
+/// its own 4xx, and not 503 busy, which a retry cannot clear. A right
+/// request gets 503.
+#[test]
+fn a_wrong_view_request_is_refused_while_every_turn_is_taken() {
+    let fake = Fake {
+        hold: HELD,
+        ..fake()
+    };
+    let (mut writer, server) = started(writer_with(LIMITS, fake));
+    let applying = thread::spawn(move || writer.step().unwrap());
+    thread::sleep(SETTLE);
+    let address = server.address;
+    let mut waiting = Vec::new();
+    for _ in 0..thread::available_parallelism().unwrap().get() {
+        waiting.push(thread::spawn(move || {
+            call(address, "GET", "/views/trips", "").status
+        }));
+    }
+    thread::sleep(SETTLE);
+    assert_eq!(call(address, "GET", "/views/nope", "").status, 404);
+    assert_eq!(call(address, "GET", "/views/trips?bogus=1", "").status, 400);
+    assert_eq!(call(address, "GET", "/views/trips", "").status, 503);
+    for request in waiting {
+        request.join().unwrap();
+    }
+    applying.join().unwrap();
+    server.stop();
+}
+
 /// How long the writer holds the store's lock in the test below.
 const HELD: Duration = Duration::from_secs(3);
 
