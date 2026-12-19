@@ -117,7 +117,7 @@ fn an_error_brings_its_detail(db: &mut Db) {
 
 fn nothing_to_read_before_open(db: &Db, spec: &Spec) {
     let mut idle = db.pg();
-    let stopped = "the replication stream stopped";
+    let stopped = "the source stopped";
     let error = idle.next_commit(Duration::ZERO).unwrap_err();
     assert_eq!(error.to_string(), stopped);
     assert_eq!(idle.wal().unwrap_err().to_string(), stopped);

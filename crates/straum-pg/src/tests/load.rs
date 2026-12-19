@@ -116,10 +116,7 @@ fn no_load_once_the_stream_runs() {
     assert!(commit.lsn > start);
     let mut store = Store::new(spec.clone());
     let error = source.load(&[id("trips")], &mut store, &LoadCounts::default());
-    assert_eq!(
-        error.unwrap_err().to_string(),
-        "the replication stream stopped"
-    );
+    assert_eq!(error.unwrap_err().to_string(), "the source stopped");
 }
 
 /// A failed load ends the snapshot and the slot at once, rather than
@@ -142,7 +139,7 @@ fn a_failed_load_closes_the_source() {
             .load(&[id("zones")], &mut store, &LoadCounts::default())
             .is_err()
     );
-    let stopped = "the replication stream stopped";
+    let stopped = "the source stopped";
     assert_eq!(source.wal().unwrap_err().to_string(), stopped);
     assert_eq!(
         source
@@ -386,7 +383,7 @@ fn copies_hand_over_bounded_batches() {
         Err(Error::Stopped)
     })
     .unwrap_err();
-    assert_eq!(error.to_string(), "the replication stream stopped");
+    assert_eq!(error.to_string(), "the source stopped");
     assert_eq!(calls, 1);
 }
 

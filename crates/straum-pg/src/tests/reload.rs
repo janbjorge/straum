@@ -259,6 +259,7 @@ fn reload_opens_again_after_a_failed_load() {
     assert!(failed.is_err());
     let error = source.wal().unwrap_err();
     assert!(stopped(&error), "{error}");
+    assert_eq!(error.to_string(), "the source stopped");
     let (store, _) = load_round(&mut source, &spec);
     assert_eq!(counted(&store), counted_in(&mut db));
     source.wal().unwrap();

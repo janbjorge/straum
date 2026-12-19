@@ -66,7 +66,8 @@ pub(crate) enum Error {
     /// The server lists no slot of this name: PostgreSQL ended the slot's
     /// session, which drops a temporary slot.
     SlotGone(String),
-    /// The thread reading the stream has stopped.
+    /// The source stopped: the thread that reads the stream ended, or no
+    /// round of a reload is open.
     Stopped,
 }
 
@@ -160,7 +161,7 @@ impl fmt::Display for Error {
                 formatter,
                 "slot {slot} is gone: PostgreSQL ended its session; the server log says why"
             ),
-            Error::Stopped => formatter.write_str("the replication stream stopped"),
+            Error::Stopped => formatter.write_str("the source stopped"),
         }
     }
 }
@@ -289,7 +290,7 @@ mod tests {
                 Error::SlotGone("straum_1".into()),
                 "slot straum_1 is gone: PostgreSQL ended its session; the server log says why",
             ),
-            (Error::Stopped, "the replication stream stopped"),
+            (Error::Stopped, "the source stopped"),
         ];
         for (error, message) in cases {
             assert_eq!(error.to_string(), message);
