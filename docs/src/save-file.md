@@ -451,7 +451,7 @@ A start does these steps (`Writer` in `straum-app`):
 ### A start in the reload mode
 
 With `--reload-every`, a start serves the saved store in place of the
-first load when each check passes (`serve` in `resume.rs`):
+first load when each check passes (`serve` in `serve.rs`):
 
 1. The file reads whole, with its snapshot time. The format, the spec
    hash, the system identifier, the timeline and the schema hash agree.

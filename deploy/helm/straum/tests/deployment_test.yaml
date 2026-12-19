@@ -532,7 +532,7 @@ tests:
       save.persistent: true
     asserts:
       - failedTemplate:
-          errorPattern: "save.persistent: takes reloadEvery"
+          errorPattern: "save.persistent: takes reloadEvery: the logical stream saves nothing"
 
   - it: refuses a claim when saves are off
     template: deployment.yaml

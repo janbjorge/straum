@@ -1,4 +1,4 @@
-# ADR-0027: A restart resumes from the save file
+# ADR-0027: A restart serves the save file
 
 Status: Accepted 2026-12-08; revised 2026-12-19
 

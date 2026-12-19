@@ -120,7 +120,7 @@ These command lines are errors, and exit with 2:
 ```text
 --reload-every takes whole seconds from 1 to 86400, not "0"
 --max-lag must be longer than --reload-every
---save-dir takes --reload-every: the logical stream cannot resume
+--save-dir takes --reload-every: the logical stream saves nothing
 ```
 
 It logs to stderr, each line starting `straum: `: the address it

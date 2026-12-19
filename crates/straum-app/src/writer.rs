@@ -23,8 +23,8 @@ use crate::lag::Lag;
 use crate::loading::{Load, Loading, loaded, loads, planned};
 use crate::memory::Memory;
 use crate::rate::Applying;
-use crate::resume::{Origin, Reason, Save, serve};
 use crate::saved::{HeaderError, SaveError, Saved};
+use crate::serve::{Origin, Reason, Save, serve};
 use crate::source::{Change, Commit, Drift, Lsn, Opened, Source, SourceError, Wal};
 
 const STARTED: &str = "the writer has a position only after it loaded every table";
@@ -230,7 +230,7 @@ impl<S: Source> Writer<S> {
     /// last store in service, and the next round tries again (ADR-0009).
     /// With `saved`, each swap saves the store, and a start serves a save
     /// younger than `every` (ADR-0027). Only a reloading writer reads or
-    /// writes the file: the logical stream cannot resume.
+    /// writes the file: the logical stream saves nothing.
     #[must_use]
     pub fn reloading(self, every: Duration, saved: Option<Box<dyn Saved + Send>>) -> Writer<S> {
         let reload = Reload {
@@ -783,7 +783,7 @@ mod tests {
     };
     use crate::app::AnswerError;
     use crate::app::tests::{WAITING, app, count, follow, id};
-    use crate::resume::Origin;
+    use crate::serve::Origin;
     use crate::source::{Estimate, LoadCounts, Opened, Source, SourceError};
 
     /// A time rounds down to its second on either side of 1970, so a

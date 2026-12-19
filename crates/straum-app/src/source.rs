@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use straum_domain::{Datum, Identifier, Spec, Store};
 
-use crate::resume::Origin;
+use crate::serve::Origin;
 
 /// Whatever the source can't work around: the connection dropped, the setup
 /// is missing, a table no longer fits the spec. Straum stops after one.

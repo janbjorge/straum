@@ -475,7 +475,7 @@ impl Display for UsageError {
             UsageError::AskNeedsQuery => formatter.write_str("straum ask needs a query"),
             UsageError::SaveDirNeedsReload => write!(
                 formatter,
-                "{SAVE_DIR_FLAG} takes {RELOAD_EVERY_FLAG}: the logical stream cannot resume"
+                "{SAVE_DIR_FLAG} takes {RELOAD_EVERY_FLAG}: the logical stream saves nothing"
             ),
             UsageError::FlagNotTaken { command, flag } => {
                 write!(formatter, "straum {} takes no {flag:?}", command.as_str())?;

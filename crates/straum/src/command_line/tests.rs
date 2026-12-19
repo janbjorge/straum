@@ -190,7 +190,7 @@ fn an_empty_variable_is_unset() {
 }
 
 /// `--save-dir` applies only with `--reload-every`, as the logical stream
-/// cannot resume. Its variable without `--reload-every` is ignored, so
+/// saves nothing. Its variable without `--reload-every` is ignored, so
 /// one set of variables serves both modes.
 #[test]
 fn the_save_directory_applies_only_to_the_reload_mode() {
@@ -207,7 +207,7 @@ fn the_save_directory_applies_only_to_the_reload_mode() {
     for line in ["run s --save-dir /data", "run --save-dir=/data s"] {
         assert_eq!(
             usage(line),
-            "--save-dir takes --reload-every: the logical stream cannot resume",
+            "--save-dir takes --reload-every: the logical stream saves nothing",
             "{line}"
         );
     }

@@ -1,6 +1,6 @@
 //! The choice at a start: serve the save file, or load each table in
 //! full (ADR-0027). PostgreSQL stays the source of truth, so each doubt
-//! gives a full load. No stream resumes: a new logical slot cannot
+//! gives a full load. The save holds no stream position: a new logical slot cannot
 //! decode older WAL. The reload mode serves a young save of a reload,
 //! and then reloads at its next round.
 

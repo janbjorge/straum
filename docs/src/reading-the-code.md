@@ -24,7 +24,7 @@ it.
    applies the stream; `held.rs` reports what the store holds.
    `source.rs` is the trait PostgreSQL sits behind, and `saved.rs` the
    trait the save file sits behind; `lag.rs` keeps the write-ahead log
-   (WAL) readings `as_of` comes from. `resume.rs` holds `serve`, which
+   (WAL) readings `as_of` comes from. `serve.rs` holds `serve`, which
    chooses at a start of the reload mode if Straum serves the save file
    or loads in full.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.

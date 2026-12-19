@@ -8,7 +8,7 @@ use std::fmt;
 
 use straum_domain::{Spec, Store};
 
-use crate::resume::Save;
+use crate::serve::Save;
 
 /// Why the save file cannot be read, written or kept.
 pub type SaveError = Box<dyn error::Error + Send + Sync>;

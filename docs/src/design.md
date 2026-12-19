@@ -600,7 +600,7 @@ with a check of each part, and makes each save durable (ADR-0026).
 time in one section and the store in a second.
 
 In a start, `Source::origin` (`origin.rs` in `straum-pg`) gives the
-origin, and `serve` in `straum-app` (`resume.rs`) chooses a serve or a
+origin, and `serve` in `straum-app` (`serve.rs`) chooses a serve or a
 full load, with the clock of the server from `Source::clock`. Each
 step, each failure and each log line is in
 [A start from the save file](save-file.md#a-start-from-the-save-file),

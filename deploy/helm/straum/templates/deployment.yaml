@@ -95,7 +95,7 @@ spec:
             {{- end }}
             {{- if .Values.save.persistent }}
             {{- if le (int .Values.reloadEvery) 0 }}
-            {{- fail "save.persistent: takes reloadEvery: the logical stream cannot resume" }}
+            {{- fail "save.persistent: takes reloadEvery: the logical stream saves nothing" }}
             {{- end }}
             {{- if not .Values.save.enabled }}
             {{- fail "save.persistent: takes save.enabled" }}

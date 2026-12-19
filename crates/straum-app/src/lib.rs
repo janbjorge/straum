@@ -13,8 +13,8 @@ mod lag;
 mod loading;
 mod memory;
 mod rate;
-mod resume;
 mod saved;
+mod serve;
 mod source;
 #[cfg(test)]
 #[path = "../../straum-domain/src/test_rng.rs"]
@@ -26,8 +26,8 @@ pub use held::{Held, HeldDim, HeldKept, HeldKey, HeldView, ViewKey};
 pub use loading::Loading;
 pub use memory::{Memory, MemoryReadings};
 pub use rate::Rate;
-pub use resume::{Origin, Reason, Save, serve};
 pub use saved::{HeaderError, SaveError, Saved};
+pub use serve::{Origin, Reason, Save, serve};
 pub use source::{
     Change, Commit, Drift, Estimate, LoadCounts, Lsn, Opened, Source, SourceError, Wal,
 };
