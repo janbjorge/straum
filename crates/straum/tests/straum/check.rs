@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use crate::{
-    PostgresContainer, SPEC, Scratch, TABLES, output, postgres, set_up, set_up_reload, straum,
+    PostgresContainer, SPEC, Scratch, TABLES, output, postgres_at, set_up, set_up_reload, straum,
 };
 
 /// `straum check` fails with exit 1 where a start would, and logs each
@@ -14,7 +14,7 @@ use crate::{
 /// fails it too, which no catalog read shows.
 #[test]
 fn check_fails_where_a_start_would() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
@@ -59,7 +59,7 @@ fn check_with(
 /// others may read, a service that is not in the file, and nothing set.
 #[test]
 fn check_connects_as_psql_does() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
@@ -194,7 +194,7 @@ fn a_service_names_the_server(
 /// logical stream.
 #[test]
 fn check_takes_reload_every() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);

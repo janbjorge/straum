@@ -8,13 +8,13 @@ use std::io::Write;
 use std::process::Stdio;
 
 use crate::{
-    ASK, PostgresContainer, Running, SPEC, Scratch, TABLES, Until, no_slot_left, output, postgres,
-    run, set_up, set_up_reload, straum,
+    ASK, PostgresContainer, Running, SPEC, Scratch, TABLES, Until, no_slot_left, output,
+    postgres_at, reload_args, run, set_up, set_up_reload, straum,
 };
 
 #[test]
 fn serves_asks_from_postgres() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
@@ -235,21 +235,12 @@ fn stops_on_sigterm(pg: &PostgresContainer, straum: Running) {
 /// reads every table again, so a new row shows within a few rounds.
 #[test]
 fn serves_asks_from_a_reload() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     set_up_reload(&pg, &spec);
-    let args = [
-        "run",
-        "--reload-every",
-        "1",
-        "--max-lag",
-        "5",
-        &spec,
-        "--listen",
-        "127.0.0.1:0",
-    ];
+    let args = reload_args(&spec, "1", "5", None);
     let mut straum = run(&args, &pg.dsn("straum"));
     straum.wait_for("ready", &Until::Ready);
     straum.wait_for_rows(&pg, "the load");

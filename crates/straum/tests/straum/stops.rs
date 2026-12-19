@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    ASK, SPEC, Scratch, TABLES, Until, no_slot_left, not_ready_exits_with_3, output, postgres, run,
-    set_up, set_up_reload, straum,
+    ASK, SPEC, Scratch, TABLES, Until, no_slot_left, not_ready_exits_with_3, output, postgres_at,
+    reload_args, run, set_up, set_up_reload, straum,
 };
 
 /// Straum fails hard: a setup missing at the start, or a table that
@@ -19,7 +19,7 @@ use crate::{
 /// the setup whole it serves until the table stops fitting.
 #[test]
 fn a_failure_ends_straum_with_exit_1() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
@@ -133,7 +133,7 @@ fn past_max_memory_straum_stops() {
 /// second signal ends Straum at once.
 #[test]
 fn a_stop_waits_for_requests_in_flight_at_most_ten_seconds() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
@@ -221,21 +221,12 @@ fn a_reader_that_left_is_no_failure() {
 /// once: the wait holds no stop back.
 #[test]
 fn a_reloading_straum_stops_on_sigterm() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     set_up_reload(&pg, &spec);
-    let args = [
-        "run",
-        "--reload-every",
-        "60",
-        "--max-lag",
-        "120",
-        &spec,
-        "--listen",
-        "127.0.0.1:0",
-    ];
+    let args = reload_args(&spec, "60", "120", None);
     let mut straum = run(&args, &pg.dsn("straum"));
     straum.wait_for("ready", &Until::Ready);
     let clock = Instant::now();
@@ -256,22 +247,13 @@ fn a_reloading_straum_stops_on_sigterm() {
 /// round would log the failed round, or not end in time.
 #[test]
 fn a_reloading_straum_with_saves_stops_during_a_round() {
-    let pg = postgres();
+    let pg = postgres_at("logical");
     pg.psql(TABLES);
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     set_up_reload(&pg, &spec);
     let saves = scratch.path.join("saves");
-    let args = [
-        "run",
-        "--reload-every",
-        "1",
-        &spec,
-        "--listen",
-        "127.0.0.1:0",
-        "--save-dir",
-        saves.to_str().unwrap(),
-    ];
+    let args = reload_args(&spec, "1", "60", saves.to_str());
     let mut straum = run(&args, &pg.dsn("straum"));
     straum.wait_for("ready", &Until::Ready);
     thread::scope(|scope| {

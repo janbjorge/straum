@@ -96,10 +96,12 @@ struct PostgresContainer {
     container: Stack,
 }
 
-fn postgres() -> PostgresContainer {
+/// PostgreSQL at `wal_level = level`. Below 19, logical decoding does
+/// not run at `replica`.
+fn postgres_at(level: &str) -> PostgresContainer {
     let service = Service::new(&tag())
         .with_password("postgres")
-        .with_cmd(&["-c", "wal_level=logical"]);
+        .with_cmd(&["-c", &format!("wal_level={level}")]);
     PostgresContainer {
         container: Stack::start(&service),
     }
@@ -404,6 +406,22 @@ fn set_up(pg: &PostgresContainer, spec: &str, hold: Option<&str>) -> Vec<String>
         }
     }
     held_back
+}
+
+/// The line of a run over `spec` that reloads each `every` seconds, with
+/// `--max-lag` at `max_lag` and a save in `save_dir`, if given.
+fn reload_args<'a>(
+    spec: &'a str,
+    every: &'a str,
+    max_lag: &'a str,
+    save_dir: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut args = vec!["run", spec, "--reload-every", every, "--max-lag", max_lag];
+    args.extend(["--listen", "127.0.0.1:0"]);
+    if let Some(directory) = save_dir {
+        args.extend(["--save-dir", directory]);
+    }
+    args
 }
 
 /// Runs the statements of `straum plan --reload-every` as a superuser:
