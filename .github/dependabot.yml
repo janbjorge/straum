@@ -18,7 +18,12 @@ updates:
       cargo:
         patterns: ["*"]
   - package-ecosystem: docker
-    directory: /
+    # The Dockerfile, the ECS Dockerfile and the Kubernetes manifest
+    # that names images.
+    directories:
+      - /
+      - /deploy/ecs
+      - /docs/k8s
     schedule:
       interval: weekly
     groups:

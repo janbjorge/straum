@@ -917,6 +917,23 @@ class ReleaseNotes(unittest.TestCase):
         self.assertIn("--json body", tail)
 
 
+class DependabotImages(unittest.TestCase):
+    def test_each_dockerfile_and_manifest_with_an_image_is_watched(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        listed = subprocess.run(
+            ["git", "ls-files", "*Dockerfile", "docs/k8s/postgres.yaml"],
+            cwd=root,
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout.split()
+        text = (root / ".github" / "dependabot.yml").read_text()
+        for path in listed:
+            folder = "/" + str(pathlib.PurePosixPath(path).parent).removeprefix(".")
+            with self.subTest(path=path):
+                self.assertIn(f"      - {folder}\n", text)
+
+
 class Doctor(unittest.TestCase):
     def workflow(self) -> str:
         return doctor.WORKFLOW.read_text()
