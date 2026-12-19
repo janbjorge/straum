@@ -47,7 +47,7 @@ fn save() -> Save {
             format: Store::FORMAT_FINGERPRINT,
             schema: [2; 32],
         },
-        taken: None,
+        taken: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
     }
 }
 
@@ -99,26 +99,34 @@ fn a_written_file_reads_back() {
     fs::remove_dir_all(path).unwrap();
 }
 
-/// A save of a reload reads back with its snapshot time, and
-/// `straum inspect` finds the file whole.
+/// A file without the snapshot time is refused at the header read, so
+/// the start loads in full.
 #[test]
-fn a_reload_save_reads_back_with_its_snapshot_time() {
-    let path = directory("reload");
+fn a_file_without_the_snapshot_time_is_refused() {
+    let path = directory("no-taken");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
-    let reload = Save {
-        taken: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-        ..save()
-    };
-    saved.write(&reload, &store(&spec)).unwrap();
-    let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
-    assert_eq!(read, reload);
-    assert_eq!(bytes(&decoded), bytes(&store(&spec)));
-    saved.write(&reload, &store(&spec)).unwrap();
+    write_by_hand(&path, &spec, &[Section::Store]);
+    let error = saved.header().unwrap_err().to_string();
+    assert!(
+        error.ends_with("the file holds no snapshot time"),
+        "{error}"
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Each write holds the section of the snapshot time, then the store.
+#[test]
+fn a_written_save_always_holds_the_snapshot_time() {
+    let path = directory("always-taken");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
     let file = fs::File::open(path.join(NAME)).unwrap();
     let length = file.metadata().unwrap().len();
     let report = straum_disk::inspect(file, length, KNOWN_TAGS);
-    assert!(report.problem.is_none(), "{:?}", report.problem);
+    let tags: Vec<u32> = report.sections.iter().map(|section| section.tag).collect();
+    assert!(tags.ends_with(&[TAKEN, STORE]), "{tags:?}");
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -129,11 +137,7 @@ fn an_older_build_refuses_a_reload_save() {
     let path = directory("older");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
-    let reload = Save {
-        taken: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-        ..save()
-    };
-    saved.write(&reload, &store(&spec)).unwrap();
+    saved.write(&save(), &store(&spec)).unwrap();
     let file = fs::File::open(path.join(NAME)).unwrap();
     let length = file.metadata().unwrap().len();
     let report = straum_disk::inspect(file, length, &[STORE]);
@@ -241,6 +245,11 @@ enum Section {
     Taken(Vec<u8>),
 }
 
+/// The section of the snapshot time of [`save`].
+fn taken() -> Section {
+    Section::Taken(1_700_000_000u64.to_le_bytes().to_vec())
+}
+
 /// Writes the save file in `path` with `sections`, in that order.
 fn write_by_hand(path: &std::path::Path, spec: &Spec, sections: &[Section]) {
     let file = fs::File::create(path.join(NAME)).unwrap();
@@ -277,24 +286,32 @@ fn a_section_of_another_tag_is_skipped_only_if_optional() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     let optional = Section::Other(Criticality::Optional);
-    write_by_hand(&path, &spec, &[optional, Section::Store]);
+    write_by_hand(&path, &spec, &[optional, taken(), Section::Store]);
     let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(read, save());
     assert_eq!(bytes(&decoded), bytes(&store(&spec)));
     let unknown = "is critical, and its tag 9 is unknown";
     let cases = [
         (
-            vec![Section::Other(Criticality::Critical), Section::Store],
+            vec![
+                Section::Other(Criticality::Critical),
+                taken(),
+                Section::Store,
+            ],
             unknown,
         ),
         (
-            vec![Section::Store, Section::Other(Criticality::Critical)],
+            vec![
+                taken(),
+                Section::Store,
+                Section::Other(Criticality::Critical),
+            ],
             unknown,
         ),
-        (vec![], "the file holds no store"),
+        (vec![], "the file holds no snapshot time"),
         (
             vec![Section::Other(Criticality::Optional)],
-            "the file holds no store",
+            "the file holds no snapshot time",
         ),
         (
             vec![Section::Taken(vec![1; 4]), Section::Store],

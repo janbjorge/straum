@@ -389,12 +389,13 @@ runs. A second Straum on the same directory stops at its start.
 `saved.rs` in `crates/straum` is the adapter of the `Saved` port of
 `straum-app`.
 
-The file holds HEADER, then one critical section with tag 2, the
-encoding of the store. A save of the reload mode puts one more
-critical section with tag 3 before the store: the snapshot time of the
-store, in Unix seconds on the clock of the server, a u64 in 8 bytes.
-An older build finds that file unsupported, and loads in full. The
-version does not change. Each save frame of the store holds one piece of
+The file holds HEADER, then two critical sections. The first has tag 3:
+the snapshot time of the store, in Unix seconds on the clock of the
+server, a u64 in 8 bytes. The second has tag 2: the encoding of the
+store. A file with no tag 3 before the store is refused, and the start
+loads in full. An older build finds a critical tag that it does not
+know, and loads in full. The version does not change. Each save frame
+of the store holds one piece of
 `Store::encode`. The section head needs the length before the first
 save frame, so a save encodes the store two times. The first time
 counts the bytes, and the second time writes them. Thus no copy of the
@@ -449,11 +450,10 @@ A start does these steps (`Writer` in `straum-app`):
 With `--reload-every`, a start serves the saved store in place of the
 first load when each check passes (`serve` in `resume.rs`):
 
-1. The file reads whole. The format, the spec hash, the system
-   identifier, the timeline and the schema hash agree.
-2. A reload wrote the file. A save of a stream gives a full load.
-3. The snapshot time is not after the clock of the server.
-4. The age of the save is below the interval. The age is the clock of
+1. The file reads whole, with its snapshot time. The format, the spec
+   hash, the system identifier, the timeline and the schema hash agree.
+2. The snapshot time is not after the clock of the server.
+3. The age of the save is below the interval. The age is the clock of
    the server minus the snapshot time.
 
 Both times come from the clock of the server, so the clock of the

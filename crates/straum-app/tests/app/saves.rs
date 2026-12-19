@@ -318,7 +318,7 @@ fn each_swap_of_a_reload_saves_with_its_snapshot_time() {
         assert_eq!(writer.step().unwrap(), Step::Reloaded(lsn));
         let save = disk.save().unwrap();
         assert_eq!(save.lsn, lsn);
-        assert_eq!(save.taken, Some(time(lsn) + clock));
+        assert_eq!(save.taken, time(lsn) + clock);
     }
 }
 

@@ -1,10 +1,9 @@
 //! The save file in a directory: the adapter of the `Saved` port over
-//! `straum-disk` (ADR-0026, ADR-0027). The file holds HEADER and one
-//! critical section, the encoding of the store. A save of a reload holds
-//! a second critical section before it, the snapshot time. A write
-//! streams the store into the temp file in one pass, then writes the
-//! section length into the section head. Thus no copy of the store is
-//! in memory.
+//! `straum-disk` (ADR-0026, ADR-0027). The file holds HEADER and two
+//! critical sections: the snapshot time, then the encoding of the
+//! store. A write streams the store into the temp file in one pass,
+//! then writes the section length into the section head. Thus no copy
+//! of the store is in memory.
 
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File};
@@ -22,9 +21,9 @@ use straum_domain::{Spec, Store};
 
 /// The tag of the section that holds the store.
 pub(crate) const STORE: u32 = 2;
-/// The tag of the section that holds the snapshot time of a reload
-/// save, in Unix seconds. An older build finds a critical tag that it
-/// does not know, and loads in full.
+/// The tag of the section that holds the snapshot time, in Unix seconds.
+/// It comes before the store, and a file without it is refused. An older
+/// build finds a critical tag that it does not know, and loads in full.
 pub(crate) const TAKEN: u32 = 3;
 /// The bytes of the snapshot time: a little-endian `u64`.
 const TAKEN_BYTES: usize = 8;
@@ -35,14 +34,7 @@ pub(crate) const NAME: &str = "straum.save";
 pub(crate) struct SaveDirectory {
     directory: Directory,
     /// The file that `header` opened and unlinked, until `store` decodes it.
-    open: Option<Opened>,
-}
-
-/// A file that `header` read up to the store section.
-struct Opened {
-    reader: FileReader<File>,
-    /// The reader read the head of the store section.
-    at_store: bool,
+    open: Option<FileReader<File>>,
 }
 
 impl SaveDirectory {
@@ -74,13 +66,13 @@ impl Saved for SaveDirectory {
         // The open descriptor still reads the data.
         self.delete()?;
         let mut reader = open(file).map_err(|error| at(&path, error))?;
-        let mut save = save_of(reader.header());
         let first = reader.next_section().map_err(|error| at(&path, error))?;
-        let at_store = first.is_some_and(|info| info.tag == STORE);
-        if first.is_some_and(|info| info.tag == TAKEN) {
-            save.taken = Some(taken_of(&mut reader).map_err(|error| at(&path, error))?);
+        if first.is_none_or(|info| info.tag != TAKEN) {
+            return Err(at(&path, "the file holds no snapshot time"));
         }
-        self.open = Some(Opened { reader, at_store });
+        let taken = taken_of(&mut reader).map_err(|error| at(&path, error))?;
+        let save = save_of(reader.header(), taken);
+        self.open = Some(reader);
         Ok(Some(save))
     }
 
@@ -89,8 +81,8 @@ impl Saved for SaveDirectory {
     }
 
     fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
-        let opened = self.open.take().ok_or("no save file is open")?;
-        store_of(opened, spec).map_err(|error| at(&self.file(), error))
+        let reader = self.open.take().ok_or("no save file is open")?;
+        store_of(reader, spec).map_err(|error| at(&self.file(), error))
     }
 
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
@@ -142,17 +134,11 @@ fn taken_of(reader: &mut FileReader<File>) -> Result<SystemTime, String> {
         .ok_or_else(|| "the snapshot time is past the end of the clock".to_owned())
 }
 
-/// The store in `opened`, once END matched.
-fn store_of(opened: Opened, spec: &Spec) -> Result<Store, String> {
-    let Opened {
-        mut reader,
-        at_store,
-    } = opened;
-    if !at_store {
-        let next = reader.next_section().map_err(|error| error.to_string())?;
-        if next.is_none_or(|info| info.tag != STORE) {
-            return Err("the file holds no store".to_owned());
-        }
+/// The store in `reader`, once END matched.
+fn store_of(mut reader: FileReader<File>, spec: &Spec) -> Result<Store, String> {
+    let next = reader.next_section().map_err(|error| error.to_string())?;
+    if next.is_none_or(|info| info.tag != STORE) {
+        return Err("the file holds no store".to_owned());
     }
     let pieces = iter::from_fn(|| match reader.next_frame() {
         Ok(Some(frame)) => Some(Ok(frame.to_vec())),
@@ -174,16 +160,15 @@ fn write(directory: &Directory, save: &Save, store: &Store) -> Result<(), String
     let file_id = FileId::random().map_err(|error| error.to_string())?;
     let mut writer =
         FileWriter::new(temp, file_id, &header_of(save)).map_err(|error| error.to_string())?;
-    if let Some(taken) = save.taken {
-        let seconds = taken
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "the snapshot time is before 1970".to_owned())?
-            .as_secs();
-        let bytes = seconds.to_le_bytes();
-        writer
-            .write_section(TAKEN, Criticality::Critical, &bytes, TAKEN_BYTES)
-            .map_err(|error| error.to_string())?;
-    }
+    let seconds = save
+        .taken
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the snapshot time is before 1970".to_owned())?
+        .as_secs();
+    let bytes = seconds.to_le_bytes();
+    writer
+        .write_section(TAKEN, Criticality::Critical, &bytes, TAKEN_BYTES)
+        .map_err(|error| error.to_string())?;
     writer
         .begin_section_seekable(STORE, Criticality::Critical)
         .map_err(|error| error.to_string())?;
@@ -198,7 +183,7 @@ fn write(directory: &Directory, save: &Save, store: &Store) -> Result<(), String
         .map_err(|error| format!("cannot put the file in place: {error}"))
 }
 
-fn save_of(header: &Header) -> Save {
+fn save_of(header: &Header, taken: SystemTime) -> Save {
     Save {
         lsn: Lsn(header.lsn),
         origin: Origin {
@@ -208,7 +193,7 @@ fn save_of(header: &Header) -> Save {
             format: header.format_fingerprint,
             schema: header.schema_hash,
         },
-        taken: None,
+        taken,
     }
 }
 

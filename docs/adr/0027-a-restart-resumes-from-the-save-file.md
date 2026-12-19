@@ -41,7 +41,7 @@ A start serves the saved store only when each check passes:
 
 - The file reads whole, and its format and spec hash agree with the
   binary and the spec (ADR-0026).
-- A reload wrote the file.
+- The file holds the snapshot time. A file with none gives a full load.
 - The system identifier and the timeline are the saved ones.
 - Each spec table, column and type is as saved.
 - The snapshot time is not after the clock of the server, and the age

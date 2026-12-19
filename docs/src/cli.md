@@ -560,7 +560,7 @@ problem:            none, the file is whole
 | `file` | The path and the length of the file in bytes. |
 | `version`, `file id` | The layout version and the 16 random bytes of this save, in hex. |
 | `LSN` to `format fingerprint` | The fields of HEADER. The spec hash, the schema hash and the fingerprint are in hex. |
-| `section N` | The tag, `unknown` for a tag that this build does not know, critical or optional, the flags, the length and the byte where the section starts. This build knows HEADER, tag 2, the store, and tag 3, the snapshot time of a reload ([The file of straum run](save-file.md#the-file-of-straum-run)). |
+| `section N` | The tag, `unknown` for a tag that this build does not know, critical or optional, the flags, the length and the byte where the section starts. This build knows HEADER, tag 2, the store, and tag 3, the snapshot time ([The file of straum run](save-file.md#the-file-of-straum-run)). |
 | `frames` | The save frames read and the CRC result of each. `not whole` shows that the reader stopped in the section. |
 | `END` | Where END starts, the sections that it counts, and whether it matches the sections. |
 | `problem` | The first problem, or `none`. |

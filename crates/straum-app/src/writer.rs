@@ -346,10 +346,13 @@ impl<S: Source> Writer<S> {
         };
         saved.delete().map_err(Error::Save)?;
         // The store decodes only after `serve` accepts the header.
-        let reason = match serve(header.as_ref(), &origin, clock, *every) {
-            Ok(age) => {
-                let opened = checked_at.checked_sub(age);
-                if let (Some(save), Some(opened)) = (header, opened) {
+        let served = match &header {
+            Some(save) => serve(save, &origin, clock, *every),
+            None => Err(Reason::NoFile),
+        };
+        let reason = match (served, header) {
+            (Ok(age), Some(save)) => {
+                if let Some(opened) = checked_at.checked_sub(age) {
                     match saved.store(spec) {
                         Ok(store) => return Ok(Some((store, save, opened))),
                         Err(error) => {
@@ -362,9 +365,9 @@ impl<S: Source> Writer<S> {
                     Reason::Uptime
                 }
             }
-            Err(reason) => {
+            (served, _) => {
                 saved.forget();
-                reason
+                served.expect_err("a serve has a save")
             }
         };
         (self.report)(&format!("loads each table in full: {reason}"));
@@ -382,11 +385,11 @@ impl<S: Source> Writer<S> {
             applied: lsn,
             restart: lsn,
         };
-        let advanced = save.taken.map(unix_seconds);
+        let advanced = Some(unix_seconds(save.taken));
         self.swap(store, lsn, Lag::new(opened), wal, advanced);
         if let Some(reload) = &mut self.reload {
             reload.due_at = opened + reload.every;
-            reload.taken = save.taken;
+            reload.taken = Some(save.taken);
         }
         self.save();
     }
@@ -635,7 +638,7 @@ impl<S: Source> Writer<S> {
         let Some(Reload {
             saved: Some(saved),
             origin: Some(origin),
-            taken,
+            taken: Some(taken),
             ..
         }) = &mut self.reload
         else {

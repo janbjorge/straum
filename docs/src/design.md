@@ -596,8 +596,8 @@ gives the layout to the byte and gives each step of a start.
 
 `straum-disk` writes the save file in checked sections, reads it back
 with a check of each part, and makes each save durable (ADR-0026).
-`saved.rs` in the binary implements `Saved` on it, and puts the store
-in one section. A save of a reload puts its snapshot time in a second.
+`saved.rs` in the binary implements `Saved` on it. It puts the snapshot
+time in one section and the store in a second.
 
 In a start, `Source::origin` (`origin.rs` in `straum-pg`) gives the
 origin, and `serve` in `straum-app` (`resume.rs`) chooses a serve or a
