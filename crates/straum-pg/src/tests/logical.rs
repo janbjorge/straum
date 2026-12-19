@@ -335,6 +335,33 @@ fn a_transaction_past_the_stream_memory_stops_the_logical_stream() {
     a_wide_transaction_stops(&mut db, &mut writer);
 }
 
+/// A stream that fails while the tables load gives its own error to the
+/// reading of the WAL, not the loss of its slot.
+#[test]
+fn a_stream_that_fails_in_the_load_names_its_cause() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "failinload", TABLES);
+    let mut source = Postgres::new(
+        db.dsn.clone(),
+        &db.name,
+        ROW_LIMIT,
+        MAX_RETAINED_WAL_BYTES,
+        Replication::Logical,
+        STREAM_LIMIT,
+    );
+    source.open(&db.spec(SPEC)).unwrap();
+    db.run(&trips_of_text(1_000, 20_000));
+    let wait = Wait::new("the stream to fail");
+    let error = loop {
+        wait.check();
+        match source.wal() {
+            Err(error) => break error.to_string(),
+            Ok(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(error.contains("the --max-stream-memory limit"), "{error}");
+}
+
 /// One transaction inserting `rows` trips from id `from`.
 fn batch(rng: &mut Rng, from: u64, rows: usize) -> String {
     let to = from + u64::try_from(rows).unwrap();

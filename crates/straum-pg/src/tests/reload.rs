@@ -147,6 +147,22 @@ fn a_refused_position_gives_the_setup_problem() {
     assert!(error.contains(refused), "{error}");
 }
 
+/// A reload has no stream: once the loads end, `next_commit` is
+/// `Stopped`, which closes the source, and so is a reading of the WAL.
+#[test]
+fn a_reload_has_no_stream_to_read() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloadnostream", TABLES);
+    fill(&mut db, 54);
+    let spec = db.spec(SPEC);
+    let mut source = reload_source(&db, db.dsn.clone());
+    load_round(&mut source, &spec);
+    let error = source.next_commit(Duration::ZERO).unwrap_err();
+    assert!(stopped(&error), "{error}");
+    let error = source.wal().unwrap_err();
+    assert!(stopped(&error), "{error}");
+}
+
 /// A commit made between two loads of one round is in neither, and it
 /// ends above the position that open gave.
 #[test]
