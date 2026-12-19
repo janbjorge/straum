@@ -407,20 +407,30 @@ async fn accept_until(
 }
 
 /// Whether an accept failed for one client's connection, not for Straum.
-/// Only a lack of a resource is a failure of Straum: ENFILE, EMFILE,
-/// ENOMEM and ENOBUFS (ADR-0021). Each other error is one client's, such
-/// as ECONNABORTED, a client that gave up before the accept, or a network
-/// error that Linux hands over from the new connection (accept(2), "Error
-/// handling"). std gives EPROTO, ENOPROTOOPT, EHOSTDOWN and ENONET no
-/// kind, so the test is on what is not a resource.
+/// A client that gave up before the accept gives ECONNABORTED, and Linux
+/// hands over the network errors that waited on the new connection, which
+/// accept(2) lists under "Error handling". std gives EPROTO, ENOPROTOOPT,
+/// EHOSTDOWN and ENONET of that list no kind, so the test names their
+/// numbers. Each other error ends Straum, else a broken listener, such as
+/// EBADF or EINVAL, would make the accept loop spin (ADR-0021).
 fn one_client(error: &io::Error) -> bool {
-    // ENOBUFS is 105 on Linux and 55 on macOS; std has no name for it.
+    // EPROTO, ENOPROTOOPT, EHOSTDOWN and ENONET on Linux; macOS has no ENONET.
     #[cfg(target_os = "macos")]
-    const ENOBUFS: i32 = 55;
+    const UNNAMED: [i32; 3] = [100, 42, 64];
     #[cfg(not(target_os = "macos"))]
-    const ENOBUFS: i32 = 105;
-    let resource = matches!(error.raw_os_error(), Some(23 | 24 | 12 | ENOBUFS));
-    !resource && error.kind() != io::ErrorKind::OutOfMemory
+    const UNNAMED: [i32; 4] = [71, 92, 112, 64];
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Unsupported
+    ) || error
+        .raw_os_error()
+        .is_some_and(|errno| UNNAMED.contains(&errno))
 }
 
 /// `listener` as tokio takes it. Needs the runtime entered.
@@ -710,15 +720,17 @@ mod tests {
             let error = io::Error::from_raw_os_error(errno);
             assert!(one_client(&error), "{error}");
         }
-        // ENFILE, EMFILE, ENOMEM and ENOBUFS end Straum.
+        // The resource errors, EBADF and EINVAL end Straum.
         #[cfg(target_os = "linux")]
-        let resource = [23, 24, 12, 105];
+        let resource = [23, 24, 12, 105, 9, 22];
         #[cfg(target_os = "macos")]
-        let resource = [23, 24, 12, 55];
+        let resource = [23, 24, 12, 55, 9, 22];
         for errno in resource {
             let error = io::Error::from_raw_os_error(errno);
             assert!(!one_client(&error), "{error}");
         }
-        assert!(!one_client(&io::Error::from(OutOfMemory)));
+        for kind in [OutOfMemory, Other, TimedOut] {
+            assert!(!one_client(&io::Error::from(kind)), "{kind:?}");
+        }
     }
 }
