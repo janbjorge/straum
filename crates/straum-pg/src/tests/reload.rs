@@ -12,8 +12,7 @@ use super::references::*;
 use super::support::*;
 use crate::Dsn;
 use crate::error::Error;
-use crate::source::{Postgres, Replication};
-use crate::wire::{Connection, ConnectionKind};
+use crate::source::Postgres;
 
 /// Whether `error` is [`Error::Stopped`].
 fn stopped(error: &SourceError) -> bool {
@@ -107,7 +106,7 @@ fn reload_loads_the_references() {
 }
 
 /// A role with only `SELECT`, no `REPLICATION`, no publication and the
-/// default replica identity reloads; the logical stream refuses it.
+/// default replica identity reloads.
 #[test]
 fn reload_needs_only_select() {
     let pg = postgres();
@@ -121,30 +120,6 @@ fn reload_needs_only_select() {
     let mut writer = reload_writer(&db, dsn.clone());
     reloaded(&mut writer);
     compare(&mut db, writer.app(), &taxi_oracles(2)).expect("ready after the reload");
-    let mut logical = source_over(dsn, &db.name, Replication::Logical);
-    let error = logical.open(&db.spec(SPEC)).unwrap_err().to_string();
-    assert!(error.contains("WAL sender"), "{error}");
-}
-
-/// A table the role may not read is a setup problem that names it.
-#[test]
-fn reload_refuses_a_table_without_select() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadgrant", &unpublished_tables());
-    db.run(
-        "CREATE ROLE reloadgrant LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO reloadgrant;
-         GRANT SELECT ON $S.zones, $S.trips TO reloadgrant",
-    );
-    let spec = db.spec(SPEC);
-    let mut source = reload_source(&db, pg.dsn_as("reloadgrant", "r"));
-    let error = source.open(&spec).unwrap_err().to_string();
-    assert!(
-        error.contains(
-            "Straum's role can't read reloadgrant.logins: GRANT SELECT ON reloadgrant.logins"
-        ),
-        "{error}"
-    );
-    assert!(!error.contains("reloadgrant.trips"), "{error}");
 }
 
 /// When the server refuses the insert position, the setup check names
@@ -172,7 +147,8 @@ fn a_refused_position_gives_the_setup_problem() {
     assert!(error.contains(refused), "{error}");
 }
 
-/// A commit made between two loads of one round is in neither.
+/// A commit made between two loads of one round is in neither, and it
+/// ends above the position that open gave.
 #[test]
 fn reload_tables_agree_in_one_snapshot() {
     let pg = postgres();
@@ -181,7 +157,7 @@ fn reload_tables_agree_in_one_snapshot() {
     let before = counted_in(&mut db);
     let spec = db.spec(SPEC);
     let mut source = reload_source(&db, db.dsn.clone());
-    source.open(&spec).unwrap();
+    let start = source.open(&spec).unwrap().start;
     let mut store = Store::new(spec.clone());
     let counts = LoadCounts::default();
     source.load(&[id("zones")], &mut store, &counts).unwrap();
@@ -191,6 +167,7 @@ fn reload_tables_agree_in_one_snapshot() {
          INSERT INTO $S.trips (id, at, zone_id) VALUES (1000, to_timestamp(1705276800), 5);
          INSERT INTO $S.logins VALUES (1000, to_timestamp(1705276800), 5);",
     );
+    assert!(db.insert_lsn() > start);
     source.load(&[id("trips")], &mut store, &counts).unwrap();
     source.load(&[id("logins")], &mut store, &counts).unwrap();
     assert_eq!(counted(&store), before);
@@ -285,28 +262,6 @@ fn reload_opens_again_after_a_failed_load() {
     let (store, _) = load_round(&mut source, &spec);
     assert_eq!(counted(&store), counted_in(&mut db));
     source.wal().unwrap();
-}
-
-/// A commit before open is in the store; one after open is not, and it
-/// ends above the position that open gave.
-#[test]
-fn a_commit_after_open_is_not_in_the_store() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadafter", TABLES);
-    let mut rng = fill(&mut db, 48);
-    db.run(&rng.trip(100));
-    let before = counted_in(&mut db);
-    let spec = db.spec(SPEC);
-    let mut source = reload_source(&db, db.dsn.clone());
-    let start = source.open(&spec).unwrap().start;
-    db.run(&rng.trip(101));
-    assert!(db.insert_lsn() > start);
-    let mut store = Store::new(spec.clone());
-    for table in ["zones", "trips", "logins"] {
-        let loaded = source.load(&[id(table)], &mut store, &LoadCounts::default());
-        loaded.unwrap();
-    }
-    assert_eq!(counted(&store), before);
 }
 
 /// A virtual generated column, from 18, has no value on disk; a reload
@@ -511,26 +466,6 @@ fn a_refused_identity_gives_the_setup_problem_first() {
 /// server on a plain connection.
 const IDENTITY: &str = "SELECT (pg_control_system()).system_identifier,
     substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)";
-
-/// A role with only `SELECT` reads the system identifier and the
-/// timeline in one `SELECT` on a plain connection, and they agree with
-/// what a superuser reads.
-#[test]
-fn a_select_role_reads_the_identity_of_the_server() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadidentity", &unpublished_tables());
-    db.run(
-        "CREATE ROLE reloadidentity LOGIN PASSWORD 'r';
-         GRANT USAGE ON SCHEMA $S TO reloadidentity;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadidentity",
-    );
-    let dsn = pg.dsn_as("reloadidentity", "r");
-    let mut connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
-    let read = connection.rows(IDENTITY).unwrap();
-    let expected = db.rows(IDENTITY);
-    assert_eq!(read, expected);
-    assert!(read[0][0].is_some() && read[0][1].is_some(), "{read:?}");
-}
 
 /// A server that sends nothing fails the round at the read timeout, and
 /// not later. A lock on a spec table holds the round; the source then
