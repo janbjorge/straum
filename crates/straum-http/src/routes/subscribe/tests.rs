@@ -628,6 +628,35 @@ fn a_client_joins_the_feed_of_an_equal_ask() {
     assert!(shares.runs(&ask()));
 }
 
+/// Equal asks have one hash and unequal asks have two.
+#[test]
+fn an_ask_hash_tells_unequal_asks_apart() {
+    assert_eq!(ask_hash(&ask()), ask_hash(&ask()));
+    assert_ne!(ask_hash(&ask()), ask_hash(&other_ask()));
+}
+
+/// A feed of another hash is not compared with the ask: the hash
+/// decides first, so an equal ask of another hash finds no feed.
+#[test]
+fn a_feed_of_another_hash_is_not_compared() {
+    let shares = Shares::new(2, 1 << 30);
+    let first = answered(1, Vec::new());
+    let First { state, .. } = super::first(ask(), &first, budget(), usize::MAX).unwrap();
+    let feed = Feed {
+        ask: ask(),
+        hash: ask_hash(&ask()).wrapping_add(1),
+        joins: Mutex::new(Joins {
+            latest: Arc::new(state),
+            joined: Vec::new(),
+        }),
+    };
+    lock(&shares.feeds).push(Arc::new(feed));
+    assert!(!shares.runs(&ask()));
+    let (Joined::New(..), _events) = join(&shares, ask(), &first) else {
+        panic!("an ask of another hash joined the feed");
+    };
+}
+
 /// A feed with no client leaves the list, unless a client joined. A
 /// feed that closes gives each client that joined, so each receives its
 /// last event.

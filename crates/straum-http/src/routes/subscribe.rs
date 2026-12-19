@@ -30,7 +30,9 @@
 //! - `end`: `{}`, when Straum stops or the connection is at its deadline.
 //!   The body ends after it.
 
+use std::fmt::{self, Write};
 use std::future::{Future, poll_fn};
+use std::hash::{DefaultHasher, Hasher};
 use std::mem;
 use std::ops::Range;
 use std::panic;
@@ -114,8 +116,9 @@ impl Shares {
 
     /// Whether a feed runs `ask`. A subscriber that joins it adds no run.
     fn runs(&self, ask: &Ask) -> bool {
+        let hash = ask_hash(ask);
         for feed in lock(&self.feeds).iter() {
-            if feed.ask == *ask {
+            if feed.hash == hash && feed.ask == *ask {
                 return true;
             }
         }
@@ -126,9 +129,10 @@ impl Shares {
     /// feed of `ask`. With no such feed, it starts one, which the caller
     /// runs.
     fn join(&self, ask: Ask, state: State, sender: Sender, deadline: Instant) -> Joined {
+        let hash = ask_hash(&ask);
         let mut feeds = lock(&self.feeds);
         for feed in feeds.iter() {
-            if feed.ask != ask {
+            if feed.hash != hash || feed.ask != ask {
                 continue;
             }
             let mut joins = lock(&feed.joins);
@@ -153,6 +157,7 @@ impl Shares {
         };
         let feed = Arc::new(Feed {
             ask,
+            hash,
             joins: Mutex::new(joins),
         });
         feeds.push(Arc::clone(&feed));
@@ -167,6 +172,22 @@ impl Shares {
         };
         Joined::New(listed, first)
     }
+}
+
+/// A hash of `ask`.
+fn ask_hash(ask: &Ask) -> u64 {
+    // The derived Debug text of equal asks is equal. It feeds the hasher
+    // straight, so the hash costs no copy.
+    struct Feeding(DefaultHasher);
+    impl fmt::Write for Feeding {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0.write(text.as_bytes());
+            Ok(())
+        }
+    }
+    let mut feeding = Feeding(DefaultHasher::new());
+    let _ = write!(feeding, "{ask:?}");
+    feeding.0.finish()
 }
 
 /// The lock of `mutex`. No code panics while it holds one of these
@@ -199,6 +220,8 @@ fn take_turns(shares: &Shares, ask_turns: &Arc<Semaphore>) -> Option<Turns> {
 /// `Accept`, which only picks the form of a refusal before the 200.
 pub(crate) struct Feed {
     ask: Ask,
+    /// [`ask_hash`] of `ask`: unequal hashes make unequal asks.
+    hash: u64,
     joins: Mutex<Joins>,
 }
 

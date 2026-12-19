@@ -517,6 +517,8 @@ parameters. `Shares` holds the list of feeds. A new subscription runs
 its first ask with the ask turn of its body. It takes a turn of the
 subscriptions only when no feed runs its ask (`Shares::runs`). Then
 `Shares::join` adds it to the feed of its ask, or starts a new feed.
+Each feed keeps a hash of its ask. A lookup compares the hash first
+and the full ask only when the hashes are equal.
 
 The feed keeps a subscription state (`State`) for each client: the row
 key and a 128-bit hash of the JSON of each row that the client has.
