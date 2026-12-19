@@ -133,8 +133,9 @@ pub(crate) const STATUS_HELP: &str = "\
 usage: straum status [flags]
 
 Prints what the Straum at URL has done: ready or why not, how far behind
-PostgreSQL, how fast it applies, the WAL retained for it, its memory
-against its limit and its version.
+PostgreSQL, how fast it applies, the WAL that the slot of the logical
+stream retains (the reload mode has no slot), its memory against its
+limit and its version.
 Exits with 3 while Straum is not ready. In a pod:
 kubectl exec deployment/straum -- /straum status
 
@@ -426,6 +427,17 @@ mod tests {
             }
         }
         broken
+    }
+
+    #[test]
+    fn the_status_help_ties_the_retained_wal_to_the_slot() {
+        let help = STATUS_HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("the slot of the logical stream retains"),
+            "{help}"
+        );
+        assert!(help.contains("the reload mode has no slot"), "{help}");
+        assert!(!help.contains("retained for it"), "{help}");
     }
 
     #[test]
