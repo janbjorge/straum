@@ -27,7 +27,7 @@ use crate::resume::{Origin, Reason, Save, serve};
 use crate::saved::{SaveError, Saved};
 use crate::source::{Change, Commit, Drift, Lsn, Opened, Source, SourceError, Wal};
 
-const STARTED: &str = "the writer applies commits only to a started stream";
+const STARTED: &str = "the writer has a position only after it loaded every table";
 
 const FAILED: &str = "a writer that failed takes no more steps: start a new one";
 
@@ -445,7 +445,6 @@ impl<S: Source> Writer<S> {
     /// Swaps `store` in, which holds each commit up to `start` and
     /// nothing written after `opened` that the stream has not given,
     /// and follows the stream from there.
-    /// A reload gives a label, not this: see [`Opened::start`].
     fn follow(
         &mut self,
         store: Store,

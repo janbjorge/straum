@@ -1,7 +1,8 @@
 //! The Straum binary, where Straum SQL, the PostgreSQL source, the use
 //! cases and HTTP meet. `main` reads the command line (`command_line.rs`)
-//! and `execute` runs the command. `straum run` starts one writer thread,
-//! which loads every table, then applies the stream, and ends the process
+//! and `execute` runs the command. `straum run` starts one writer thread.
+//! It loads every table. Then it applies the logical stream, or in a
+//! reload it loads every table again each interval. It ends the process
 //! on a failure, while `straum-http` serves asks. A thread watches
 //! resident memory where Linux gives it (`memory.rs`), records it for
 //! `/status` and ends the process past `--max-memory`. With `--save-dir`,
