@@ -1,6 +1,6 @@
 # ADR-0021: Straum lives inside 1024 open files
 
-Status: Accepted 2026-11-28; revised 2026-12-18
+Status: Accepted 2026-11-28; revised 2026-12-19
 
 ## Context
 
@@ -75,20 +75,19 @@ no file descriptor of 1024 or more (`FD_SETSIZE`). Straum holds at most
 1024 files, and the kernel gives a new file the lowest free number. So
 each file descriptor of libpq's stays below 1024.
 
-An accept that fails for a reason of Straum ends Straum: `serve`
+An accept that fails for a lack of a resource ends Straum: `serve`
 returns the error, and `straum run` logs it and exits with 1
-(ADR-0009). An example is EMFILE, no free file descriptor, which a
-wrong `OWN_FILES` would cause. An accept that fails for one client's
-connection is passed by, else a client could end Straum when it
-closes its own connection at the wrong moment. These are ECONNABORTED,
-a client that gave up before the accept, and the network errors that
-Linux hands over from the new connection (accept(2), "Error handling").
-`std` names some of them: `ConnectionAborted`, `ConnectionReset`,
-`NetworkDown`, `NetworkUnreachable`, `HostUnreachable`,
-`PermissionDenied` and `Unsupported`. It gives EPROTO, ENOPROTOOPT,
-EHOSTDOWN and ENONET no name, so they end Straum. On 2026-11-28 a
-client that reset its connection in the listen backlog made no accept
-fail at all, on Linux 6 and on macOS.
+(ADR-0009). These are EMFILE, no free file descriptor, which a wrong
+`OWN_FILES` would cause, and ENFILE, ENOMEM and ENOBUFS. Each other
+accept error is one client's connection and is passed by, else a client
+could end Straum when it closes its own connection at the wrong moment.
+These are ECONNABORTED, a client that gave up before the accept, and the
+network errors that Linux hands over from the new connection (accept(2),
+"Error handling"). `std` gives EPROTO, ENOPROTOOPT, EHOSTDOWN and
+ENONET of them no name, so the test is on the four resource errors, not
+on a list of the others. On 2026-11-28 a client that reset its
+connection in the listen backlog made no accept fail at all, on Linux 6
+and on macOS.
 
 More connections come back only with a higher limit that Straum can
 count on: a field of the pod for the limit in Kubernetes (KEP-5758, at

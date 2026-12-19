@@ -407,21 +407,20 @@ async fn accept_until(
 }
 
 /// Whether an accept failed for one client's connection, not for Straum.
-/// A client that gave up before the accept gives ECONNABORTED, and Linux
-/// hands over the network errors that waited on the new connection, which
-/// accept(2) lists under "Error handling". std gives EPROTO, ENOPROTOOPT,
-/// EHOSTDOWN and ENONET of that list no kind, so they end Straum.
+/// Only a lack of a resource is a failure of Straum: ENFILE, EMFILE,
+/// ENOMEM and ENOBUFS (ADR-0021). Each other error is one client's, such
+/// as ECONNABORTED, a client that gave up before the accept, or a network
+/// error that Linux hands over from the new connection (accept(2), "Error
+/// handling"). std gives EPROTO, ENOPROTOOPT, EHOSTDOWN and ENONET no
+/// kind, so the test is on what is not a resource.
 fn one_client(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::NetworkDown
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::Unsupported
-    )
+    // ENOBUFS is 105 on Linux and 55 on macOS; std has no name for it.
+    #[cfg(target_os = "macos")]
+    const ENOBUFS: i32 = 55;
+    #[cfg(not(target_os = "macos"))]
+    const ENOBUFS: i32 = 105;
+    let resource = matches!(error.raw_os_error(), Some(23 | 24 | 12 | ENOBUFS));
+    !resource && error.kind() != io::ErrorKind::OutOfMemory
 }
 
 /// `listener` as tokio takes it. Needs the runtime entered.
@@ -701,13 +700,25 @@ mod tests {
         ] {
             assert!(one_client(&io::Error::from(kind)), "{kind:?}");
         }
-        // ENFILE and EMFILE, on Linux and on macOS.
-        for errno in [23, 24] {
+        // EPROTO, ENOPROTOOPT, EHOSTDOWN and ENONET have no kind in std.
+        // macOS has no ENONET.
+        #[cfg(target_os = "linux")]
+        let unnamed = [71, 92, 112, 64];
+        #[cfg(target_os = "macos")]
+        let unnamed = [100, 42, 64];
+        for errno in unnamed {
+            let error = io::Error::from_raw_os_error(errno);
+            assert!(one_client(&error), "{error}");
+        }
+        // ENFILE, EMFILE, ENOMEM and ENOBUFS end Straum.
+        #[cfg(target_os = "linux")]
+        let resource = [23, 24, 12, 105];
+        #[cfg(target_os = "macos")]
+        let resource = [23, 24, 12, 55];
+        for errno in resource {
             let error = io::Error::from_raw_os_error(errno);
             assert!(!one_client(&error), "{error}");
         }
-        for kind in [OutOfMemory, Other, TimedOut] {
-            assert!(!one_client(&io::Error::from(kind)), "{kind:?}");
-        }
+        assert!(!one_client(&io::Error::from(OutOfMemory)));
     }
 }
