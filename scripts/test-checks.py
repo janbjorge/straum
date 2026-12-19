@@ -899,6 +899,24 @@ class CiDownloads(unittest.TestCase):
         self.assertNotIn("sha256sum -c", "go install x@v1")
 
 
+class ReleaseNotes(unittest.TestCase):
+    def step(self) -> str:
+        text = doctor.WORKFLOW.read_text()
+        return text.split("Attach the binaries and extend the notes")[1].split(
+            "\n  docs:"
+        )[0]
+
+    def test_the_notes_are_read_after_the_extension_is_built(self):
+        step = self.step()
+        built = step.index("\n          NOTES\n")
+        self.assertGreater(step.index("--json body"), built)
+
+    def test_the_heading_is_checked_again_after_the_edit(self):
+        tail = self.step().split("gh release edit")[1]
+        self.assertIn("## Breaking changes", tail)
+        self.assertIn("--json body", tail)
+
+
 class Doctor(unittest.TestCase):
     def workflow(self) -> str:
         return doctor.WORKFLOW.read_text()

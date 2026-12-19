@@ -341,9 +341,8 @@ jobs:
             dist/straum-x86_64-unknown-linux-musl \
             dist/straum-aarch64-unknown-linux-musl \
             dist/SHA256SUMS
-          gh release view "$TAG" --json body --jq .body > notes.md
           fence='```'
-          cat >> notes.md <<NOTES
+          cat > extra.md <<NOTES
 
           ## Image
 
@@ -376,7 +375,15 @@ jobs:
           gh attestation verify oci://ghcr.io/janbjorge/charts/straum:$VERSION --repo $GH_REPO
           ${fence}
           NOTES
+          # Read the notes as late as possible and write them once, so a
+          # human edit in between is kept, and check the heading again.
+          gh release view "$TAG" --json body --jq .body > notes.md
+          cat extra.md >> notes.md
           gh release edit "$TAG" --notes-file notes.md
+          if ! gh release view "$TAG" --json body --jq .body | grep -qxE '## Breaking changes[[:space:]]*'; then
+            echo "::error::the notes of $TAG have no '## Breaking changes' heading after the edit"
+            exit 1
+          fi
 
   docs:
     runs-on: ubuntu-latest
