@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use straum_app::{Lsn, Origin, Save, Saved};
+use straum_app::{Lsn, Origin, Save, SaveError, Saved};
 use straum_disk::{Criticality, FileId, FileWriter, LockError};
 use straum_domain::{ColumnType, Datum, Spec, Store};
 
@@ -62,6 +62,14 @@ fn bytes(store: &Store) -> Vec<u8> {
     bytes
 }
 
+/// The save and its store for `spec`, or `None` when there is no file.
+fn read_save(saved: &mut SaveDirectory, spec: &Spec) -> Result<Option<(Save, Store)>, SaveError> {
+    match saved.header()? {
+        Some(save) => Ok(Some((save, saved.store(spec)?))),
+        None => Ok(None),
+    }
+}
+
 /// A write reads back as the same save and the same store, records the
 /// exact encoded length on the STORE section, and `straum inspect` finds
 /// the file whole.
@@ -71,9 +79,9 @@ fn a_written_file_reads_back() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     let expected = bytes(&store(&spec));
-    assert!(saved.read(&spec).unwrap().is_none());
+    assert!(read_save(&mut saved, &spec).unwrap().is_none());
     saved.write(&save(), &store(&spec)).unwrap();
-    let (read, decoded) = saved.read(&spec).unwrap().unwrap();
+    let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(read, save());
     assert_eq!(bytes(&decoded), expected);
     // The read deleted the file: write it again to inspect it.
@@ -103,7 +111,7 @@ fn a_reload_save_reads_back_with_its_snapshot_time() {
         ..save()
     };
     saved.write(&reload, &store(&spec)).unwrap();
-    let (read, decoded) = saved.read(&spec).unwrap().unwrap();
+    let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(read, reload);
     assert_eq!(bytes(&decoded), bytes(&store(&spec)));
     saved.write(&reload, &store(&spec)).unwrap();
@@ -141,7 +149,9 @@ fn a_file_that_cannot_be_used_says_why() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
-    let other = saved.read(&self::spec("1 day")).unwrap_err().to_string();
+    let other = read_save(&mut saved, &self::spec("1 day"))
+        .unwrap_err()
+        .to_string();
     assert!(
         other.contains("the encoding is of other views than the spec"),
         "{other}"
@@ -153,14 +163,14 @@ fn a_file_that_cannot_be_used_says_why() {
     let middle = bytes.len() / 2;
     bytes[middle] ^= 1;
     fs::write(&file, &bytes).unwrap();
-    let damaged = saved.read(&spec).unwrap_err().to_string();
+    let damaged = read_save(&mut saved, &spec).unwrap_err().to_string();
     assert!(
         damaged.starts_with(&file.display().to_string()),
         "{damaged}"
     );
     assert!(damaged.contains("damaged file"), "{damaged}");
     fs::write(&file, b"").unwrap();
-    assert!(saved.read(&spec).is_err());
+    assert!(read_save(&mut saved, &spec).is_err());
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -203,7 +213,7 @@ fn a_delete_removes_the_file() {
     saved.delete().unwrap();
     assert!(!path.join(NAME).exists());
     saved.delete().unwrap();
-    assert!(saved.read(&spec).unwrap().is_none());
+    assert!(read_save(&mut saved, &spec).unwrap().is_none());
     // A directory in the place of the file cannot be deleted as a file.
     fs::create_dir(path.join(NAME)).unwrap();
     let error = saved.delete().unwrap_err().to_string();
@@ -268,7 +278,7 @@ fn a_section_of_another_tag_is_skipped_only_if_optional() {
     let spec = spec("1 hour");
     let optional = Section::Other(Criticality::Optional);
     write_by_hand(&path, &spec, &[optional, Section::Store]);
-    let (read, decoded) = saved.read(&spec).unwrap().unwrap();
+    let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(read, save());
     assert_eq!(bytes(&decoded), bytes(&store(&spec)));
     let unknown = "is critical, and its tag 9 is unknown";
@@ -298,7 +308,7 @@ fn a_section_of_another_tag_is_skipped_only_if_optional() {
     ];
     for (sections, said) in cases {
         write_by_hand(&path, &spec, &sections);
-        let error = saved.read(&spec).unwrap_err().to_string();
+        let error = read_save(&mut saved, &spec).unwrap_err().to_string();
         assert!(error.ends_with(said), "{error}");
         assert!(error.starts_with(&path.join(NAME).display().to_string()));
     }
@@ -313,10 +323,10 @@ fn a_file_that_cannot_be_opened_is_not_a_missing_file() {
     let path = directory("unopened");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
-    assert!(saved.read(&spec).unwrap().is_none());
+    assert!(read_save(&mut saved, &spec).unwrap().is_none());
     // A link to itself cannot be opened.
     std::os::unix::fs::symlink(NAME, path.join(NAME)).unwrap();
-    let error = saved.read(&spec).unwrap_err().to_string();
+    let error = read_save(&mut saved, &spec).unwrap_err().to_string();
     assert!(
         error.starts_with(&path.join(NAME).display().to_string()),
         "{error}"
@@ -342,7 +352,7 @@ fn a_write_that_cannot_put_the_file_in_place_fails() {
     );
     fs::remove_dir_all(path.join(NAME)).unwrap();
     saved.write(&save(), &store(&spec)).unwrap();
-    assert_eq!(saved.read(&spec).unwrap().unwrap().0, save());
+    assert_eq!(read_save(&mut saved, &spec).unwrap().unwrap().0, save());
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -353,7 +363,7 @@ fn a_read_deletes_the_file() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
-    assert!(saved.read(&spec).unwrap().is_some());
+    assert!(read_save(&mut saved, &spec).unwrap().is_some());
     assert!(!path.join(NAME).exists());
     fs::remove_dir_all(path).unwrap();
 }
@@ -365,7 +375,7 @@ fn a_read_that_fails_leaves_no_file() {
     let path = directory("read-fails");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     fs::write(path.join(NAME), b"damaged").unwrap();
-    assert!(saved.read(&spec("1 hour")).is_err());
+    assert!(read_save(&mut saved, &spec("1 hour")).is_err());
     assert!(!path.join(NAME).exists());
     fs::remove_dir_all(path).unwrap();
 }

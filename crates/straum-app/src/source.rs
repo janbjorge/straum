@@ -15,9 +15,6 @@ use straum_domain::{Datum, Identifier, Spec, Store};
 
 use crate::resume::Origin;
 
-/// What a source that cannot read an origin or a clock gives.
-pub const NO_SAVE_FILE: &str = "this source cannot use a save file";
-
 /// Whatever the source can't work around: the connection dropped, the setup
 /// is missing, a table no longer fits the spec. Straum stops after one.
 pub type SourceError = Box<dyn error::Error + Send + Sync>;
@@ -63,16 +60,12 @@ pub trait Source {
     /// identifier and timeline, and the hashes of the spec and of its
     /// tables as the server has them now (ADR-0027). A reload start
     /// reads it before it serves a save.
-    fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
-        Err(NO_SAVE_FILE.into())
-    }
+    fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError>;
 
     /// The server's clock now, which the snapshot time of a reload reads
     /// too. A reload start compares it with the time of a save, so that
     /// the clock of the host that runs Straum does not count.
-    fn clock(&mut self) -> Result<SystemTime, SourceError> {
-        Err(NO_SAVE_FILE.into())
-    }
+    fn clock(&mut self) -> Result<SystemTime, SourceError>;
 }
 
 /// Where a new stream starts, and when its snapshot was taken.

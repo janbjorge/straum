@@ -767,8 +767,7 @@ pub fn format_mebibytes(bytes: u64) -> String {
 mod tests {
     use std::collections::VecDeque;
     use std::mem;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -779,8 +778,7 @@ mod tests {
     };
     use crate::app::AnswerError;
     use crate::app::tests::{WAITING, app, count, follow, id};
-    use crate::resume::{Origin, Save};
-    use crate::saved::{SaveError, Saved};
+    use crate::resume::Origin;
     use crate::source::{Estimate, LoadCounts, Opened, Source, SourceError};
 
     /// A time rounds down to its second on either side of 1970, so a
@@ -926,149 +924,14 @@ mod tests {
                 restart: Lsn(1),
             })
         }
-    }
-
-    /// A save file that holds an empty store at LSN 200, and takes each
-    /// write and delete.
-    struct Kept;
-
-    const ORIGIN: Origin = Origin {
-        system: 1,
-        timeline: 1,
-        spec_hash: [1; 32],
-        format: Store::FORMAT_FINGERPRINT,
-        schema: [2; 32],
-    };
-
-    impl Saved for Kept {
-        fn header(&mut self) -> Result<Option<Save>, SaveError> {
-            Ok(Some(Save {
-                lsn: Lsn(200),
-                origin: ORIGIN,
-                taken: None,
-            }))
-        }
-
-        fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
-            Ok(Store::new(spec.clone()))
-        }
-
-        fn write(&mut self, _save: &Save, _store: &Store) -> Result<(), SaveError> {
-            Ok(())
-        }
-
-        fn delete(&mut self) -> Result<(), SaveError> {
-            Ok(())
-        }
-    }
-
-    /// A save file of `origin` that counts the reads of its store, and
-    /// the times that the writer drops the opened file.
-    struct Counted(Origin, Arc<AtomicUsize>, Arc<AtomicUsize>);
-
-    impl Saved for Counted {
-        fn header(&mut self) -> Result<Option<Save>, SaveError> {
-            Ok(Some(Save {
-                lsn: Lsn(200),
-                origin: self.0,
-                taken: Some(SystemTime::UNIX_EPOCH),
-            }))
-        }
-
-        fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
-            self.1.fetch_add(1, Ordering::SeqCst);
-            Ok(Store::new(spec.clone()))
-        }
-
-        fn forget(&mut self) {
-            self.2.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn write(&mut self, _save: &Save, _store: &Store) -> Result<(), SaveError> {
-            Ok(())
-        }
-
-        fn delete(&mut self) -> Result<(), SaveError> {
-            Ok(())
-        }
-    }
-
-    /// The reload interval of the tests of a save file.
-    const EVERY: Duration = Duration::from_secs(60);
-
-    /// A header that `serve` refuses never decodes the store.
-    #[test]
-    fn a_refused_header_never_reads_the_store() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let origin = Origin {
-            timeline: 2,
-            ..ORIGIN
-        };
-        let forgets = Arc::new(AtomicUsize::new(0));
-        let saved = Counted(origin, reads.clone(), forgets.clone());
-        let mut writer = Writer::new(app(), Serving).reloading(EVERY, Some(Box::new(saved)));
-        assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
-        assert_eq!(reads.load(Ordering::SeqCst), 0);
-        assert_eq!(forgets.load(Ordering::SeqCst), 1);
-    }
-
-    /// A header that `serve` accepts reads the store once.
-    #[test]
-    fn an_accepted_header_reads_the_store_once() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let saved = Counted(ORIGIN, reads.clone(), Arc::default());
-        let mut writer = Writer::new(app(), Serving).reloading(EVERY, Some(Box::new(saved)));
-        assert_eq!(writer.step().unwrap(), Step::Served(Lsn(200)));
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-    }
-
-    /// A source that reads the origin of the save files of these tests,
-    /// on a server whose clock stands at the epoch.
-    struct Serving;
-
-    impl Source for Serving {
-        fn open(&mut self, spec: &Spec) -> Result<Opened, SourceError> {
-            StandingStill.open(spec)
-        }
-
-        fn estimate(&mut self, tables: &[Identifier]) -> Result<Estimate, SourceError> {
-            StandingStill.estimate(tables)
-        }
-
-        fn load(
-            &mut self,
-            tables: &[Identifier],
-            store: &mut Store,
-            counts: &LoadCounts,
-        ) -> Result<(), SourceError> {
-            StandingStill.load(tables, store, counts)
-        }
-
-        fn next_commit(&mut self, wait: Duration) -> Result<Option<Commit>, SourceError> {
-            StandingStill.next_commit(wait)
-        }
-
-        fn wal(&mut self) -> Result<Wal, SourceError> {
-            StandingStill.wal()
-        }
 
         fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
-            Ok(ORIGIN)
+            Err("this source has no origin".into())
         }
 
         fn clock(&mut self) -> Result<SystemTime, SourceError> {
-            Ok(SystemTime::UNIX_EPOCH)
+            Err("this source has no clock".into())
         }
-    }
-
-    /// A source that cannot read an origin fails a reload start with a
-    /// save file.
-    #[test]
-    fn a_source_without_an_origin_cannot_start_from_a_save_file() {
-        let mut writer = Writer::new(app(), StandingStill).reloading(EVERY, Some(Box::new(Kept)));
-        let error = writer.step().unwrap_err().to_string();
-        assert_eq!(error, "this source cannot use a save file");
-        assert_eq!(StandingStill.clock().unwrap_err().to_string(), error);
     }
 
     /// A source whose server never answers.
@@ -1097,6 +960,14 @@ mod tests {
         }
 
         fn wal(&mut self) -> Result<Wal, SourceError> {
+            Err("connection refused".into())
+        }
+
+        fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
+            Err("connection refused".into())
+        }
+
+        fn clock(&mut self) -> Result<SystemTime, SourceError> {
             Err("connection refused".into())
         }
     }
@@ -1191,6 +1062,14 @@ mod tests {
             self.readings += 1;
             thread::sleep(self.reading);
             StandingStill.wal()
+        }
+
+        fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
+            StandingStill.origin(spec)
+        }
+
+        fn clock(&mut self) -> Result<SystemTime, SourceError> {
+            StandingStill.clock()
         }
     }
 

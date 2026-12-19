@@ -4,11 +4,11 @@
 
 use std::collections::VecDeque;
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use straum_app::{
-    App, Change, Commit, Estimate, Limits, LoadCounts, Lsn, Opened, Source, SourceError, Wal,
-    Writer,
+    App, Change, Commit, Estimate, Limits, LoadCounts, Lsn, Opened, Origin, Source, SourceError,
+    Wal, Writer,
 };
 use straum_domain::{ColumnType, Datum, Identifier, Spec, Store};
 
@@ -118,6 +118,14 @@ impl Source for Fake {
 
     fn wal(&mut self) -> Result<Wal, SourceError> {
         Ok(self.wal)
+    }
+
+    fn origin(&mut self, _: &Spec) -> Result<Origin, SourceError> {
+        Err("the fake has no origin".into())
+    }
+
+    fn clock(&mut self) -> Result<SystemTime, SourceError> {
+        Err("the fake has no clock".into())
     }
 }
 

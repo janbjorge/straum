@@ -30,6 +30,10 @@ struct File {
     open: Option<Vec<Vec<u8>>>,
     /// Each delete fails.
     stuck: bool,
+    /// The reads of the store.
+    reads: usize,
+    /// The times that the writer dropped an opened file unread.
+    forgets: usize,
 }
 
 /// A save file in memory, shared by each writer of a case and the case.
@@ -52,9 +56,16 @@ impl Saved for Disk {
 
     fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
         let mut file = self.0.lock().unwrap();
+        file.reads += 1;
         let pieces = file.open.take().ok_or("no file is open")?;
         let pieces = pieces.into_iter().map(Ok::<_, Infallible>);
         Ok(Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?)
+    }
+
+    fn forget(&mut self) {
+        let mut file = self.0.lock().unwrap();
+        file.forgets += 1;
+        file.open = None;
     }
 
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
@@ -203,6 +214,33 @@ fn a_header_that_cannot_be_read_loads_in_full() {
         reported[1],
         "loads each table in full: no save file reads whole"
     );
+}
+
+/// A header that `serve` refuses never decodes the store, and the writer
+/// drops the file that it opened.
+#[test]
+fn a_refused_header_never_reads_the_store() {
+    let database = database();
+    let disk = Disk::default();
+    saved_once(&database, &disk);
+    let forgets = disk.0.lock().unwrap().forgets;
+    database.borrow_mut().origin.timeline += 1;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    let file = disk.0.lock().unwrap();
+    assert_eq!(file.reads, 0);
+    assert_eq!(file.forgets, forgets + 1);
+}
+
+/// A header that `serve` accepts reads the store once.
+#[test]
+fn an_accepted_header_reads_the_store_once() {
+    let database = database();
+    let disk = Disk::default();
+    let lsn = saved_once(&database, &disk);
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert_eq!(writer.step().unwrap(), Step::Served(lsn));
+    assert_eq!(disk.0.lock().unwrap().reads, 1);
 }
 
 #[test]

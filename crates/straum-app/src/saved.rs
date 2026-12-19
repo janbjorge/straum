@@ -26,15 +26,6 @@ pub trait Saved {
     /// than the spec.
     fn store(&mut self, spec: &Spec) -> Result<Store, SaveError>;
 
-    /// The save and its store for `spec`, or `None` when there is no
-    /// file.
-    fn read(&mut self, spec: &Spec) -> Result<Option<(Save, Store)>, SaveError> {
-        match self.header()? {
-            Some(save) => Ok(Some((save, self.store(spec)?))),
-            None => Ok(None),
-        }
-    }
-
     /// Drops the file that `header` opened, when no `store` read follows.
     fn forget(&mut self) {}
 

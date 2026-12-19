@@ -29,7 +29,6 @@ pub use rate::Rate;
 pub use resume::{Origin, Reason, Save, serve};
 pub use saved::{SaveError, Saved};
 pub use source::{
-    Change, Commit, Drift, Estimate, LoadCounts, Lsn, NO_SAVE_FILE, Opened, Source, SourceError,
-    Wal,
+    Change, Commit, Drift, Estimate, LoadCounts, Lsn, Opened, Source, SourceError, Wal,
 };
 pub use writer::{Error, Step, Unfitting, Writer, format_mebibytes};
