@@ -383,3 +383,31 @@ fn check_reports_number_column_error_before_bool_column_error() {
         .unwrap_err();
     assert_eq!(bool_error, RowError::NotBool { column: id("ok") });
 }
+
+/// A delete of a row that the second measure does not hold fails, and the
+/// first measure keeps the value that it held.
+#[test]
+fn a_failed_remove_leaves_every_state_as_it_was() {
+    let mut tested = rollup(vec![
+        measure("fares", &Aggregate::Sum(id("fare"))),
+        measure("least_tip", &Aggregate::Min(id("tip"))),
+    ]);
+    // Columns are [at, pay, fare, tip].
+    let held = [Datum::Int(0), Datum::Int(1), Datum::Int(5), Datum::Int(6)];
+    let never = [Datum::Int(0), Datum::Int(1), Datum::Int(5), Datum::Int(7)];
+    tested.add(&held).unwrap();
+    let states_of = |rollup: &Rollup| -> Vec<String> {
+        let mut states = Vec::new();
+        for level in 0..rollup.levels.len() {
+            for cells in rollup.buckets(LevelIndex(level)).values() {
+                states.push(format!("{:?}", cells.states));
+            }
+        }
+        states
+    };
+    let before = states_of(&tested);
+    assert_eq!(tested.remove(&never), Err(RowError::Missing));
+    assert_eq!(states_of(&tested), before);
+    tested.remove(&held).unwrap();
+    assert!(!tested.holds_cells());
+}

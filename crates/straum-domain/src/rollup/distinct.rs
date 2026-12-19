@@ -66,6 +66,15 @@ impl DistinctCells {
         *counts[cell].entry(value.clone()).or_default() += 1;
     }
 
+    /// Whether `cell` holds one of `value` at least.
+    pub(super) fn holds(&self, cell: usize, value: &Datum) -> bool {
+        match (self, value) {
+            (DistinctCells::Numbers(counts), &Datum::Int(number)) => counts[cell].has(number, 1),
+            (DistinctCells::Numbers(_), _) => false,
+            (DistinctCells::Values(counts), _) => count_in(&counts[cell], value) > 0,
+        }
+    }
+
     /// Takes one of `value` out of `cell`; false, with nothing taken, when
     /// the cell holds none.
     pub(super) fn remove(&mut self, cell: usize, value: &Datum) -> bool {

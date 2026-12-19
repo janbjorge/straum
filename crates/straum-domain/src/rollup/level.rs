@@ -182,6 +182,12 @@ impl Level {
         let cells = bucket.get_mut();
         let cell = cells.find(key).ok_or(RowError::Missing)?;
         let rows = cells.rows.get(cell);
+        // Check every state first, so a miss leaves each one as it was.
+        let holds =
+            |(state, input): (&State, &Input)| state.holds(cell, rows, &row[input.column.0]);
+        if !cells.states.iter().zip(inputs).all(holds) {
+            return Err(RowError::Missing);
+        }
         for (state, input) in cells.states.iter_mut().zip(inputs) {
             state.remove(cell, rows, &row[input.column.0])?;
         }

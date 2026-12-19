@@ -219,6 +219,23 @@ impl State {
         }
     }
 
+    /// Whether [`State::remove`] finds the value in `cell`, so it fails
+    /// before any state of the cell changes.
+    pub(super) fn holds(&self, cell: usize, rows: u64, value: &Datum) -> bool {
+        match (self, value) {
+            (State::Count { nulls } | State::Sum { nulls, .. }, Datum::Null) => nulls.get(cell) > 0,
+            (_, Datum::Null) => true,
+            (State::Count { nulls }, _) | (State::Sum { nulls, .. }, Datum::Int(_)) => {
+                nulls.get(cell) < rows
+            }
+            (State::Extent { counts, .. }, &Datum::Int(number)) => counts[cell].has(number, 1),
+            (State::Distinct(cells), _) => cells.holds(cell, value),
+            (State::Bools { trues, .. }, Datum::Bool(true)) => trues.get(cell) > 0,
+            (State::Bools { falses, .. }, Datum::Bool(false)) => falses.get(cell) > 0,
+            _ => true,
+        }
+    }
+
     /// `rows` are the cell's rows, the one that leaves among them.
     pub(super) fn remove(&mut self, cell: usize, rows: u64, value: &Datum) -> Result<(), RowError> {
         match (self, value) {
