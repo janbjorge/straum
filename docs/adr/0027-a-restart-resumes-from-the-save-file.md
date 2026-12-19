@@ -21,8 +21,9 @@ its resume are removed.
 
 PostgreSQL stays the source of truth. The save file is a cache that
 can only skip work. Any doubt gives a full load, never a serve. Each
-start deletes the file after it reads it. So a serve that fails is
-never tried again, and the next start loads in full.
+start moves the file aside, to `straum.save.serving`, before it
+decodes the file. So a crash in a decode leaves no save file, and the
+next start loads in full. After a serve, the start puts the file back.
 
 The reload mode saves after each swap, the first load included, and
 makes no save at a stop: the save of the last swap is already on disk.
@@ -34,8 +35,8 @@ clock gives both times. The start reads the origin one time, in one
 SQL statement with `pg_control_system()` and `pg_walfile_name(pg_lsn)`
 on a plain connection. Each save of the run writes that origin, so a
 change during the run gives a full load at the next start. After a
-serve, Straum writes the save again, so that a second restart before
-the next swap finds it.
+serve, Straum puts the file back, so that a second restart before
+the next swap finds it. A serve writes no new store.
 
 A start serves the saved store only when each check passes:
 
@@ -66,7 +67,10 @@ Rejected:
   makes an older build load in full, and the container stays as it is.
 - A read of the origin in each round. It adds a statement to each
   round, and the next start finds a change anyway.
-- No delete on read. A decode that crashes would then crash each start.
+- A file that stays in place during a decode. A decode that crashes
+  would then crash each start.
+- A new write after each serve. It encodes and syncs the whole store
+  only to put back the file that the start moved aside.
 
 ## Consequences
 

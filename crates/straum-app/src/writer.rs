@@ -24,7 +24,7 @@ use crate::loading::{Load, Loading, loaded, loads, planned};
 use crate::memory::Memory;
 use crate::rate::Applying;
 use crate::resume::{Origin, Reason, Save, serve};
-use crate::saved::{SaveError, Saved};
+use crate::saved::{HeaderError, SaveError, Saved};
 use crate::source::{Change, Commit, Drift, Lsn, Opened, Source, SourceError, Wal};
 
 const STARTED: &str = "the writer has a position only after it loaded every table";
@@ -316,13 +316,13 @@ impl<S: Source> Writer<S> {
         }
     }
 
-    /// Reads the save file of a reload, then deletes it, so that a start
-    /// that fails on it never repeats: the next start loads in full. A
-    /// header that cannot be used counts as no file. Gives the store of
-    /// the file when [`serve`] allows it, with its header and the
-    /// instant of its snapshot on the monotonic clock, or `None` to load
-    /// each table in full. The age of the save is the lag. Both times
-    /// come from the clock of the server.
+    /// Reads the save file of a reload. The header read moves the file
+    /// aside, so that a start that fails on it never repeats: the next
+    /// start loads in full. A header that cannot be used counts as no
+    /// file. Gives the store of the file when [`serve`] allows it, with
+    /// its header and the instant of its snapshot on the monotonic
+    /// clock, or `None` to load each table in full. The age of the save
+    /// is the lag. Both times come from the clock of the server.
     fn served(&mut self, spec: &Spec) -> Result<Option<(Store, Save, Instant)>, Error> {
         let Some(Reload {
             every,
@@ -339,19 +339,19 @@ impl<S: Source> Writer<S> {
         *read = Some(origin);
         let header = match saved.header() {
             Ok(header) => header,
-            Err(error) => {
+            Err(HeaderError::Stuck(error)) => return Err(Error::Save(error)),
+            Err(HeaderError::Unusable(error)) => {
                 (self.report)(&format!("cannot use the save file: {error}"));
                 None
             }
         };
-        saved.delete().map_err(Error::Save)?;
-        // The store decodes only after `serve` accepts the header.
-        let served = match &header {
-            Some(save) => serve(save, &origin, clock, *every),
-            None => Err(Reason::NoFile),
+        let Some(save) = header else {
+            (self.report)(&format!("loads each table in full: {}", Reason::NoFile));
+            return Ok(None);
         };
-        let reason = match (served, header) {
-            (Ok(age), Some(save)) => {
+        // The store decodes only after `serve` accepts the header.
+        let reason = match serve(&save, &origin, clock, *every) {
+            Ok(age) => {
                 if let Some(opened) = checked_at.checked_sub(age) {
                     match saved.store(spec) {
                         Ok(store) => return Ok(Some((store, save, opened))),
@@ -365,9 +365,9 @@ impl<S: Source> Writer<S> {
                     Reason::Uptime
                 }
             }
-            (served, _) => {
+            Err(reason) => {
                 saved.forget();
-                served.expect_err("a serve has a save")
+                reason
             }
         };
         (self.report)(&format!("loads each table in full: {reason}"));
@@ -375,8 +375,8 @@ impl<S: Source> Writer<S> {
     }
 
     /// Swaps in `store` of the reload save `save`, whose snapshot the
-    /// monotonic clock places at `opened`, and writes the save again, so
-    /// that a second start before the next swap still finds it.
+    /// monotonic clock places at `opened`, and keeps the file again, so
+    /// that a second start before the next swap finds it.
     fn swap_saved(&mut self, store: Store, save: &Save, opened: Instant) {
         let lsn = save.lsn;
         // No reading exists: the store is as of the saved position.
@@ -390,8 +390,10 @@ impl<S: Source> Writer<S> {
         if let Some(reload) = &mut self.reload {
             reload.due_at = opened + reload.every;
             reload.taken = Some(save.taken);
+            if let Some(Err(error)) = reload.saved.as_mut().map(|saved| saved.keep()) {
+                (self.report)(&format!("cannot keep the save file: {error}"));
+            }
         }
-        self.save();
     }
 
     /// Loads every dim and fact into a new store outside the lock, then
@@ -709,7 +711,7 @@ pub enum Error {
         retained: u64,
         limit: u64,
     },
-    /// The save file could not be deleted at the start. A serve that
+    /// The save file could not be moved aside at the start. A serve that
     /// fails could then repeat, so Straum stops.
     Save(SaveError),
 }

@@ -1,5 +1,5 @@
 //! The save file of the reload mode (ADR-0027): a start serves a young
-//! save, and each swap writes a new one. A start deletes the file in
+//! save, and each swap writes a new one. A start moves the file aside in
 //! each case. A served store must answer as a fresh load of the
 //! database at the saved LSN.
 
@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use straum_app::{App, Error, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
+use straum_app::{App, Error, HeaderError, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
 use straum_domain::{Spec, Store};
 
 use crate::common::{LIMITS, MIB, REPORTED, ask, database, record, spec, trip, zone};
@@ -26,14 +26,17 @@ struct File {
     damaged: bool,
     /// Each write fails and keeps the old file.
     full: bool,
-    /// The pieces that a header read opened, until the store read.
-    open: Option<Vec<Vec<u8>>>,
-    /// Each delete fails.
+    /// The file that a header read moved aside, until a keep, a forget or
+    /// a failed store read.
+    serving: Option<(Save, Vec<Vec<u8>>)>,
+    /// Each move aside fails.
     stuck: bool,
     /// The reads of the store.
     reads: usize,
     /// The times that the writer dropped an opened file unread.
     forgets: usize,
+    /// The writes of a store.
+    writes: usize,
 }
 
 /// A save file in memory, shared by each writer of a case and the case.
@@ -41,31 +44,46 @@ struct File {
 struct Disk(Arc<Mutex<File>>);
 
 impl Saved for Disk {
-    fn header(&mut self) -> Result<Option<Save>, SaveError> {
+    fn header(&mut self) -> Result<Option<Save>, HeaderError> {
         let mut file = self.0.lock().unwrap();
-        let Some((save, pieces)) = &file.save else {
+        if file.save.is_none() {
             return Ok(None);
-        };
-        if file.damaged {
-            return Err("damaged".into());
         }
-        let (save, pieces) = (*save, pieces.clone());
-        file.open = Some(pieces);
+        if file.stuck {
+            return Err(HeaderError::Stuck("cannot move the save file".into()));
+        }
+        let held = file.save.take().unwrap();
+        if file.damaged {
+            file.damaged = false;
+            return Err(HeaderError::Unusable("damaged".into()));
+        }
+        let save = held.0;
+        file.serving = Some(held);
         Ok(Some(save))
     }
 
     fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
         let mut file = self.0.lock().unwrap();
         file.reads += 1;
-        let pieces = file.open.take().ok_or("no file is open")?;
-        let pieces = pieces.into_iter().map(Ok::<_, Infallible>);
-        Ok(Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?)
+        let (_, pieces) = file.serving.as_ref().ok_or("no file is open")?;
+        let pieces = pieces.clone().into_iter().map(Ok::<_, Infallible>);
+        let store = Store::decode(spec.clone(), pieces).map_err(|error| error.to_string());
+        if store.is_err() {
+            file.serving = None;
+        }
+        Ok(store?)
+    }
+
+    fn keep(&mut self) -> Result<(), SaveError> {
+        let mut file = self.0.lock().unwrap();
+        file.save = Some(file.serving.take().ok_or("no file is open")?);
+        Ok(())
     }
 
     fn forget(&mut self) {
         let mut file = self.0.lock().unwrap();
         file.forgets += 1;
-        file.open = None;
+        file.serving = None;
     }
 
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
@@ -81,16 +99,7 @@ impl Saved for Disk {
             })
             .unwrap();
         file.save = Some((*save, pieces));
-        file.damaged = false;
-        Ok(())
-    }
-
-    fn delete(&mut self) -> Result<(), SaveError> {
-        let mut file = self.0.lock().unwrap();
-        if file.stuck {
-            return Err("cannot delete the save file".into());
-        }
-        file.save = None;
+        file.writes += 1;
         file.damaged = false;
         Ok(())
     }
@@ -125,10 +134,10 @@ fn answers_as_loaded(app: &App, database: &Database, lsn: Lsn) {
     }
 }
 
-/// A save file that cannot be deleted stops the start: a serve that
+/// A save file that cannot be moved aside stops the start: a serve that
 /// fails could repeat at each start.
 #[test]
-fn a_file_that_cannot_be_deleted_stops_the_start() {
+fn a_file_that_cannot_be_moved_aside_stops_the_start() {
     let database = database();
     let disk = Disk::default();
     saved_once(&database, &disk);
@@ -136,7 +145,7 @@ fn a_file_that_cannot_be_deleted_stops_the_start() {
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     let error = writer.step().unwrap_err();
     assert!(matches!(error, Error::Save(_)), "{error}");
-    assert_eq!(error.to_string(), "cannot delete the save file");
+    assert_eq!(error.to_string(), "cannot move the save file");
     disk.0.lock().unwrap().stuck = false;
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     assert!(matches!(writer.step(), Ok(Step::Served(_))));
@@ -194,6 +203,36 @@ fn a_reload_save_whose_store_does_not_decode_loads_in_full() {
         reported[1],
         "loads each table in full: no save file reads whole"
     );
+}
+
+/// A store that does not decode leaves no file, not even the one moved
+/// aside.
+#[test]
+fn a_store_that_does_not_decode_leaves_no_file() {
+    let database = database();
+    let disk = Disk::default();
+    saved_once(&database, &disk);
+    disk.0.lock().unwrap().save.as_mut().unwrap().1 = vec![vec![1, 2, 3]];
+    // A full disk keeps the full load from saving a new file.
+    disk.0.lock().unwrap().full = true;
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    assert!(disk.save().is_none());
+    assert!(disk.0.lock().unwrap().serving.is_none());
+}
+
+/// A start that stops in the decode leaves the file aside and none in
+/// place of the save, so the next start loads in full.
+#[test]
+fn a_crash_in_the_decode_gives_a_full_load_at_the_next_start() {
+    let database = database();
+    let disk = Disk::default();
+    saved_once(&database, &disk);
+    assert!(disk.clone().header().unwrap().is_some());
+    assert!(disk.save().is_none(), "the crash leaves no save file");
+    let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
+    assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    assert_eq!(database.borrow().loads.len(), TWO_ROUNDS);
 }
 
 /// A header that cannot be read, as of a damaged file or of another
@@ -346,10 +385,16 @@ fn a_second_restart_before_the_next_swap_serves_the_save() {
     let disk = Disk::default();
     let lsn = saved_once(&database, &disk);
     let save = disk.save();
+    let stores = disk.0.lock().unwrap().writes;
     for _ in 0..2 {
         let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
         assert_eq!(writer.step().unwrap(), Step::Served(lsn));
-        assert_eq!(disk.save(), save, "the serve writes the save again");
+        assert_eq!(disk.save(), save, "the file stays for the next start");
+        assert_eq!(
+            disk.0.lock().unwrap().writes,
+            stores,
+            "a serve writes no store"
+        );
     }
 }
 

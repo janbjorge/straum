@@ -434,9 +434,12 @@ A start does these steps (`Writer` in `straum-app`):
 2. Read the header of the file. This reads no store. A damaged file,
    a file of another layout and a missing file each count as no
    file. The log says `cannot use the save file:` and the reason.
-3. Delete the file. The read in step 2 already deleted it: it unlinks
-   the file after it opens the file and before it decodes anything.
-   Thus a crash in a decode does not repeat at each start.
+3. Keep the file aside. The read in step 2 renames `straum.save` to
+   `straum.save.serving` and syncs the directory. Thus a crash in a decode
+   leaves no `straum.save`. The next start loads in full, and the lock of
+   the directory deletes `straum.save.serving`. A failed rename stops the
+   start. A header that cannot be used, and a store that does not decode,
+   delete the file.
 4. Check the file, as
    [A start in the reload mode](#a-start-in-the-reload-mode) tells. A
    full load says its reason in the log, for example `loads each table
@@ -469,11 +472,12 @@ A role that may not run these functions fails the start with a setup
 problem that names the `GRANT` ([Reload
 mode](postgresql.md#reload-mode)).
 
-The start reads the file, then deletes it. After a
-serve, Straum is ready at once. The lag is the age of the save, and
+The start moves the file aside, then reads it. After a
+serve, Straum is ready at once, and it renames the file back to
+`straum.save`. The lag is the age of the save, and
 the next round falls due one interval after the saved snapshot.
-Straum then writes the save again, so that a second restart before
-the next swap finds it. The log says:
+A serve writes no new store, so that a second restart before
+the next swap finds the file. The log says:
 
 ```text
 straum: served the save file; serving 0/17BE3F8, 12 s old

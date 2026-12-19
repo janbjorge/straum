@@ -2,11 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use straum_app::{Lsn, Origin, Save, SaveError, Saved};
+use straum_app::{HeaderError, Lsn, Origin, Save, SaveError, Saved};
 use straum_disk::{Criticality, FileId, FileWriter, LockError};
 use straum_domain::{ColumnType, Datum, Spec, Store};
 
-use super::{NAME, STORE, SaveDirectory, TAKEN, header_of};
+use super::{NAME, SERVING, STORE, SaveDirectory, TAKEN, header_of};
 use crate::inspect::KNOWN_TAGS;
 
 /// An empty directory of the test's own.
@@ -84,8 +84,8 @@ fn a_written_file_reads_back() {
     let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(read, save());
     assert_eq!(bytes(&decoded), expected);
-    // The read deleted the file: write it again to inspect it.
-    saved.write(&save(), &store(&spec)).unwrap();
+    // Put the file back to inspect it.
+    saved.keep().unwrap();
     let file = fs::File::open(path.join(NAME)).unwrap();
     let length = file.metadata().unwrap().len();
     let report = straum_disk::inspect(file, length, KNOWN_TAGS);
@@ -160,7 +160,7 @@ fn a_file_that_cannot_be_used_says_why() {
         other.contains("the encoding is of other views than the spec"),
         "{other}"
     );
-    // Each read deletes the file: write it again for the damage.
+    // Each failed read deletes the file: write it again for the damage.
     saved.write(&save(), &store(&spec)).unwrap();
     let file = path.join(NAME);
     let mut bytes = fs::read(&file).unwrap();
@@ -173,13 +173,14 @@ fn a_file_that_cannot_be_used_says_why() {
         "{damaged}"
     );
     assert!(damaged.contains("damaged file"), "{damaged}");
+    assert!(!path.join(SERVING).exists());
     fs::write(&file, b"").unwrap();
     assert!(read_save(&mut saved, &spec).is_err());
     fs::remove_dir_all(path).unwrap();
 }
 
-/// A header read of a file of other views gives the save and unlinks the
-/// file. Only the store read fails.
+/// A header read of a file of other views gives the save and moves the
+/// file aside. Only the store read fails, and it deletes the file.
 #[test]
 fn a_header_read_decodes_no_store() {
     let path = directory("header");
@@ -188,8 +189,10 @@ fn a_header_read_decodes_no_store() {
     saved.write(&save(), &store(&spec)).unwrap();
     assert_eq!(saved.header().unwrap(), Some(save()));
     assert!(!path.join(NAME).exists());
+    assert!(path.join(SERVING).exists());
     let other = saved.store(&self::spec("1 day")).unwrap_err().to_string();
     assert!(other.contains("other views than the spec"), "{other}");
+    assert!(!path.join(SERVING).exists());
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -207,21 +210,75 @@ fn a_forgotten_header_holds_no_open_file() {
     fs::remove_dir_all(path).unwrap();
 }
 
-/// A delete removes the file, and a delete with no file does nothing.
+/// A keep puts the file that the header moved aside back in its place,
+/// and the next start reads it again.
 #[test]
-fn a_delete_removes_the_file() {
-    let path = directory("delete");
+fn a_kept_file_is_read_again() {
+    let path = directory("keep");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
-    saved.delete().unwrap();
+    let (read, _) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert!(!path.join(NAME).exists());
-    saved.delete().unwrap();
-    assert!(read_save(&mut saved, &spec).unwrap().is_none());
-    // A directory in the place of the file cannot be deleted as a file.
-    fs::create_dir(path.join(NAME)).unwrap();
-    let error = saved.delete().unwrap_err().to_string();
-    assert!(error.contains("cannot delete the file"), "{error}");
+    assert!(path.join(SERVING).exists());
+    saved.keep().unwrap();
+    assert!(path.join(NAME).exists());
+    assert!(!path.join(SERVING).exists());
+    let (again, _) = read_save(&mut saved, &spec).unwrap().unwrap();
+    assert_eq!(again, read);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A stop in a decode leaves the file aside and no save file, so the
+/// next start loads in full. The lock deletes the file that is left.
+#[test]
+fn a_stop_in_a_decode_leaves_no_save_file() {
+    let path = directory("aside");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert!(saved.header().unwrap().is_some());
+    drop(saved);
+    assert!(!path.join(NAME).exists());
+    assert!(path.join(SERVING).exists());
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    assert!(!path.join(SERVING).exists());
+    assert!(saved.header().unwrap().is_none());
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A forget deletes the file that the header moved aside.
+#[test]
+fn a_forget_deletes_the_file_aside() {
+    let path = directory("forget-aside");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    saved.header().unwrap();
+    saved.forget();
+    assert!(!path.join(NAME).exists());
+    assert!(!path.join(SERVING).exists());
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A file that cannot be moved aside stops the start, and the file
+/// stays.
+#[test]
+fn a_file_that_cannot_be_moved_aside_stays() {
+    let path = directory("stuck");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    // A directory with a file in the place of the new name.
+    fs::create_dir(path.join(SERVING)).unwrap();
+    fs::write(path.join(SERVING).join("held"), b"").unwrap();
+    let error = saved.header().unwrap_err();
+    assert!(matches!(error, HeaderError::Stuck(_)), "{error}");
+    assert!(
+        error.to_string().contains("cannot move the file aside"),
+        "{error}"
+    );
+    assert!(path.join(NAME).exists());
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -373,10 +430,10 @@ fn a_write_that_cannot_put_the_file_in_place_fails() {
     fs::remove_dir_all(path).unwrap();
 }
 
-/// A read deletes the file, so a start never reads it twice.
+/// A read moves the file aside, so a start never reads it twice.
 #[test]
-fn a_read_deletes_the_file() {
-    let path = directory("read-deletes");
+fn a_read_moves_the_file_aside() {
+    let path = directory("read-aside");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -385,14 +442,15 @@ fn a_read_deletes_the_file() {
     fs::remove_dir_all(path).unwrap();
 }
 
-/// A read that fails leaves no file, so a crash in the decode does not
-/// repeat at each start.
+/// A read that fails leaves no file, aside or not, so a crash in the
+/// decode does not repeat at each start.
 #[test]
 fn a_read_that_fails_leaves_no_file() {
     let path = directory("read-fails");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     fs::write(path.join(NAME), b"damaged").unwrap();
     assert!(read_save(&mut saved, &spec("1 hour")).is_err());
+    assert!(!path.join(SERVING).exists());
     assert!(!path.join(NAME).exists());
     fs::remove_dir_all(path).unwrap();
 }
