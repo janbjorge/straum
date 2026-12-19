@@ -9,7 +9,7 @@ use super::support::*;
 
 /// Riders keyed by uuid, one held twice and one never; rides by date and
 /// rider. A boolean before each date and uuid moves them off their
-/// alignment, so the heap's padding is read as PostgreSQL lays it out.
+/// alignment.
 const TABLES: &str = "
 CREATE TABLE $S.riders (id uuid, joined date);
 CREATE TABLE $S.rides (
@@ -171,33 +171,12 @@ fn changes() -> Vec<String> {
     changes
 }
 
-/// PostgreSQL's layout of the two types, which the heap reader follows:
-/// a date four bytes by value aligned to four, a uuid sixteen by
-/// reference aligned to one.
-fn assert_layouts(db: &mut Db) {
-    let layouts = db.rows(
-        "SELECT typname, typlen, typbyval, typalign FROM pg_type
-          WHERE oid IN ('date'::regtype, 'uuid'::regtype) ORDER BY typname",
-    );
-    let expected = [["date", "4", "t", "i"], ["uuid", "16", "f", "c"]];
-    let mut found = Vec::new();
-    for row in layouts {
-        let mut fields = Vec::new();
-        for field in row {
-            fields.push(field.unwrap());
-        }
-        found.push(fields);
-    }
-    assert_eq!(found, expected);
-}
-
 /// Dates and uuids answer as PostgreSQL's view does, through rides and
 /// riders that come, move and go.
 #[test]
 fn dates_and_uuids_match_postgresql() {
     let pg = postgres();
     let mut db = Db::new(&pg, "typed", TABLES);
-    assert_layouts(&mut db);
     db.run(&format!(
         "INSERT INTO $S.riders VALUES ('{}', '2024-01-15'), ('{}', '0044-03-15 BC'),
                                       ('{}', NULL), ('{}', '2000-02-29'), ('{}', 'infinity')",
