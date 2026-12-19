@@ -149,6 +149,16 @@ Back when: one pod cannot serve the asks at a measured rate, a user
 needs a Straum that stays up when a pod stops, or the gap in answers
 at a deploy is a problem.
 
+### The flags of the logical mode in the reload mode
+
+The reload mode takes `--publication`, `--max-retained-wal` and
+`--max-transaction-rows`, and ignores them. These flags apply only
+to the logical mode. Decide later if the reload mode refuses them, as
+the logical mode refuses `--save-dir`.
+
+Back when: a user sets one of these flags in the reload mode and
+expects it to have an effect.
+
 ## Open in the records
 
 - A reload of one table, and applying a large commit in pieces
