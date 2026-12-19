@@ -70,7 +70,7 @@ type; the catalog says which. The oracle's `date_bin` takes an untyped
 `infinity` reads as a null time, a bucket no ask reads.
 
 Types are listed, the rest refused naming the type: the integer types,
-`numeric(p, s)` with `p` at most 18, `boolean`, `text`, `varchar`,
+`numeric(p, s)` with `p` at most 18 and `s` at most 38, `boolean`, `text`, `varchar`,
 `timestamptz`, `timestamp`, `date`, `uuid`, and an enum as text. A
 `date` or `uuid` is a key, counted and counted distinct, never summed
 or taken the least or greatest of, as text is. Its literal or

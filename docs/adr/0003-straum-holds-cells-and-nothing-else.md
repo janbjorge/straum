@@ -34,7 +34,7 @@ of another type, which `sum(DISTINCT c)` and `avg(DISTINCT c)` read too;
 measures keep no state: a `FILTER` names rollup-key parts only, so asks
 apply it to cells.
 
-Numbers are integers: integer columns, and `numeric(p <= 18, s)` as a
+Numbers are integers: integer columns, and `numeric(p <= 18, s <= 38)` as a
 scaled `i64` with the scale per column. Sums are `i128`. A sum of
 squares is too while it fits; a column of them then widens to 256
 bits, a type of Straum's own, as `std` stops at 128. Floats are

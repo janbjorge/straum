@@ -441,7 +441,7 @@ fn column_type_problems(pg: &PostgresContainer) {
             &spec,
             Some(
                 "f: column x of float.f is double precision; Straum reads no float type, \
-             as its sums can't equal PostgreSQL's exactly: make it numeric(p, s) with p at most 18",
+             as its sums can't equal PostgreSQL's exactly: make it numeric(p, s) with p at most 18 and s at most 38",
             ),
         ),
         // Either time type reads: a `timestamp` as wall clock in UTC.
@@ -477,7 +477,7 @@ fn column_type_problems(pg: &PostgresContainer) {
             &fact("", "sum(DISTINCT t.x) AS xs").spec,
             Some(
                 "f: column x of textdistinct.f is text; \
-             Straum needs an integer type or numeric(p, s) with p at most 18 there",
+             Straum needs an integer type or numeric(p, s) with p at most 18 and s at most 38 there",
             ),
         ),
         case(
@@ -505,7 +505,7 @@ fn date_uuid_and_float_problems(pg: &PostgresContainer) {
             &grouped("t.k AS k, count(*) AS n", "GROUP BY 1, 2"),
             Some(
                 "f: column k of realkey.f is real; Straum reads no float type, \
-             as its sums can't equal PostgreSQL's exactly: make it numeric(p, s) with p at most 18",
+             as its sums can't equal PostgreSQL's exactly: make it numeric(p, s) with p at most 18 and s at most 38",
             ),
         ),
         case(
@@ -514,7 +514,7 @@ fn date_uuid_and_float_problems(pg: &PostgresContainer) {
             &spec,
             Some(
                 "f: column x of datesum.f is date; \
-             Straum needs an integer type or numeric(p, s) with p at most 18 there",
+             Straum needs an integer type or numeric(p, s) with p at most 18 and s at most 38 there",
             ),
         ),
         case(
@@ -523,7 +523,7 @@ fn date_uuid_and_float_problems(pg: &PostgresContainer) {
             &fact("", "max(t.x) AS greatest_x").spec,
             Some(
                 "f: column x of uuidmax.f is uuid; \
-             Straum needs an integer type or numeric(p, s) with p at most 18 there",
+             Straum needs an integer type or numeric(p, s) with p at most 18 and s at most 38 there",
             ),
         ),
         case(
@@ -568,6 +568,15 @@ fn date_uuid_and_float_problems(pg: &PostgresContainer) {
 /// A column counted or aggregated as a boolean.
 fn aggregate_problems(pg: &PostgresContainer) {
     let cases = vec![
+        case(
+            "wide_scale",
+            published("x numeric(5, 40)"),
+            &fact("", "sum(t.x) AS xs").spec,
+            Some(
+                "f: column x of wide_scale.f is numeric(5,40); \
+     Straum needs an integer type or numeric(p, s) with p at most 18 and s at most 38 there",
+            ),
+        ),
         case(
             "counted",
             published("x int, k timestamptz"),

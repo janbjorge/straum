@@ -10,7 +10,7 @@ use std::str;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use straum_domain::{
-    ColumnType, Datum, Era, Identifier, parse_calendar_day, parse_date, parse_uuid,
+    ColumnType, Datum, Era, Identifier, MAX_SCALE, parse_calendar_day, parse_date, parse_uuid,
 };
 
 /// An object id: how PostgreSQL names a row of its catalog, such as a
@@ -87,7 +87,7 @@ const POW10_U128: [u128; 39] = {
 };
 
 /// How Straum reads a column of this type: `int2`, `int4` and `int8` as
-/// integers, `numeric(p, s)` with `p` at most 18 as an integer in units of
+/// integers, `numeric(p, s)` with `p` at most 18 and `s` at most 38 as an integer in units of
 /// `10^-s`, `text`, `varchar` and `bpchar` as text, `timestamptz` as Unix
 /// seconds, rounded down, and `timestamp` as the Unix seconds its wall
 /// clock reading would be in UTC, `date` as days since 2000-01-01 and
@@ -105,7 +105,9 @@ pub(crate) fn type_of(type_oid: Oid, typmod: i32) -> Option<ColumnType> {
             let precision = packed >> TYPMOD_PRECISION_SHIFT;
             // The low 11 bits hold the scale, signed since PostgreSQL 15.
             let scale = ((packed & TYPMOD_SCALE_MASK) ^ TYPMOD_SCALE_SIGN) - TYPMOD_SCALE_SIGN;
-            let scale = u32::try_from(scale).ok()?;
+            let scale = u32::try_from(scale)
+                .ok()
+                .filter(|scale| *scale <= MAX_SCALE)?;
             if precision > MAX_PRECISION {
                 return None;
             }
@@ -813,6 +815,13 @@ mod tests {
                 Some(ColumnType::Numeric { scale: 0 }),
             ),
             (NUMERIC, numeric(19, 2), None),
+            (
+                NUMERIC,
+                numeric(5, 38),
+                Some(ColumnType::Numeric { scale: 38 }),
+            ),
+            (NUMERIC, numeric(5, 39), None),
+            (NUMERIC, numeric(5, 40), None),
             (NUMERIC, numeric(5, -2), None),
             (NUMERIC, -1, None),
             (BOOL, -1, Some(ColumnType::Bool)),

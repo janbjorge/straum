@@ -307,7 +307,7 @@ synchronous_standby_names is 'ANY 1 (*)', which names Straum's connection, appli
 usage: Straum's role can't read public.events: GRANT SELECT ON public.events
 usage: tables inherit from public.events; Straum reads a table without children
 usage: row-level security filters what straum reads of public.events; Straum needs every row: ALTER ROLE straum BYPASSRLS, as a superuser
-usage: column amount of public.events is double precision; Straum reads no float type, as its sums can't equal PostgreSQL's exactly: make it numeric(p, s) with p at most 18
+usage: column amount of public.events is double precision; Straum reads no float type, as its sums can't equal PostgreSQL's exactly: make it numeric(p, s) with p at most 18 and s at most 38
 usage: column kind of public.events is event_kind, an enum; write kind::text
 view usage: join a joins account_id (an integer) to id (text); they must read alike
 ```

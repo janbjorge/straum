@@ -387,7 +387,7 @@ fn write_column(
                                       and Straum can't: make it text or varchar"
                     .to_owned(),
                 ColumnFix::Float => "; Straum reads no float type, as its sums can't equal \
-                                     PostgreSQL's exactly: make it numeric(p, s) with p at most 18"
+                                     PostgreSQL's exactly: make it numeric(p, s) with p at most 18 and s at most 38"
                     .to_owned(),
             };
             write!(
@@ -407,7 +407,9 @@ fn write_column(
 fn needs(purpose: Purpose) -> &'static str {
     match purpose {
         Purpose::Time => "Straum needs timestamptz or timestamp there",
-        Purpose::Number => "Straum needs an integer type or numeric(p, s) with p at most 18 there",
+        Purpose::Number => {
+            "Straum needs an integer type or numeric(p, s) with p at most 18 and s at most 38 there"
+        }
         Purpose::Key => {
             "Straum needs an integer type, numeric(p, s), boolean, text, date or uuid there"
         }

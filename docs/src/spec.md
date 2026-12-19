@@ -154,7 +154,7 @@ A key column is an integer type, `numeric(p, s)`, `boolean`, `text`,
 
 | Column | Rule |
 | --- | --- |
-| `numeric` | Declared `numeric(p, s)` with `p` at most 18. A bare `numeric` has no fixed scale and is refused. |
+| `numeric` | Declared `numeric(p, s)` with `p` at most 18 and `s` at most 38. A bare `numeric` has no fixed scale and is refused. |
 | `real`, `double precision` | Refused: a float's sums can't equal PostgreSQL's exactly ([Aggregates 101](aggregates.md)). |
 | `character(n)` | Refused as a key, a join column or the column of `count(DISTINCT ...)`: PostgreSQL compares it without its trailing spaces, so `'ab'` finds `'ab   '`, and Straum compares text whole. |
 
@@ -403,7 +403,7 @@ loaded hold the old text. Each reading of the server's write-ahead log
 | `count(*)` | | an integer |
 | `count(c)` | an integer type, `numeric(p, s)`, `boolean`, `text`, `timestamptz`, `timestamp`, `date` or `uuid` | an integer |
 | `count(DISTINCT c)` | an integer type, `numeric(p, s)`, `boolean`, `text`, `date` or `uuid` | an integer |
-| `sum(c)`, `min(c)`, `max(c)` | an integer type, or `numeric(p, s)` with `p` at most 18 | an exact decimal in `c`'s scale |
+| `sum(c)`, `min(c)`, `max(c)` | an integer type, or `numeric(p, s)` with `p` at most 18 and `s` at most 38 | an exact decimal in `c`'s scale |
 | `avg(c)` | the same | a decimal rounded half to even at four places past `c`'s scale, its trailing zeros dropped |
 | `sum(DISTINCT c)`, `avg(DISTINCT c)` | the same | as `sum(c)` and `avg(c)`, of each value once |
 | `percentile_disc(f) WITHIN GROUP (ORDER BY c)` | the same | a value of `c`, in `c`'s scale |
