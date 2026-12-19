@@ -12,8 +12,8 @@ use straum_domain::{
 };
 
 use crate::common::{
-    Harness, LIMITS, again, ask, count, count_aside, int, login, setup, spec, text, trip, watched,
-    zone,
+    Harness, LIMITS, REPORTED, again, ask, count, count_aside, int, login, record, setup, spec,
+    text, trip, watched, zone,
 };
 use crate::fake::{Database, Fake, Identity, Published, id};
 
@@ -273,15 +273,6 @@ fn not_ready(table: &str) -> DuringLoad {
         trips: Err(AnswerError::NotReady),
         logins: Err(AnswerError::NotReady),
     }
-}
-
-thread_local! {
-    /// What the writer under test reported, line by line.
-    static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-fn record(line: &str) {
-    REPORTED.with_borrow_mut(|lines| lines.push(line.to_owned()));
 }
 
 /// A start says what it does as it goes: the stream it opened, then each

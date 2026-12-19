@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use straum_app::{App, Error, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
 use straum_domain::{Spec, Store};
 
-use crate::common::{LIMITS, ask, database, spec, trip, zone};
+use crate::common::{LIMITS, MIB, REPORTED, ask, database, record, spec, trip, zone};
 use crate::fake::{Database, Fake, time};
 
 /// The bytes of one piece of an encoded store.
@@ -135,9 +135,6 @@ fn a_file_that_cannot_be_deleted_stops_the_start() {
 /// no round falls due unless a test asks for one.
 const RELOAD_EVERY: Duration = Duration::from_secs(60);
 
-/// A mebibyte, for readings of memory.
-const MIB: u64 = 1 << 20;
-
 /// A memory limit, and a resident size above half of it, so that two
 /// stores do not fit.
 const LIMIT: u64 = 1000 * MIB;
@@ -163,31 +160,6 @@ fn saved_once(database: &Rc<RefCell<Database>>, disk: &Disk) -> Lsn {
     let mut writer = reloading_saved(database, disk, RELOAD_EVERY);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(lsn));
     lsn
-}
-
-/// The position and the snapshot time of a save.
-#[derive(Debug, PartialEq, Eq)]
-struct SavedAt {
-    lsn: Lsn,
-    taken: Option<std::time::SystemTime>,
-}
-
-/// The position and the snapshot time of the save on `disk`.
-fn saved_at(disk: &Disk) -> SavedAt {
-    let save = disk.save().unwrap();
-    SavedAt {
-        lsn: save.lsn,
-        taken: save.taken,
-    }
-}
-
-thread_local! {
-    /// What the writer under test reported, line by line.
-    static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-fn record(line: &str) {
-    REPORTED.with_borrow_mut(|lines| lines.push(line.to_owned()));
 }
 
 /// A save that `serve` accepts, whose store does not decode: the start
@@ -306,13 +278,9 @@ fn each_swap_of_a_reload_saves_with_its_snapshot_time() {
             .borrow_mut()
             .commit(vec![zone(seconds.cast_signed(), "Bronx")]);
         assert_eq!(writer.step().unwrap(), Step::Reloaded(lsn));
-        assert_eq!(
-            saved_at(&disk),
-            SavedAt {
-                lsn,
-                taken: Some(time(lsn) + clock)
-            }
-        );
+        let save = disk.save().unwrap();
+        assert_eq!(save.lsn, lsn);
+        assert_eq!(save.taken, Some(time(lsn) + clock));
     }
 }
 
@@ -326,12 +294,12 @@ fn a_failed_reload_save_keeps_serving_and_the_next_swap_saves() {
     disk.0.lock().unwrap().full = true;
     let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
-    assert_eq!(saved_at(&disk).lsn, first);
+    assert_eq!(disk.save().unwrap().lsn, first);
     answers_as_loaded(writer.app(), &database.borrow(), second);
     disk.0.lock().unwrap().full = false;
     let third = database.borrow_mut().commit(vec![zone(3, "Bronx")]);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(third));
-    assert_eq!(saved_at(&disk).lsn, third);
+    assert_eq!(disk.save().unwrap().lsn, third);
 }
 
 #[test]
@@ -355,7 +323,7 @@ fn an_origin_that_cannot_be_read_fails_a_reload_start() {
     database.borrow_mut().drop_connection = true;
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     assert_eq!(writer.step().unwrap_err().to_string(), "connection dropped");
-    assert_eq!(saved_at(&disk).lsn, lsn, "the file stays");
+    assert_eq!(disk.save().unwrap().lsn, lsn, "the file stays");
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     assert_eq!(writer.step().unwrap(), Step::Served(lsn));
 }

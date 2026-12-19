@@ -21,6 +21,19 @@ pub const RANGE: i64 = 3 * DAY;
 /// Bytes in a gibibyte.
 pub const BYTES_PER_GIB: u64 = 1 << 30;
 
+/// A mebibyte, for readings of memory.
+pub const MIB: u64 = 1 << 20;
+
+thread_local! {
+    /// What the writer under test reported, line by line.
+    pub static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A reporter for [`Writer::reporting`]: keeps each line in `REPORTED`.
+pub fn record(line: &str) {
+    REPORTED.with_borrow_mut(|lines| lines.push(line.to_owned()));
+}
+
 /// Limits no case reaches unless it means to.
 pub const LIMITS: Limits = Limits {
     max_lag: Duration::from_secs(30),

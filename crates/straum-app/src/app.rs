@@ -597,22 +597,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn follow(app: &App) {
-        let mut state = app.write();
-        state.applied = Some(Lsn(1));
-        let lag = Lag::new(Instant::now());
-        app.publish_applied(Lsn(1));
-        app.publish_caught_up(&lag);
-        app.progress().following = Some(Following {
-            applied: Lsn(1),
-            committed: None,
-            lag,
-            wal: Wal {
-                written: Lsn(1),
-                applied: Lsn(1),
-                restart: Lsn(1),
-            },
-            applying: Applying::starting(Instant::now()),
-        });
+        follow_at(app, Lsn(1));
     }
 
     pub(crate) fn count() -> Ask {

@@ -12,7 +12,8 @@ use straum_app::{AnswerError, App, Memory, Since, Step, Writer};
 use straum_domain::{Start, Value, Window};
 
 use crate::common::{
-    Harness, LIMITS, ask, count, count_aside, database, setup, spec, trip, watching, zone,
+    Harness, LIMITS, MIB, REPORTED, ask, count, count_aside, database, record, setup, spec, trip,
+    watching, zone,
 };
 use crate::fake::{Database, Fake};
 use crate::random::{Rng, random_ask, random_writes};
@@ -48,15 +49,6 @@ fn reloading_watched(
 /// Counts the loads of `trips`: one in each round.
 fn rounds() -> Rc<RefCell<usize>> {
     Rc::new(RefCell::new(0))
-}
-
-thread_local! {
-    /// What the writer under test reported, line by line.
-    static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-fn record(line: &str) {
-    REPORTED.with_borrow_mut(|lines| lines.push(line.to_owned()));
 }
 
 #[test]
@@ -350,9 +342,6 @@ fn reload_answers_equal_a_fresh_store() {
     assert!(kept > 0, "{kept} kept");
     assert!(reloaded > kept, "{reloaded} reloaded, {kept} kept");
 }
-
-/// A mebibyte, for readings of memory.
-const MIB: u64 = 1 << 20;
 
 /// Records a reading of `resident` mebibytes, with a limit of `limit`.
 fn reading(writer: &Writer<Fake>, resident: u64, limit: Option<u64>) {
