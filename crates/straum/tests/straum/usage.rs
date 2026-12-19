@@ -132,35 +132,16 @@ fn warns_once_that_the_connection_can_be_plain_text() {
     assert!(!quiet.contains("plain text"), "{quiet}");
 }
 
-/// The reload mode and its usage errors, through the binary: exit 2 and
-/// the line that names the problem. The flags of the physical stream are
-/// gone, and each command refuses them.
+/// A usage error of the reload mode, through the binary: exit 2 and the
+/// line that names the problem. The unit tests of the command line
+/// cover each rule.
 #[test]
 fn refuses_reload_every_where_it_does_not_apply() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let cases: &[(&[&str], &str)] = &[
-        (
-            &["run", &spec, "--reload-every", "30"],
-            "--max-lag must be longer than --reload-every",
-        ),
-        (
-            &["run", &spec, "--save-dir", "/data"],
-            "--save-dir takes --reload-every: the logical stream cannot resume",
-        ),
-        (
-            &["check", &spec, "--reload-every", "0"],
-            "--reload-every takes whole seconds from 1 to 86400, not \"0\"",
-        ),
-    ];
-    for (args, error) in cases {
-        let (code, stdout, stderr) = output(&mut straum(args));
-        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}: {stderr}");
-        let try_line = format!("straum {} --help", args[0]);
-        assert_eq!(
-            stderr,
-            format!("straum: {error}\ntry: {try_line}\n"),
-            "{args:?}"
-        );
-    }
+    let args = ["run", &spec, "--reload-every", "30"];
+    let (code, stdout, stderr) = output(&mut straum(&args));
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    let error = "--max-lag must be longer than --reload-every";
+    assert_eq!(stderr, format!("straum: {error}\ntry: straum run --help\n"));
 }
