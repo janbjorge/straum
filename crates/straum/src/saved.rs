@@ -133,7 +133,9 @@ impl Saved for SaveDirectory {
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
         let path = self.file();
         self.open = None;
-        write(&self.directory, save, store).map_err(|error| at(&path, error))
+        write(&self.directory, save, store).map_err(|error| at(&path, error))?;
+        self.drop_serving();
+        Ok(())
     }
 }
 

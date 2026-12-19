@@ -261,6 +261,22 @@ fn a_forget_deletes_the_file_aside() {
     fs::remove_dir_all(path).unwrap();
 }
 
+/// A write puts a new file in place, so a file aside is of no use and
+/// goes.
+#[test]
+fn a_write_deletes_the_file_aside() {
+    let path = directory("write-aside");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    saved.header().unwrap();
+    assert!(path.join(SERVING).exists());
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert!(path.join(NAME).exists());
+    assert!(!path.join(SERVING).exists());
+    fs::remove_dir_all(path).unwrap();
+}
+
 /// A file that cannot be moved aside stops the start, and the file
 /// stays.
 #[test]
