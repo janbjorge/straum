@@ -10,10 +10,9 @@ use std::time::Duration;
 
 use crate::{SPEC, Scratch, output, straum};
 
-/// `straum plan --wal logical` with `arguments` after it, and with
-/// `variables` set.
+/// `straum plan` with `arguments` after it, and with `variables` set.
 fn plan_with(arguments: &[&str], variables: &[(&str, &str)]) -> (Option<i32>, String, String) {
-    let mut command = straum(&["plan", "--wal", "logical"]);
+    let mut command = straum(&["plan"]);
     output(command.args(arguments).envs(variables.iter().copied()))
 }
 
@@ -256,7 +255,7 @@ fn plan_opens_no_connection() {
     assert!(stdout.contains("CREATE ROLE \"reader\""), "{stdout}");
     let error = listener.accept().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-    let mut check = straum(&["check", "--wal", "logical", &spec]);
+    let mut check = straum(&["check", &spec]);
     let (code, _, stderr) = output(check.env("STRAUM_DSN", &dsn));
     assert_eq!(code, Some(1), "{stderr}");
     assert!(listener.accept().is_ok(), "{stderr}");

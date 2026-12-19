@@ -29,7 +29,7 @@ LOCAL_VALUES_SCRIPT = LOCAL_K8S / "values.py"
 LOCAL_CASES = [
     [],
     ["--local"],
-    ["--wal", "physical", "--persistent"],
+    ["--reload-every", "60", "--persistent"],
 ]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 NEWEST_KUBERNETES = "1.36.0"

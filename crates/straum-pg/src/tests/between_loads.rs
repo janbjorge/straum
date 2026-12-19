@@ -1,8 +1,7 @@
 //! Commits placed at one exact point of a start: the writer reports each
 //! table it loads, and on the report of the last dim the test writes on
 //! another connection, before any view loads. Those commits land after
-//! the load's snapshot, so the stream must bring each of them once, on
-//! either stream.
+//! the load's snapshot, so the stream must bring each of them once.
 
 use std::cell::RefCell;
 
@@ -24,12 +23,6 @@ thread_local! {
 #[test]
 fn applies_writes_between_loads_once() {
     follow_writes_between_loads(&postgres(), Db::writer);
-}
-
-/// As [`applies_writes_between_loads_once`], on the physical stream.
-#[test]
-fn applies_writes_between_loads_once_physically() {
-    follow_writes_between_loads(&postgres_at_replica(&tag()), Db::physical_writer);
 }
 
 /// Starts the writer `writer_for` makes over the taxi tables on `pg`,

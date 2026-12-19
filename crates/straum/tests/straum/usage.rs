@@ -16,7 +16,7 @@ fn prints_help_and_version() {
     assert_eq!(stdout, format!("straum {}\n", env!("CARGO_PKG_VERSION")));
     for (command, usage) in [
         ("views", "usage: straum views [flags]"),
-        ("check", "usage: straum check FILE --wal"),
+        ("check", "usage: straum check FILE [flags]"),
         ("ask", "usage: straum ask [flags] QUERY [PARAMETER...]"),
         ("shell", "usage: straum shell [flags]"),
         ("inspect", "usage: straum inspect FILE"),
@@ -66,43 +66,35 @@ fn says_what_is_wrong() {
     let not_found = format!("straum: reading {missing}: No such file or directory (os error 2)\n");
 
     let cases: &[(&[&str], Option<&str>, String)] = &[
+        (&["plan", &missing], None, not_found.clone()),
+        (&["plan", &bad], None, format!("straum: {bad}: line 1: ")),
         (
-            &["plan", "--wal", "logical", &missing],
-            None,
-            not_found.clone(),
-        ),
-        (
-            &["plan", "--wal", "logical", &bad],
-            None,
-            format!("straum: {bad}: line 1: "),
-        ),
-        (
-            &["run", "--wal", "logical", &spec],
+            &["run", &spec],
             Some("mysql://straum:secret@db/straum"),
             "straum: DSN: missing \"=\" after \"...\"\n".to_owned(),
         ),
         (
-            &["check", "--wal", "logical", &spec],
+            &["check", &spec],
             Some("host=db password=my secret"),
             "straum: DSN: missing \"=\" after \"...\"\n".to_owned(),
         ),
         (
-            &["run", "--wal", "logical", &spec, "--dsn-file", &missing],
+            &["run", &spec, "--dsn-file", &missing],
             Some("postgres://straum@db/straum"),
             not_found,
         ),
         (
-            &["run", "--wal", "logical", &spec, "--listen", "nowhere"],
+            &["run", &spec, "--listen", "nowhere"],
             Some("postgres://straum@db/straum"),
             "straum: listening on nowhere: invalid socket address\n".to_owned(),
         ),
         (
-            &["run", "--wal", "logical", &spec, "--listen", &taken],
+            &["run", &spec, "--listen", &taken],
             Some("postgres://straum:secret@db/straum"),
             format!("straum: listening on {taken}: Address already in use"),
         ),
         (
-            &["run", "--wal", "logical", &spec, "--health-listen", &taken],
+            &["run", &spec, "--health-listen", &taken],
             Some("postgres://straum@db/straum"),
             format!("straum: listening on {taken}: Address already in use"),
         ),
@@ -130,7 +122,7 @@ fn warns_once_that_the_connection_can_be_plain_text() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     let stderr = |dsn: &str| {
-        let mut command = straum(&["check", "--wal", "physical", &spec]);
+        let mut command = straum(&["check", &spec]);
         output(command.env("STRAUM_DSN", dsn)).2
     };
     let warned = stderr("postgres://straum@db.invalid/straum");
@@ -141,51 +133,40 @@ fn warns_once_that_the_connection_can_be_plain_text() {
 }
 
 /// The reload mode and its usage errors, through the binary: exit 2 and
-/// the line that names the problem.
+/// the line that names the problem. The flags of the physical stream are
+/// gone, and each command refuses them.
 #[test]
 fn refuses_reload_every_where_it_does_not_apply() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let together = "--reload-every and --wal don't go together";
-    // Each case with the value of STRAUM_WAL, if it sets one.
-    let cases: &[(&[&str], Option<&str>, &str)] = &[
-        (
-            &["run", &spec, "--reload-every", "10", "--wal", "logical"],
-            None,
-            together,
-        ),
-        (
-            &["run", &spec, "--reload-every", "10"],
-            Some("logical"),
-            together,
-        ),
+    let cases: &[(&[&str], &str)] = &[
         (
             &["run", &spec, "--reload-every", "30"],
-            None,
             "--max-lag must be longer than --reload-every",
         ),
         (
-            &["run", &spec, "--reload-every", "10", "--save-every", "60"],
-            None,
-            "--save-every and --reload-every don't go together",
+            &["run", &spec, "--save-dir", "/data"],
+            "--save-dir takes --reload-every: the logical stream cannot resume",
         ),
         (
-            &["run", &spec, "--wal", "logical", "--save-dir", "/data"],
-            None,
-            "--save-dir takes --wal physical or --reload-every: the logical stream cannot resume",
+            &["run", &spec, "--reload-every", "10", "--save-every", "60"],
+            "straum run takes no \"--save-every\"",
+        ),
+        (
+            &["run", &spec, "--wal", "physical"],
+            "straum run takes no \"--wal\"",
+        ),
+        (
+            &["check", &spec, "--wal", "logical"],
+            "straum check takes no \"--wal\"",
         ),
         (
             &["check", &spec, "--reload-every", "0"],
-            None,
             "--reload-every takes whole seconds from 1 to 86400, not \"0\"",
         ),
     ];
-    for (args, wal, error) in cases {
-        let mut command = straum(args);
-        if let Some(wal) = wal {
-            command.env("STRAUM_WAL", wal);
-        }
-        let (code, stdout, stderr) = output(&mut command);
+    for (args, error) in cases {
+        let (code, stdout, stderr) = output(&mut straum(args));
         assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}: {stderr}");
         let try_line = format!("straum {} --help", args[0]);
         assert_eq!(

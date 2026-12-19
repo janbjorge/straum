@@ -26,8 +26,6 @@ Run these recipes for these changes:
 - A file in `deploy/helm/`: `just chart`.
 - A file in `docs/`: `just docs`.
 - The Dockerfile or `compose.yaml`: `just image`.
-- The WAL layout: `just heap-fixtures` for each PostgreSQL major
-  version.
 - An HTTP route or a JSON reply: change
   `crates/straum-http/openapi.json` in the same commit.
 - A tool version that `ci.yml` pins: add the tool to `TOOLS` in

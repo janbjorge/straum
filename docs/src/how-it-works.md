@@ -8,20 +8,16 @@ alone. [Design](design.md) names the code behind each step.
 
 `straum run` loads each view and each dim once from a snapshot, then
 streams every commit the snapshot did not see, and applies each of them
-exactly once. How the two meet depends on
-[the logical stream](#the-logical-stream) or
-[the physical stream](#the-physical-stream). Where the server gives
-neither, [the reload mode](#the-reload-mode) loads again on an
-interval.
+exactly once. [The logical stream](#the-logical-stream) says how the
+two meet. Where the server gives no logical decoding,
+[the reload mode](#the-reload-mode) loads again on an interval.
 
 The load is one binary `COPY` per dim and one per fact table, grouped
 into cells as rows arrive, so Straum never holds a table's rows. A table
 two views read is copied once, with the columns of both. It installs
 nothing in PostgreSQL. The slot is temporary, so a start loads again.
-With `--save-dir`, a start of the physical stream can resume from a
-save file instead ([The physical stream](#the-physical-stream)). A
-start of the reload mode can serve the saved store
-([The reload mode](#the-reload-mode)).
+With `--save-dir`, a start of the reload mode can serve the saved
+store ([The reload mode](#the-reload-mode)).
 
 ## Cells
 
@@ -111,7 +107,7 @@ width once under the write lock, and skips keys no fact row names.
 Each transaction applies whole, under one write lock, with nothing read
 from PostgreSQL in between. An insert adds its row to a cell, or to a
 projection for a dim. An update removes the old row and adds the new
-one. A delete removes the old row. Both streams give the whole old row.
+one. A delete removes the old row. The stream gives the whole old row.
 
 ![Following and answering at once](diagrams/follow.svg)
 
@@ -164,10 +160,11 @@ and still run.
 
 ## The logical stream
 
-`--wal logical` opens a temporary logical slot at a log sequence
-number (LSN), L, with a snapshot at L. Straum loads from the snapshot
-on a connection of its own while the slot already streams every commit
-after L; the writer applies them once the last table is loaded.
+Without `--reload-every`, Straum opens a temporary logical slot at a
+log sequence number (LSN), L, with a snapshot at L. Straum loads from
+the snapshot on a connection of its own while the slot already streams
+every commit after L; the writer applies them once the last table is
+loaded.
 
 ![The load and the stream split the commits at L](diagrams/start.svg)
 
@@ -193,55 +190,6 @@ Straum stops when the publication drops a spec table, and on `ALTER
 COLUMN .. TYPE`, for which logical decoding sends no rows. `VACUUM
 FULL`, `CLUSTER`, a column `GRANT`, `SET STATISTICS`, `SET STORAGE`,
 `SET DEFAULT`, `SET NOT NULL` and `DROP NOT NULL` stop nothing.
-
-## The physical stream
-
-Without logical decoding, a WAL record names a page and the bytes that
-changed on it; the rest of the row is on the page. So `--wal physical`
-(architecture decision record ADR-0008) keeps the pages. A temporary
-physical slot streams the WAL from the last checkpoint's redo point. A
-page's first change after a checkpoint logs the whole page, which
-gives Straum its rows, and later records apply to Straum's copy, as
-PostgreSQL's own redo does.
-
-![Straum keeps the pages it reads, so a record becomes a row](diagrams/physical.svg)
-
-*Straum's copy of the page holds the rest of the row.*
-
-The stream carries every database's WAL. Straum reads checkpoints,
-transaction ends, file truncations and lists of running transactions,
-and heap records (insert, update, delete, bulk insert, prune, vacuum)
-only for its tables' pages. It passes other records by from their
-headers, and checks each one it reads against its CRC-32C checksum.
-
-At its commit record, a transaction's changes become the messages the
-logical stream gets, with the whole old row, so one decoder serves
-both. An abort drops them.
-
-The load meets the stream by transaction, not by WAL position. Straum
-waits for the transactions open at start to end, takes the load's
-snapshot and drops the commits it saw. PostgreSQL logs a commit before
-snapshots see it, so Straum takes the snapshot again until every
-commit it has read is in the load.
-
-Straum stops past `--max-page-memory`, and on a truncate or rewrite of
-a spec table, `VACUUM FULL` and `CLUSTER` included, since the pages
-went with the old file. It stops on a changed row whose read value is
-stored out of line, since the page holds only a pointer to it, and
-says so ([Physical WAL](postgresql.md#physical-wal)). After DDL on a
-spec table it reads the columns again in a snapshot that sees the
-change, and stops if none does within 10 s. The stream stays open
-during that wait.
-
-With `--save-dir`, Straum saves its cells at an interval and at a clean
-stop, with the LSN of the last applied commit and a checkpoint redo
-point (ADR-0027). A start reads the save file, then deletes it. When the
-file agrees with the server, the spec and this build, Straum makes a new
-temporary slot and streams from the saved redo point. It skips each
-commit at or below the saved LSN. If the server no longer holds the WAL
-up to the saved LSN, Straum loads in full.
-[The save file](save-file.md#a-start-from-the-save-file) gives each
-check.
 
 ## The reload mode
 

@@ -114,7 +114,7 @@ Do the quick wins first. Each group is sorted by severity.
 | S-28 | Info | S | http | An IPv4-mapped loopback listen address turns off the DNS-rebinding check | Fixed |
 | S-29 | Info | S | libpq | Server error text goes into the log with its newlines | Fixed |
 | S-30 | Info | S | cli | On a host without `/proc`, the memory watch spawns `ps` from `PATH` every second with the full environment | Fixed |
-| S-31 | Info | S | cli | SIGTERM and SIGINT are ignored for up to 10 s during the last save; SIGHUP is not handled | Open: needs a design (effort M) |
+| S-31 | Info | S | cli | SIGTERM and SIGINT are ignored for up to 10 s during the last save; SIGHUP is not handled | Closed: the last save at a stop is removed |
 | S-32 | Info | S | docs | The docs suggest `export STRAUM_DSN=...` with the password in the shell | Fixed |
 | S-33 | Info | S | supply | Dependabot does not track the Docker base image digests | Fixed |
 | S-34 | Info | S | supply | `.gitignore` does not exclude the Compose `dsn` secret file | Fixed |
@@ -661,6 +661,8 @@ thread panics and Straum ends (same as any WAL error).
 
 Fix: Refuse a segment size that is not a power of two between 1 MiB and 1 GiB.
 
+The removal of the physical stream on 2026-12-19 deleted this code.
+
 ### S-27: Text replies that echo client input have no `X-Content-Type-Options: nosniff`
 
 - Severity: Info
@@ -741,6 +743,8 @@ Scenario: A third Ctrl-C does nothing for 10 s. A hang-up ends Straum with no
 last save (old save stays valid).
 
 Fix: Document it, or restore default signal handling after the server returns.
+
+The removal of the last save at a stop on 2026-12-19 deleted this code path.
 
 ### S-32: The docs suggest `export STRAUM_DSN=...` with the password in the shell
 

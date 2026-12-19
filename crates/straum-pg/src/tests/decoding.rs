@@ -1,221 +1,27 @@
-//! The physical stream against logical decoding on one server: both read
-//! the same WAL, and the commits the physical stream yields equal a
-//! logical slot's byte for byte, for fixed and random workloads. Over a
-//! random workload, the parts of each subscription give the answers.
+//! Random workloads on the logical stream and in reload mode, each checked
+//! against the view body of the spec, run in PostgreSQL. Over a random
+//! workload, the parts of each subscription give the answers.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
 
-use straum_app::{App, Commit, Lsn, Since, Source, Step, Writer};
+use straum_app::{App, Since, Step, Writer};
 use straum_domain::{Answer, Ask, AskKey, Datum, Start, Width, Window};
 
 use super::references::*;
 use super::streams::*;
 use super::support::*;
-use crate::physical::Physical;
 use crate::source::Postgres;
-
-/// On one server with logical decoding, the physical stream yields the
-/// commits a logical slot yields, byte for byte: inserts, `COPY`, HOT and
-/// other updates, rows moving page, deletes, `ON CONFLICT`, savepoints
-/// kept and rolled back, aborts, two-phase commit, `VACUUM`, a checkpoint
-/// between, and changes to tables outside the spec.
-#[test]
-fn commits_what_logical_decoding_commits() {
-    let pg = plain(image(&tag()).with_cmd(&[
-        "-c",
-        "wal_level=logical",
-        "-c",
-        "max_prepared_transactions=4",
-    ]));
-    // A column between those the spec reads, dropped once rows hold it.
-    let tables = TABLES.replace("    kind text,\n", "    junk text,\n    kind text,\n");
-    let mut db = Db::new(&pg, "twin", &tables);
-    db.run("CREATE TABLE $S.other (id int, note text)");
-    db.run("INSERT INTO $S.zones VALUES (1, 'Queens', 1.5), (2, 'Bronx', NULL), (3, 'Manhattan', 12.5)");
-    db.run(
-        "INSERT INTO $S.trips (id, at, junk, kind, zone_id, fare, rider, tip)
-         SELECT i, timestamptz '2024-01-01' + i * interval '7 minutes', repeat('j', 3 + i % 200),
-                'cab', 1 + i % 3, i + 0.5, 'ann', i
-         FROM generate_series(0, 39) AS i",
-    );
-    db.run("ALTER TABLE $S.trips DROP COLUMN junk");
-    let mut rng = Rng::new(21);
-    let (mut stream, _) = Physical::start(&pg.dsn).unwrap();
-    let spec = db.spec(SPEC);
-    let mut logical = db.pg();
-    let start = logical.open(&spec).unwrap().start;
-    load_all(&mut logical, &spec).unwrap();
-    let mut pipeline = Pipeline::new(&pg, &spec, &db.name, stream.major());
-
-    write_what_logical_decoding_reads(&mut db, &mut rng);
-    // Read before the last commit: other WAL, autovacuum's or a
-    // RUNNING_XACTS, may follow it, which the logical slot sends nothing
-    // for.
-    let before = db.insert_lsn();
-    db.run("UPDATE $S.trips SET rider = 'di' WHERE id % 11 = 0");
-
-    let theirs = logical_commits_past(&mut logical, before, "");
-    let ours = commits_after(pipeline.through_now(&mut db, &mut stream), start);
-    assert!(theirs.len() > 100, "{} commits", theirs.len());
-    assert_same_in_order(&ours, &theirs, "");
-}
-
-/// The commits the logical slot of `logical` sends until one ends past
-/// `before`; `context` starts the message if none comes.
-fn logical_commits_past(logical: &mut Postgres, before: Lsn, context: &str) -> Vec<Commit> {
-    let mut commits: Vec<Commit> = Vec::new();
-    let wait = Wait::new(&format!("{context}a logical commit past {before}"));
-    loop {
-        if let Some(last) = commits.last()
-            && last.lsn > before
-        {
-            return commits;
-        }
-        wait.check();
-        commits.extend(logical.next_commit(Duration::from_millis(100)).unwrap());
-    }
-}
-
-/// The commits of `commits` that end past `start`.
-fn commits_after(commits: Vec<Commit>, start: Lsn) -> Vec<Commit> {
-    let mut after = Vec::new();
-    for commit in commits {
-        if commit.lsn > start {
-            after.push(commit);
-        }
-    }
-    after
-}
-
-/// Inserts one at a time and in a batch, HOT and other updates, rows
-/// moving page, deletes, DDL logical decoding reads through, savepoints,
-/// an abort, two-phase commit, `COPY`, `ON CONFLICT` and `VACUUM`, with a
-/// checkpoint between and changes to a table outside the spec.
-fn write_what_logical_decoding_reads(db: &mut Db, rng: &mut Rng) {
-    for id in 40..140 {
-        db.run(&rng.trip(id));
-    }
-    let mut batch = String::new();
-    for id in 140..200 {
-        batch.push_str(&rng.trip(id));
-    }
-    db.run(&format!("BEGIN; {batch} COMMIT"));
-    db.run("UPDATE $S.trips SET fare = fare + 1 WHERE id % 3 = 0");
-    db.run("CHECKPOINT");
-    db.run("UPDATE $S.trips SET tip = tip + 1, kind = kind || '!' WHERE id % 4 = 1");
-    db.run("UPDATE $S.trips SET id = id + 1000 WHERE id % 7 = 0");
-    db.run("DELETE FROM $S.trips WHERE id % 5 = 0");
-    db.run("UPDATE $S.zones SET borough = 'Brooklyn', toll = 2.0 WHERE id = 2");
-    // DDL logical decoding reads through: the decoder gets the table
-    // again, and older rows lack the new columns.
-    db.run("ALTER TABLE $S.trips ADD extra text DEFAULT 'filler', ADD note int");
-    db.run("UPDATE $S.trips SET fare = fare + 2 WHERE id % 6 = 0");
-    db.run(&rng.trip(300));
-    db.run("ALTER TABLE $S.trips DROP COLUMN note");
-    db.run("CREATE INDEX ON $S.trips (zone_id)");
-    db.run("ANALYZE $S.trips");
-    db.run("BEGIN; ALTER TABLE $S.zones ADD region text DEFAULT 'east'; UPDATE $S.zones SET toll = 3.5 WHERE id = 1; COMMIT");
-    db.run("UPDATE $S.zones SET toll = 4.5 WHERE id = 3");
-    db.run(
-        "BEGIN; INSERT INTO $S.logins VALUES (1, now(), 1); SAVEPOINT a;
-         INSERT INTO $S.logins VALUES (2, now(), 2); ROLLBACK TO a;
-         SAVEPOINT b; UPDATE $S.trips SET tip = 0 WHERE id = 1; RELEASE b;
-         INSERT INTO $S.other VALUES (1, 'not read'); INSERT INTO $S.logins VALUES (3, now(), 3);
-         COMMIT",
-    );
-    db.run("BEGIN; DELETE FROM $S.trips; ROLLBACK");
-    db.run(
-        "BEGIN; INSERT INTO $S.logins VALUES (4, now(), 1); SAVEPOINT a;
-         DELETE FROM $S.logins WHERE id = 3; PREPARE TRANSACTION 'two'",
-    );
-    db.run("INSERT INTO $S.other VALUES (2, 'between')");
-    db.run("COMMIT PREPARED 'two'");
-    db.run(
-        "COPY (SELECT 5000 + i, timestamptz '2024-01-01' + i * interval '1 minute', 'cab', 1 + i % 3,
-                      i % 70 + 0.25, NULL, i % 9
-               FROM generate_series(1, 150) AS i) TO '/tmp/trips.csv'",
-    );
-    db.run("COPY $S.trips (id, at, kind, zone_id, fare, rider, tip) FROM '/tmp/trips.csv'");
-    db.run(
-        "INSERT INTO $S.trips VALUES (5001, now(), 'pool', 2, 1.00, 'ann', 1), (9999, now(), 'van', 3, 2.50, 'bo', 2)
-         ON CONFLICT (id) DO UPDATE SET fare = excluded.fare",
-    );
-    db.run("VACUUM $S.trips");
-}
 
 /// Random workloads, a seed each, over sessions whose transactions
 /// interleave: inserts, HOT and other updates, keys changing, deletes,
 /// savepoints kept and rolled back, aborts, two-phase commit, columns
-/// added and dropped, `VACUUM` and checkpoints between. On one server
-/// with logical decoding, the physical stream yields the commits a
-/// logical slot yields, byte for byte. `STRAUM_TEST_SEEDS` sets how many.
-#[test]
-fn commits_what_logical_decoding_commits_at_random() {
-    let pg = plain(image(&tag()).with_cmd(&[
-        "-c",
-        "wal_level=logical",
-        "-c",
-        "max_prepared_transactions=8",
-    ]));
-    let mut done = Done::default();
-    for seed in seeds() {
-        let mut rng = Rng::new(1_000 + seed);
-        let mut db = random_db(&pg, &format!("twin{seed}"), &mut rng);
-        let (mut stream, _) = Physical::start(&pg.dsn).unwrap();
-        let spec = db.spec(SPEC);
-        let mut logical = db.pg();
-        let start = logical.open(&spec).unwrap().start;
-        load_all(&mut logical, &spec).unwrap();
-        let mut pipeline = Pipeline::new(&pg, &spec, &db.name, stream.major());
-        let mut workload = Workload::new(&db);
-        for _ in 0..STEPS {
-            workload.step(&mut rng, &mut db);
-        }
-        workload.finish(&mut db);
-        // A published commit last, for the logical slot to reach, past
-        // a position read before it: other WAL, autovacuum's or a
-        // RUNNING_XACTS, may follow it, which the slot sends nothing for.
-        let before = db.insert_lsn();
-        db.run(&rng.trip(u64::MAX >> 8));
-        let theirs = logical_commits_past(&mut logical, before, &format!("seed {seed}: "));
-        let ours = commits_after(pipeline.through_now(&mut db, &mut stream), start);
-        assert!(theirs.len() > 50, "seed {seed}: {} commits", theirs.len());
-        assert_same_in_order(&ours, &theirs, &format!("seed {seed}"));
-        done.add(workload.done);
-    }
-    assert!(done.all_ran(), "seeds {:?}: {done:?}", seeds());
-}
-
-/// The same workloads under `wal_level = replica`, where PostgreSQL logs
-/// less: an update only the bytes that changed, a delete no old row, an
-/// insert with a page image no row. Straum starts at a random step, with
-/// transactions open, prepared or committing all around, and its views
-/// then equal SQL's.
-#[test]
-fn follows_random_workloads_from_a_random_start() {
-    let pg = plain(image(&tag()).with_cmd(&[
-        "-c",
-        "wal_level=replica",
-        "-c",
-        "max_prepared_transactions=8",
-    ]));
-    let mut done = Done::default();
-    for seed in seeds() {
-        let name = format!("replica{seed}");
-        let writer = Db::physical_writer;
-        done.add(follow_from_a_random_start(&pg, &name, seed, writer));
-    }
-    assert!(done.all_ran(), "seeds {:?}: {done:?}", seeds());
-}
-
-/// The same workloads on the logical stream: Straum makes its slot at a
-/// random step, with transactions open, prepared or committing all
-/// around, and each commit its load did not see then comes once, so its
-/// views equal SQL's.
+/// added and dropped, `VACUUM` and checkpoints between. Straum makes its
+/// logical slot at a random step, with transactions open, prepared or
+/// committing all around. Each commit its load did not see then comes
+/// once, so its views equal SQL's. `STRAUM_TEST_SEEDS` sets how many.
 #[test]
 fn follows_random_workloads_from_a_random_logical_start() {
     let pg = plain(image(&tag()).with_cmd(&[

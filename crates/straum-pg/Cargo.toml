@@ -6,9 +6,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-# CRC-32C on every WAL record with the CPU's instructions, as PostgreSQL
-# computes it; std has none, and a bitwise loop read 330 MiB/s at most.
-crc32c = "0.6.9"
 # Escapes for SQL text and the SCRAM verifier of straum plan (ADR-0007).
 postgres-protocol = "0.6.12"
 straum-app = { path = "../straum-app" }

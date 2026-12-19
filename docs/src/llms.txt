@@ -28,7 +28,7 @@ quick start January 2024, performance January to June 2024.
 ## Concepts
 
 - [How Straum works](https://janbjorge.github.io/straum/how-it-works.html):
-  How it works: load, follow, cells, dims, the physical stream,
+  How it works: load, follow, cells, dims, the reload mode,
   `as_of` and its consistency. Examples use the usage view.
 - [Aggregates 101](https://janbjorge.github.io/straum/aggregates.html):
   What a measure costs: merging, deletes, and what a cell keeps.
@@ -37,8 +37,9 @@ quick start January 2024, performance January to June 2024.
 ## Running Straum
 
 - [Setting up PostgreSQL](https://janbjorge.github.io/straum/postgresql.html):
-  Connecting a database: logical and physical setup, the start checks,
-  and what Straum costs the server. Examples use the usage view.
+  Connecting a database: the logical stream, the reload mode, the
+  start checks, and what Straum costs the server. Examples use the
+  usage view.
 - [Deploying Straum](https://janbjorge.github.io/straum/deploy.html):
   Running it for real: the binary, the image, the chart and who can
   reach it. Examples use the usage view.
@@ -74,7 +75,7 @@ quick start January 2024, performance January to June 2024.
 - [The save file](https://janbjorge.github.io/straum/save-file.html):
   Why Straum has its own format, the layout from the file to the byte,
   the CRCs, the reader's outcomes, the durable save, how a start
-  resumes from it or serves it, and how a later version extends it.
+  serves it, and how a later version extends it.
 - [Reading the code](https://janbjorge.github.io/straum/reading-the-code.html):
   The order to read the crates in, and the patterns the code keeps and
   refuses.

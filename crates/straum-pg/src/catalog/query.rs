@@ -88,11 +88,6 @@ fn table_list(spec: &Spec) -> String {
 fn settings(connection: &mut Connection, publication: &str) -> Result<Catalog, Error> {
     let settings = connection.rows(&format!(
         "SELECT current_setting('server_version_num'), current_user, current_setting('wal_level'),
-                current_setting('full_page_writes'),
-                -- A writer's role or database can set what this session doesn't see.
-                CASE WHEN EXISTS (SELECT FROM pg_db_role_setting, unnest(setconfig) AS setting
-                                   WHERE lower(setting) = 'wal_compression=zstd')
-                     THEN 'zstd' ELSE current_setting('wal_compression') END,
                 current_setting('server_encoding'), pg_is_in_recovery(),
                 current_setting('synchronous_standby_names'),
                 (SELECT pubinsert AND pubupdate AND pubdelete AND pubtruncate
@@ -105,8 +100,6 @@ fn settings(connection: &mut Connection, publication: &str) -> Result<Catalog, E
         version,
         role,
         wal_level,
-        full_page_writes,
-        wal_compression,
         server_encoding,
         in_recovery,
         synchronous_standby_names,
@@ -118,8 +111,6 @@ fn settings(connection: &mut Connection, publication: &str) -> Result<Catalog, E
         server_version,
         role: role.unwrap_or_default(),
         wal_level: wal_level.unwrap_or_default(),
-        full_page_writes: full_page_writes.unwrap_or_default(),
-        wal_compression: wal_compression.unwrap_or_default(),
         server_encoding: server_encoding.unwrap_or_default(),
         in_recovery: in_recovery.as_deref().is_some_and(is_true),
         synchronous_standby_names: synchronous_standby_names.unwrap_or_default(),
@@ -145,7 +136,7 @@ fn classes(
     tables: &str,
 ) -> Result<Vec<Class>, Error> {
     let rows = connection.rows(&format!(
-        "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relpersistence, c.relreplident,
+        "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relreplident,
                 has_table_privilege(c.oid, 'SELECT'),
                 p.tablename IS NOT NULL, p.rowfilter IS NOT NULL,
                 EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid),
@@ -163,7 +154,6 @@ fn classes(
             schema,
             name,
             relkind,
-            persistence,
             identity,
             select,
             published,
@@ -176,7 +166,6 @@ fn classes(
             schema: schema.unwrap_or_default(),
             name: name.unwrap_or_default(),
             relkind: relkind.unwrap_or_default(),
-            persistence: persistence.unwrap_or_default(),
             scope: ReadScope {
                 children: children.as_deref() == Some("t"),
                 row_security: row_security.as_deref() == Some("t"),

@@ -28,12 +28,12 @@ class LocalK8sValues(unittest.TestCase):
         spec.loader.exec_module(module)
         cls.values = module
 
-    def test_defaults_to_official_image_and_logical_wal(self):
+    def test_defaults_to_official_image_and_logical_stream(self):
         out = self.values.render([], {})
         self.assertIn('repository: "ghcr.io/janbjorge/straum"', out)
         self.assertIn('tag: "latest"', out)
         self.assertIn('pullPolicy: "IfNotPresent"', out)
-        self.assertIn('wal: "logical"', out)
+        self.assertNotIn("reloadEvery", out)
         self.assertNotIn("persistent: true", out)
 
     def test_spec_is_the_view_of_trips_sql(self):
@@ -53,19 +53,20 @@ class LocalK8sValues(unittest.TestCase):
                 self.assertIn('tag: "latest"', out)
                 self.assertIn('pullPolicy: "Never"', out)
 
-    def test_env_and_flags_override_image_tag_wal_and_persistent(self):
+    def test_env_and_flags_override_image_tag_reload_and_persistent(self):
         out = self.values.render(
             [],
             {
                 "STRAUM_IMAGE": "registry.example/straum",
                 "STRAUM_TAG": "1.2.3",
-                "STRAUM_WAL": "physical",
+                "STRAUM_RELOAD_EVERY": "600",
                 "STRAUM_PERSISTENT": "yes",
             },
         )
         self.assertIn('repository: "registry.example/straum"', out)
         self.assertIn('tag: "1.2.3"', out)
-        self.assertIn('wal: "physical"', out)
+        self.assertIn("reloadEvery: 600", out)
+        self.assertIn("maxLag: 660", out)
         self.assertIn("persistent: true", out)
 
         override = self.values.render(
@@ -73,11 +74,12 @@ class LocalK8sValues(unittest.TestCase):
         )
         self.assertIn('tag: "2.0.0"', override)
 
-    def test_refuses_persistent_with_logical_wal_and_bad_wal_env(self):
+    def test_refuses_persistent_on_the_logical_stream_and_a_bad_interval(self):
         for argv, env, expected in [
-            (["--persistent"], {}, "--persistent needs --wal physical"),
-            ([], {"STRAUM_PERSISTENT": "1"}, "--persistent needs --wal physical"),
-            ([], {"STRAUM_WAL": "invalid"}, "STRAUM_WAL"),
+            (["--persistent"], {}, "--persistent needs --reload-every"),
+            ([], {"STRAUM_PERSISTENT": "1"}, "--persistent needs --reload-every"),
+            ([], {"STRAUM_RELOAD_EVERY": "invalid"}, "--reload-every"),
+            (["--reload-every", "-1"], {}, "--reload-every takes whole seconds"),
         ]:
             with self.subTest(argv=argv, env=env):
                 stderr = io.StringIO()
@@ -119,17 +121,17 @@ class LocalK8sRunner(unittest.TestCase):
 
     def test_forwards_chart_flags_to_values_script(self):
         args = self.runner.parse_args(
-            ["--local", "--wal", "physical", "--persistent", "--tag", "dev"], {}
+            ["--local", "--reload-every", "60", "--persistent", "--tag", "dev"], {}
         )
         forwarded = self.runner.values_argv(args)
         rendered = self.runner.k8s_values.render(forwarded, {})
         self.assertIn('repository: "straum"', rendered)
         self.assertIn('tag: "dev"', rendered)
         self.assertIn('pullPolicy: "Never"', rendered)
-        self.assertIn('wal: "physical"', rendered)
+        self.assertIn("reloadEvery: 60", rendered)
         self.assertIn("persistent: true", rendered)
 
-    def test_refuses_persistent_without_physical_wal(self):
+    def test_refuses_persistent_without_reload_every(self):
         stderr = io.StringIO()
         with (
             contextlib.redirect_stderr(stderr),
@@ -137,7 +139,7 @@ class LocalK8sRunner(unittest.TestCase):
         ):
             self.runner.parse_args(["--persistent"], {})
         self.assertEqual(raised.exception.code, 2)
-        self.assertIn("--persistent needs --wal physical", stderr.getvalue())
+        self.assertIn("--persistent needs --reload-every", stderr.getvalue())
 
 
 if __name__ == "__main__":

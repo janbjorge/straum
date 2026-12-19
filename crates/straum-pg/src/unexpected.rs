@@ -14,19 +14,13 @@ pub(crate) enum Unexpected {
         relation_columns: usize,
     },
     StreamEnded,
-    SlotWithoutRestartLsn,
     NoWalSegmentSize,
     BadWalSegmentSize,
-    NoServerVersion,
-    NoWalFlushPosition,
-    WalNeverFlushed,
-    LayoutShape,
     SlotWithoutConsistentPoint,
     SlotWithoutSnapshot,
     SnapshotShape,
     NoWalPosition,
     NoWalPositionForSlot(String),
-    CommitBeforeSnapshot,
     /// A catalog query, named, whose rows don't read as Straum asked.
     CatalogShape(&'static str),
 }
@@ -77,18 +71,9 @@ impl fmt::Display for Unexpected {
                 "a tuple of {columns} columns for a relation of {relation_columns}"
             ),
             Unexpected::StreamEnded => formatter.write_str("a message that ended the stream"),
-            Unexpected::SlotWithoutRestartLsn => {
-                formatter.write_str("a physical slot without a restart LSN")
-            }
             Unexpected::NoWalSegmentSize => formatter.write_str("no wal_segment_size"),
             Unexpected::BadWalSegmentSize => formatter
                 .write_str("a wal_segment_size that is not a power of two from 1 MiB to 1 GiB"),
-            Unexpected::NoServerVersion => formatter.write_str("no server_version_num"),
-            Unexpected::NoWalFlushPosition => formatter.write_str("no WAL flush position"),
-            Unexpected::WalNeverFlushed => {
-                formatter.write_str("PostgreSQL never flushed the WAL up to the redo point")
-            }
-            Unexpected::LayoutShape => formatter.write_str("a table layout of an unknown shape"),
             Unexpected::SlotWithoutConsistentPoint => {
                 formatter.write_str("a slot without a consistent point")
             }
@@ -97,9 +82,6 @@ impl fmt::Display for Unexpected {
             Unexpected::NoWalPosition => formatter.write_str("no WAL position"),
             Unexpected::NoWalPositionForSlot(slot) => {
                 write!(formatter, "no WAL position for slot {slot}")
-            }
-            Unexpected::CommitBeforeSnapshot => {
-                formatter.write_str("a commit before the load's snapshot")
             }
             Unexpected::CatalogShape(query) => {
                 write!(formatter, "a catalog {query} result of an unexpected shape")
@@ -138,6 +120,21 @@ mod tests {
                 "a catalog settings result of an unexpected shape",
             ),
             (Unexpected::StreamEnded, "a message that ended the stream"),
+            (Unexpected::NoWalSegmentSize, "no wal_segment_size"),
+            (
+                Unexpected::BadWalSegmentSize,
+                "a wal_segment_size that is not a power of two from 1 MiB to 1 GiB",
+            ),
+            (
+                Unexpected::SlotWithoutConsistentPoint,
+                "a slot without a consistent point",
+            ),
+            (
+                Unexpected::SlotWithoutSnapshot,
+                "a slot without its snapshot",
+            ),
+            (Unexpected::SnapshotShape, "a snapshot of an unknown shape"),
+            (Unexpected::NoWalPosition, "no WAL position"),
         ];
         for (unexpected, said) in cases {
             assert_eq!(unexpected.to_string(), said);

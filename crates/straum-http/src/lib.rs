@@ -122,16 +122,14 @@ pub const THREAD_NAME: &str = "straum-http";
 /// by default. Straum neither reads nor raises it (ADR-0021).
 pub const OPEN_FILES: usize = 1024;
 /// The open files Straum holds for itself at most. Measured on
-/// 2026-11-28 with PostgreSQL 18 and `--health-listen`, the peak came at
-/// the end of the load with `--wal physical`: 22. That is stdin, stdout
-/// and stderr, the two listeners, the status file of the memory watch,
-/// three of the runtime, three Unix sockets for its signals and ten
-/// PostgreSQL connections. `--wal logical` held 19. With `--save-dir`,
-/// the lock file adds one for the life of Straum, and a save or a resume
-/// adds two at once: the temp file or the save file, and the directory
-/// (counted in the code on 2026-12-18, not measured: 25). Two more cover
-/// the root certificate file that a TLS connection reads when it starts,
-/// for the writer and the watchdog, which can connect at the same time.
+/// 2026-11-28 with PostgreSQL 18 and `--health-listen`, the logical
+/// stream held 19. With `--save-dir`, the lock file adds one for the
+/// life of Straum, and a save or a resume adds two at once: the temp file
+/// or the save file, and the directory (counted in the code on
+/// 2026-12-18, not measured). Two more cover the root certificate file
+/// that a TLS connection reads when it starts, for the writer and the
+/// watchdog, which can connect at the same time. The value keeps a margin
+/// above the measured 19 and these counts.
 pub const OWN_FILES: usize = 27;
 /// The connections `straum run` serves at once: each holds a file
 /// descriptor, and its answer within `max_answer_bytes`. With the health
@@ -432,16 +430,15 @@ fn to_tokio(listener: net::TcpListener) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-/// What Straum exits with on a signal during the last save: 0, as a clean
-/// stop. The save file of the save before stays valid, since a save is
-/// atomic.
-const SAVE_CUT_OFF: i32 = 0;
+/// What Straum exits with on a signal after the stop began: 0, as a
+/// clean stop. No save runs at a stop.
+const LATE_SIGNAL_EXIT: i32 = 0;
 
 /// Serves `app` on `listeners` on a tokio runtime of its own until SIGTERM,
 /// SIGINT or SIGHUP, then finishes the requests in flight, for at most
 /// [`DRAIN_DEADLINE`], and returns; a second signal returns at once. A
-/// signal after the return, during the last save of the caller, ends the
-/// process with [`SAVE_CUT_OFF`]. The caller stays synchronous, since only
+/// signal after the return ends the process at once with
+/// [`LATE_SIGNAL_EXIT`]. The caller stays synchronous, since only
 /// this crate runs tokio (ADR-0002). `stopping` runs when the first signal
 /// arrives; `named_hosts` and `limits` as for [`serve`].
 pub fn serve_until_signal(
@@ -482,8 +479,9 @@ pub fn serve_until_signal(
         second.await;
         Ok(())
     }));
-    // The caller saves now. New streams hear only the signals that come from
-    // here on. The runtime stays on a thread of its own, to hear them.
+    // The caller stops now, with no save. New streams hear only the
+    // signals that come from here on. The runtime stays on a thread of
+    // its own, to hear them.
     let last = {
         let _entered = runtime.enter();
         stop_signals()
@@ -492,7 +490,7 @@ pub fn serve_until_signal(
         Ok(mut last) if result.is_ok() => {
             thread::spawn(move || {
                 runtime.block_on(either_signal(&mut last));
-                std::process::exit(SAVE_CUT_OFF);
+                std::process::exit(LATE_SIGNAL_EXIT);
             });
         }
         // An answer still running on a blocking thread is not waited for.
@@ -539,8 +537,8 @@ async fn before_shutdown<T>(
     .await
 }
 
-/// The signals that stop Straum. SIGHUP acts as SIGTERM: a closed terminal
-/// must not skip the last save. Needs the runtime entered.
+/// The signals that stop Straum. SIGHUP acts as SIGTERM, so a closed
+/// terminal stops Straum as a clean stop does. Needs the runtime entered.
 fn stop_signals() -> io::Result<[Signal; 3]> {
     Ok([
         signal(SignalKind::terminate())?,

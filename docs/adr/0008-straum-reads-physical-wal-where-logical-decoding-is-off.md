@@ -1,6 +1,10 @@
 # ADR-0008: Straum reads physical WAL where logical decoding is off
 
-Status: Accepted 2026-11-14; revised 2026-12-18
+Status: Accepted 2026-11-14; revised 2026-12-19; superseded by ADR-0028
+
+The reload mode (ADR-0028) replaced the physical stream on 2026-12-19,
+and the code of the physical stream is removed. This record keeps the
+decision as it held until then. `git log` keeps the code.
 
 ## Context
 

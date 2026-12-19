@@ -28,12 +28,14 @@ Guide: https://janbjorge.github.io/straum/
 
 /// What `straum run --help` prints.
 pub(crate) const RUN_HELP: &str = "\
-usage: straum run FILE --wal logical|physical [flags]
+usage: straum run FILE [flags]
        straum run FILE --reload-every SECONDS [flags]
 
 Loads every table FILE names, follows their changes and answers asks over
-HTTP. SIGTERM, SIGINT or SIGHUP stops it. FILE is the spec. Any failure to load
-or follow ends it with exit 1, for whatever runs it to start it again.
+HTTP. SIGTERM, SIGINT or SIGHUP stops it. FILE is the spec. Without
+--reload-every it follows the logical stream through the publication.
+Any failure to load or follow ends it with exit 1, for whatever runs it
+to start it again.
 
 Each flag also reads a variable: --max-lag reads STRAUM_MAX_LAG. A flag
 on the line wins, and an empty variable is unset.
@@ -43,11 +45,9 @@ on the line wins, and an empty variable is unset.
                                alone, apart from asks (off)
   --allow-hosts NAME:PORT,...  the only Host names requests may name (on
                                loopback its names, else any)
-  --wal logical|physical       logical decoding through the publication, or
-                               the physical WAL wal_level replica writes;
-                               it or --reload-every is required
   --reload-every SECONDS       read every table again on this interval, in
-                               place of a WAL; the role needs only SELECT
+                               place of the logical stream; the role needs
+                               only SELECT
   --publication NAME           the publication straum plan made (straum)
   --dsn-file FILE              a file holding the DSN; else STRAUM_DSN,
                                else libpq's variables and defaults, as
@@ -59,32 +59,27 @@ on the line wins, and an empty variable is unset.
                                Straum stops (100000)
   --max-answer-rows ROWS       rows an ask may get before it is refused
                                (100000)
-  --max-page-memory BYTES      with --wal physical: rows held from the WAL
-                               before Straum stops (1Gi)
   --max-stream-memory BYTES    commits held while the tables load, or
                                one transaction's rows, before Straum
                                stops (1Gi)
   --max-memory BYTES           resident memory before Straum stops (off;
                                takes Ki, Mi, Gi or Ti)
-  --save-dir DIRECTORY         with --wal physical or --reload-every: where
-                               the save file goes, which a start reads
-                               (off)
-  --save-every SECONDS         with --wal physical: time from a save to
-                               the next one (300)
+  --save-dir DIRECTORY         with --reload-every: where each reload
+                               saves the store, which a start reads (off)
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-run
 ";
 
 /// What `straum plan --help` prints.
 pub(crate) const PLAN_HELP: &str = "\
-usage: straum plan FILE --wal logical|physical [flags]
+usage: straum plan FILE [flags]
        straum plan FILE --reload-every SECONDS [flags]
        straum plan FILE... --copy DIR
        straum plan FILE... --tables
 
-Prints the SQL that sets PostgreSQL up for FILE, the spec. With --wal
-logical: logical decoding, the role, its grants and the publication.
-With --wal physical or --reload-every: the role and its grants. With
+Prints the SQL that sets PostgreSQL up for FILE, the spec: logical
+decoding, the role, its grants and the publication. With
+--reload-every: the role and its grants. With
 a DSN, or a libpq variable that names the server or the sign-in, the
 role is the user that libpq signs in as, unless --role names another.
 Only that user gets libpq's password, from the DSN, PGPASSWORD or the
@@ -98,12 +93,9 @@ one CSV per table, with only the columns the specs read, in one
 read-only snapshot; load.sql runs on the destination and loads them.
 psql connects, so Straum reads no database.
 
-  --wal logical|physical
-                      the WAL straum run reads; it or --reload-every
-                      is required for the setup SQL
   --reload-every SECONDS
                       the interval at which straum run reads every
-                      table again, in place of a WAL
+                      table again, in place of the logical stream
   --publication NAME  the publication to make (straum)
   --role NAME         the role straum run connects as (libpq's user
                       with a DSN, PGHOST, PGUSER and the like, else straum)
@@ -119,7 +111,7 @@ Guide: https://janbjorge.github.io/straum/postgresql.html#1-run-the-setup-sql
 
 /// What `straum check --help` prints.
 pub(crate) const CHECK_HELP: &str = "\
-usage: straum check FILE --wal logical|physical [flags]
+usage: straum check FILE [flags]
        straum check FILE --reload-every SECONDS [flags]
 
 Checks PostgreSQL against FILE, the spec, as straum run does at its
@@ -127,10 +119,8 @@ start, then exits. It makes no replication slot and loads no rows. It
 logs each problem with its fix and exits with 1, or exits with 0 when
 it finds none. Run it before a deploy.
 
-  --wal logical|physical  the WAL straum run reads; it or --reload-every
-                          is required
   --reload-every SECONDS  the interval at which straum run reads every
-                          table again, in place of a WAL
+                          table again, in place of the logical stream
   --publication NAME      the publication straum run reads (straum)
   --dsn-file FILE         a file holding the DSN; else STRAUM_DSN, else
                           libpq's variables and defaults, as for psql

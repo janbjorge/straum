@@ -4,17 +4,15 @@ Status: Accepted 2026-12-18; revised 2026-12-19
 
 ## Context
 
-Both streams need more than `SELECT`. The logical stream needs logical
-decoding and a role with `REPLICATION`. Some managed PostgreSQL
-services do not give the `REPLICATION` attribute or logical decoding.
-Amazon RDS and Aurora give no role a physical stream, and an Azure test
-server refused one (postgresql.md, "Physical WAL on a managed
-service"). On such a server Straum could not start.
+The logical stream needs more than `SELECT`: logical decoding and a
+role with `REPLICATION`. Some managed PostgreSQL services do not give
+the `REPLICATION` attribute or logical decoding. On such a server
+Straum could not start.
 
 ## Decision
 
 `--reload-every SECONDS` selects the reload mode for `run`, `check`
-and `plan`. It does not go together with `--wal`. The role needs only
+and `plan`. The role needs only
 `SELECT`. Straum makes no slot, no publication and no replication
 connection, and it needs no `REPLICA IDENTITY`.
 
@@ -49,9 +47,15 @@ only the rounds before the first round that succeeds. Size
 
 With `--save-dir`, the reload mode saves after each swap, and a start
 serves a save that is younger than the interval (ADR-0027).
-`--save-every` does not go together with `--reload-every`. A standby
-is refused as the source, as for the streams. A
-`SQL_ASCII` database is refused, as for the streams.
+`--save-dir` without `--reload-every` is a usage error. A standby is
+refused as the source, as for the logical stream. A `SQL_ASCII`
+database is refused, as for the logical stream.
+
+The reload mode replaced the physical stream (ADR-0008) on 2026-12-19.
+That stream needed a role with `REPLICATION` too. On Amazon RDS and
+Aurora no role can open it, and an Azure test server refused it on
+2026-07-08. The reload mode needs only `SELECT`, on each server that
+Straum supports.
 
 Rejected:
 
@@ -60,7 +64,6 @@ Rejected:
   bits, so the position moves with no change. And a position that does
   not move does not prove that no row changed for the snapshot. Each
   check is one more thing to prove.
-- `--wal reload`. The reload mode reads no WAL.
 - A stop at each failed round. A round builds beside the served store,
   so a failure leaves no state to reset.
 
@@ -76,5 +79,5 @@ Rejected:
   vacuum for its time, and its `ACCESS SHARE` locks make a rewrite or
   a drop of a spec table wait.
 - A round needs memory for two stores.
-- The limits of the streams, such as `--max-retained-wal`, have no
-  effect in the reload mode.
+- The limits of the logical stream, such as `--max-retained-wal`, have
+  no effect in the reload mode.

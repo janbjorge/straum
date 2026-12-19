@@ -165,30 +165,6 @@ core. A patch held about 1 KB, and a `POST /ask` of the same ask
 
 </details>
 
-## Physical WAL
-
-`just wal-bench` measures how fast Straum reads the [physical
-write-ahead log (WAL)](postgresql.md#physical-wal). It captures the WAL
-of 1,000,000 trips copied, inserted, updated and deleted, then reads it
-again with no socket in the way. Straum's pipeline read 520 MiB/s, 3.5
-times the rate at which PostgreSQL wrote it. Straum skips the WAL of
-other tables by their block headers, at 6,200 MiB/s. Timings drift with
-the machine, so two tests in `crates/straum-pg/src/wal/pipeline/tests.rs`
-count allocations instead. One run on 2026-11-16.
-
-<details>
-<summary>Each phase</summary>
-
-| Phase | WAL | Records | Images | PostgreSQL wrote | Records read | Pipeline read | Rows/s | Against PostgreSQL | Pass-through read |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| copy | 128.1 MiB | 1,044,744 | 10 | 1.6 s | 2,989 MiB/s | 525 MiB/s | 4,100,208 | 6.4x | 7,411 MiB/s |
-| insert | 173.3 MiB | 2,033,148 | 3 | 1.1 s | 2,100 MiB/s | 538 MiB/s | 3,104,631 | 3.4x | 5,386 MiB/s |
-| update | 356.9 MiB | 3,008,774 | 13,447 | 2.3 s | 2,332 MiB/s | 538 MiB/s | 1,507,147 | 3.5x | 6,401 MiB/s |
-| delete | 137.7 MiB | 1,010,911 | 10,712 | 480.2 ms | 2,977 MiB/s | 457 MiB/s | 3,321,773 | 1.6x | 5,945 MiB/s |
-| all | 795.9 MiB | | | 5.4 s | 2,452 MiB/s | 520 MiB/s | 2,613,459 | 3.5x | 6,200 MiB/s |
-
-</details>
-
 ## Memory
 
 Memory follows [cells](how-it-works.md#cells), and the columns in
@@ -352,7 +328,6 @@ just taxi continuous    # and the continuous aggregates
 just taxi transactions  # one large transaction
 just taxi retention     # widths kept for a time
 just taxi subscribe     # subscriptions
-just wal-bench          # the physical WAL
 just taxi-month         # the wide key
 ```
 
@@ -361,7 +336,7 @@ Each needs Docker, a Rust toolchain, [just](https://just.systems) and
 into `bench/data/`, which git ignores. The loader pins the SHA-256 of
 each file, since these counts hold only for those bytes. `just
 postgres=17 taxi` picks another PostgreSQL major, and `just taxi
---help` lists the other modes and `--wal physical`.
+--help` lists the other modes.
 
 The runs are on an Apple M2 Pro with 16 GB: PostgreSQL 18.7 in Docker
 Desktop with 10 CPUs, and Straum's release build on the same machine.

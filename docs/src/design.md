@@ -94,14 +94,10 @@ exits 1; an
 accept that fails for one client's connection is passed by.
 
 `run_writer` logs a failed step's error and exits 1, and PostgreSQL
-drops the temporary slot as the connection closes. With `--save-dir`
-on a stream, `run` sets the flag of `Writer::stopper` after the asks
-in flight end, and waits 10 s at most for the writer thread to return.
-Except in a reload round ([A reload round](#a-reload-round)), Straum
-never retries inside the process: whatever runs it starts it again,
-and the new process loads afresh, resumes from the save file or serves
-it
-([States](deploy.md#states)).
+drops the temporary slot as the connection closes. Except in a reload
+round ([A reload round](#a-reload-round)), Straum never retries inside
+the process: whatever runs it starts it again, and the new process
+loads afresh or serves the save file ([States](deploy.md#states)).
 
 `straum plan --copy` writes the psql scripts that copy the spec's
 tables into another database (ADR-0015) and reads no database itself,
@@ -124,7 +120,7 @@ hosts or `load_balance_hosts=random` can't split a start between two
 servers.
 The next start picks again.
 
-With `--wal logical`, `Source::open` connects in replication mode and
+Without `--reload-every`, `Source::open` connects in replication mode and
 creates a temporary logical slot with `pgoutput` and `SNAPSHOT
 'export'`. When PostgreSQL makes no slot within the start's wait,
 `slot_wait` names the open transactions and ends the slot's session.
@@ -141,8 +137,7 @@ since its new file reads empty in the snapshot. Only then does the
 slot's connection send `START_REPLICATION` from L: PostgreSQL keeps an
 exported snapshot only until the next command on the slot's
 connection, so the plain connection must take it up first. The stream
-thread starts there and reads beside the loads, as the physical one
-does.
+thread starts there and reads beside the loads.
 
 `Source::open` returns the start and the snapshot's time, its `now()`
 (`Opened`). The writer advances the new store to that time
@@ -186,8 +181,7 @@ bytes; the writer's first `Stream::next` ends that, and from then 64
 commits, 200,000 changes or `--max-stream-memory` bytes bound it, so
 the thread reads nothing more until the writer has taken a backlog
 below them. An empty queue takes one commit of any size. While the
-queue is full, and while a physical stream waits after data definition
-language (DDL), the thread still confirms every second, so the server
+queue is full, the thread still confirms every second, so the server
 does not end the stream at its `wal_sender_timeout`. Each load checks
 after every batch that the stream has not failed. Any error on the way
 is a `Failure`, and Straum exits. A writer starts once; a failed one
@@ -197,40 +191,6 @@ The stream thread calculates each commit's queue size before it sends
 the commit. The queue keeps the byte and change counts beside the
 commit. The writer subtracts these counts without another scan of the
 rows, also when a failed load drops the commits before its error.
-
-### The physical start
-
-`--wal physical` (ADR-0008) has no snapshot tied to a slot, so it
-builds the meeting point itself. [The physical
-stream](how-it-works.md#the-physical-stream) says why it keeps pages.
-Straum reads the catalog on a plain connection and checks it, creates a
-temporary physical slot and waits for `pg_current_wal_flush_lsn()` to
-reach the slot's redo point. It reads each spec table's `Layout`
-(`physical::read_layouts`) after the slot exists, so a rewrite between
-the two is in the WAL it reads.
-
-The stream thread starts at once. `Records` cuts the bytes into
-records and passes by those of other tables' pages. A `Pipeline`
-(`wal/pipeline.rs`) of four stages takes each record: `Heap` keeps the
-pages, `Transactions` holds changes by transaction id (xid),
-`Publisher` turns each commit into the pgoutput messages the logical
-stream gets, and the same `Decoder` reads them. The pipeline reads no
-socket. When
-DDL changes a table, its layout comes in
-again through a closure given the DDL's xid, and
-`physical::read_layouts_seeing` reads it in a snapshot that sees that
-xid.
-
-Straum tries `pg_log_standby_snapshot()` to hurry the next list of
-running transactions, then waits for the consistent point: past the
-first `RUNNING_XACTS` record and every transaction it names. Only then
-does it begin the repeatable-read transaction, read
-`pg_current_snapshot()` and hand the snapshot to the stream thread
-(`Stream::see`). A snapshot blind to a commit the stream has already
-read gets `Sight::Blind`, and Straum takes another. Once a snapshot
-sees every commit the stream will skip, Straum checks the catalog again
-in it and holds the tables as the logical start does, and the load runs
-as above.
 
 ## The store
 
@@ -373,16 +333,14 @@ bounds a long batch. Then the lock is let go.
 The stream thread (`StreamThread`) reads ahead of the writer, as
 [Following](how-it-works.md#following) says. The decoder ends the
 stream on a transaction past `--max-transaction-rows`, or one whose
-rows hold more than `--max-stream-memory` bytes. The physical stream
-also ends past `--max-page-memory`. Either stream ends past
-`--max-stream-memory` while the tables load.
+rows hold more than `--max-stream-memory` bytes. The stream also ends
+past `--max-stream-memory` while the tables load.
 
 A writer can get stuck, under its lock or on a socket, and a stuck
 writer must not keep a slot that holds WAL back. So from when the slot
 is made until it ends, the watchdog (`watchdog.rs`) runs two threads.
 Its reader reads what the slot holds every second, on a connection of
-its own; for a physical slot it counts from where the slot was made,
-not from the redo point it keeps WAL from. Past `--max-retained-wal` it
+its own. Past `--max-retained-wal` it
 shuts the stream's sockets and the load's, then has PostgreSQL end the
 slot's session each second the slot is still there. Its clock touches
 no network at all: after 10 seconds without a reading, whatever the
@@ -631,8 +589,8 @@ answer can, for at most the 10 s of the drain.
 ## The save file
 
 A start without a save file loads each table again. With `--save-dir`,
-the binary gives the `Writer` a `Saved` port, and the writer saves the
-store and resumes from it, or serves it in the reload mode (ADR-0027).
+the binary gives the `Writer` a `Saved` port. In the reload mode, the
+writer saves the store and serves it at a start (ADR-0027).
 [The save file](save-file.md) tells why Straum has its own format,
 gives the layout to the byte and gives each step of a start.
 
@@ -642,11 +600,7 @@ with a check of each part, and makes each save durable (ADR-0026).
 in one section. A save of a reload puts its snapshot time in a second.
 
 In a start, `Source::origin` (`origin.rs` in `straum-pg`) gives the
-origin, and `decide` in `straum-app` (`resume.rs`) chooses a resume or
-a full load. For a resume, `Postgres::resume` in `straum-pg` streams
-from the saved redo point. `Postgres::redo` (`wal/redo.rs`) gives the
-safe redo point of a save, and the follow loop of the writer saves with
-it. In the reload mode, `serve` in `resume.rs` chooses a serve or a
+origin, and `serve` in `straum-app` (`resume.rs`) chooses a serve or a
 full load, with the clock of the server from `Source::clock`. Each
 step, each failure and each log line is in
 [A start from the save file](save-file.md#a-start-from-the-save-file),

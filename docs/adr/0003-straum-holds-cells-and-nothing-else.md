@@ -1,6 +1,6 @@
 # ADR-0003: Straum holds cells and nothing else
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-19
 
 ## Context
 
@@ -14,10 +14,10 @@ lone min cannot.
 
 Straum keeps aggregate cells keyed by rollup key and bucket, and
 nothing else: no raw rows, no column store, no log of changes. Beside
-them sits only what a join needs of a dim (ADR-0006) and, in physical
-mode, page state (ADR-0008). Outside the store, each subscription keeps
-the row key and a 128-bit hash of each row that it sent, but not the
-rows (ADR-0022). Beside the store, a ring of the last 1024 commits keeps
+them sits only what a join needs of a dim (ADR-0006). Outside the store,
+each subscription keeps the row key and a 128-bit hash of each row that
+it sent, but not the rows (ADR-0022). Beside the store, a ring of the
+last 1024 commits keeps
 the views and `date_bin` buckets that each commit touched, but no rows
 and no values (ADR-0024).
 

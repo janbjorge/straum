@@ -9,8 +9,8 @@
 """Straum on a copy of your tables, in Docker.
 
 Loads a copy made by `straum plan --copy` into a throwaway PostgreSQL
-with logical decoding on, or at wal_level replica with --wal physical,
-applies `straum plan` for the spec and the WAL, starts `straum run`
+with logical decoding on, or at wal_level replica with --reload-every,
+applies `straum plan` for the spec and the mode, starts `straum run`
 from the image and waits until it has loaded. Then it prints how to
 ask over HTTP and reach PostgreSQL, and opens `straum shell`. Leaving
 the shell removes both containers.
@@ -65,9 +65,8 @@ POSTGRES_PORT = 5432
 POSTGRES_MAJOR = os.environ.get("STRAUM_TEST_POSTGRES", "18")
 # A throwaway copy: a crash means running the script again, so the load
 # skips the fsyncs, timed checkpoints and autovacuum that keep a real
-# server safe. wal_level is set by --wal, so the plan needs no restart.
-# The load skips page images too, through ALTER SYSTEM, which a flag on
-# the command line would outrank when --wal physical turns them back on.
+# server safe. wal_level is set by --reload-every, so the plan needs no
+# restart. The load skips page images too, through ALTER SYSTEM.
 POSTGRES_FLAGS = (
     "max_wal_size=8GB",
     "checkpoint_timeout=1h",
@@ -76,8 +75,9 @@ POSTGRES_FLAGS = (
     "autovacuum=off",
     "maintenance_work_mem=512MB",
 )
-# The wal_level each --wal needs.
-WAL_LEVELS = {"logical": "logical", "physical": "replica"}
+# The lag that the reload mode gets for a round, on top of the interval.
+# /readyz gates only the first wait here; asks answer past the lag.
+ROUND_SECONDS = 60
 
 
 def main() -> int:
@@ -98,20 +98,13 @@ def run_stack(stack: "Stack", args: argparse.Namespace) -> None:
             raise SystemExit(f"try: straum plan --copy failed\n{planned.stderr}")
     # Planned before the load: the plan needs no database, so a spec it
     # refuses stops the run at once.
-    setup_sql = stack.run(STRAUM, "plan", SPEC_IN_IMAGE, "--wal", args.wal)
+    setup_sql = stack.run(STRAUM, "plan", SPEC_IN_IMAGE, *reload_flags(args))
     log(f"starting PostgreSQL {args.postgres} in stack {stack.name}")
     stack.up(POSTGRES)
     project = stack.name
     run_sql(project, "ALTER SYSTEM SET full_page_writes = off")
     run_sql(project, "SELECT pg_reload_conf()")
     load(project, args.data)
-    if args.wal == "physical":
-        # The physical stream rebuilds rows from page images, which the
-        # load skipped; after this checkpoint each page's next change
-        # brings it whole.
-        run_sql(project, "ALTER SYSTEM RESET full_page_writes")
-        run_sql(project, "SELECT pg_reload_conf()")
-        run_sql(project, "CHECKPOINT")
     applied = psql(project, "-q", "-v", "ON_ERROR_STOP=1", input_text=setup_sql)
     if applied.returncode:
         raise SystemExit("try: the plan's SQL failed, printed above")
@@ -161,10 +154,12 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--image", default=IMAGE, help=f"Straum image ({IMAGE})")
     parser.add_argument(
-        "--wal",
-        choices=sorted(WAL_LEVELS),
-        default="logical",
-        help="the WAL Straum reads: logical decoding's, or the physical WAL (logical)",
+        "--reload-every",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="read every table again on this interval, at wal_level replica;"
+        " 0 follows the logical stream (0)",
     )
     parser.add_argument(
         "--port",
@@ -242,9 +237,22 @@ def plan_copy_command(data: pathlib.Path) -> list[str]:
     ]
 
 
+def reload_flags(args: argparse.Namespace) -> list[str]:
+    """The flags of the reload mode, or none for the logical stream."""
+    if args.reload_every <= 0:
+        return []
+    return ["--reload-every", str(args.reload_every)]
+
+
 def compose_file(args: argparse.Namespace, password: str) -> str:
     """The stack's Compose file, as JSON, which Compose reads as YAML."""
-    settings = (f"wal_level={WAL_LEVELS[args.wal]}", *POSTGRES_FLAGS)
+    wal_level = "replica" if args.reload_every > 0 else "logical"
+    settings = (f"wal_level={wal_level}", *POSTGRES_FLAGS)
+    lag = (
+        ["--max-lag", str(args.reload_every + ROUND_SECONDS)]
+        if args.reload_every > 0
+        else []
+    )
     flags = [part for flag in settings for part in ("-c", flag)]
     # Straum alone is published, on loopback only, since the copy holds
     # your rows; the load and psql reach PostgreSQL through
@@ -273,8 +281,8 @@ def compose_file(args: argparse.Namespace, password: str) -> str:
             "command": [
                 "run",
                 SPEC_IN_IMAGE,
-                "--wal",
-                args.wal,
+                *reload_flags(args),
+                *lag,
                 "--listen",
                 f"0.0.0.0:{STRAUM_PORT}",
                 "--allow-hosts",

@@ -47,7 +47,7 @@ base with no shell and no package manager. It runs as user 65532.
 ```sh
 # Type the DSN, then press Ctrl-D. Only you can read the file.
 (umask 077; cat > straum.dsn)
-straum run usage.sql --wal logical --dsn-file straum.dsn
+straum run usage.sql --dsn-file straum.dsn
 ```
 
 The DSN has the password ([Connect](postgresql.md#2-connect)). A file
@@ -67,7 +67,7 @@ spec stays an argument.
 
 `straum plan usage.sql --tables` checks a spec and reads no database,
 so CI can check a spec before a deploy ([straum plan](cli.md#straum-plan)).
-`straum check usage.sql --wal logical` also checks it against the
+`straum check usage.sql` also checks it against the
 database, as a start does, and loads nothing
 ([straum check](cli.md#straum-check)).
 
@@ -275,8 +275,8 @@ speaks HTTP/2 to the browser removes this limit.
 *Loading turns Ready once every table is in. Ready turns Lagging past
 `--max-lag` and back when it catches up. Any failure, except a failed
 round of the [reload mode](#reload-mode), ends the process
-with exit 1, and the new process whatever runs Straum starts loads or
-resumes from a new slot. In the reload mode, it loads with no slot.
+with exit 1, and the new process whatever runs Straum starts loads
+from a new slot. In the reload mode, it loads with no slot.
 SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 
 | State | `/readyz` | Asks |
@@ -288,11 +288,6 @@ SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 | Stopping | No answer: the port is closed | Those in flight finish, for at most 10 s or until a second signal; new ones refused |
 
 Stopping ends with exit 0 ([straum run](cli.md#straum-run)).
-
-A start that [resumes from the save
-file](save-file.md#a-start-from-the-save-file) is in Loading too. It
-stays there until it has applied the commits up to where the server
-stood when the resume began. `/readyz` then says `not ready: loading`.
 
 While loading, `/readyz` names the table being read, its place among
 the tables, how much of PostgreSQL's estimate of its rows is read, and
@@ -450,17 +445,12 @@ Size `resources` by the cells the spec keeps
 ([Memory](performance.md#memory)), request equal to limit. A spec that
 [keeps its narrow widths for a
 time](spec.md#keeping-a-width-for-a-time) holds cells for a recent
-window, not the whole range. With
-`--wal physical`, the page memory comes on top: keep `maxPageMemory`
-well under the memory limit, or the pod is killed before Straum's own
-limit stops it.
+window, not the whole range.
 
 `maxMemory` (`--max-memory`, unset by default) bounds the whole
-process, cells and page memory alike. Set it a little under the memory
-limit, so Straum stops with a line naming it before the kernel kills
-the pod, or, on a shared host, something else. With `--wal physical`
-keep it above `maxPageMemory` plus the cells, or it stops Straum
-before the page memory limit can. The ask bodies that Straum reads, the
+process. Set it a little under the memory limit, so Straum stops with
+a line naming it before the kernel kills the pod, or, on a shared
+host, something else. The ask bodies that Straum reads, the
 answers that it has not sent yet and the subscriptions may hold a
 quarter of `maxMemory` ([Connections](#connections)).
 Without `maxMemory`, they may hold `maxStreamMemory`, on top of the
@@ -477,19 +467,16 @@ postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/e
 
 For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
 
-With `--wal physical` or `--reload-every`, `--save-dir` lets a restart
-start from a save file instead of a full load
-([straum run](cli.md#straum-run)). With `wal: physical` or
+With `--reload-every`, `--save-dir` lets a restart start from a save
+file instead of a full load ([straum run](cli.md#straum-run)). With
 `reloadEvery`, the chart passes `--save-dir /var/lib/straum` on an
 `emptyDir`. An `emptyDir` survives a restart of the container, but it
 goes with the pod, so a deploy still loads in full. With
-`save.enabled: false`, the chart saves nothing. With `wal: physical`,
-the chart passes `save.every`, `300` seconds by default, as
-`--save-every`.
+`save.enabled: false`, the chart saves nothing.
 
 Set `save.persistent` to put the save file on a PersistentVolumeClaim,
-so that a deploy resumes too. The claim is ReadWriteOnce and attaches
-to one node only. Thus the chart uses the `Recreate` strategy: the
+so that a deploy serves the save too. The claim is ReadWriteOnce and
+attaches to one node only. Thus the chart uses the `Recreate` strategy: the
 old pod stops before the new one starts, and asks get no answer until
 the new pod is ready. With `save.persistent`, `replicaCount` is 1 at
 most.

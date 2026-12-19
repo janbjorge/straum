@@ -9,9 +9,9 @@ use crate::{
 };
 
 /// `straum check` fails with exit 1 where a start would, and logs each
-/// problem. It passes once the setup is whole. `--wal` reaches the
-/// check: the physical WAL needs no publication. A role that may not
-/// stream fails it too, which no catalog read shows.
+/// problem. It passes once the setup is whole. `--reload-every` reaches
+/// the check: a reload needs no publication. A role that may not stream
+/// fails it too, which no catalog read shows.
 #[test]
 fn check_fails_where_a_start_would() {
     let pg = postgres();
@@ -19,25 +19,19 @@ fn check_fails_where_a_start_would() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     let publication = set_up(&pg, &spec, Some("CREATE PUBLICATION"));
-    let check = |wal: &str| {
-        let mut command = straum(&["check", "--wal", wal, &spec]);
-        output(command.env("STRAUM_DSN", pg.dsn("straum")))
-    };
+    let check = |mode: &[&str]| check_in(&pg, &spec, mode);
     let passed = (
         Some(0),
         format!("{spec}: the setup check found no problem\n"),
         String::new(),
     );
     let missing = "straum: publication straum does not exist; run the SQL straum plan prints\n";
-    assert_eq!(
-        check("logical"),
-        (Some(1), String::new(), missing.to_owned())
-    );
-    assert_eq!(check("physical"), passed);
+    assert_eq!(check(&[]), (Some(1), String::new(), missing.to_owned()));
+    assert_eq!(check(&["--reload-every", "60"]), passed);
     pg.psql(&publication[0]);
-    assert_eq!(check("logical"), passed);
+    assert_eq!(check(&[]), passed);
     pg.psql("ALTER ROLE straum NOREPLICATION");
-    let (code, stdout, stderr) = check("logical");
+    let (code, stdout, stderr) = check(&[]);
     assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
     assert!(stderr.contains("WAL sender"), "{stderr}");
 }
@@ -49,7 +43,7 @@ fn check_with(
     dsn: Option<&str>,
     variables: &[(&str, &str)],
 ) -> (Option<i32>, String, String) {
-    let mut command = straum(&["check", "--wal", "physical", spec]);
+    let mut command = straum(&["check", spec]);
     if let Some(dsn) = dsn {
         command.env("STRAUM_DSN", dsn);
     }
@@ -211,7 +205,7 @@ fn check_takes_reload_every() {
         String::new(),
     );
     assert_eq!(check_in(&pg, &spec, &["--reload-every", "60"]), passed);
-    let (code, stdout, stderr) = check_in(&pg, &spec, &["--wal", "logical"]);
+    let (code, stdout, stderr) = check_in(&pg, &spec, &[]);
     assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
 }
 

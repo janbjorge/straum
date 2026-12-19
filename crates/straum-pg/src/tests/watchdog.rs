@@ -20,7 +20,7 @@ use super::references::*;
 use super::support::*;
 use crate::Dsn;
 use crate::error::Error;
-use crate::source::{Postgres, Replication, parse_lsn};
+use crate::source::{Postgres, Replication};
 use crate::watchdog::{Closers, UNWATCHED, Verdict, Watchdog, Watching, past_limit};
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
 
@@ -202,37 +202,6 @@ fn ends_a_walsender_whose_client_reads_nothing() {
     assert!(matches!(watchdog.verdict(), Some(Verdict::Retained { .. })));
 }
 
-/// A physical slot keeps WAL from the redo point, before it was made;
-/// that WAL is the server's to recycle at its next checkpoint, so the
-/// watchdog counts only what came after. Past the limit after it, the
-/// slot still ends.
-#[test]
-fn counts_a_physical_slots_wal_from_where_it_was_made() {
-    let pg = postgres_at_replica(&tag());
-    let mut db = Db::new(&pg, "made", TABLES);
-    let dsn = reader(&mut db, &pg);
-    db.run("CHECKPOINT");
-    db.run(FILLER);
-    let mut owner = Connection::connect(&dsn, ConnectionKind::Replication).unwrap();
-    owner
-        .rows("CREATE_REPLICATION_SLOT straum_made TEMPORARY PHYSICAL (RESERVE_WAL)")
-        .unwrap();
-    let made = db.rows("SELECT pg_current_wal_lsn()::text");
-    let made = parse_lsn(made[0][0].as_deref().unwrap()).unwrap();
-    let watching = Watching {
-        max_retained_wal: SMALL_LIMIT_BYTES,
-        unwatched: UNWATCHED,
-    };
-    let watchdog =
-        Watchdog::start(&dsn, "straum_made", made, watching, Closers::default()).unwrap();
-    thread::sleep(ROUNDS);
-    assert_eq!(watchdog.verdict(), None, "older WAL counted");
-    assert_eq!(straum_slots(&mut db), 1, "the slot ended for older WAL");
-    db.run(FILLER_MORE);
-    assert_slot_goes(&mut db, "the slot outlived the limit");
-    assert!(matches!(watchdog.verdict(), Some(Verdict::Retained { .. })));
-}
-
 /// A writer that stops applying leaves the stream's thread answering the
 /// server with the same position, which keeps `wal_sender_timeout` from
 /// ever ending the session: only the watchdog ends the slot.
@@ -242,25 +211,18 @@ fn ends_a_logical_slot_a_stuck_writer_holds() {
     writer_stuck(&pg, "logicalstuck", Replication::Logical);
 }
 
-/// The same on the physical stream.
-#[test]
-fn ends_a_physical_slot_a_stuck_writer_holds() {
-    let pg = postgres_at_replica(&tag());
-    writer_stuck(&pg, "physicalstuck", PHYSICAL);
-}
-
 /// A watchdog that can't connect again ends the stream rather than leave
 /// the slot unwatched.
 #[test]
 fn ends_the_stream_when_the_watchdog_cannot_read_the_slot() {
-    let pg = postgres_at_replica(&tag());
+    let pg = postgres();
     watchdog_cut_off(&pg, "unwatched", Reconnect::Refused);
 }
 
 /// A watchdog whose session ends connects again, and the stream goes on.
 #[test]
 fn keeps_the_stream_when_the_watchdog_connects_again() {
-    let pg = postgres_at_replica(&tag());
+    let pg = postgres();
     watchdog_cut_off(&pg, "rewatched", Reconnect::Allowed);
 }
 
@@ -315,7 +277,7 @@ enum Reconnect {
 /// not, and checks the stream ends only when the watchdog can't come back.
 fn watchdog_cut_off(pg: &PostgresContainer, name: &str, reconnect: Reconnect) {
     let mut db = Db::new(pg, name, TABLES);
-    let mut source = source_over(reader(&mut db, pg), name, PHYSICAL);
+    let mut source = source_over(reader(&mut db, pg), name, Replication::Logical);
     source.guard.watching.unwatched = SHORT_UNWATCHED;
     let spec = db.spec(SPEC);
     source.open(&spec).unwrap();
@@ -379,7 +341,6 @@ fn reader(db: &mut Db, pg: &PostgresContainer) -> Dsn {
     db.run(
         "CREATE ROLE reader LOGIN REPLICATION PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO reader;
          GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reader;
-         GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO reader;
          CHECKPOINT",
     );
     pg.dsn_as("reader", "r")
@@ -594,41 +555,31 @@ fn forward_socket(mut client: TcpStream, target: u16, open: Arc<AtomicUsize>) {
 
 /// Once loading ends and streaming begins, the load connection's socket
 /// closes completely: the watchdog does not keep its cloned descriptor
-/// open for the life of the stream, on either logical or physical streams.
+/// open for the life of the stream.
 #[test]
 fn the_watchdog_releases_the_load_socket_when_streaming_starts() {
-    for (name, replication, during_load) in [
-        ("loadclose_logical", Replication::Logical, 3usize),
-        ("loadclose_physical", PHYSICAL, 4usize),
-    ] {
-        let pg = match replication {
-            Replication::Logical => postgres(),
-            Replication::Physical { .. } => postgres_at_replica(&tag()),
-            Replication::Reload { .. } => unreachable!("no case here reloads"),
-        };
-        let db = Db::new(&pg, name, TABLES);
-        let tracker = SocketTracker::to(pg.container.port);
-        let spec = db.spec(SPEC);
-        let mut source = source_over(tracker.dsn(), name, replication);
-        source.open(&spec).unwrap();
-        let wait = Wait::new(&format!("{name}: watchdog connection to open"));
-        while tracker.taken() < during_load {
-            wait.poll();
-        }
-        assert_eq!(tracker.open(), during_load, "{name}");
-
-        load_all(&mut source, &spec).unwrap();
-        source.next_commit(Duration::ZERO).unwrap();
-
-        let wait = Wait::within(
-            Duration::from_secs(2),
-            &format!("{name}: load socket to close"),
-        );
-        while tracker.open() != during_load - 1 {
-            wait.poll();
-        }
-        assert_eq!(tracker.open(), during_load - 1, "{name}");
+    let name = "loadclose_logical";
+    let during_load = 3;
+    let pg = postgres();
+    let db = Db::new(&pg, name, TABLES);
+    let tracker = SocketTracker::to(pg.container.port);
+    let spec = db.spec(SPEC);
+    let mut source = source_over(tracker.dsn(), name, Replication::Logical);
+    source.open(&spec).unwrap();
+    let wait = Wait::new("watchdog connection to open");
+    while tracker.taken() < during_load {
+        wait.poll();
     }
+    assert_eq!(tracker.open(), during_load);
+
+    load_all(&mut source, &spec).unwrap();
+    source.next_commit(Duration::ZERO).unwrap();
+
+    let wait = Wait::within(Duration::from_secs(2), "load socket to close");
+    while tracker.open() != during_load - 1 {
+        wait.poll();
+    }
+    assert_eq!(tracker.open(), during_load - 1);
 }
 
 /// When a WAL reading fails before the stream thread reports an error,

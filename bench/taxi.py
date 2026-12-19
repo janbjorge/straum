@@ -80,7 +80,8 @@ client can make the time to a patch longer.
 
 shell: leaves you in `straum shell` at the trips.
 
---wal physical has Straum read the physical WAL instead of logical decoding.
+--reload-every SECONDS has Straum read every table again on that interval
+instead of the logical stream, on a server at wal_level replica.
 
 Needs Docker, cargo and uv. Downloads go to bench/data, which git ignores.
 """
@@ -369,10 +370,11 @@ def main() -> int:
         "shell: open straum shell at the trips",
     )
     parser.add_argument(
-        "--wal",
-        choices=["logical", "physical"],
-        default="logical",
-        help="the WAL Straum reads (default logical)",
+        "--reload-every",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="read every table again on this interval; 0 follows the logical stream (default 0)",
     )
     parser.add_argument(
         "--subscriptions",
@@ -419,11 +421,11 @@ def main() -> int:
     environment["PGUSER"] = "straum"
     environment["PGHOST"] = "localhost"
     plan = subprocess.check_output(
-        [straum, "plan", SPEC, "--wal", args.wal], text=True, env=environment
+        [straum, "plan", SPEC, *reload_flags(args)], text=True, env=environment
     )
     password = secrets.token_hex(16)
     timescale = args.mode == "continuous"
-    service = postgres(password, args.wal, timescale)
+    service = postgres(password, args.reload_every > 0, timescale)
     with Stack("straum-taxi", {POSTGRES: service}) as stack:
         log(f"starting PostgreSQL in stack {stack.name}")
         stack.up(POSTGRES)
@@ -441,8 +443,7 @@ async def run(
     url = f"postgres://postgres:{password}@127.0.0.1:{port}/postgres"
     async with connected(url) as pg:
         # Set here, not on the command line, which ALTER SYSTEM can't
-        # override when --wal physical turns page images back on and when
-        # the load is done and commits flush again.
+        # override when the load is done and commits flush again.
         await pg.execute("ALTER SYSTEM SET full_page_writes = off")
         await pg.execute("ALTER SYSTEM SET synchronous_commit = off")
         await pg.execute("SELECT pg_reload_conf()")
@@ -457,20 +458,16 @@ async def run(
         # waited for.
         await pg.execute("ALTER SYSTEM RESET synchronous_commit")
         await pg.execute("SELECT pg_reload_conf()")
-        if args.wal == "physical":
-            # The physical stream rebuilds rows from page images, which the
-            # load skipped; after this checkpoint each page's next change
-            # brings it whole.
-            await pg.execute("ALTER SYSTEM RESET full_page_writes")
-            await pg.execute("SELECT pg_reload_conf()")
-            await pg.execute("CHECKPOINT")
         # The plan writes a statement a line, and ALTER SYSTEM can't share a
         # query string with others.
         for statement in superuser_statements(plan):
             await pg.execute(statement)
         await pg.execute(f"ALTER ROLE straum PASSWORD '{password}'")
         dsn = f"postgres://straum:{password}@127.0.0.1:{port}/postgres?sslmode=disable"
-        flags = ["--wal", args.wal]
+        flags = reload_flags(args)
+        if flags:
+            # --max-lag must be longer than the interval plus a round.
+            flags += ["--max-lag", str(args.reload_every + ROUND_SECONDS)]
         match args.mode:
             case "shell":
                 return await shell(straum, dsn, flags)
@@ -1429,14 +1426,27 @@ def print_table(rows: list, headers: list[str], align: str) -> None:
     )
 
 
-def postgres(password: str, wal: str, timescale: bool = False) -> dict:
+# The lag that the reload mode gets for a round, on top of the interval.
+# A round of the six months took about 13 s (docs/src/performance.md,
+# "A reload round on the trips").
+ROUND_SECONDS = 60
+
+
+def reload_flags(args: argparse.Namespace) -> list[str]:
+    """The flags of the reload mode, or none for the logical stream."""
+    if args.reload_every <= 0:
+        return []
+    return ["--reload-every", str(args.reload_every)]
+
+
+def postgres(password: str, reload: bool, timescale: bool = False) -> dict:
     # Reads see the defaults but for shared_buffers, sized as a server
     # would be. The rest only speed the load: no checkpoint midway and
     # memory for the index builds. run() turns page images and the flush
-    # per commit off for the load, and the flush back on after it. --wal
-    # physical is for a server at replica, the default, so it runs on one.
+    # per commit off for the load, and the flush back on after it. The
+    # reload mode is for a server at replica, the default, so it runs on one.
     settings = {
-        "wal_level": "replica" if wal == "physical" else "logical",
+        "wal_level": "replica" if reload else "logical",
         "shared_buffers": "2GB",
         "max_wal_size": "16GB",
         "checkpoint_timeout": "1h",

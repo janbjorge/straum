@@ -94,11 +94,11 @@ jobs:
       - if: ${{ matrix.coverage }}
         run: just cov all
 
-  # Both streams against PostgreSQL on every supported major: random
-  # workloads, the physical stream compared byte for byte with a logical
-  # slot and, under wal_level=replica, with SQL; the logical stream from a
-  # random start, with SQL. Each run tries new seeds; a re-run the same
-  # ones, and a failure names its seed.
+  # The logical stream and reload mode against PostgreSQL on every
+  # supported major: random workloads, with SQL from a random logical
+  # start and after each reload round, and the parts of a feed merged into
+  # the last answer. Each run tries new seeds; a re-run the same ones, and
+  # a failure names its seed.
   correctness:
     runs-on: ubuntu-latest
     # A run takes about 2 minutes. A test that waits on a step that never
@@ -359,7 +359,7 @@ jobs:
 
           ${fence}sh
           helm upgrade --install straum oci://ghcr.io/janbjorge/charts/straum --version $VERSION \\
-            --set dsn.existingSecret=straum-dsn --set wal=logical --set-file spec=spec.sql
+            --set dsn.existingSecret=straum-dsn --set-file spec=spec.sql
           ${fence}
 
           ## Verify

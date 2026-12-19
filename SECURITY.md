@@ -21,9 +21,8 @@ vulnerability. Put a proxy or a network policy in front
 
 The role of Straum has the `REPLICATION` attribute. A holder
 of the DSN can read every change in the database, past each grant and
-each row-level security policy. With `--wal physical` it can read every
-database on the server. Protect the DSN as you protect a superuser
-secret. This is not a vulnerability.
+each row-level security policy. Protect the DSN as you protect a
+superuser secret. This is not a vulnerability.
 
 These are in scope:
 

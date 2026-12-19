@@ -845,7 +845,7 @@ def setup(stack: Stack, straum: str, spec: pathlib.Path, password: str) -> None:
     # The plan takes only the role from these; it reaches no host.
     environment = run_environment(os.environ) | {"PGUSER": "straum", "PGHOST": "localhost"}
     plan = subprocess.run(
-        [straum, "plan", spec, "--wal", "logical"],
+        [straum, "plan", spec],
         env=environment,
         check=True,
         capture_output=True,
@@ -876,7 +876,7 @@ def serve(
     url = f"http://127.0.0.1:{port}"
     with output.open("w") as written:
         server = subprocess.Popen(
-            [straum, "run", spec, "--wal", "logical", "--listen", f"127.0.0.1:{port}"],
+            [straum, "run", spec, "--listen", f"127.0.0.1:{port}"],
             env=run_environment(os.environ) | {"STRAUM_DSN": dsn},
             stdout=written,
             stderr=subprocess.STDOUT,

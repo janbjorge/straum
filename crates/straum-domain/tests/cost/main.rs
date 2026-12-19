@@ -66,10 +66,9 @@ fn count_allocation() {
 }
 
 /// Counts the allocations of the thread that makes them, so tests running
-/// beside each other don't add to each other's counts. One of the two
-/// `unsafe` blocks in Straum, beside the WAL tests' allocator in
-/// `straum-pg`, settled in ADR-0013: `GlobalAlloc` is an unsafe trait, so
-/// no safe allocator can count.
+/// beside each other don't add to each other's counts. The one counting
+/// allocator in Straum, settled in ADR-0013: `GlobalAlloc` is an unsafe
+/// trait, so no safe allocator can count.
 struct Counting;
 
 // SAFETY: hands every call to `System` unchanged.

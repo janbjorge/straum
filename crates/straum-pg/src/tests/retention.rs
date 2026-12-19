@@ -86,14 +86,6 @@ fn a_kept_width_loads_with_its_horizon_at_the_snapshot() {
     loads_with_its_horizon(&pg, "retention", Db::writer);
 }
 
-/// The physical stream takes its snapshot after the stream is consistent,
-/// on a server that has no logical decoding.
-#[test]
-fn a_kept_width_loads_with_its_horizon_at_the_snapshot_on_the_physical_wal() {
-    let pg = postgres_at_replica(&tag());
-    loads_with_its_horizon(&pg, "retention_physical", Db::physical_writer);
-}
-
 /// Loads the trips through the writer `writer_of` makes, then checks the
 /// hours' horizon lies two days back from the server's clock as the load
 /// ran, and that the asks either side of it answer or are refused.

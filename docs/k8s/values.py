@@ -29,6 +29,10 @@ TRUTHY = {"1", "true", "yes"}
 TRIPS_SQL = pathlib.Path(__file__).resolve().parent / "trips.sql"
 SPEC = TRIPS_SQL.read_text()
 
+# The time that the chart's maxLag gives a round of the reload mode, on
+# top of the interval: maxLag must be longer than both (values.yaml).
+ROUND_SECONDS = 60
+
 
 def env_flag(environ: Mapping[str, str], name: str) -> bool:
     """Return True when `name` is set to 1, true or yes (case-insensitive)."""
@@ -61,10 +65,12 @@ def render(
         help="image tag (env: STRAUM_TAG, default: latest)",
     )
     parser.add_argument(
-        "--wal",
-        choices=("logical", "physical"),
-        default=env.get("STRAUM_WAL") or "logical",
-        help="WAL stream to read (env: STRAUM_WAL, default: logical)",
+        "--reload-every",
+        type=int,
+        default=env.get("STRAUM_RELOAD_EVERY") or "0",
+        metavar="SECONDS",
+        help="read every table again on this interval; 0 follows the logical"
+        " stream (env: STRAUM_RELOAD_EVERY, default: 0)",
     )
     parser.add_argument(
         "--persistent",
@@ -73,10 +79,10 @@ def render(
         help="put the save file on a PersistentVolumeClaim (env: STRAUM_PERSISTENT=1)",
     )
     args = parser.parse_args(argv)
-    if args.wal not in ("logical", "physical"):
-        parser.error(f"STRAUM_WAL must be logical or physical, not {args.wal!r}")
-    if args.persistent and args.wal != "physical":
-        parser.error("--persistent needs --wal physical")
+    if args.reload_every < 0:
+        parser.error("--reload-every takes whole seconds of 0 or more")
+    if args.persistent and args.reload_every == 0:
+        parser.error("--persistent needs --reload-every")
 
     repository = args.image or (LOCAL_IMAGE if args.local else OFFICIAL_IMAGE)
     pull_policy = "Never" if args.local else "IfNotPresent"
@@ -88,10 +94,13 @@ def render(
         f"  pullPolicy: {json.dumps(pull_policy)}",
         "dsn:",
         '  existingSecret: "straum-dsn"',
-        f"wal: {json.dumps(args.wal)}",
-        'maxPageMemory: "128Mi"',
         'maxStreamMemory: "128Mi"',
     ]
+    if args.reload_every:
+        lines += [
+            f"reloadEvery: {args.reload_every}",
+            f"maxLag: {args.reload_every + ROUND_SECONDS}",
+        ]
     if args.persistent:
         lines += [
             "save:",

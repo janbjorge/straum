@@ -135,8 +135,8 @@ class TraceDay:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Each other flag goes to bench/try_your_data.py, as --wal,"
-        " --image or --port.",
+        epilog="Each other flag goes to bench/try_your_data.py, as"
+        " --reload-every, --image or --port.",
     )
     parser.add_argument(
         "--out", type=pathlib.Path, required=True, help="the copy directory"

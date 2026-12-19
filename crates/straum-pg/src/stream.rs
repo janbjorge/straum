@@ -1,11 +1,11 @@
 //! The commit stream, read by a thread that owns the replication socket.
-//! The thread decodes commits ahead of the writer (`decode.rs` for the
-//! logical stream, `physical.rs` for the physical one) and queues them;
-//! `Stream::next` takes them off the queue for `source.rs`. Meanwhile the
-//! thread answers keepalives and reports the LSN (a WAL position) it has
-//! read in standby status updates, so PostgreSQL never times Straum out
-//! and may recycle that WAL: the slot is never streamed again. What the
-//! writer has applied goes to the lag instead (`report.rs`).
+//! The thread decodes commits ahead of the writer (`decode.rs`) and
+//! queues them; `Stream::next` takes them off the queue for `source.rs`.
+//! Meanwhile the thread answers keepalives and reports the LSN (a WAL
+//! position) it has read in standby status updates, so PostgreSQL never
+//! times Straum out and may recycle that WAL: the slot is never streamed
+//! again. What the writer has applied goes to the lag instead
+//! (`report.rs`).
 //! While the tables load the thread reads on and queues every commit, up
 //! to `--max-stream-memory` bytes of them; once the writer takes the first,
 //! the queue holds a few commits ahead of it, at most
@@ -22,13 +22,8 @@ use straum_app::{Commit, Lsn};
 use crate::decode::{self, Decoder};
 use crate::error::Error;
 use crate::pgoutput::{self, CopyMessage};
-use crate::physical::Replay;
 use crate::report::{Progress, Reported, next_report};
-use crate::unexpected::Unexpected;
 use crate::value;
-use crate::wal::pipeline::Sight;
-use crate::wal::redo::SafePoints;
-use crate::wal::transactions::{Consistency, TransactionSnapshot};
 use crate::wire::{Closer, Connection};
 
 /// How long a read waits before the thread checks whether a status update
@@ -46,38 +41,15 @@ const QUEUE: usize = 64;
 /// row limit would hold gigabytes. A commit bigger than this still goes
 /// in alone.
 const QUEUED_CHANGES: usize = 200_000;
-/// How long the thread waits for room in a full queue before trying again.
-const WAIT: Duration = Duration::from_millis(10);
 /// How long a failed stream may take to hand over its error once the
 /// queue has room: one wait for room, with time to spare.
 const FAILURE_WAIT: Duration = Duration::from_secs(5);
-
-/// What turns the stream's bytes into commits.
-pub(crate) enum Reader {
-    /// pgoutput messages from a logical slot.
-    Logical(Decoder),
-    /// WAL from a physical slot.
-    Physical(Box<Replay>),
-}
-
-impl Reader {
-    /// Holds part of a transaction it hasn't handed out.
-    fn in_transaction(&self) -> bool {
-        match self {
-            Reader::Logical(decoder) => decoder.in_transaction(),
-            Reader::Physical(_) => false,
-        }
-    }
-}
 
 /// The writer's end of the stream.
 pub(crate) struct Stream {
     commits: Receiver<Result<Queued, Error>>,
     shared: Arc<Shared>,
     closer: Closer,
-    /// Other connections the thread reads, closed with the stream so a
-    /// read blocked on one can't hold the join.
-    others: Vec<Closer>,
     thread: Option<JoinHandle<()>>,
     /// The last commit handed out. Asking for the next one means it is
     /// applied.
@@ -111,15 +83,6 @@ struct Shared {
     room_waiting: AtomicBool,
     room_lock: Mutex<()>,
     room_ready: Condvar,
-    /// A physical stream's state before its load: how far it is from
-    /// where every later commit is whole, the load's snapshot with the WAL
-    /// position it was taken at, for the thread to take, and what the
-    /// thread made of it.
-    consistency: Mutex<Consistency>,
-    snapshot: Mutex<Option<(TransactionSnapshot, Lsn)>>,
-    sight: Mutex<Option<Sight>>,
-    /// The redo points of a physical stream that a save can resume from.
-    safe: Mutex<SafePoints>,
 }
 
 impl Shared {
@@ -138,10 +101,6 @@ impl Shared {
             room_waiting: AtomicBool::new(false),
             room_lock: Mutex::new(()),
             room_ready: Condvar::new(),
-            consistency: Mutex::new(Consistency::Unknown),
-            snapshot: Mutex::new(None),
-            sight: Mutex::new(None),
-            safe: Mutex::new(SafePoints::default()),
         }
     }
 }
@@ -152,32 +111,18 @@ impl Stream {
     /// queued while the tables load, the stream fails.
     pub(crate) fn start(
         connection: Connection,
-        reader: Reader,
+        decoder: Decoder,
         start: Lsn,
         max_stream_memory: usize,
     ) -> Result<Stream, Error> {
         let shared = Shared::new(start);
-        Stream::spawn(connection, reader, start, shared, max_stream_memory)
-    }
-
-    /// As [`Stream::start`], for a resume that streams from `from` and
-    /// has every commit up to `skip_through` applied. No table loads.
-    pub(crate) fn resume(
-        connection: Connection,
-        reader: Reader,
-        from: Lsn,
-        skip_through: Lsn,
-        max_stream_memory: usize,
-    ) -> Result<Stream, Error> {
-        let shared = Shared::new(skip_through);
-        shared.loading.store(false, Ordering::Release);
-        Stream::spawn(connection, reader, from, shared, max_stream_memory)
+        Stream::spawn(connection, decoder, start, shared, max_stream_memory)
     }
 
     /// Starts the thread, which reports `from` until it reads past it.
     fn spawn(
         connection: Connection,
-        reader: Reader,
+        decoder: Decoder,
         from: Lsn,
         shared: Shared,
         max_stream_memory: usize,
@@ -187,11 +132,10 @@ impl Stream {
         let (commits, receiver) = mpsc::channel();
         let applied = Lsn(shared.applied.load(Ordering::Acquire));
         let loading = shared.loading.load(Ordering::Acquire);
-        let before_load = matches!(reader, Reader::Physical(_)) && loading;
         let shared = Arc::new(shared);
         let thread = StreamThread {
             connection,
-            reader,
+            decoder,
             commits,
             shared: Arc::clone(&shared),
             sent: from,
@@ -202,7 +146,6 @@ impl Stream {
             },
             last_report: Instant::now(),
             max_stream_memory,
-            before_load,
         };
         let thread = thread::Builder::new()
             .name("straum-stream".into())
@@ -211,23 +154,10 @@ impl Stream {
             commits: receiver,
             shared,
             closer,
-            others: Vec::new(),
             thread: Some(thread),
             applied,
             loaded: !loading,
         })
-    }
-
-    /// The newest redo point that a save at `applied` can resume from, if
-    /// the stream knows one (`wal/redo.rs`).
-    pub(crate) fn redo(&self, applied: Lsn) -> Option<Lsn> {
-        self.shared.safe.lock().ok()?.redo(applied)
-    }
-
-    /// Closes `other` too when the stream stops: a connection its thread
-    /// reads besides the stream's own.
-    pub(crate) fn close_too(&mut self, other: Closer) {
-        self.others.push(other);
     }
 
     /// The stream's error once its thread has failed, the commits queued
@@ -304,53 +234,6 @@ impl Stream {
     }
 }
 
-impl Stream {
-    /// For a physical stream: waits at most `wait` until every
-    /// transaction that commits from now on is whole in the WAL read, and
-    /// says how far it got. No commit comes before the load's snapshot, so
-    /// the queue holds at most the thread's error.
-    pub(crate) fn wait_consistent(&mut self, wait: Duration) -> Result<Consistency, Error> {
-        let deadline = Instant::now() + wait;
-        loop {
-            let consistency = self
-                .shared
-                .consistency
-                .lock()
-                .map_err(|_| Error::Stopped)?
-                .clone();
-            let left = deadline.saturating_duration_since(Instant::now());
-            if consistency == Consistency::Consistent || left.is_zero() {
-                return Ok(consistency);
-            }
-            match self.commits.recv_timeout(left.min(WAIT)) {
-                Ok(Err(error)) => return Err(error),
-                Ok(Ok(_)) => return Err(Error::Protocol(Unexpected::CommitBeforeSnapshot)),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(Error::Stopped),
-            }
-        }
-    }
-
-    /// For a physical stream: hands the thread the load's snapshot, taken
-    /// with the server's WAL at `at`, and says what it made of it.
-    pub(crate) fn see(&mut self, snapshot: TransactionSnapshot, at: Lsn) -> Result<Sight, Error> {
-        *self.shared.snapshot.lock().map_err(|_| Error::Stopped)? = Some((snapshot, at));
-        loop {
-            if let Some(sight) = self.shared.sight.lock().map_err(|_| Error::Stopped)?.take() {
-                return Ok(sight);
-            }
-            // A thread that stopped left its error in the queue.
-            if self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
-                return Err(match self.commits.try_recv() {
-                    Ok(Err(error)) => error,
-                    _ => Error::Stopped,
-                });
-            }
-            thread::sleep(WAIT);
-        }
-    }
-}
-
 impl Drop for Stream {
     /// Stops the thread and closes the connection, which drops the slot.
     fn drop(&mut self) {
@@ -360,9 +243,6 @@ impl Drop for Stream {
             drop(guard);
         }
         self.closer.close();
-        for other in &self.others {
-            other.close();
-        }
         if let Some(thread) = self.thread.take() {
             // A panic in the thread already reached the writer as a closed
             // queue.
@@ -371,10 +251,10 @@ impl Drop for Stream {
     }
 }
 
-/// The thread's end: the socket, the reader and what it has reported.
+/// The thread's end: the socket, the decoder and what it has reported.
 struct StreamThread {
     connection: Connection,
-    reader: Reader,
+    decoder: Decoder,
     commits: Sender<Result<Queued, Error>>,
     shared: Arc<Shared>,
     /// The bytes of commits the queue may hold while the tables load.
@@ -387,18 +267,11 @@ struct StreamThread {
     /// What the last report told the server, and what it knew applied.
     reported: Reported,
     last_report: Instant,
-    /// Set for a non-resumed physical stream until the load's snapshot is
-    /// accepted.
-    before_load: bool,
 }
 
 impl StreamThread {
     fn run(mut self) {
         if let Err(error) = self.serve() {
-            let error = match &self.reader {
-                Reader::Physical(replay) => error.removed_after(Lsn(replay.read())),
-                Reader::Logical(_) => error,
-            };
             self.fail(error);
         }
     }
@@ -412,9 +285,6 @@ impl StreamThread {
 
     fn serve(&mut self) -> Result<(), Error> {
         while !self.shared.stop.load(Ordering::Acquire) {
-            if self.before_load && !self.before_load()? {
-                return Ok(());
-            }
             // libpq takes the notices and settings a walsender may send at
             // any time; the end of the stream is an error.
             if let Some(data) = self.connection.try_read()?
@@ -429,65 +299,16 @@ impl StreamThread {
         Ok(())
     }
 
-    /// A physical stream says when it is consistent, and takes the load's
-    /// snapshot: the commits held that it didn't see go out. `false` once
-    /// the writer is gone.
-    fn before_load(&mut self) -> Result<bool, Error> {
-        let Reader::Physical(replay) = &mut self.reader else {
-            return Ok(true);
-        };
-        let mut consistency = self.shared.consistency.lock().map_err(|_| Error::Stopped)?;
-        if *consistency != Consistency::Consistent {
-            *consistency = replay.pipeline.consistency();
-        }
-        drop(consistency);
-        let taken = self
-            .shared
-            .snapshot
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .take();
-        let Some((snapshot, at)) = taken else {
-            return Ok(true);
-        };
-        let (sight, commits) = replay.pipeline.see(snapshot, at)?;
-        if matches!(sight, Sight::Through(_)) {
-            self.before_load = false;
-        }
-        *self.shared.sight.lock().map_err(|_| Error::Stopped)? = Some(sight);
-        self.deliver_commits(commits)
-    }
-
     /// `false` once the writer is gone.
     fn copy_data(&mut self, data: &[u8]) -> Result<bool, Error> {
         match pgoutput::copy_message(data)? {
-            CopyMessage::XLogData { start, bytes } => match &mut self.reader {
-                Reader::Logical(decoder) => {
-                    if let Some(commit) = decoder.feed(&pgoutput::decode(bytes)?)? {
-                        return self.deliver_commit(commit);
-                    }
+            CopyMessage::XLogData { bytes, .. } => {
+                if let Some(commit) = self.decoder.feed(&pgoutput::decode(bytes)?)? {
+                    return self.deliver_commit(commit);
                 }
-                // The wait after DDL holds this thread, so it answers
-                // the server there too.
-                Reader::Physical(replay) => {
-                    let commits = replay.feed(start, bytes, &mut || {
-                        if self.last_report.elapsed() >= REPORT_INTERVAL {
-                            let position = self.reported.position.0;
-                            self.connection.send_copy_data(&status_update(position))?;
-                            self.last_report = Instant::now();
-                        }
-                        Ok(())
-                    })?;
-                    let found = replay.pipeline.take_safe();
-                    if !found.is_empty() {
-                        let mut safe = self.shared.safe.lock().map_err(|_| Error::Stopped)?;
-                        safe.extend(found);
-                    }
-                    return self.deliver_commits(commits);
-                }
-            },
+            }
             CopyMessage::Keepalive { end, reply } => {
-                if !self.reader.in_transaction() {
+                if !self.decoder.in_transaction() {
                     self.idle = self.idle.max(Lsn(end));
                 }
                 if reply {
@@ -503,17 +324,6 @@ impl StreamThread {
     fn deliver_commit(&mut self, commit: Commit) -> Result<bool, Error> {
         self.sent = commit.lsn;
         self.deliver(Ok(commit))
-    }
-
-    /// Queues each commit in order. `false` once the writer is gone or the
-    /// stream is stopping.
-    fn deliver_commits(&mut self, commits: Vec<Commit>) -> Result<bool, Error> {
-        for commit in commits {
-            if !self.deliver_commit(commit)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// Queues the item, answering the server while the queue is full, in
@@ -598,17 +408,11 @@ impl StreamThread {
     /// Tells the server what is read, so it may recycle the WAL before
     /// it, and keeps what is applied for the lag.
     fn report(&mut self) -> Result<(), Error> {
-        // A physical keepalive may name WAL not read yet; the replay
-        // knows what it has read.
-        let idle = match &self.reader {
-            Reader::Logical(_) => self.idle,
-            Reader::Physical(replay) => Lsn(replay.read()),
-        };
         let progress = Progress {
             applied: Lsn(self.shared.applied.load(Ordering::Acquire)),
             sent: self.sent,
-            idle,
-            in_transaction: self.reader.in_transaction(),
+            idle: self.idle,
+            in_transaction: self.decoder.in_transaction(),
             loading: self.shared.loading.load(Ordering::Acquire),
         };
         self.reported = next_report(self.reported, progress);

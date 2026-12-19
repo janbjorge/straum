@@ -6,7 +6,7 @@ Status: Accepted 2026-11-20
 
 PostgreSQL is the only source Straum reads (ADR-0007), and the only
 one planned. But every way of following it (logical decoding, the
-physical WAL and the ways still to come) puts PostgreSQL's words
+reload mode and the ways still to come) puts PostgreSQL's words
 within reach of the core: LSNs, slots, xids, snapshots, type OIDs. Once
 `straum-app` or `straum-domain` holds one, a second source means
 rewriting the core, and the core is where the tests and the cost

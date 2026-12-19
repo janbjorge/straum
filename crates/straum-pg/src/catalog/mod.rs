@@ -31,7 +31,7 @@ mod standby;
 pub(crate) use followed::{
     Followed, Logical, column_versions, publication_version, still_followed,
 };
-pub(crate) use query::{labels, locked_tables, query};
+pub(crate) use query::{locked_tables, query};
 
 /// A spec table as PostgreSQL has it, ready to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,8 +170,6 @@ pub(crate) struct Catalog {
     /// The role Straum signed in as.
     pub(crate) role: String,
     pub(crate) wal_level: String,
-    pub(crate) full_page_writes: String,
-    pub(crate) wal_compression: String,
     pub(crate) server_encoding: String,
     /// `pg_is_in_recovery()`: a standby, which has no current WAL
     /// position to read.
@@ -212,8 +210,6 @@ pub(crate) struct Class {
     pub(crate) name: String,
     /// `pg_class.relkind`: `r` for a plain table.
     pub(crate) relkind: String,
-    /// `pg_class.relpersistence`: `u` for an unlogged table.
-    pub(crate) persistence: String,
     pub(crate) scope: ReadScope,
     /// `pg_class.relreplident`: `d`efault, `f`ull, `i`ndex or `n`othing.
     pub(crate) identity: String,
@@ -391,7 +387,6 @@ fn check_server(
         }));
     }
     // From 19, a logical slot turns logical decoding on under replica.
-    // The physical WAL holds every change from replica on (ADR-0008).
     let enough: &'static [&'static str] = match replication {
         Replication::Logical if !catalog.major().slot_turns_decoding_on() => &["logical"],
         _ => &["replica", "logical"],
@@ -419,30 +414,11 @@ fn check_server(
             }
             PublicationState::AllActions => {}
         },
-        Replication::Physical { .. } => {
-            if catalog.major().is_too_new_for_physical() {
-                problems.push(Problem::Server(ServerProblem::TooNewForPhysical {
-                    major: catalog.major(),
-                }));
-            }
-            // The first change to a page after a checkpoint must bring
-            // the page whole: deletes and updates name only a slot on it.
-            if catalog.full_page_writes != "on" {
-                problems.push(Problem::Server(ServerProblem::FullPageWrites {
-                    setting: catalog.full_page_writes.clone(),
-                }));
-            }
-            if catalog.wal_compression == "zstd" {
-                problems.push(Problem::Server(ServerProblem::WalCompressionZstd));
-            }
-        }
         Replication::Reload { .. } => {}
     }
-    // Pages hold text in the database's encoding, which the physical
-    // stream reads as UTF-8; a connection is sent text in it. SQL_ASCII
-    // keeps any byte, so the logical stream refuses it too.
-    let physical = matches!(replication, Replication::Physical { .. });
-    if catalog.server_encoding == "SQL_ASCII" || (physical && catalog.server_encoding != "UTF8") {
+    // A connection is sent text in the database's encoding. SQL_ASCII
+    // keeps any byte, so Straum refuses it.
+    if catalog.server_encoding == "SQL_ASCII" {
         problems.push(Problem::Server(ServerProblem::Encoding {
             encoding: catalog.server_encoding.clone(),
         }));
@@ -557,7 +533,7 @@ fn check_table(
     check_reads(class, catalog, &names, publication, replication, problems);
     // A missing publication is reported once, not per table.
     let published = match (&class.published, catalog.publication) {
-        // The physical WAL holds every table, every column.
+        // A reload reads every table, every column.
         _ if !logical => None,
         (Some(published), _) => Some(published.as_slice()),
         (None, PublicationState::Missing) => None,
@@ -576,7 +552,6 @@ fn check_table(
     let reader = ColumnReader {
         table: &names,
         major: catalog.major(),
-        replication,
         publication,
         class,
         published,
@@ -586,7 +561,7 @@ fn check_table(
     if problems.len() > before {
         return None;
     }
-    // The physical stream keeps old rows from the pages.
+    // A reload reads no old row.
     if logical && class.identity != "f" {
         problems.push(names.table_problem(TableProblem::ReplicaIdentity { kind }));
     }
@@ -626,10 +601,6 @@ fn check_reads(
             role: catalog.role.clone(),
         }));
     }
-    // An unlogged table writes no WAL; a publication refuses it.
-    if matches!(replication, Replication::Physical { .. }) && class.persistence == "u" {
-        problems.push(names.table_problem(TableProblem::Unlogged));
-    }
     if logical && class.row_filter {
         problems.push(names.table_problem(TableProblem::RowFilter {
             publication: publication.to_owned(),
@@ -644,7 +615,6 @@ struct ColumnReader<'a> {
     table: &'a TableNames,
     /// The server's major, which says what may publish a generated column.
     major: Major,
-    replication: Replication,
     publication: &'a str,
     class: &'a Class,
     /// The columns the publication sends; `None` when it sends all.
@@ -693,11 +663,6 @@ impl ColumnReader<'_> {
         let Some(column) = self.class.column(column_name) else {
             return Err(self.problem(column_name, ColumnProblem::Missing));
         };
-        // A virtual column's value is computed as it is read; the pages
-        // hold none.
-        if column.generated == "v" && matches!(self.replication, Replication::Physical { .. }) {
-            return Err(self.problem(column_name, ColumnProblem::Virtual));
-        }
         if let Some(published) = self.published
             && !published.contains(&column.name)
         {

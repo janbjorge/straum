@@ -28,11 +28,6 @@ manual_ok_err = "allow"
 needless_range_loop = "allow"
 explicit_counter_loop = "allow"
 
-[workspace.lints.rust]
-# cargo-llvm-cov sets cfg(coverage), which keeps the WAL benchmark out of
-# coverage.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
-
 [profile.release]
 lto = "thin"
 codegen-units = 1

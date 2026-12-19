@@ -44,35 +44,17 @@ rootCert:
   # rootCert.key is the key in that Secret that holds them.
   key: "ca.pem"
 
-# wal is the WAL straum reads: "logical", logical decoding through the
-# publication, or "physical", the WAL wal_level replica writes, for a server
-# that can't take the restart logical decoding needs. Run
-# `straum plan --wal physical` for its setup. Required without
-# reloadEvery: the chart assumes neither.
-wal: ""
-
 # reloadEvery, above 0, selects the reload mode: straum reads no WAL,
 # and reads every table again in one snapshot each reloadEvery seconds.
 # The chart passes it as --reload-every. The role then needs only SELECT
 # on the spec's tables; run `straum plan --reload-every SECONDS` for its
-# setup. Keep wal "" with it. Set maxLag above the interval plus the
-# time of a round, or /readyz turns off before each swap. A round holds
-# two stores in memory, so size maxMemory and resources.limits.memory
-# above two times the store, with a margin. The Memory section of the
-# guide's performance page gives the margin. save applies in this mode
-# too. 0,
-# the default, is off.
+# setup. Set maxLag above the interval plus the time of a round, or
+# /readyz turns off before each swap. A round holds two stores in
+# memory, so size maxMemory and resources.limits.memory above two times
+# the store, with a margin. The Memory section of the guide's
+# performance page gives the margin. 0, the default, follows the
+# logical stream: logical decoding through the publication.
 reloadEvery: 0
-
-# maxPageMemory, with wal "physical", is how many bytes of rows straum may
-# hold from the WAL, pages changed since the last checkpoint and changes of
-# open transactions, before it exits 1 and the pod restarts to load every
-# table again; with a Ki, Mi, Gi or Ti suffix. It comes on top of the
-# cells, and so do up to three times maxStreamMemory. At the defaults,
-# 256Mi and three times 256Mi fill 1Gi of the 4Gi memory limit, and leave
-# 3Gi for the cells. A bigger spec needs a bigger resources.limits.memory.
-# straum run without the flag takes 1Gi.
-maxPageMemory: "256Mi"
 
 # maxStreamMemory is how many bytes of commits straum may hold, read from
 # the stream ahead of the writer, and how many bytes of rows one
@@ -82,21 +64,20 @@ maxPageMemory: "256Mi"
 # writer. The queue and a transaction can each hold this much. Without
 # maxMemory, the ask bodies that straum reads, the answers that it has
 # not sent yet and the subscriptions can hold this much too. So up to
-# three times it comes on top of the cells, and of maxPageMemory with wal "physical": keep that under
+# three times it comes on top of the cells: keep that under
 # resources.limits.memory. The default, 256Mi, is a sixteenth of the
 # default 4Gi memory limit, so three times it leaves most of it for the
 # cells. straum run without the flag takes 1Gi.
 maxStreamMemory: "256Mi"
 
-# maxMemory is how much resident memory straum may hold, cells, page
-# memory and all, before it exits 1 with a line naming the limit, instead
-# of the kernel killing the pod with no word from straum; in bytes or with
-# a Ki, Mi, Gi or Ti suffix. Empty, the default, passes no limit. The
-# ask bodies that straum reads, the answers that it has not sent yet and
-# the subscriptions may hold a quarter of it. Set it a little under
-# resources.limits.memory. Keep three quarters of it above
-# twice maxStreamMemory plus the cells, and maxPageMemory too with wal
-# "physical". A spec too big for it fails each start.
+# maxMemory is how much resident memory straum may hold, cells and all,
+# before it exits 1 with a line naming the limit, instead of the kernel
+# killing the pod with no word from straum; in bytes or with a Ki, Mi,
+# Gi or Ti suffix. Empty, the default, passes no limit. The ask bodies
+# that straum reads, the answers that it has not sent yet and the
+# subscriptions may hold a quarter of it. Set it a little under
+# resources.limits.memory. Keep three quarters of it above twice
+# maxStreamMemory plus the cells. A spec too big for it fails each start.
 maxMemory: ""
 
 # listenAddress is the address straum serves HTTP on, port 8080 within
@@ -142,19 +123,19 @@ maxTransactionRows: 100000
 # whole in memory, so an ask whose answer has more is refused with 400.
 maxAnswerRows: 100000
 
-# save, with wal "physical" or reloadEvery, keeps the store in a save
-# file, so that a restart resumes, or serves the saved store, instead of
-# a full load. The chart passes --save-dir /var/lib/straum.
+# save, with reloadEvery, keeps the store in a save file, so that a
+# restart serves the saved store instead of a full load. The chart
+# passes --save-dir /var/lib/straum.
 # PostgreSQL stays the source of truth: each start checks the file
-# against the server, and loads in full when a check fails. With wal
-# "logical" the chart saves nothing.
+# against the server, and loads in full when a check fails. On the
+# logical stream the chart saves nothing.
 save:
   # save.enabled passes --save-dir. By default the save file is on an
   # emptyDir, which survives a restart of the container but not a deploy.
   enabled: true
   # save.persistent puts the save file on a PersistentVolumeClaim, so
-  # that a deploy resumes too. It takes wal "physical" or reloadEvery,
-  # and replicaCount 1 at most. The Deployment then uses the Recreate
+  # that a deploy serves the save too. It takes reloadEvery, and
+  # replicaCount 1 at most. The Deployment then uses the Recreate
   # strategy: the old pod stops before the new one starts, because a
   # ReadWriteOnce volume attaches to one node only. Asks get no answer
   # until the new pod is ready.
@@ -171,10 +152,6 @@ save:
   # user, 65532, can write it. Set null on OpenShift, where restricted-v2
   # assigns a group from the range of the project.
   fsGroup: 65532
-  # save.every is how many seconds straum waits from the end of a save,
-  # or from the start, to the next save. It passes --save-every, with wal
-  # "physical" only: the reload mode saves after each swap.
-  every: 300
 
 # replicaCount is how many pods run. Each holds its own replication slot
 # and walsender on PostgreSQL, so keep it low. In the reload mode, a pod

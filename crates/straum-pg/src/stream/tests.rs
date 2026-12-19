@@ -4,14 +4,18 @@ use super::*;
 
 use std::collections::VecDeque;
 
+use crate::test_rng::Rng;
 use crate::tests::support::{STREAM_MEMORY, later, scripted};
-use crate::wal::test_support::Rng;
+use crate::unexpected::Unexpected;
 use crate::wire::ConnectionKind;
 use straum_app::{Change, Drift};
 use straum_domain::{Datum, Identifier};
 
 /// Long enough that only a thread that stopped reading passes it.
 const STALL: Duration = Duration::from_secs(10);
+/// How long a test sleeps between looks, and the most a producer that
+/// waits for room may take to wake.
+const WAIT: Duration = Duration::from_millis(10);
 
 /// A commit of `count` inserts into one table.
 fn commit_of(count: usize) -> Commit {
@@ -50,7 +54,7 @@ fn ends(max_stream_memory: usize) -> (Stream, StreamThread) {
     let shared = Arc::new(Shared::new(Lsn(0)));
     let thread = StreamThread {
         connection,
-        reader: Reader::Logical(Decoder::new(Vec::new(), 1, STREAM_MEMORY)),
+        decoder: Decoder::new(Vec::new(), 1, STREAM_MEMORY),
         commits,
         shared: Arc::clone(&shared),
         max_stream_memory,
@@ -58,13 +62,11 @@ fn ends(max_stream_memory: usize) -> (Stream, StreamThread) {
         idle: Lsn(0),
         reported: Reported::at(Lsn(0)),
         last_report: Instant::now(),
-        before_load: false,
     };
     let stream = Stream {
         commits: receiver,
         shared,
         closer,
-        others: Vec::new(),
         thread: None,
         applied: Lsn(0),
         loaded: false,

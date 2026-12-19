@@ -297,12 +297,10 @@ open.
   truth" means PostgreSQL itself.
 - **Plain connection** (`Postgres::plain`): a connection beside the
   replication connection. One reads the WAL position each second, the
-  watchdog has its own, the load another, and the physical stream one
-  more for table layouts ([What Straum costs the
+  watchdog has its own, and the load another ([What Straum costs the
   server](postgresql.md#what-straum-costs-the-server)).
 - **WAL retained** (`Wal::retained`): bytes PostgreSQL keeps for the
-  slot, from where a physical slot was made
-  ([straum status](cli.md#straum-status)).
+  slot ([straum status](cli.md#straum-status)).
 - **Watchdog** (`SlotGuard`, `watchdog.rs`): two threads that end the
   stream when the slot holds more than `--max-retained-wal`, or when
   they get no reading of the slot for too long
@@ -349,39 +347,11 @@ open.
   (`--publication`).
 - **Replication slot**: the temporary slot each start creates; "the
   slot" in the guide.
-- **Replication** (`Replication`, `--wal`, `--reload-every`):
-  logical decoding or the physical WAL. `Reload` reads no WAL: each
-  **reload round** reads every table again.
-- **Physical stream** (`Physical`, `Replay`): the physical WAL turned
-  into pgoutput messages
-  ([The physical stream](how-it-works.md#the-physical-stream)).
-- **Redo point**: where a checkpoint's recovery starts; the first change
-  to a page after it carries a **full-page image**.
-- **Page state** (`Heap`, `Page`): the rows Straum keeps of each changed
-  page since the last redo point.
-- **Layout** (`Layout`): how a table's rows lie on its pages.
-- **Pipeline** (`wal::pipeline::Pipeline`): records to commits: page
-  state, transactions, publisher, decoder ([Start](design.md#start)).
-- **WAL record** (`wal::Record`): one WAL entry, written by one
-  **resource manager** (`xl_rmid`). One **passed by**
-  (`Interest::PassBy`) names only other relation files' pages, and the
-  reader skips it unchecked.
-- **Block reference** (`Block`): a page a record changes, by **relation
-  file** (`RelationFile`) and **block number** (`BlockNumber`).
-- **Slot on a page** (`SlotNumber`): a row's place on a heap page; not a
-  replication slot.
-- **xid** (`TransactionId`, `Xid`): a transaction id; a
-  **subtransaction** is a savepoint's own. `xact` is PostgreSQL's word.
-- **Running transactions** (`xact::Running`): the `RUNNING_XACTS`
-  record.
-- **Relcache invalidation** (`Invalidated`): a commit's note that a
-  table's catalog entry changed.
-- **Varlena** and **TOAST** (The Oversized-Attribute Storage Technique):
-  a value with a length header, and the table a long one moves to,
-  leaving a pointer. Such a value is **stored out of line**
-  (`Drift::OutOfLine`).
-- **WAL problem** (`wal::Problem`): WAL Straum can't read; it stops the
-  stream.
+- **Replication** (`Replication`, `--reload-every`): logical decoding,
+  or the reload mode. `Reload` reads no WAL: each **reload round**
+  reads every table again.
+- **Redo point**: where a checkpoint's recovery starts.
+- **xid** (`Xid`): a transaction id.
 - **Replication connection**: the session that creates the slot and
   streams; the load reads the slot's snapshot on a plain connection.
 - **LSN** (`Lsn`): log sequence number, a WAL position; a `Wal` reading
@@ -409,10 +379,6 @@ open.
 - **HEADER**: section 0: the LSN, the redo point, the timeline, the
   system identifier, the spec hash, the schema hash and the format
   fingerprint (ADR-0026).
-- **Safe redo point** (`wal::redo`, `Postgres::redo`): a checkpoint
-  redo point that a resume can stream from for a save at an applied
-  LSN. Each transaction open at that LSN got its xid after it
-  ([The save file](design.md#the-save-file), ADR-0027).
 - **Schema hash**: a SHA-256 hash of each spec table, its file node and
   each column and type, which PostgreSQL computes. HEADER holds it, and
   a start compares it with the server
@@ -441,15 +407,10 @@ open.
 - **Origin** (`Origin`): what the cells come from: the system
   identifier, the timeline, the spec hash, the format fingerprint and a
   hash of each spec table, column and type (ADR-0027).
-- **Resume** (`Start::Resume`, `decide`): a start that takes the cells
-  from the save file and streams from the saved redo point. It skips
-  each commit at or below the saved LSN. Only the physical stream
-  resumes (ADR-0027).
 - **Serve** (`serve`, `Step::Served`): a start of the reload mode
   that takes the store from the save file in place of the first load.
   The save must be younger than the interval on the clock of the
-  server. It holds the **snapshot time** of the store in place of a
-  redo point
+  server. It holds the **snapshot time** of the store
   ([A start in the reload mode](save-file.md#a-start-in-the-reload-mode),
   ADR-0027).
 
@@ -476,4 +437,3 @@ open.
 | state | `app::State`; `source::State`; cell state (`State`); running states | qualify in prose |
 | the crate for Straum SQL | `straum-notation` | `straum-sql` needs an `ALLOWED` change in `scripts/check-layers.py`; not done |
 | frame | the frame of an answer (ADR-0025); a save frame of a save file (`frame` in `straum-disk`, ADR-0026) | bare frame is an answer's; write "save frame" for the other |
-| slot | replication slot; a row's slot on a heap page (`SlotNumber`) | qualify: "replication slot", "slot on a page" |

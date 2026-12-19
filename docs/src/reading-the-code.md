@@ -24,10 +24,9 @@ it.
    applies the stream; `held.rs` reports what the store holds.
    `source.rs` is the trait PostgreSQL sits behind, and `saved.rs` the
    trait the save file sits behind; `lag.rs` keeps the write-ahead log
-   (WAL) readings `as_of` comes from. `resume.rs` holds `decide`,
-   which chooses at a start if Straum resumes from the save file or
-   loads in full, and `serve`, which makes that choice for a serve of
-   the reload mode.
+   (WAL) readings `as_of` comes from. `resume.rs` holds `serve`, which
+   chooses at a start of the reload mode if Straum serves the save file
+   or loads in full.
 4. `straum-libpq`: libpq, PostgreSQL's own client, behind a safe API.
    `lib.rs` is all of it but its tests, and holds every `unsafe` block
    of the client.
@@ -39,13 +38,7 @@ it.
    `straum-app`: it checks the setup (`catalog/`), reads the origin of a
    start (`origin.rs`), loads each table
    (`load.rs`), then hands a thread the stream (`stream.rs`), which
-   reads pgoutput (`pgoutput.rs`, `decode.rs`) or the physical WAL
-   (`physical.rs`, `wal/`). For `wal/`, read `wal.rs` first, then the
-   files in the order bytes pass through them: `reader.rs` (pages into
-   records), `record.rs` (one record), `heap.rs` and `heap/` (row
-   changes), `xact.rs` and `transactions.rs` (commits), `messages.rs`
-   and `tuple.rs` (messages and values), `pipeline.rs` (all of it in a
-   row), `redo.rs` (the redo point that a save resumes from).
+   reads pgoutput (`pgoutput.rs`, `decode.rs`).
 7. `straum-http`: serves asks, subscriptions and status over HTTP.
    `lib.rs` is the server loop; `routes.rs` picks the handler for each
    request, once `host.rs` has checked its `Host` header.
@@ -84,4 +77,4 @@ review holds the rest.
 | `[lints] workspace = true` in each crate | Lint settings of one crate |
 | Names and signatures from the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) | |
 | Functions under 70 lines, files under 1000 | |
-| `unsafe` only in `straum-libpq`, each block with a `SAFETY` line, and in the two counting allocators, of the cost tests and the WAL tests | `unsafe` anywhere else, macros of our own |
+| `unsafe` only in `straum-libpq`, each block with a `SAFETY` line, and in the counting allocator of the cost tests | `unsafe` anywhere else, macros of our own |

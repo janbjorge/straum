@@ -107,9 +107,8 @@ fn hashed(
 /// it. The schema hash covers each spec table in the order of the spec:
 /// its OID, its file node and its replica identity, then each column
 /// with its number, name and type, dropped columns too. A rewrite of a
-/// table, such as `VACUUM FULL` or `TRUNCATE`, gives a new file node,
-/// so the physical WAL names the table differently. A table that is not
-/// there still adds its name.
+/// table, such as `VACUUM FULL` or `TRUNCATE`, gives a new file node.
+/// A table that is not there still adds its name.
 fn hashes(spec: &Spec) -> String {
     let mut names = Vec::new();
     for name in table_names(spec) {

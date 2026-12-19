@@ -1,6 +1,6 @@
 # ADR-0004: Specs are a strict PostgreSQL CREATE VIEW subset
 
-Status: Accepted 2026-11-10; revised 2026-11-24
+Status: Accepted 2026-11-10; revised 2026-12-19
 
 ## Context
 
@@ -118,6 +118,6 @@ PeerDB do, was rejected as inference.
   zones are out; a zone over `timestamp` has no instant.
 - A null-ness key keys cells on two values, not a column's cardinality.
 - Enum labels sort as text. `ADD VALUE` costs nothing; `RENAME VALUE`
-  is not streamed and stops Straum (ADR-0009): the physical stream at
-  the rename's commit, the logical one at the next reading of the WAL.
+  is not streamed and stops the logical stream at the next reading of
+  the WAL (ADR-0009).
   An unmapped type OID stops it too. Two enum columns can't be joined.

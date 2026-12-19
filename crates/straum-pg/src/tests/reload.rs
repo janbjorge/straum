@@ -404,8 +404,9 @@ fn a_reload_counts_its_rows() {
 
 /// A reload reads its origin on a plain connection, which a role with
 /// only `SELECT` may open, and it resumes nothing. The origin names the
-/// server as a superuser reads it, and an added column changes only the
-/// schema hash.
+/// server as a superuser reads it. An added column and a rewrite of a
+/// table change only the schema hash, and another spec changes the spec
+/// hash.
 #[test]
 fn the_origin_of_a_reload_is_the_identity_of_the_server() {
     let pg = postgres();
@@ -432,6 +433,14 @@ fn the_origin_of_a_reload_is_the_identity_of_the_server() {
             ..origin
         }
     );
+    db.run("VACUUM FULL $S.trips");
+    let rewritten = source.origin(&spec).unwrap();
+    assert_ne!(rewritten.schema, altered.schema);
+    assert_eq!(rewritten.spec_hash, origin.spec_hash);
+    let other = db.spec(&SPEC.replace("'1 hour', '1 day'", "'1 hour'"));
+    let respecified = source.origin(&other).unwrap();
+    assert_ne!(respecified.spec_hash, rewritten.spec_hash);
+    assert_eq!(respecified.system, origin.system);
     no_replication(&mut db);
     let resumed = source.resume(&spec, Lsn(1), Lsn(1)).unwrap_err();
     assert_eq!(resumed.to_string(), "a reload does not resume");

@@ -105,10 +105,12 @@ def parse_args(
         help="image tag (env: STRAUM_TAG, default: latest)",
     )
     parser.add_argument(
-        "--wal",
-        choices=("logical", "physical"),
-        default=env.get("STRAUM_WAL") or "logical",
-        help="WAL stream to read (env: STRAUM_WAL, default: logical)",
+        "--reload-every",
+        type=int,
+        default=env.get("STRAUM_RELOAD_EVERY") or "0",
+        metavar="SECONDS",
+        help="read every table again on this interval; 0 follows the logical"
+        " stream (env: STRAUM_RELOAD_EVERY, default: 0)",
     )
     parser.add_argument(
         "--persistent",
@@ -127,16 +129,16 @@ def parse_args(
         help="delete the namespace and everything in it",
     )
     args = parser.parse_args(argv)
-    if args.wal not in ("logical", "physical"):
-        parser.error(f"STRAUM_WAL must be logical or physical, not {args.wal!r}")
-    if args.persistent and args.wal != "physical":
-        parser.error("--persistent needs --wal physical")
+    if args.reload_every < 0:
+        parser.error("--reload-every takes whole seconds of 0 or more")
+    if args.persistent and args.reload_every == 0:
+        parser.error("--persistent needs --reload-every")
     return args
 
 
 def values_argv(args: argparse.Namespace) -> list[str]:
     """Forward the chart value flags from `args` to docs/k8s/values.py."""
-    forwarded = ["--tag", args.tag, "--wal", args.wal]
+    forwarded = ["--tag", args.tag, "--reload-every", str(args.reload_every)]
     if args.local:
         forwarded.append("--local")
     if args.image:

@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-18
+Status: Accepted 2026-11-10; revised 2026-12-19
 
 ## Context
 
@@ -21,22 +21,20 @@ format.
 `straum-pg` connects through libpq, PostgreSQL's own C client, built
 from source and linked static (`straum-libpq`). libpq does the
 connection, the sign-in, TLS, the queries and the copies; Straum
-decodes pgoutput v1, binary `COPY` and the WAL itself. Its own client
+decodes pgoutput v1 and binary `COPY` itself. Its own client
 was dropped on 2026-12-01. The slot is temporary.
 It exports its snapshot, and a plain connection takes that up and
 reads the catalog and the first load in it, so load and stream meet at
 one point. The slot's connection starts streaming only once the
 snapshot is taken up, since PostgreSQL keeps it only until that
 connection's next command; from then on the stream thread reads beside
-the load, as the physical stream's does. Another plain connection reads
+the load. Another plain connection reads
 the WAL position. Until 2026-11-23 the load ran on the slot's own
 connection, in a transaction that used its snapshot, and nothing read
 the slot until the last load.
 
 A start runs from one `Source::open` to the next, or to the end of the
-process. Each open makes a new slot and a new snapshot. An open of
-the physical stream that resumes from the save file takes no snapshot
-and loads nothing (ADR-0027).
+process. Each open makes a new slot and a new snapshot.
 `straum check` is a start of its own. The first connection of a start
 picks the server. libpq picks it from a list of hosts, the addresses of
 a host name or `load_balance_hosts=random`. Each later connection of
@@ -76,8 +74,8 @@ PostgreSQL is the only source: `straum-pg` is the one adapter behind
 `Source`, and `straum` the one binary. Demos and benchmarks run on a
 throwaway PostgreSQL holding the taxi trips, through `bench/taxi.py`.
 
-Straum runs on PostgreSQL 17 and newer, and the physical stream on 17
-to 19 (ADR-0008). The start check refuses older servers, naming the
+Straum runs on PostgreSQL 17 and newer. The start check refuses older
+servers, naming the
 floor. CI runs 17, 18 and
 19, picked by `STRAUM_TEST_POSTGRES`; locally 18.
 Tests start PostgreSQL with `docker compose`, one project per test,
@@ -96,7 +94,7 @@ parser for the physical stream (ADR-0008).
   address then fails at its next connection.
 - The build compiles libpq and OpenSSL from C, and stays static
   (ADR-0012). Straum owns only the protocol work on bytes: binary
-  `COPY`, pgoutput, keepalives and the WAL (ADR-0002). Each sign-in
+  `COPY`, pgoutput and keepalives (ADR-0002). Each sign-in
   method of libpq works but two: GSSAPI and OAuth. `pq-src` defines no
   `ENABLE_GSS` and builds no libcurl for OAuth. The DSN is any
   connection string of libpq's. libpq takes each key that it leaves

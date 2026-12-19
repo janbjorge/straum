@@ -7,8 +7,8 @@ no user asked for it. This record keeps the design.
 
 ## Context
 
-Both streams need what a server may not give: logical decoding a
-`wal_level` change, the physical stream the replication attribute.
+The logical stream needs what a server may not give: a `wal_level`
+change and the replication attribute.
 Triggers need neither, and see whole rows, old and new. But a trigger
 runs in the app's transaction: its error fails the app's write, and a
 column it names ties it to the table's migrations. On PostgreSQL 18 a

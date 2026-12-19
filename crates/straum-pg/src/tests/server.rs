@@ -68,7 +68,7 @@ fn refuses_synchronous_standby_names_that_name_straum() {
 }
 
 /// A `synchronous_standby_names` reloaded while Straum streams could
-/// name its connection too: the reading of the WAL finds it, and either
+/// name its connection too: the reading of the WAL finds it, and the
 /// stream stops. One that names other standbys keeps the stream. The
 /// test's commits wait for no standby.
 #[test]
@@ -76,41 +76,31 @@ fn a_synchronous_standby_names_reloaded_stops_the_stream() {
     let named = "synchronous_standby_names is '*', which names Straum's connection, \
                  application_name straum: a commit only Straum confirmed could be lost on \
                  failover; name your standbys there, not * or straum";
-    for physical in [false, true] {
-        let pg = if physical {
-            postgres_at_replica(&tag())
-        } else {
-            postgres()
-        };
-        let mut db = Db::new(&pg, "syncreload", TABLES);
-        let mut writer = if physical {
-            db.physical_writer(SPEC)
-        } else {
-            db.writer(SPEC)
-        };
-        started(&mut writer);
-        db.run("SET synchronous_commit = local");
-        let mut rng = Rng::new(5);
-        let mut trip = 0;
-        reload_standby_names(&mut db, "FIRST 1 (replica1)");
-        let kept = Instant::now();
-        while kept.elapsed() < Duration::from_secs(2) {
-            trip += 1;
-            db.run(&rng.trip(trip));
-            applied(&mut writer);
-        }
-        reload_standby_names(&mut db, "*");
-        let wait = Wait::new("the writer to stop");
-        let error = loop {
-            wait.check();
-            trip += 1;
-            db.run(&rng.trip(trip));
-            if let Err(error) = writer.step() {
-                break error.to_string();
-            }
-        };
-        assert_eq!(error, named, "physical {physical}");
+    let pg = postgres();
+    let mut db = Db::new(&pg, "syncreload", TABLES);
+    let mut writer = db.writer(SPEC);
+    started(&mut writer);
+    db.run("SET synchronous_commit = local");
+    let mut rng = Rng::new(5);
+    let mut trip = 0;
+    reload_standby_names(&mut db, "FIRST 1 (replica1)");
+    let kept = Instant::now();
+    while kept.elapsed() < Duration::from_secs(2) {
+        trip += 1;
+        db.run(&rng.trip(trip));
+        applied(&mut writer);
     }
+    reload_standby_names(&mut db, "*");
+    let wait = Wait::new("the writer to stop");
+    let error = loop {
+        wait.check();
+        trip += 1;
+        db.run(&rng.trip(trip));
+        if let Err(error) = writer.step() {
+            break error.to_string();
+        }
+    };
+    assert_eq!(error, named);
 }
 
 /// Sets `synchronous_standby_names` to `setting` and returns once a

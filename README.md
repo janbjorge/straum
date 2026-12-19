@@ -149,14 +149,12 @@ says when one of them fits better.
 Straum runs against PostgreSQL 17 or newer as shipped. It needs a role
 with `SELECT` and a publication, so managed services work. The [reload
 mode](https://janbjorge.github.io/straum/postgresql.html#reload-mode)
-needs only `SELECT`. `--wal physical` reads the write-ahead log (WAL) a
-server you run already writes; RDS, Aurora and Cloud SQL do not hand
-out that stream
+needs only `SELECT`
 ([setup](https://janbjorge.github.io/straum/postgresql.html)).
 
 Straum keeps no table rows on disk. Each start loads the tables again,
-unless `--save-dir` lets the physical stream resume, or the reload
-mode serve the store, from a save file. A crash leaves no slot behind
+unless `--save-dir` lets the reload mode serve the store from a save
+file. A crash leaves no slot behind
 that holds WAL. Straum is not a SQL engine,
 a replica or a cache, and answers only what its spec declares.
 

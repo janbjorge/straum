@@ -8,15 +8,13 @@
 //! the tests are split by subject: `serve.rs` a Straum serving a database
 //! through every command, `stops.rs` how it fails and stops, `plan.rs`
 //! `straum plan`, `check.rs` `straum check`, `inspect.rs` `straum inspect`
-//! on a save file, `resume.rs` a restart from the save file,
-//! `resume_random.rs` restarts on random workloads, and `usage.rs` help,
-//! usage and errors.
+//! on a save file, `resume.rs` a reload restart that serves the save
+//! file, and `usage.rs` help, usage and errors.
 
 mod check;
 mod inspect;
 mod plan;
 mod resume;
-mod resume_random;
 mod serve;
 mod stops;
 mod usage;
@@ -41,10 +39,6 @@ use std::time::{Duration, Instant};
 mod compose;
 
 use compose::{Service, Stack, tag};
-
-// The unit tests of every crate draw their numbers from this file; it uses std alone.
-#[path = "../../../straum-domain/src/test_rng.rs"]
-mod test_rng;
 
 const STRAUM: &str = env!("CARGO_BIN_EXE_straum");
 
@@ -370,9 +364,8 @@ impl Drop for Running {
 }
 
 /// The statements of `plan` that a superuser runs: each one that is not a
-/// comment, and the superuser lines that give the role replication and
-/// `pg_log_standby_snapshot`. The server already has `wal_level`, and no
-/// test needs `BYPASSRLS`.
+/// comment, and the superuser line that gives the role replication. The
+/// server already has `wal_level`, and no test needs `BYPASSRLS`.
 pub(crate) fn as_superuser(plan: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     for line in plan.lines() {
@@ -380,8 +373,8 @@ pub(crate) fn as_superuser(plan: &str) -> Vec<&str> {
             Some(superuser) => superuser,
             None => line,
         };
-        let superuser_line = statement.starts_with("GRANT EXECUTE")
-            || (statement.starts_with("ALTER ROLE") && statement.ends_with(" REPLICATION;"));
+        let superuser_line =
+            statement.starts_with("ALTER ROLE") && statement.ends_with(" REPLICATION;");
         if superuser_line || !(line.is_empty() || line.starts_with("--")) {
             statements.push(statement);
         }
@@ -394,7 +387,7 @@ pub(crate) fn as_superuser(plan: &str) -> Vec<&str> {
 /// returns. The role `straum` gets its password from the DSN the plan
 /// reads, the one `straum run` connects with after.
 fn set_up(pg: &PostgresContainer, spec: &str, hold: Option<&str>) -> Vec<String> {
-    let mut plan = straum(&["plan", "--wal", "logical", spec]);
+    let mut plan = straum(&["plan", spec]);
     plan.env("STRAUM_DSN", pg.dsn("straum"));
     let (code, plan, _) = output(&mut plan);
     assert_eq!(code, Some(0));

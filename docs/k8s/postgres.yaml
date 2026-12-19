@@ -1,6 +1,6 @@
 # Try Straum on a local Kubernetes cluster (1.30 or newer).
 # Starts PostgreSQL 18, creates the straum-dsn Secret, and loads one month
-# of New York taxi trips with the setup SQL for logical and physical WAL.
+# of New York taxi trips with the setup SQL of the logical stream.
 # Run `just k8s` to apply this file and install the chart. Run
 # `just k8s --help` for the flags, and `just k8s --down` to remove all.
 apiVersion: v1
@@ -27,8 +27,6 @@ data:
     ALTER ROLE "straum" REPLICATION;
     GRANT USAGE ON SCHEMA "public" TO "straum";
     GRANT SELECT ON "public"."taxi_zones", "public"."yellow_trips" TO "straum";
-    -- Lets --wal physical start without waiting for the next checkpoint. This demo runs as a superuser:
-    GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
     -- fact trips: Straum needs the old row of every update and delete; inserts cost no more.
     ALTER TABLE "public"."yellow_trips" REPLICA IDENTITY FULL;
     -- dim taxi_zones: Straum holds its key and the columns the views read, and follows it.

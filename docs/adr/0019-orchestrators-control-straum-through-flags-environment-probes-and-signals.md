@@ -1,6 +1,6 @@
 # ADR-0019: Orchestrators control Straum through flags, the environment, probes and signals
 
-Status: Accepted 2026-11-26; revised 2026-12-18
+Status: Accepted 2026-11-26; revised 2026-12-19
 
 ## Context
 
@@ -31,23 +31,21 @@ the flag's error. An empty variable is unset, as an empty `STRAUM_URL`
 is, because a template often writes a variable with no value. Straum
 ignores each other `STRAUM_` name. A Kubernetes Service adds
 `STRAUM_PORT` and more to each pod, and the tests read `STRAUM_TEST_*`.
-Without `--wal physical`, Straum ignores `STRAUM_MAX_PAGE_MEMORY` and
-does not check it, so that one set of variables serves each mode. The
-flag stays a usage error there. Only `run` reads these variables. The DSN
+Only `run` reads these variables. The DSN
 comes from `--dsn-file`, else `STRAUM_DSN_FILE`, else `STRAUM_DSN`.
 With none, libpq takes each key from its variables, the service file
 and its defaults, as for psql. `RUN_VARIABLES` in `command_line.rs` lists each
 variable, and the guide's `cli.md` owns the rules.
 
 The first SIGTERM, SIGINT or SIGHUP stops new connections. SIGHUP acts as
-SIGTERM, so a closed terminal does not skip the last save. Straum then
-finishes the asks in flight for at most `DRAIN_DEADLINE`, 10 s, and exits
-with 0. At the first signal, each subscription sends its `end` event and
-ends its reply. So a subscription whose client reads does not hold the
-drain (ADR-0022). A second signal ends the drain at once, for a person
-at a terminal. A signal during the last save ends Straum at once with
-exit 0, and the save file of the save before stays valid, because a save
-is atomic. An orchestrator sends SIGKILL instead.
+SIGTERM, so a closed terminal stops Straum as the other signals do.
+Straum then finishes the asks in flight for at most `DRAIN_DEADLINE`,
+10 s, and exits with 0. At the first signal, each subscription sends its
+`end` event and ends its reply. So a subscription whose client reads
+does not hold the drain (ADR-0022). A second signal ends the drain at
+once, for a person at a terminal. A signal after the drain, while
+Straum stops, ends Straum at once with exit 0. An orchestrator sends
+SIGKILL instead.
 
 `/livez` never reads PostgreSQL. A failed liveness probe restarts the
 container, and a restart cannot repair PostgreSQL. The Kubernetes
@@ -87,9 +85,7 @@ Straum does not take these alternatives:
 - A misspelt variable does nothing and gives no warning.
 - A new flag of `run` needs a row in `RUN_VARIABLES`, else a test fails.
 - `plan` reads no run variable, so the variables of `run` do not set
-  `--wal` or `--publication` for `plan`.
-- A bad `STRAUM_MAX_PAGE_MEMORY` stays hidden until a start with `--wal
-  physical`.
+  `--publication` or `--reload-every` for `plan`.
 - A value that is not UTF-8 counts as unset, as for `STRAUM_URL`.
 - Docker's 10 s and Nomad's 5 s can end a drain early. Set
   `stop_grace_period` or `kill_timeout` above 10 s.

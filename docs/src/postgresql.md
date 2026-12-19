@@ -6,65 +6,31 @@ is not a superuser. A table owner runs the setup SQL, and a superuser
 or the managed service gives the role replication. The [reload
 mode](#reload-mode) needs no replication.
 
-`--wal` picks the stream. `straum run` needs it or `--reload-every`,
-and so does `straum plan` when it prints the setup SQL.
-Logical decoding reads changes through a publication; the physical
-write-ahead log (WAL) reads the WAL itself. The server's `wal_level`
-decides which it can serve:
+Without `--reload-every`, Straum follows the logical stream. Logical
+decoding reads changes through a publication. The server's `wal_level`
+decides if it can serve it:
 
 ```sql
 SHOW wal_level;
 ```
 
-Pick a stream it serves, or change the setting, which takes a restart.
-A managed service sets it through its own parameter ([Managed
-services](#managed-services)):
+If it does not, change the setting, which takes a restart, or use the
+[reload mode](#reload-mode), which reads no WAL. A managed service sets
+it through its own parameter ([Managed services](#managed-services)):
 
-| `wal_level` | `--wal logical` | `--wal physical` |
-| --- | --- | --- |
-| `logical` | Yes | Yes |
-| `replica`, the default | From 19. On 17 and 18, set `logical` first | Yes |
-| `minimal` | Set `logical` first | Set `replica` first |
+| `wal_level` | Logical stream |
+| --- | --- |
+| `logical` | Yes |
+| `replica`, the default | From 19. On 17 and 18, set `logical` first |
+| `minimal` | Set `logical` first |
 
-What else each stream needs:
+What else the logical stream needs:
 
-| | `--wal logical` | `--wal physical` |
-| --- | --- | --- |
-| Setup SQL | A role, `SELECT`, a publication and `REPLICA IDENTITY FULL` | A role, `SELECT` and one `GRANT EXECUTE` |
-| Where | Any server, managed ones included | Not RDS or Aurora, which give no role a physical stream. Not shown to work on Cloud SQL or Azure ([below](#physical-wal-on-a-managed-service)) |
-| Generated columns | Stored ones from 18, once the publication sets `publish_generated_columns = stored`; none on 17 | Stored ones |
-
-Both give the same commits; the tests check that on a server running
-both.
-
-### Physical WAL on a managed service
-
-On Amazon RDS and Aurora, the
-[main user](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Roles.rds_superuser.html)
-is not a superuser and has no `REPLICATION`. Only such a role can
-[give `REPLICATION`](https://www.postgresql.org/docs/current/sql-createrole.html),
-and `rds_replication` covers logical slots only. Thus no role there
-can open a physical stream.
-
-Google documents only logical decoding for clients outside Cloud SQL
-([replication](https://docs.cloud.google.com/sql/docs/postgres/replication)).
-No Google page says that Cloud SQL refuses a physical stream.
-
-Straum has not run with `--wal physical` on Azure Database for
-PostgreSQL flexible server. A Microsoft moderator wrote in 2022 that
-[streaming replication out of Azure is not supported](https://learn.microsoft.com/en-us/answers/questions/857554/azure-postgresql-flexible-server-external-streamin).
-On 2026-07-08, an Azure test server on PostgreSQL 17 refused one with
-"28000: no pg_hba.conf entry for replication connection".
-
-Before you use `--wal physical` on a managed service, run the check
-on your server:
-
-```sh
-straum check usage.sql --wal physical
-```
-
-The check opens a replication connection, so it shows the same
-refusal ([straum check](cli.md#straum-check)).
+| | Logical stream |
+| --- | --- |
+| Setup SQL | A role, `SELECT`, a publication and `REPLICA IDENTITY FULL` |
+| Where | Any server, managed ones included |
+| Generated columns | Stored ones from 18, once the publication sets `publish_generated_columns = stored`; none on 17 |
 
 ### Reload mode
 
@@ -110,7 +76,7 @@ parameter or role of your managed service
 ([Managed services](#managed-services)). For `usage`:
 
 ```sh
-straum plan usage.sql --wal logical
+straum plan usage.sql
 ```
 
 ```sql
@@ -135,21 +101,11 @@ ALTER TABLE "public"."accounts" REPLICA IDENTITY FULL;
 CREATE PUBLICATION "straum" FOR TABLE "public"."accounts", "public"."events";
 ```
 
-With `--wal physical`, the `wal_level`, publication and `REPLICA
-IDENTITY` lines go, with their comments. A comment says that
-`wal_level` and `full_page_writes` keep their defaults, and one grant
-comes in, as a superuser line:
-
-```sql
--- Lets Straum start without waiting for the next checkpoint; a superuser runs:
--- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
-```
-
 Then run the check. It opens a replication connection, so it finds a
 role without replication or a server that does not serve the stream:
 
 ```sh
-straum check usage.sql --wal logical
+straum check usage.sql
 ```
 
 [`straum plan`](cli.md#straum-plan) lists its flags, such as `--role`
@@ -159,8 +115,7 @@ and `--publication`.
 
 A managed service has no superuser. Each service gives the superuser
 lines of the setup SQL its own way, and its own page tells how. Where a
-service gives no physical stream, use `--wal logical`. Where it gives
-no logical decoding either, use the [reload mode](#reload-mode).
+service gives no logical decoding, use the [reload mode](#reload-mode).
 
 | Service | Logical decoding on 17 and 18 | Replication for the role |
 | --- | --- | --- |
@@ -178,40 +133,7 @@ Straum's slot is temporary, so a failover of the server drops it.
 Straum then stops. Whatever runs it starts it again, with a new slot.
 
 A `SQL_ASCII` database keeps any byte, also bytes that are not UTF-8.
-Straum refuses it, as it refuses it for the physical WAL.
-
-### Physical WAL
-
-Straum reads the WAL of PostgreSQL 17 to 19. The server needs
-`full_page_writes = on` (the default), `wal_compression` set to `off`,
-`pglz` or `lz4`, and a `UTF8` database. A spec table must not be
-`UNLOGGED`, and a column the spec reads must not be a virtual
-generated column (the default from 18): the WAL holds neither.
-
-Straum also refuses `wal_compression = zstd` that `ALTER ROLE` or
-`ALTER DATABASE` sets, because a writer with that role or database
-writes zstd page images. The check does not see a `SET` in a writer's
-session: do not set zstd in a session.
-
-Straum stops on a row inserted, updated or deleted whose value in a
-column the spec reads is stored out of line in the table's TOAST (The
-Oversized-Attribute Storage Technique) table, since the page holds
-only a pointer. PostgreSQL moves a row's largest values there until
-the row fits in about 2 KB, so a short value can go too. The log
-says:
-
-```text
-straum: a change no longer fits trips: a value of a column Straum reads is stored out of line, and the stream holds only a pointer to it, not the value
-```
-
-It stops too on a rewrite of a spec table: `TRUNCATE`, `VACUUM FULL`,
-`CLUSTER`, or an `ALTER TABLE` that moves the rows to a new file. It
-follows `ADD COLUMN`, `DROP COLUMN` and other data definition language
-(DDL) that keeps the file once a snapshot sees the new columns, and
-stops after 10 seconds without one. It also stops on DDL that puts
-another column under the name of a column the spec reads, as a rename
-or a drop and an add do. [The physical
-stream](how-it-works.md#the-physical-stream) says why.
+Straum refuses it.
 
 ## 2. Connect
 
@@ -236,11 +158,10 @@ read a part of the password as the host or the database. Straum does
 not find each raw `?`: a `?` before a `/` hides a later `@` from its
 check. Percent-encode all three in each password.
 
-With `--wal`, the role has the `REPLICATION` attribute, so its DSN
-gives more than the `SELECT` grants show. A holder of the DSN can open
-a slot of its own and read every change in the database, past each
-grant and each row-level security policy. With `--wal physical` it
-reads the WAL of every database on the server. Protect the DSN as you
+On the logical stream, the role has the `REPLICATION` attribute, so its
+DSN gives more than the `SELECT` grants show. A holder of the DSN can
+open a slot of its own and read every change in the database, past each
+grant and each row-level security policy. Protect the DSN as you
 protect a superuser secret.
 
 An empty `STRAUM_DSN` counts as unset, but an empty DSN file fails: a
@@ -396,7 +317,7 @@ Logical decoding adds:
 ```text
 wal_level is replica; Straum needs logical, which takes a restart
 publication straum does not exist; run the SQL straum plan prints
-usage: column amount of public.events is generated, which pgoutput on PostgreSQL 17 can't publish: read the columns it is computed from, or follow it with --wal physical
+usage: column amount of public.events is generated, which pgoutput on PostgreSQL 17 can't publish: read the columns it is computed from
 usage: publication straum leaves out generated column amount of public.events: ALTER PUBLICATION straum SET (publish_generated_columns = stored), or name it in the publication's column list
 fact usage: Straum needs the whole old row of every update and delete: ALTER TABLE public.events REPLICA IDENTITY FULL
 dim accounts: Straum needs the whole old row of every update and delete: ALTER TABLE public.accounts REPLICA IDENTITY FULL
@@ -404,37 +325,19 @@ usage: publication straum leaves out public.events: ALTER PUBLICATION straum ADD
 the database's encoding is SQL_ASCII; Straum reads UTF8 text
 ```
 
-The physical WAL adds:
-
-```text
-full_page_writes is off; --wal physical needs on
-wal_compression is zstd; --wal physical reads off, pglz and lz4
---wal physical reads the WAL of PostgreSQL 17 to 19, not 20; read it through logical decoding
-the database's encoding is LATIN1; Straum reads UTF8 text
-usage: public.events is unlogged, so the WAL holds none of its changes: ALTER TABLE public.events SET LOGGED
-usage: column kind of public.events is virtual, so the WAL holds no value of it; --wal physical needs it STORED
-```
-
 The reload mode checks the first list, except
 `synchronous_standby_names`, and refuses a `SQL_ASCII` database. It
 does not check `wal_level`, the publication or `REPLICA IDENTITY`.
 
 A start of a stream waits for every writing transaction open when it
-began, in any database on the server, to end. The physical WAL also
-waits for PostgreSQL to log which transactions run (the `GRANT
-EXECUTE` speeds that up) and for the commits it read to reach the
-load's snapshot. After a minute Straum names what holds it back and
-stops:
+began, in any database on the server, to end. After a minute Straum
+names what holds it back and stops:
 
 ```text
 the start waited 60 s for transactions open on the server to end before its slot could be made: xid 7512; a long or prepared one (pg_prepared_xacts) holds the start back
---wal physical waited 60 s for PostgreSQL to log which transactions run; GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO Straum's role
---wal physical waited 60 s for transactions open before it started to end: xid 7512; a long or prepared one (pg_prepared_xacts) holds the start back
---wal physical waited 60 s for transactions it read the commits of to end: xid 7512; a synchronous standby that doesn't answer holds them
 ```
 
-The last line says 10 s when it is the wait after DDL ([Physical
-WAL](#physical-wal)). When the logical slot waits too long, Straum ends
+When the logical slot waits too long, Straum ends
 the slot's session, which otherwise uses one of the `max_wal_senders`
 until the transactions end.
 
@@ -459,7 +362,7 @@ Each Straum on a stream takes one replication connection and one slot,
 out of `max_wal_senders` and `max_replication_slots`, of which managed
 services often keep some. It also opens plain connections: one for the
 WAL position, one for the watchdog, one for the load while the tables
-load, and with `--wal physical` one more for table layouts; a role
+load; a role
 `CONNECTION LIMIT` needs room for them. Run one Straum per database: a
 second needs another slot and load, and with logical decoding the server
 decodes the WAL once for each.
@@ -473,15 +376,13 @@ checks that every second, during loads too. Past the limit, or when it
 cannot read the slot for 10 seconds, it ends the slot's session, even
 if the rest of Straum is stuck. Some managed services, Azure among
 them, fix `max_slot_wal_keep_size` at -1, so the flag is the only limit
-there. A physical slot keeps WAL from the last checkpoint's redo point,
-which the server keeps until its next checkpoint anyway. The watchdog
-and `straum status` count from where the slot was made.
+there.
 
 While the tables load, the stream reads on and Straum holds the commits
 it reads in memory, up to `--max-stream-memory` (1 GiB by default), past
 which it stops. None is applied until the load ends, but each is
 confirmed once read, so a long load meets `--max-stream-memory`, not
-`--max-retained-wal`. A physical slot then keeps a few MiB of WAL. A
+`--max-retained-wal`. A
 logical slot's restart point moves only at the server's
 running-transactions record, so it keeps the WAL written since the last
 one, about 15 s of writes.
@@ -506,13 +407,6 @@ open. `pg_stat_replication_slots` shows what the slot wrote to disk:
 ```sql
 SELECT slot_name, spill_txns, spill_bytes FROM pg_stat_replication_slots;
 ```
-
-The physical stream carries the whole server's WAL, every database.
-Straum reads only its tables' pages and skips other records by their
-headers. It holds the rows of pages changed since the last checkpoint
-and the changes of open transactions, and stops past
-`--max-page-memory` (1 GiB by default). A shorter `checkpoint_timeout`
-lowers that memory and raises the WAL.
 
 A load reads each spec table once, only the columns the views name,
 however many views read it. A table that is both a dim and a fact table

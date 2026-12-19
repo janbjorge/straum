@@ -41,7 +41,6 @@ const OUT_FLAG: &str = "--out";
 const LISTEN_FLAG: &str = "--listen";
 const HEALTH_LISTEN_FLAG: &str = "--health-listen";
 const ALLOW_HOSTS_FLAG: &str = "--allow-hosts";
-const WAL_FLAG: &str = "--wal";
 const RELOAD_EVERY_FLAG: &str = "--reload-every";
 const PUBLICATION_FLAG: &str = "--publication";
 const ROLE_FLAG: &str = "--role";
@@ -50,11 +49,9 @@ const MAX_LAG_FLAG: &str = "--max-lag";
 const MAX_RETAINED_WAL_FLAG: &str = "--max-retained-wal";
 const MAX_TRANSACTION_ROWS_FLAG: &str = "--max-transaction-rows";
 const MAX_ANSWER_ROWS_FLAG: &str = "--max-answer-rows";
-const MAX_PAGE_MEMORY_FLAG: &str = "--max-page-memory";
 const MAX_STREAM_MEMORY_FLAG: &str = "--max-stream-memory";
 const MAX_MEMORY_FLAG: &str = "--max-memory";
 const SAVE_DIR_FLAG: &str = "--save-dir";
-const SAVE_EVERY_FLAG: &str = "--save-every";
 const URL_FLAG: &str = "--url";
 const TIMEOUT_FLAG: &str = "--timeout";
 /// The environment variable that names the URL when `--url` doesn't.
@@ -62,11 +59,10 @@ pub(crate) const URL_VARIABLE: &str = "STRAUM_URL";
 /// Each flag of `straum run` and the variable that sets it when the line
 /// does not. Each name is `STRAUM_` and the flag in capitals, so that an
 /// orchestrator can set each flag in the environment.
-pub(crate) const RUN_VARIABLES: [(&str, &str); 16] = [
+pub(crate) const RUN_VARIABLES: [(&str, &str); 13] = [
     (LISTEN_FLAG, "STRAUM_LISTEN"),
     (HEALTH_LISTEN_FLAG, "STRAUM_HEALTH_LISTEN"),
     (ALLOW_HOSTS_FLAG, "STRAUM_ALLOW_HOSTS"),
-    (WAL_FLAG, "STRAUM_WAL"),
     (RELOAD_EVERY_FLAG, "STRAUM_RELOAD_EVERY"),
     (PUBLICATION_FLAG, "STRAUM_PUBLICATION"),
     (DSN_FILE_FLAG, "STRAUM_DSN_FILE"),
@@ -74,11 +70,9 @@ pub(crate) const RUN_VARIABLES: [(&str, &str); 16] = [
     (MAX_RETAINED_WAL_FLAG, "STRAUM_MAX_RETAINED_WAL"),
     (MAX_TRANSACTION_ROWS_FLAG, "STRAUM_MAX_TRANSACTION_ROWS"),
     (MAX_ANSWER_ROWS_FLAG, "STRAUM_MAX_ANSWER_ROWS"),
-    (MAX_PAGE_MEMORY_FLAG, "STRAUM_MAX_PAGE_MEMORY"),
     (MAX_STREAM_MEMORY_FLAG, "STRAUM_MAX_STREAM_MEMORY"),
     (MAX_MEMORY_FLAG, "STRAUM_MAX_MEMORY"),
     (SAVE_DIR_FLAG, "STRAUM_SAVE_DIR"),
-    (SAVE_EVERY_FLAG, "STRAUM_SAVE_EVERY"),
 ];
 const FOUR_GIBIBYTES: u64 = 4 << 30;
 const LIMITS: Limits = Limits {
@@ -98,14 +92,10 @@ const MAX_ANSWER_ROWS: usize = 100_000;
 /// What `--max-transaction-rows` and `--max-answer-rows` take, as their
 /// errors say.
 const ROW_COUNT_TAKES: &str = "a count of rows above 0";
-/// Bytes of rows a physical stream holds before Straum stops: a guard,
-/// far above what a checkpoint cycle's pages and open transactions take.
-const MAX_PAGE_MEMORY: usize = 1 << 30;
 /// Bytes of commits the stream holds while the tables load before
 /// Straum stops: a guard on a long load of busy tables.
 const MAX_STREAM_MEMORY: usize = 1 << 30;
-/// What `--max-page-memory` and `--max-stream-memory` take, as their
-/// errors say.
+/// What `--max-stream-memory` takes, as its error says.
 const MEMORY_LIMIT_TAKES: &str = "bytes above 0, as 1073741824 or 1Gi";
 /// The longest `--timeout`: a day. A timeout is added to the clock, and
 /// one near `u64::MAX` seconds would overflow it.
@@ -113,12 +103,6 @@ const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 /// The shortest `--max-lag`. Straum reads the WAL a second after the last
 /// reading ends, so an idle Straum lags a second plus the reading.
 const MIN_LAG: Duration = Duration::from_secs(2);
-/// How long after a save ends, or after the start, the writer saves
-/// again. A save writes the whole store, and the server keeps the WAL
-/// after a redo point for about half an hour (ADR-0027).
-const SAVE_EVERY: Duration = Duration::from_mins(5);
-/// What `--save-every` takes, as its error says.
-const SAVE_EVERY_TAKES: &str = "whole seconds above 0";
 /// What `--max-lag` takes, as its error says.
 const MAX_LAG_TAKES: &str = "whole seconds of 2 or more";
 /// What `--timeout` takes, as its error says.
@@ -126,8 +110,6 @@ const TIMEOUT_TAKES: &str = "whole seconds from 1 to 86400";
 /// What `--max-retained-wal` and `--max-memory` take, as their errors
 /// say.
 const BYTE_LIMIT_TAKES: &str = "bytes above 0, as 4294967296 or 4Gi";
-/// What `--wal` takes, as its error says.
-const WAL_TAKES: &str = "logical or physical";
 /// What `--allow-hosts` takes, as its error says.
 const ALLOW_HOSTS_TAKES: &str = "names with their port, as localhost:8080,127.0.0.1:8080";
 
@@ -193,7 +175,6 @@ const RUN: Facts = Facts {
         LISTEN_FLAG,
         HEALTH_LISTEN_FLAG,
         ALLOW_HOSTS_FLAG,
-        WAL_FLAG,
         RELOAD_EVERY_FLAG,
         PUBLICATION_FLAG,
         DSN_FILE_FLAG,
@@ -201,11 +182,9 @@ const RUN: Facts = Facts {
         MAX_RETAINED_WAL_FLAG,
         MAX_TRANSACTION_ROWS_FLAG,
         MAX_ANSWER_ROWS_FLAG,
-        MAX_PAGE_MEMORY_FLAG,
         MAX_STREAM_MEMORY_FLAG,
         MAX_MEMORY_FLAG,
         SAVE_DIR_FLAG,
-        SAVE_EVERY_FLAG,
     ],
     switches: &[],
     operand: Operand::Spec,
@@ -215,7 +194,6 @@ const PLAN: Facts = Facts {
     word: "plan",
     help: PLAN_HELP,
     flags: &[
-        WAL_FLAG,
         RELOAD_EVERY_FLAG,
         PUBLICATION_FLAG,
         ROLE_FLAG,
@@ -230,7 +208,7 @@ const PLAN: Facts = Facts {
 const CHECK: Facts = Facts {
     word: "check",
     help: CHECK_HELP,
-    flags: &[WAL_FLAG, RELOAD_EVERY_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
+    flags: &[RELOAD_EVERY_FLAG, PUBLICATION_FLAG, DSN_FILE_FLAG],
     switches: &[],
     operand: Operand::Spec,
 };
@@ -385,10 +363,9 @@ pub(crate) struct Run {
     /// Bytes of resident memory before Straum stops; `None`, the default,
     /// sets no limit and never reads it.
     pub(crate) max_memory: Option<u64>,
-    /// Where a start resumes from and the writer saves to; `None`, the
-    /// default, loads each start in full and saves nothing.
+    /// Where a reload saves each new store, and where a start finds a
+    /// young save to serve; `None`, the default, saves nothing.
     pub(crate) save_dir: Option<String>,
-    pub(crate) save_every: Duration,
 }
 
 /// What `straum plan` was told.
@@ -454,13 +431,8 @@ pub(crate) enum UsageError {
     HelpTakesOneCommand,
     VersionTakesNothing,
     AskNeedsQuery,
-    /// A flag on the line that needs `--wal physical`, or for `--save-dir`
-    /// that or `--reload-every`.
-    NeedsPhysical {
-        flag: &'static str,
-        /// Why the flag needs it, when the flag name does not say.
-        why: Option<&'static str>,
-    },
+    /// `--save-dir` on the line without `--reload-every`.
+    SaveDirNeedsReload,
     FlagNotTaken {
         command: Name,
         flag: String,
@@ -482,9 +454,6 @@ pub(crate) enum UsageError {
         flag: &'static str,
         other: &'static str,
     },
-    /// `run`, `check`, or `plan` printing the setup, without `--wal` or
-    /// `--reload-every`.
-    NeedsWal(Name),
     /// `--max-lag` at or below `--reload-every`: the lag grows to the
     /// interval between two rounds, so `/readyz` would turn off.
     LagWithinReload,
@@ -504,16 +473,10 @@ impl Display for UsageError {
             UsageError::HelpTakesOneCommand => formatter.write_str("straum help takes one command"),
             UsageError::VersionTakesNothing => formatter.write_str("straum version takes nothing"),
             UsageError::AskNeedsQuery => formatter.write_str("straum ask needs a query"),
-            UsageError::NeedsPhysical { flag, why } => {
-                write!(formatter, "{flag} takes --wal physical")?;
-                if *flag == SAVE_DIR_FLAG {
-                    formatter.write_str(" or --reload-every")?;
-                }
-                match why {
-                    Some(why) => write!(formatter, ": {why}"),
-                    None => Ok(()),
-                }
-            }
+            UsageError::SaveDirNeedsReload => write!(
+                formatter,
+                "{SAVE_DIR_FLAG} takes {RELOAD_EVERY_FLAG}: the logical stream cannot resume"
+            ),
             UsageError::FlagNotTaken { command, flag } => {
                 write!(formatter, "straum {} takes no {flag:?}", command.as_str())?;
                 let mut flags = command.flags().to_vec();
@@ -540,11 +503,6 @@ impl Display for UsageError {
             UsageError::Together { flag, other } => {
                 write!(formatter, "{flag} and {other} don't go together")
             }
-            UsageError::NeedsWal(command) => write!(
-                formatter,
-                "straum {} needs --wal logical, --wal physical or --reload-every",
-                command.as_str()
-            ),
             UsageError::LagWithinReload => {
                 formatter.write_str("--max-lag must be longer than --reload-every")
             }
@@ -761,7 +719,7 @@ fn printed(flags: &Flags) -> Result<Printed, UsageError> {
         if flags.specs.len() > 1 {
             return Err(UsageError::SetupTakesOneSpec);
         }
-        let replication = flags.replication(Name::Plan)?;
+        let replication = flags.replication()?;
         return Ok(Printed::Setup { replication });
     };
     if tables {
@@ -785,7 +743,7 @@ fn check_command(flags: &Flags) -> Result<Command, UsageError> {
     };
     Ok(Command::Check(Check {
         spec,
-        replication: flags.replication(Name::Check)?,
+        replication: flags.replication()?,
         publication: flags.publication(),
         dsn_file: flags.text(DSN_FILE_FLAG),
     }))
@@ -795,26 +753,15 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
     let Some(spec) = flags.specs.first().cloned() else {
         return Err(UsageError::NeedsSpec(Name::Run));
     };
-    let replication = flags.replication(Name::Run)?;
-    let is_physical = matches!(replication, Replication::Physical { .. });
+    let replication = flags.replication()?;
     let is_reload = matches!(replication, Replication::Reload { .. });
     // Straum ignores the variable when it does not apply, so that one set
-    // of variables can serve both WALs. It refuses the flag.
-    let on_line = |flag| {
-        flags
-            .given(flag)
-            .is_some_and(|given| given.variable.is_none())
-    };
-    let needing_physical = [
-        (MAX_PAGE_MEMORY_FLAG, None),
-        (SAVE_DIR_FLAG, Some("the logical stream cannot resume")),
-    ];
-    for (flag, why) in needing_physical {
-        // A reload takes a save directory too.
-        let taken = is_physical || (is_reload && flag == SAVE_DIR_FLAG);
-        if on_line(flag) && !taken {
-            return Err(UsageError::NeedsPhysical { flag, why });
-        }
+    // of variables can serve both modes. It refuses the flag.
+    let save_dir_on_line = flags
+        .given(SAVE_DIR_FLAG)
+        .is_some_and(|given| given.variable.is_none());
+    if save_dir_on_line && !is_reload {
+        return Err(UsageError::SaveDirNeedsReload);
     }
     let max_lag = max_lag(flags, replication)?;
     let max_retained_wal = flags.parsed(
@@ -859,10 +806,7 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
         max_transaction_rows,
         max_answer_rows,
         max_memory: flags.parsed_if_given(MAX_MEMORY_FLAG, bytes, BYTE_LIMIT_TAKES)?,
-        save_dir: flags
-            .text(SAVE_DIR_FLAG)
-            .filter(|_| is_physical || is_reload),
-        save_every: flags.parsed(SAVE_EVERY_FLAG, SAVE_EVERY, seconds, SAVE_EVERY_TAKES)?,
+        save_dir: flags.text(SAVE_DIR_FLAG).filter(|_| is_reload),
     }))
 }
 
@@ -1088,47 +1032,13 @@ impl Flags {
         })
     }
 
-    fn replication(&self, command: Name) -> Result<Replication, UsageError> {
-        let reload_every = self.given(RELOAD_EVERY_FLAG);
-        if reload_every.is_some() && self.given(WAL_FLAG).is_some() {
-            return Err(UsageError::Together {
-                flag: RELOAD_EVERY_FLAG,
-                other: WAL_FLAG,
-            });
-        }
+    /// The reload mode with `--reload-every`, else the logical stream.
+    fn replication(&self) -> Result<Replication, UsageError> {
         // The writer adds the interval to the clock, as a client adds its
         // timeout, so the two take the same range.
-        if let Some(every) = self.parsed_if_given(RELOAD_EVERY_FLAG, timeout, TIMEOUT_TAKES)? {
-            // A reload saves after each swap, not at an interval. The
-            // variable is ignored, as where any variable does not apply.
-            let save_every = self.given(SAVE_EVERY_FLAG);
-            if save_every.is_some_and(|given| given.variable.is_none()) {
-                return Err(UsageError::Together {
-                    flag: SAVE_EVERY_FLAG,
-                    other: RELOAD_EVERY_FLAG,
-                });
-            }
-            return Ok(Replication::Reload { every });
-        }
-        let Some(given) = self.given(WAL_FLAG) else {
-            return Err(UsageError::NeedsWal(command));
-        };
-        match given.value.as_str() {
-            "logical" => Ok(Replication::Logical),
-            "physical" => {
-                let max_page_memory = self.parsed(
-                    MAX_PAGE_MEMORY_FLAG,
-                    MAX_PAGE_MEMORY,
-                    memory,
-                    MEMORY_LIMIT_TAKES,
-                )?;
-                Ok(Replication::Physical { max_page_memory })
-            }
-            other => Err(UsageError::BadValue {
-                flag: given.variable.unwrap_or(WAL_FLAG),
-                takes: WAL_TAKES,
-                value: other.to_owned(),
-            }),
+        match self.parsed_if_given(RELOAD_EVERY_FLAG, timeout, TIMEOUT_TAKES)? {
+            Some(every) => Ok(Replication::Reload { every }),
+            None => Ok(Replication::Logical),
         }
     }
 }

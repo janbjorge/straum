@@ -21,7 +21,7 @@ use super::references::*;
 use super::support::*;
 use super::tls::SocketDirectory;
 use crate::Dsn;
-use crate::source::{self, Replication, parse_lsn};
+use crate::source::{self, Replication};
 use crate::wire::{Connection, ConnectionKind};
 
 /// The SQLSTATE of a server that takes no connections now, as one that
@@ -34,11 +34,6 @@ const NAME: &str = "hosts";
 /// The connections of a logical start: the slot's, the load's, the
 /// watchdog's and the one that reads the WAL.
 const LOGICAL_CONNECTIONS: usize = 4;
-
-/// The connections of a physical start: the first, which reads the
-/// catalog and loads, the slot's, the layouts', the watchdog's and the
-/// one that reads the WAL.
-const PHYSICAL_CONNECTIONS: usize = 5;
 
 /// How many times the test of `load_balance_hosts=random` reads the WAL
 /// on a new connection.
@@ -58,25 +53,7 @@ fn a_logical_start_keeps_its_connections_on_the_server_it_reached() {
     ];
     a_check_stays(&first_server, &second_server, &dbs[0].spec(SPEC));
     a_wait_for_the_slot_stays(&first_server, &second_server, &mut dbs);
-    stays_then_picks_again(
-        &first_server,
-        &second_server,
-        &mut dbs,
-        Replication::Logical,
-    );
-}
-
-/// As [`a_logical_start_keeps_its_connections_on_the_server_it_reached`],
-/// for the physical stream, whose first connection reads the catalog.
-#[test]
-fn a_physical_start_keeps_its_connections_on_the_server_it_reached() {
-    let first_server = postgres_at_replica(&tag());
-    let second_server = postgres_at_replica(&tag());
-    let mut dbs = [
-        Db::new(&first_server, NAME, TABLES),
-        Db::new(&second_server, NAME, TABLES),
-    ];
-    stays_then_picks_again(&first_server, &second_server, &mut dbs, PHYSICAL);
+    stays_then_picks_again(&first_server, &second_server, &mut dbs);
 }
 
 /// A start over A, which refuses its first connection, then B. Each
@@ -86,17 +63,12 @@ fn stays_then_picks_again(
     first_server: &PostgresContainer,
     second_server: &PostgresContainer,
     dbs: &mut [Db; 2],
-    replication: Replication,
 ) {
-    let connections = match replication {
-        Replication::Logical => LOGICAL_CONNECTIONS,
-        Replication::Physical { .. } => PHYSICAL_CONNECTIONS,
-        Replication::Reload { .. } => unreachable!("no case here reloads"),
-    };
+    let connections = LOGICAL_CONNECTIONS;
     let spec = dbs[0].spec(SPEC);
     let first = Proxy::new(first_server.container.port, 1);
     let second = Proxy::new(second_server.container.port, 0);
-    let mut source = source_over(listed(&first, &second, ""), NAME, replication);
+    let mut source = source_over(listed(&first, &second, ""), NAME, Replication::Logical);
     source.open(&spec).unwrap();
     load_all(&mut source, &spec).unwrap();
     source.wal().unwrap();
@@ -172,8 +144,7 @@ fn a_wait_for_the_slot_stays(
 /// connection, so the origin comes from B. The open after it reaches B
 /// too, though A takes connections by then. Thus the stream and the
 /// origin come from one server. An open with no origin before it picks
-/// the server again, and reaches A. A resume after the origin reaches B
-/// too.
+/// the server again, and reaches A.
 #[test]
 fn a_start_streams_from_the_server_of_its_origin() {
     let (first_server, second_server) = (postgres(), postgres());
@@ -206,21 +177,6 @@ fn a_start_streams_from_the_server_of_its_origin() {
     wait_for_slots(&mut dbs, [1, 0]);
     drop(source);
     wait_for_slots(&mut dbs, [0, 0]);
-
-    let first = Proxy::new(first_server.container.port, 1);
-    let second = Proxy::new(second_server.container.port, 0);
-    let mut source = source_over(listed(&first, &second, ""), NAME, PHYSICAL);
-    source.origin(&spec).unwrap();
-    dbs[1].run("CHECKPOINT");
-    let rows = dbs[1].rows("SELECT redo_lsn FROM pg_control_checkpoint()");
-    let redo = parse_lsn(rows[0][0].as_deref().unwrap()).unwrap();
-    source.resume(&spec, redo, redo).unwrap();
-    assert_eq!(
-        first.taken(),
-        1,
-        "the resume reached A, the origin came from B"
-    );
-    wait_for_slots(&mut dbs, [0, 1]);
 }
 
 /// With `load_balance_hosts=random`, libpq shuffles the hosts for each

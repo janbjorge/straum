@@ -802,13 +802,13 @@ class ChartKubernetesFloor(unittest.TestCase):
 class ChartReleaseCommand(unittest.TestCase):
     def test_the_command_sets_each_required_value_without_a_default(self):
         templates = (
-            '{{ required "a" .Values.wal }} {{ required "b" .Values.dsn.secret }}'
+            '{{ required "a" .Values.spec }} {{ required "b" .Values.dsn.secret }}'
             '{{ required "c" .Values.image.repository }}'
         )
-        values = 'image:\n  repository: "x"\ndsn:\n  secret: ""\nwal: ""\n'
+        values = 'image:\n  repository: "x"\ndsn:\n  secret: ""\nspec: ""\n'
         command = "helm upgrade --install s c \\\n  --set dsn.secret=s"
-        self.assertEqual(chart.unset_in_release(command, templates, values), ["wal"])
-        command += " --set x=a,wal=logical"
+        self.assertEqual(chart.unset_in_release(command, templates, values), ["spec"])
+        command += " --set x=a,spec=s"
         self.assertEqual(chart.unset_in_release(command, templates, values), [])
 
     def test_an_error_output_that_a_failure_hides_is_refused(self):

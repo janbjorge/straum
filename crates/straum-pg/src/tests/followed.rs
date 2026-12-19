@@ -6,8 +6,7 @@
 //! column it reads rewritten to its own type or put at another place
 //! under its name. Each reading of the WAL checks the tables, so Straum
 //! stops, and the setup check of the next start names the problem. A
-//! reading after the stream failed gives the stream's error. The physical
-//! stream reads the catalog's own changes and stops on the DDL itself.
+//! reading after the stream failed gives the stream's error.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,8 +14,7 @@ use std::time::{Duration, Instant};
 use straum_app::{Change, Drift, Source};
 use straum_domain::{Ask, Value};
 
-use super::references::{SPEC, TABLES, TASKS, TASKS_SPEC, compare, task_oracles};
-use super::streams::*;
+use super::references::{SPEC, TABLES, TASKS, TASKS_SPEC};
 use super::support::*;
 use crate::catalog;
 use crate::source::{AfterRead, Replication, Settings, hold_tables, read_in_time};
@@ -182,32 +180,6 @@ fn a_child_made_after_the_load_stops_the_logical_stream() {
     assert_eq!(error, db.sql(CHILDREN));
 }
 
-/// The physical stream reads the WAL of the spec table's file alone, so
-/// the child's rows never come to it either: the reading of the WAL, once
-/// a second, finds the child.
-#[test]
-fn a_child_made_after_the_load_stops_the_physical_stream() {
-    let pg = postgres_at_replica(&tag());
-    let mut db = Db::new(&pg, "child_physical", TABLES);
-    let mut writer = db.physical_writer(SPEC);
-    started(&mut writer);
-    db.run("CREATE TABLE $S.trips_child () INHERITS ($S.trips)");
-    let mut rng = Rng::new(7);
-    db.run(&rng.trip(100).replace("$S.trips", "$S.trips_child"));
-    // A trip of the parent each turn, so each step has a commit to apply.
-    let wait = Wait::new("the writer to stop");
-    let mut trip = 1;
-    let error = loop {
-        wait.check();
-        db.run(&rng.trip(trip));
-        trip += 1;
-        if let Err(error) = writer.step() {
-            break error.to_string();
-        }
-    };
-    assert_eq!(error, db.sql(CHILDREN));
-}
-
 /// A table made a child of a spec table after the load is a child too.
 #[test]
 fn a_table_made_to_inherit_from_a_spec_table_stops_the_logical_stream() {
@@ -269,45 +241,6 @@ fn a_label_renamed_stops_the_logical_stream() {
         error,
         db.sql("tasks: a label of an enum $S.tasks reads was renamed")
     );
-}
-
-/// The physical stream reads an enum's labels again after a commit that
-/// changes one: a label added reads as itself, and a label renamed
-/// stops Straum at the rename's commit, before the rows it holds. The
-/// reading of the WAL, once a second, may find the rename first.
-#[test]
-fn the_physical_stream_reads_a_label_added_and_stops_on_one_renamed() {
-    let pg = postgres_at_replica(&tag());
-    let mut db = Db::new(&pg, "relabelled_physical", TASKS);
-    db.run(SOME_TASKS);
-    let mut writer = db.physical_writer(TASKS_SPEC);
-    started(&mut writer);
-    db.run("ALTER TYPE $S.kind ADD VALUE 'bin'");
-    let written = db
-        .run_committed("INSERT INTO $S.tasks VALUES (3, 1, 1, '2024-01-15 12:00', NULL, 5, 'bin')");
-    apply_through(
-        &mut writer,
-        written,
-        &Wait::new(&format!("{written} applied")),
-    );
-    compare(&mut db, writer.app(), &task_oracles()).expect("the added label reads as itself");
-
-    db.run(
-        "ALTER TYPE $S.kind RENAME VALUE 'shelf' TO 'rack';
-         INSERT INTO $S.tasks VALUES (4, 1, 2, '2024-01-15 13:00', NULL, 6, 'rack')",
-    );
-    let wait = Wait::new("the writer to stop");
-    let error = loop {
-        wait.check();
-        match writer.step() {
-            Ok(_) => {}
-            Err(error) => break error.to_string(),
-        }
-    };
-    // The stream marks the table unfit at the rename's commit, and the
-    // catalog check once a second sees the label too: whichever comes
-    // first, the error names the rename.
-    assert!(error.contains("was renamed"), "{error}");
 }
 
 /// A rewrite gives its rows the xid of the transaction that made it, so

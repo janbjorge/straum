@@ -3,7 +3,8 @@ image:
   tag: "1.0.0"
 dsn:
   existingSecret: "straum-dsn"
-wal: "physical"
+reloadEvery: 60
+maxLag: 120
 save:
   persistent: true
 rootCert:

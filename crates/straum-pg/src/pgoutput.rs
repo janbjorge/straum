@@ -3,17 +3,11 @@
 //! connection. `copy_message` splits a copy message, `decode` reads a
 //! pgoutput message from its bytes for `decode.rs`. Straum never asks
 //! pgoutput for `binary`, so its values arrive as text.
-//!
-//! `Message` and its parts are also how the physical stream hands
-//! `decode.rs` a change: `wal/messages.rs` builds them from the records
-//! it reads, with each value already typed, as `Field::Datum`.
 //! <https://www.postgresql.org/docs/18/protocol-logicalrep-message-formats.html>
 
 use std::fmt;
 use std::str;
 use std::time::SystemTime;
-
-use straum_domain::Datum;
 
 use crate::value::{self, Oid};
 
@@ -94,8 +88,6 @@ pub(crate) enum Field<'a> {
     /// A TOAST value the change left alone, so PostgreSQL didn't send it.
     Unchanged,
     Text(&'a str),
-    /// A value the physical stream read off a page, already typed.
-    Datum(Datum),
 }
 
 /// What a `CopyData` on a replication connection holds.

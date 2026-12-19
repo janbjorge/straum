@@ -1,6 +1,6 @@
 # ADR-0014: The guide is one path of fixed pages
 
-Status: Accepted 2026-11-16; revised 2026-12-18
+Status: Accepted 2026-11-16; revised 2026-12-19
 
 ## Context
 
@@ -32,14 +32,13 @@ before leaves:
 3. `your-data.md`, does it answer my queries: the spec's tables
    copied into Docker by `docs/compose/try.yaml`, or a copy from
    `straum plan --copy` loaded by `bench/try_your_data.py` for a large
-   one or the physical stream;
+   one;
    comparing an ask with SQL, and the steps on the database itself.
 4. `how-it-works.md`, how it works: load, follow, cells, dims, the
-   physical stream's mechanism, the reload mode, `as_of` and its
-   consistency.
+   reload mode, `as_of` and its consistency.
 5. `aggregates.md`, what a measure costs: merging, deletes, what a
    cell keeps per measure.
-6. `postgresql.md`, connecting a database: logical and physical setup,
+6. `postgresql.md`, connecting a database: the logical setup,
    the setup of the reload mode, the start checks, what Straum costs
    the server and what a reload round costs it.
 7. `deploy.md`, running it for real: the binary, the image, and what

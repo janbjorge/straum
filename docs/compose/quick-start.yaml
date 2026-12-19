@@ -56,8 +56,6 @@ services:
     command:
       - run
       - /spec/trips.sql
-      - --wal
-      - logical
       - --listen
       - 0.0.0.0:8080
       - --allow-hosts

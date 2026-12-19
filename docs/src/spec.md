@@ -132,8 +132,7 @@ PostgreSQL resolves them.
 The fact table needs no primary key. On the logical stream the old
 row of an update or delete comes from `REPLICA IDENTITY FULL`, which
 the [setup SQL](postgresql.md#1-run-the-setup-sql) sets on every spec
-table. `--wal physical` rebuilds that row from the page and does not
-set `FULL`.
+table.
 
 ## Keys
 
@@ -395,8 +394,7 @@ A literal in a `FILTER` or the view's `WHERE` must be one of the
 type's labels, which Straum reads at start; a label added later is
 read as it comes. A renamed label stops Straum, since the rows it
 loaded hold the old text. Each reading of the server's write-ahead log
-(WAL), once a second, compares the labels, and under `--wal physical`
-the rename's own commit stops it, before any row with the new text.
+(WAL), once a second, compares the labels.
 
 ## Measures
 
@@ -455,7 +453,7 @@ uuid is a key, never a `sum`, `min` or `max`.
 
 ## Checking a spec
 
-`straum plan FILE --wal logical` prints the setup SQL, or what is
+`straum plan FILE` prints the setup SQL, or what is
 wrong, each line naming the file, and exits with status 1. Straum
 reads the spec in two passes and reports every problem from the first
 pass that finds any. The first reads each statement and names the

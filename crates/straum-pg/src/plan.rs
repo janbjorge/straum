@@ -23,12 +23,6 @@ use crate::source::Replication;
 /// projection. The identities come before the publication: PostgreSQL
 /// refuses an update or delete of a published table with no identity.
 ///
-/// With [`Replication::Physical`] none of that is needed: the physical
-/// WAL `wal_level = replica` writes holds every change and the pages hold
-/// the old rows (ADR-0008). A superuser line, as a comment, lets the role
-/// log which transactions run, so a start needn't wait for the next
-/// checkpoint.
-///
 /// With [`Replication::Reload`] the role needs only its grants: a reload
 /// reads no WAL and opens no replication connection.
 ///
@@ -67,10 +61,6 @@ pub fn plan(
             "-- On 17 and 18, a superuser runs this and restarts the server:".to_owned(),
             "-- ALTER SYSTEM SET wal_level = logical;".to_owned(),
         ]),
-        Replication::Physical { .. } => sql.push(
-            "-- --wal physical: wal_level replica and full_page_writes on, the defaults."
-                .to_owned(),
-        ),
         Replication::Reload { .. } => sql.push(
             "-- --reload-every: no WAL setting; the role needs only SELECT on the tables."
                 .to_owned(),
@@ -84,13 +74,6 @@ pub fn plan(
         ]);
     }
     sql.extend(grants(&schemas, &list, &role));
-    if matches!(replication, Replication::Physical { .. }) {
-        sql.extend([
-            "-- Lets Straum start without waiting for the next checkpoint; a superuser runs:"
-                .to_owned(),
-            format!("-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO {role};"),
-        ]);
-    }
     if replication != Replication::Logical {
         return sql.join("\n") + "\n";
     }
@@ -261,45 +244,13 @@ mod tests {
     #[test]
     fn superuser_lines_are_comments() {
         let spec = straum_notation::parse(&view("x", "a.t")).unwrap();
-        for replication in [Replication::Logical, PHYSICAL, RELOAD] {
+        for replication in [Replication::Logical, RELOAD] {
             let sql = plan(&spec, "p", "r", None, replication);
             for line in sql.lines().filter(|line| !line.starts_with("--")) {
-                for superuser in [
-                    "ALTER SYSTEM",
-                    "REPLICATION",
-                    "BYPASSRLS",
-                    "pg_log_standby_snapshot",
-                ] {
+                for superuser in ["ALTER SYSTEM", "REPLICATION", "BYPASSRLS"] {
                     assert!(!line.contains(superuser), "{line}");
                 }
             }
-        }
-    }
-
-    const PHYSICAL: Replication = Replication::Physical { max_page_memory: 1 };
-
-    /// Physical: no `wal_level` change, publication or replica identity;
-    /// the grants, and the one that lets a start skip the wait.
-    #[test]
-    fn physical_needs_only_the_role_and_grants() {
-        let spec = straum_notation::parse(
-            "CREATE VIEW x AS
-             SELECT buckets(f.at, '1 hour') AS bucket, count(*) AS n
-             FROM a.t AS f GROUP BY 1;",
-        )
-        .unwrap();
-        let sql = plan(&spec, "p", "r", None, PHYSICAL);
-        for absent in ["wal_level =", "PUBLICATION", "REPLICA IDENTITY"] {
-            assert!(!sql.contains(absent), "{absent}: {sql}");
-        }
-        for present in [
-            "CREATE ROLE \"r\" LOGIN;\n",
-            "-- ALTER ROLE \"r\" REPLICATION;\n",
-            "GRANT SELECT ON \"a\".\"t\" TO \"r\";\n",
-            "-- ALTER ROLE \"r\" BYPASSRLS;\n",
-            "-- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO \"r\";\n",
-        ] {
-            assert!(sql.contains(present), "{present}: {sql}");
         }
     }
 

@@ -19,7 +19,7 @@ use super::support::*;
 use crate::Dsn;
 use crate::decode::Decoder;
 use crate::source::{Replication, WAL_READ_TIMEOUT, plain, read_wal};
-use crate::stream::{Reader, Stream};
+use crate::stream::Stream;
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind, TCP_TIMES};
 
 #[test]
@@ -552,7 +552,7 @@ fn scripted_stream(parts: Vec<Part>) -> Stream {
     connection.copy_both("START_REPLICATION").unwrap();
     Stream::start(
         connection,
-        Reader::Logical(Decoder::new(Vec::new(), ROW_LIMIT, STREAM_MEMORY)),
+        Decoder::new(Vec::new(), ROW_LIMIT, STREAM_MEMORY),
         Lsn(0x10),
         STREAM_MEMORY,
     )
@@ -794,7 +794,7 @@ fn a_silent_server_fails_the_reading_of_the_wal() {
 }
 
 /// Retained WAL counts from where the slot was made, as the watchdog
-/// counts it: a physical slot's restart point before that is the
+/// counts it: a slot's restart point before that is the
 /// server's to recycle. A restart point after it counts from there.
 #[test]
 fn retained_wal_counts_from_where_the_slot_was_made() {

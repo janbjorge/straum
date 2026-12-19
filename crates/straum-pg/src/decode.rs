@@ -3,7 +3,7 @@
 //! table (a relation, PostgreSQL's word), then Begin, row changes and
 //! Commit follow. `pgoutput.rs` parses the bytes; the `Decoder` here keeps
 //! where each spec table's columns sit and hands `stream.rs` whole
-//! `Commit`s. The physical stream feeds it the same messages.
+//! `Commit`s.
 
 use std::{mem, slice};
 
@@ -124,17 +124,6 @@ impl Decoder {
             }
         }
         Ok(None)
-    }
-
-    /// Every table of the spec `relation` holds no longer reads as
-    /// loaded, though no message says how: the physical stream's tables
-    /// rewritten or dropped. Between a Begin and its Commit.
-    pub(crate) fn unfit(&mut self, relation: Oid, drift: Drift) {
-        for mapping in self.relations.get(&relation).into_iter().flatten() {
-            self.transaction
-                .changes
-                .push(unfit(&self.tables[mapping.table.0], drift));
-        }
     }
 
     /// Between a Begin and its Commit.
@@ -347,7 +336,6 @@ impl Mapping {
                 (Field::Null, _) => Datum::Null,
                 (Field::Text(text), _) => read(table.types[index], text)
                     .map_err(|error| error.at(&table.qualified(), &table.columns[index]))?,
-                (Field::Datum(datum), _) => datum.clone(),
                 (Field::Unchanged, Some(old)) => old[index].clone(),
                 (Field::Unchanged, None) => return Ok(None),
             };
@@ -387,7 +375,7 @@ mod tests {
 
     use super::*;
     use crate::pgoutput::RelationColumn;
-    use crate::wal::test_support::Rng;
+    use crate::test_rng::Rng;
 
     const INT4: u32 = 23;
     const TEXT: u32 = 25;
@@ -694,23 +682,6 @@ mod tests {
             .unwrap();
             assert_eq!(changes, [unfit_named("zones"), unfit_named("visits")]);
         }
-    }
-
-    #[test]
-    fn a_relation_made_unfit_unfits_its_tables() {
-        let mut decoder = zones_decoder();
-        let begin = Message::Begin { final_lsn: 0x10 };
-        let commit = Message::Commit {
-            end_lsn: 0x20,
-            committed: UNIX_EPOCH,
-        };
-        decoder.feed(&zones()).unwrap();
-        decoder.feed(&begin).unwrap();
-        // Not a relation the decoder knows: nothing to say.
-        decoder.unfit(8, Drift::Altered);
-        decoder.unfit(7, Drift::Altered);
-        let got = decoder.feed(&commit).unwrap().unwrap();
-        assert_eq!(got.changes, [unfit_named("zones"), unfit_named("visits")]);
     }
 
     #[test]

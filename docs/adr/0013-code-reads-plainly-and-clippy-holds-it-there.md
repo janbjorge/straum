@@ -1,6 +1,6 @@
 # ADR-0013: Code reads plainly, and clippy holds it there
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-19
 
 ## Context
 
@@ -10,8 +10,7 @@ one-letter names, closures bound to `let`, long `Option` chains and
 in after AGENTS.md asked for whole words.
 
 Every crate forbids `unsafe`. A test that an ask allocates per group and
-never per cell needs a counting allocator. A test that the physical stream
-allocates a fixed few times per row needs one too. `GlobalAlloc` is an
+never per cell needs a counting allocator. `GlobalAlloc` is an
 unsafe trait. libpq, the PostgreSQL client (ADR-0007), is a C library, and
 each call into it is `unsafe`.
 
@@ -24,7 +23,7 @@ functions over closures bound to `let`, enums over `bool` parameters,
 named structs over tuples, named constants, named index types
 (`FactIndex`) over `usize`. A lifetime, generic or `impl Trait` stays
 only where a plain type does not work, saying why. Dense code stays only
-where a benchmark (`tests/cost/main.rs`, `bench/`, the WAL benchmark)
+where a benchmark (`tests/cost/main.rs`, `bench/`)
 shows a gain, naming it. Functions stay under 70 lines, files under
 1000.
 
@@ -41,16 +40,13 @@ functions at 70 lines. `missing_errors_doc`, `missing_panics_doc` and
 `shadow_unrelated` stays off, as it flags test steps like `let (code,
 out) = run(..)`. A lint is silenced with `#[expect]` and a reason.
 
-`unsafe` is in three places. Two are counting global allocators:
-`crates/straum-domain/tests/cost/main.rs`, and
-`crates/straum-pg/src/wal/test_support.rs`, whose WAL internals only
-the crate's own test build reaches. The third is
+`unsafe` is in two places. One is a counting global allocator:
+`crates/straum-domain/tests/cost/main.rs`. The other is
 `crates/straum-libpq/src/lib.rs`, the calls into libpq, where a
 one-line `SAFETY` comment says why each `unsafe` block is sound. Every
-other library and binary crate keeps `#![forbid(unsafe_code)]`;
-`straum-pg`'s test build has `deny` instead, so that one allocator can
-carry an `#[expect]`. Until 2026-12-01 this record said "Don't
-revisit". Then the maintainer chose libpq, and with it the third place.
+other library and binary crate keeps `#![forbid(unsafe_code)]`, also
+in its test build. Until 2026-12-01 this record said "Don't
+revisit". Then the maintainer chose libpq, and with it one more place.
 
 ## Consequences
 
@@ -61,11 +57,8 @@ revisit". Then the maintainer chose libpq, and with it the third place.
   lines than a chain.
 - Headers say what, so they change in the same commit as the code.
 - A hot path keeps its dense form and says which measurement keeps it.
-- A per-cell allocation, or one more per WAL row, fails a test instead
-  of hiding in timing noise.
-- `PQgetCopyData` allocates in C for each `CopyData` message. The
-  counting allocators see only the allocations of Rust, so the tests of
-  allocations per row do not cover the client.
+- A per-cell allocation fails a test instead of hiding in timing
+  noise.
 - A wrong `SAFETY` reason in `straum-libpq` can corrupt memory, and no
   check of Rust's finds it. The crate stays one file, small enough to
   read whole.

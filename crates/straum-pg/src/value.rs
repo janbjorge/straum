@@ -634,17 +634,6 @@ fn number(text: &str) -> Option<i64> {
     Some(value)
 }
 
-/// Whether `text` is ASCII digits only, with no sign; an empty text is.
-#[cfg(test)]
-pub(crate) fn all_digits(text: &str) -> bool {
-    for byte in text.bytes() {
-        if !byte.is_ascii_digit() {
-            return false;
-        }
-    }
-    true
-}
-
 /// A value PostgreSQL sent that doesn't read as its column's type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValueError {
@@ -712,7 +701,7 @@ impl std::error::Error for ValueError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wal::test_support::Rng;
+    use crate::test_rng::Rng;
 
     /// `scaled` as written first, a power of ten per digit: the reference
     /// the one-pass rule must match.

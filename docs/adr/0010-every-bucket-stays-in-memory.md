@@ -1,6 +1,6 @@
 # ADR-0010: Every bucket stays in memory
 
-Status: Accepted 2026-11-11; revised 2026-12-18
+Status: Accepted 2026-11-11; revised 2026-12-19
 
 ## Context
 
@@ -14,8 +14,8 @@ buckets could stay, be dropped, or move out of memory.
 Every bucket of every width stays in memory for as long as Straum
 runs, unless the spec keeps the width for a time (ADR-0004). Memory is
 sized for the whole range the spec's facts hold, and a restart loads
-from PostgreSQL. With `--save-dir`, a restart of the physical stream
-can read the cells from the save file instead (ADR-0027).
+from PostgreSQL. With `--save-dir`, a restart in the reload mode can
+serve the cells from the save file instead (ADR-0027).
 
 A width written `keep('<width>', '<duration>')` keeps its buckets from
 a horizon on: PostgreSQL's time less the duration, floored to the

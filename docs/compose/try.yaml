@@ -100,7 +100,7 @@ services:
         bind:
           create_host_path: false
       - setup:/setup
-    command: ["plan", "/usage.sql", "--wal", "logical", "--out", "/setup/setup.sql"]
+    command: ["plan", "/usage.sql", "--out", "/setup/setup.sql"]
 
   apply:
     image: postgres:18
@@ -127,8 +127,6 @@ services:
     command:
       - run
       - /usage.sql
-      - --wal
-      - logical
       - --listen
       - 0.0.0.0:8080
       - --allow-hosts

@@ -25,9 +25,8 @@ use crate::Dsn;
 use crate::catalog::{self, Catalog};
 use crate::error::Error;
 use crate::source::{Postgres, Replication, parse_lsn};
+use crate::test_rng::Rng as SplitMix;
 pub(crate) use crate::tests::compose::{Service, Stack};
-use crate::wal::RelationFile;
-use crate::wal::test_support::Rng as SplitMix;
 use crate::wire::{Connection, ConnectionKind};
 
 /// The password of the `postgres` role in every container.
@@ -49,12 +48,6 @@ pub(super) const ROW_LIMIT: usize = 10_000;
 /// The commits a stream may hold while the tables load in these tests:
 /// the default, far above what any test queues.
 pub(crate) const STREAM_MEMORY: usize = 1 << 30;
-/// The rows a physical stream may hold in these tests.
-pub(super) const PAGE_MEMORY: usize = 256 << 20;
-/// The physical stream, with the tests' page memory.
-pub(super) const PHYSICAL: Replication = Replication::Physical {
-    max_page_memory: PAGE_MEMORY,
-};
 /// A short interval, so that each round of a writer starts soon.
 pub(super) const EVERY: Duration = Duration::from_millis(50);
 /// Reload mode at [`EVERY`]: each round reads the tables in one
@@ -131,17 +124,6 @@ impl PostgresContainer {
     /// The DSN of the server, signed in as `role` with `password`.
     pub(super) fn dsn_as(&self, role: &str, password: &str) -> Dsn {
         Dsn::parse(&self.dsn_text(role, password)).unwrap()
-    }
-
-    /// What `pg_waldump` prints of the server's WAL directory, read in
-    /// `directory`, with `arguments` after it.
-    pub(super) fn waldump(&self, directory: &str, arguments: &[String]) -> String {
-        let wal = format!("{directory}/pg_wal");
-        let mut command = vec!["pg_waldump", "-p", wal.as_str()];
-        for argument in arguments {
-            command.push(argument);
-        }
-        String::from_utf8(self.container.exec(&command).stdout).unwrap()
     }
 }
 
@@ -357,12 +339,6 @@ impl Db {
     /// A writer for `spec` over [`Db::pg`].
     pub(super) fn writer(&self, spec: &str) -> Writer<Postgres> {
         Writer::new(App::new(self.spec(spec), LIMITS), self.pg())
-    }
-
-    /// A writer that reads the physical WAL (ADR-0008).
-    pub(super) fn physical_writer(&self, spec: &str) -> Writer<Postgres> {
-        let source = source_over(self.dsn.clone(), &self.name, PHYSICAL);
-        Writer::new(App::new(self.spec(spec), LIMITS), source)
     }
 }
 
@@ -612,17 +588,6 @@ pub(super) fn wait_for(connection: &mut Connection, query: &str) {
     while connection.rows(query).unwrap().is_empty() {
         wait.poll();
     }
-}
-
-/// Asserts `ours` equals `theirs` in order, item by item so a failure
-/// shows the first that differs, then in length; `context` starts each
-/// message.
-// `T`: the lists are of records, of transaction endings and of commits.
-pub(super) fn assert_same_in_order<T: PartialEq + Debug>(ours: &[T], theirs: &[T], context: &str) {
-    for (our_item, their_item) in ours.iter().zip(theirs) {
-        assert_eq!(our_item, their_item, "{context}");
-    }
-    assert_eq!(ours.len(), theirs.len(), "{context}");
 }
 
 /// Seeded random numbers by splitmix64, and the hours from `START` that
@@ -1053,42 +1018,6 @@ pub(super) fn read_frame(socket: &mut impl Read, received: &mut Vec<u8>, frame: 
 pub(super) fn connect(parts: Vec<Part>, kind: ConnectionKind) -> Result<Connection, Error> {
     let server = scripted(parts);
     Connection::connect(&server.dsn, kind)
-}
-
-/// What comes after `key` in `line`.
-// `'a`: the text returned lies inside `line`, not a copy.
-pub(super) fn after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let (_, rest) = line.split_once(key)?;
-    Some(rest.trim_start())
-}
-
-/// A table's file in the WAL's terms, and its length in pages.
-pub(super) struct TableFile {
-    pub(super) relation: RelationFile,
-    pub(super) pages: u32,
-}
-
-/// The file of `$S.table` and its length in pages.
-pub(super) fn relation_file(db: &mut Db, table: &str) -> TableFile {
-    let rows = db.rows(&format!(
-        "SELECT CASE reltablespace WHEN 0 THEN 1663 ELSE reltablespace END,
-                (SELECT oid FROM pg_database WHERE datname = current_database()),
-                pg_relation_filenode(oid), pg_relation_size(oid) / 8192
-         FROM pg_class WHERE oid = '$S.{table}'::regclass"
-    ));
-    let mut numbers: Vec<u32> = Vec::new();
-    for field in &rows[0] {
-        numbers.push(field.as_deref().unwrap().parse().unwrap());
-    }
-    let relation = RelationFile {
-        tablespace: numbers[0],
-        database: numbers[1],
-        relation: numbers[2],
-    };
-    TableFile {
-        relation,
-        pages: numbers[3],
-    }
 }
 
 /// Loads every dim, then every fact table's views, of `spec` from a source

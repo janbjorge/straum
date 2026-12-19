@@ -1,14 +1,11 @@
 # The save file
 
 A full load reads each row of each spec table, and each restart puts
-that load on PostgreSQL again. With `--save-dir`, `straum run --wal
-physical` saves its cells to a save file, at an interval and at a clean
-stop. A start resumes from that file when each check passes, and skips
-the full load
+that load on PostgreSQL again. With `--save-dir`, `straum run
+--reload-every` saves its store to a save file after each swap. A
+start then serves the saved store when the save is younger than the
+interval
 ([ADR-0027](https://github.com/janbjorge/straum/blob/main/docs/adr/0027-a-restart-resumes-from-the-save-file.md)).
-In the reload mode, `straum run --reload-every` saves after each swap.
-A start then serves the saved store when the save is younger than the
-interval ([A start in the reload mode](#a-start-in-the-reload-mode)).
 Without `--save-dir`, each start loads each table from PostgreSQL.
 
 This page tells how Straum writes the file, and how it knows that the
@@ -132,15 +129,13 @@ offset  size  part
 ```
 
 The LSN is the write-ahead log (WAL) position that the saved state is
-complete up to. The redo point is a checkpoint redo point that a resume
-streams from. A save of the reload mode writes 0 there. The timeline
+complete up to. Straum writes 0 in the redo point. The timeline
 is the timeline of that LSN. The spec hash and the schema hash are
 SHA-256 hashes
 ([The origin](#the-origin)). The format fingerprint changes when the
 encoding of the store changes.
 
-The reader does not compare the fields. A redo point after the LSN
-reads whole, and the start check refuses it (ADR-0027).
+The reader does not compare the fields.
 
 END follows the last section. In the same file it starts at byte 156:
 
@@ -390,8 +385,8 @@ the bytes for each row, and the time to encode and decode it.
 
 ## The file of straum run
 
-`straum run --save-dir DIRECTORY`, with `--wal physical` or
-`--reload-every`, keeps one file, `DIRECTORY/straum.save`. The binary
+`straum run --reload-every SECONDS --save-dir DIRECTORY` keeps one
+file, `DIRECTORY/straum.save`. The binary
 makes the directory if it is not there, and holds its lock while it
 runs. A second Straum on the same directory stops at its start.
 `saved.rs` in `crates/straum` is the adapter of the `Saved` port of
@@ -415,15 +410,15 @@ of a store the size of the taxi month takes about 7 ms
 
 ### The origin
 
-The origin is what the cells agree with. A start reads it before it
-opens a stream, and each save of that run writes it. The stream of the
-start then connects to the server that the origin came from. Thus a
+The origin is what the cells agree with. A start reads it first, and
+each save of that run writes it. Each later connection of the start
+goes to the server that the origin came from. Thus a
 list of hosts cannot give the origin of one server to the cells of
 another:
 
 | Field | From |
 | --- | --- |
-| System identifier, timeline | `IDENTIFY_SYSTEM` on a replication connection. In the reload mode, one SQL statement on a plain connection ([A start in the reload mode](#a-start-in-the-reload-mode)) |
+| System identifier, timeline | One SQL statement on a plain connection ([A start in the reload mode](#a-start-in-the-reload-mode)) |
 | Spec hash | SHA-256 of the spec as Straum parsed it, so a change of a comment or of white space keeps it |
 | Schema hash | SHA-256 of each spec table in the order of the spec: its OID, its file node, its replica identity, and each column with its number, name and type, dropped columns too |
 | Format fingerprint | `Store::FORMAT_FINGERPRINT` of this build |
@@ -443,36 +438,14 @@ A start does these steps (`Writer` in `straum-app`):
    file. The log says `cannot use the save file:` and the reason.
 3. Delete the file. The read in step 2 already deleted it: it unlinks
    the file after it opens the file and before it decodes anything.
-   Thus a crash in a decode does not repeat at each start. A resume
-   that fails is never tried again, and the next start loads in full.
-4. Call `decide` on the header. A full load says its reason in the
-   log, for example `loads each table in full: the server is on
-   another timeline than the save file`.
-   Only the physical stream resumes, and each doubt gives a full load.
-   A header that `decide` refuses never causes a decode of the store.
-5. For a resume, decode the store for the spec. A store that does not
+   Thus a crash in a decode does not repeat at each start.
+4. Check the file, as
+   [A start in the reload mode](#a-start-in-the-reload-mode) tells. A
+   full load says its reason in the log, for example `loads each table
+   in full: the server is on another timeline than the save file`.
+5. For a serve, decode the store for the spec. A store that does not
    decode counts as no file, and the log says `cannot use the save
    file:` and the reason.
-6. For a resume, `Postgres::resume` in `straum-pg` makes a new
-   temporary physical slot and streams from the saved redo point. A
-   status update with that redo point goes to the server at once, so
-   the slot holds the WAL of the catch-up. Skip each commit at or below
-   the saved LSN. Apply the commits after it to the saved store,
-   outside the lock of the store, until the stream reaches where the
-   server stood when the resume began. Then swap the store in, as after a
-   load, and `Step::Resumed` says so. No table loads.
-
-Until step 6 ends, Straum is in the loading state, as during a full
-load. `/readyz` says `not ready: loading`, and asks get 503
-([States](deploy.md#states)).
-
-A resume can fail in two ways. A server that no longer holds the WAL
-sends `58P01`, and the source gives a `WalRemoved` error with the LSN
-that the stream reached. Before the saved LSN, `refused` gives a full
-load in the same start. A `WalRemoved` at or after the saved LSN fails
-the writer, as does a commit after the saved LSN that is not whole in
-the WAL read. Then Straum stops, and the next start loads in full,
-because the file is gone. Each other failure stops Straum too.
 
 ### A start in the reload mode
 
@@ -480,9 +453,8 @@ With `--reload-every`, a start serves the saved store in place of the
 first load when each check passes (`serve` in `resume.rs`):
 
 1. The file reads whole. The format, the spec hash, the system
-   identifier, the timeline and the schema hash agree, as for a resume.
-2. A reload wrote the file. A save of a stream gives a full load, and
-   a stream gives a full load for the save of a reload.
+   identifier, the timeline and the schema hash agree.
+2. A reload wrote the file. A save of a stream gives a full load.
 3. The snapshot time is not after the clock of the server.
 4. The age of the save is below the interval. The age is the clock of
    the server minus the snapshot time.
@@ -500,7 +472,7 @@ A role that may not run these functions fails the start with a setup
 problem that names the `GRANT` ([Reload
 mode](postgresql.md#reload-mode)).
 
-The start reads the file, then deletes it, as for a resume. After a
+The start reads the file, then deletes it. After a
 serve, Straum is ready at once. The lag is the age of the save, and
 the next round falls due one interval after the saved snapshot.
 Straum then writes the save again, so that a second restart before
@@ -527,55 +499,19 @@ The checks have these limits:
 
 ### Saves while Straum runs
 
-On a stream, the writer saves each `--save-every` seconds, 300 by
-default. The interval counts from the end of the last save, or from
-the start. A
-save writes the store, the LSN of the last commit that the writer
-applied, and the newest safe redo point that the stream gives for that
-LSN (`Source::redo`). Without a safe redo point, the writer skips the
-save and tries again after the interval. A save that fails keeps the
-old file, and Straum goes on. The log says each outcome, and a failed
-save says `the save at LSN failed:` and the error:
-
-```text
-straum: saved the store at 0/17BE3F8 with the redo point 0/17BDC80 in 0.0 s
-straum: skipped a save at 0/17BE3F8: the stream knows no safe redo point yet
-```
-
-A save needs a safe redo point, which the stream finds in
-`wal/redo.rs`. The first `RUNNING_XACTS` after a checkpoint record
-gives `next_xid`. A later one with an oldest running xid at or past it
-makes the redo point safe from that record on. Each transaction that
-runs then got its xid after the redo point, so a resume reads it whole.
-`Postgres::redo` gives the newest safe redo point for an applied LSN,
-or `None`.
-
 In the reload mode, the writer saves after each swap, the first load
-included, and not at an interval. The save holds the snapshot time in
-place of a redo point, and its log line names no redo point.
-`--save-every` with `--reload-every` on the command line is an error.
-
-On a stream, a stop with SIGTERM, SIGINT or SIGHUP saves one more
-time, after the
-asks in flight end. `run` sets the flag of `Writer::stopper`. The next step of
-the writer reads the server's WAL, saves as above, gives
-`Step::Stopped` and applies no more commits. Thus a restart catches up
-only on the WAL written after the stop. A WAL reading that fails gives
-no save, and the
-process exits 1 as on each other failure. Straum waits 10 seconds at
-most for this save. A signal during it ends Straum at once with exit 0,
-and the save file of the save before stays valid. A save that does not
-end in time keeps the file of the last save, and the log says:
+included, and not at an interval. A save writes the store, the LSN of
+the store and its snapshot time. A save that fails keeps the old file,
+and Straum goes on. The log says each outcome, and a failed save says
+`the save at LSN failed:` and the error:
 
 ```text
-straum: the last save did not end in time: the next start uses the save before it
+straum: saved the store at 0/17BE3F8 in 0.0 s
 ```
 
-The same 10 seconds also cover a load or a resume that is in
-progress at the stop. The writer saves only after it ends, so a long
-load or resume saves nothing. A kill or a crash saves nothing, and the
-file of the last save stays. The reload mode makes no save at a stop:
-the save of the last swap stays.
+A stop with SIGTERM, SIGINT or SIGHUP makes no save: the save of the
+last swap stays. A kill or a crash saves nothing, and the file of the
+last save stays.
 
 ## Test the format
 

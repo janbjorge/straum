@@ -127,16 +127,13 @@ names it. Straum answers only `localhost` and `127.0.0.1` at that port
 ([Who can ask](deploy.md#who-can-ask)). Leaving the shell removes both
 containers.
 
-`--wal physical` has Straum read the [physical write-ahead log
-(WAL)](postgresql.md#physical-wal) in place of logical decoding. `just
-try --help` lists the other flags.
+`just try --help` lists the other flags.
 
 ## On the database itself
 
-Once the answers hold, `straum plan usage.sql --wal logical` (or
-`--wal physical`) prints the setup SQL, which a table owner runs once
-([Setting up PostgreSQL](postgresql.md)). Then start `straum run
-usage.sql` with the same `--wal` and a DSN in `STRAUM_DSN`, or with
+Once the answers hold, `straum plan usage.sql` prints the setup SQL,
+which a table owner runs once ([Setting up PostgreSQL](postgresql.md)).
+Then start `straum run usage.sql` with a DSN in `STRAUM_DSN`, or with
 libpq's variables, as psql takes them, and ask.
 
 For a dev stack beside your app, copy the `plan`, `apply` and `straum`

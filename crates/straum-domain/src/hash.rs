@@ -1,10 +1,9 @@
 //! The hash function behind Straum's maps: the codes a row's values get
-//! on their way into a rollup, a bucket's cell index, and the physical
-//! stream's pages and transactions. Each word of a key is folded into the
-//! hash by one multiply, as the `foldhash` crate does; std's `SipHash`
-//! was a fifth of a load. Each map takes a seed from std's random keys,
-//! so values from the source can't be picked to collide without knowing
-//! it.
+//! on their way into a rollup, and a bucket's cell index. Each word of a
+//! key is folded into the hash by one multiply, as the `foldhash` crate
+//! does; std's `SipHash` was a fifth of a load. Each map takes a seed
+//! from std's random keys, so values from the source can't be picked to
+//! collide without knowing it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};

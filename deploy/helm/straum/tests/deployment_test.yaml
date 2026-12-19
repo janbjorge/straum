@@ -8,7 +8,6 @@ set:
   image.repository: registry.example/straum
   image.tag: "1.0.0"
   dsn.existingSecret: straum-dsn
-  wal: logical
   spec: "CREATE VIEW trips AS SELECT buckets(t.at, '1 hour') AS bucket, count(*) AS trips FROM public.trips AS t GROUP BY 1;"
 tests:
   - it: runs straum on the spec, with the DSN from the Secret
@@ -43,8 +42,6 @@ tests:
             - "100000"
             - --max-stream-memory
             - 256Mi
-            - --wal
-            - logical
       - equal:
           path: spec.template.spec.containers[0].env
           value:
@@ -98,8 +95,6 @@ tests:
             - "50"
             - --max-stream-memory
             - 512Mi
-            - --wal
-            - logical
       - equal:
           path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.key
           value: url
@@ -185,77 +180,6 @@ tests:
           path: spec.template.spec.containers[0].args
           content: "1e+06"
 
-  - it: reads the physical WAL with the default page memory limit
-    template: deployment.yaml
-    set:
-      wal: physical
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].args
-          value:
-            - run
-            - /etc/straum/spec.sql
-            - --listen
-            - 0.0.0.0:8080
-            - --health-listen
-            - 0.0.0.0:8081
-            - --publication
-            - straum
-            - --max-lag
-            - "30"
-            - --max-retained-wal
-            - 4Gi
-            - --max-transaction-rows
-            - "100000"
-            - --max-answer-rows
-            - "100000"
-            - --max-stream-memory
-            - 256Mi
-            - --wal
-            - physical
-            - --max-page-memory
-            - 256Mi
-            - --save-dir
-            - /var/lib/straum
-            - --save-every
-            - "300"
-
-  - it: reads the physical WAL with the page memory limit that is set
-    template: deployment.yaml
-    set:
-      wal: physical
-      maxPageMemory: 512Mi
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].args
-          value:
-            - run
-            - /etc/straum/spec.sql
-            - --listen
-            - 0.0.0.0:8080
-            - --health-listen
-            - 0.0.0.0:8081
-            - --publication
-            - straum
-            - --max-lag
-            - "30"
-            - --max-retained-wal
-            - 4Gi
-            - --max-transaction-rows
-            - "100000"
-            - --max-answer-rows
-            - "100000"
-            - --max-stream-memory
-            - 256Mi
-            - --wal
-            - physical
-            - --max-page-memory
-            - 512Mi
-            - --save-dir
-            - /var/lib/straum
-            - --save-every
-            - "300"
-
   - it: passes the Host names it is given
     template: deployment.yaml
     set:
@@ -308,8 +232,6 @@ tests:
             - "100000"
             - --max-stream-memory
             - 256Mi
-            - --wal
-            - logical
             - --max-memory
             - 900Mi
 
@@ -506,10 +428,11 @@ tests:
             app.kubernetes.io/name: straum
             app.kubernetes.io/instance: demo
 
-  - it: saves to an emptyDir and rolls the pod, with the physical WAL
+  - it: saves to an emptyDir and rolls the pod, in the reload mode
     template: deployment.yaml
     set:
-      wal: physical
+      reloadEvery: 60
+      maxLag: 120
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
@@ -534,56 +457,23 @@ tests:
       - notExists:
           path: spec.template.spec.securityContext.fsGroup
 
-  - it: saves nothing with the logical WAL
+  - it: saves nothing on the logical stream
     template: deployment.yaml
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --save-dir
       - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --save-every
-      - notContains:
           path: spec.template.spec.volumes
           content:
             name: save
           any: true
-
-  - it: saves nothing when saves are off
-    template: deployment.yaml
-    set:
-      wal: physical
-      save.enabled: false
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --save-dir
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --save-every
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: save
-          any: true
-
-  - it: saves at the interval that is set
-    template: deployment.yaml
-    set:
-      wal: physical
-      save.every: 60
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --save-every
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "60"
 
   - it: gives each of several pods its own emptyDir
     template: deployment.yaml
     set:
-      wal: physical
+      reloadEvery: 60
+      maxLag: 120
       replicaCount: 3
     asserts:
       - equal:
@@ -593,7 +483,8 @@ tests:
   - it: saves to a claim and stops the old pod first, when persistent
     template: deployment.yaml
     set:
-      wal: physical
+      reloadEvery: 60
+      maxLag: 120
       save.persistent: true
     asserts:
       - contains:
@@ -624,7 +515,8 @@ tests:
   - it: lets the platform assign the group of the claim
     template: deployment.yaml
     set:
-      wal: physical
+      reloadEvery: 60
+      maxLag: 120
       save.persistent: true
       save.fsGroup: null
     asserts:
@@ -634,18 +526,19 @@ tests:
           path: spec.strategy.type
           value: Recreate
 
-  - it: refuses a claim with the logical WAL
+  - it: refuses a claim on the logical stream
     template: deployment.yaml
     set:
       save.persistent: true
     asserts:
       - failedTemplate:
-          errorPattern: "save.persistent: takes wal physical"
+          errorPattern: "save.persistent: takes reloadEvery"
 
   - it: refuses a claim when saves are off
     template: deployment.yaml
     set:
-      wal: physical
+      reloadEvery: 60
+      maxLag: 120
       save.enabled: false
       save.persistent: true
     asserts:
@@ -655,7 +548,8 @@ tests:
   - it: refuses a claim with more than one pod
     template: deployment.yaml
     set:
-      wal: physical
+      reloadEvery: 60
+      maxLag: 120
       save.persistent: true
       replicaCount: 2
     asserts:
@@ -689,7 +583,6 @@ tests:
   - it: reloads every table on the interval, with no WAL
     template: deployment.yaml
     set:
-      wal: ""
       reloadEvery: 60
       maxLag: 120
     asserts:
@@ -719,27 +612,9 @@ tests:
             - --save-dir
             - /var/lib/straum
 
-  - it: refuses a WAL with the reload mode
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-    asserts:
-      - failedTemplate:
-          errorPattern: "reloadEvery: "
-
-  - it: needs a WAL or the reload mode
-    template: deployment.yaml
-    set:
-      wal: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: "wal: .*or set reloadEvery"
-
   - it: refuses a lag limit at the reload interval
     template: deployment.yaml
     set:
-      wal: ""
       reloadEvery: 60
       maxLag: 60
     asserts:
@@ -749,7 +624,6 @@ tests:
   - it: takes a lag limit just above the reload interval
     template: deployment.yaml
     set:
-      wal: ""
       reloadEvery: 60
       maxLag: 61
     asserts:
@@ -760,35 +634,9 @@ tests:
           path: spec.template.spec.containers[0].args
           content: "61"
 
-  - it: saves to an emptyDir after each swap, with no interval, in the reload mode
-    template: deployment.yaml
-    set:
-      wal: ""
-      reloadEvery: 60
-      maxLag: 120
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --save-dir
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --save-every
-      - equal:
-          path: spec.template.spec.volumes[1]
-          value:
-            name: save
-            emptyDir:
-              sizeLimit: 8Gi
-      - equal:
-          path: spec.template.spec.containers[0].volumeMounts[1]
-          value:
-            name: save
-            mountPath: /var/lib/straum
-
   - it: saves nothing in the reload mode when saves are off
     template: deployment.yaml
     set:
-      wal: ""
       reloadEvery: 60
       maxLag: 120
       save.enabled: false
@@ -801,21 +649,3 @@ tests:
           content:
             name: save
           any: true
-
-  - it: saves to a claim in the reload mode, when persistent
-    template: deployment.yaml
-    set:
-      wal: ""
-      reloadEvery: 60
-      maxLag: 120
-      save.persistent: true
-    asserts:
-      - equal:
-          path: spec.template.spec.volumes[1]
-          value:
-            name: save
-            persistentVolumeClaim:
-              claimName: demo-straum-save
-      - equal:
-          path: spec.strategy.type
-          value: Recreate

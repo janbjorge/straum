@@ -173,14 +173,14 @@ class Stack:
 
 def superuser_statements(plan: str) -> list[str]:
     """The statements of `straum plan` that a bench runs as the superuser:
-    each line that is not a comment, and the commented superuser lines
-    that give the role replication and pg_log_standby_snapshot. The
-    server has its wal_level from the command line already."""
+    each line that is not a comment, and the commented superuser line
+    that gives the role replication. The server has its wal_level from
+    the command line already."""
     statements = []
     for line in plan.splitlines():
         statement = line.removeprefix("-- ")
-        superuser = statement.startswith("GRANT EXECUTE") or (
-            statement.startswith("ALTER ROLE") and statement.endswith(" REPLICATION;")
+        superuser = statement.startswith("ALTER ROLE") and statement.endswith(
+            " REPLICATION;"
         )
         if superuser or (line and not line.startswith("--")):
             statements.append(statement)

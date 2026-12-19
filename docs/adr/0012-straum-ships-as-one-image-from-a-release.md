@@ -1,6 +1,6 @@
 # ADR-0012: Straum ships as one image, from a release
 
-Status: Accepted 2026-11-10; revised 2026-12-18
+Status: Accepted 2026-11-10; revised 2026-12-19
 
 ## Context
 
@@ -40,7 +40,7 @@ bundle, from existing Secrets. `scripts/check-chart.py` runs
 Kubernetes the chart takes, read from its `kubeVersion`, and on 1.36.
 The chart requires 1.30 or newer: its preStop pause is a sleep action,
 on by default from 1.30 and stable from 1.34.
-With `wal: physical`, the save file lives on an `emptyDir` by default
+In the reload mode, the save file lives on an `emptyDir` by default
 (ADR-0027). The opt-in value `save.persistent` puts it on a claim that
 survives a deploy, and the Deployment then uses the Recreate strategy.
 The surge rollout of the Deployment stays the default, and the root

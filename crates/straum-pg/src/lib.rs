@@ -1,20 +1,17 @@
 //! Straum's PostgreSQL adapter: the [`straum_app::Source`] over logical
-//! replication or the physical WAL. Start at `source.rs`: it checks the
-//! setup (`catalog/`), hands a thread the stream (`stream.rs`), which
-//! turns pgoutput (`pgoutput.rs`, `decode.rs`) or WAL records
-//! (`physical.rs`, `wal/`) into commits, and loads each table with one
-//! `COPY` (`load.rs`) while the thread reads on, as `watchdog.rs` keeps
-//! the slot from holding too much WAL. `source::check` runs the setup
-//! check alone, for `straum check`. `origin.rs` reads what a save file
-//! must agree with before a start resumes from it.
+//! replication, or over reloads with no stream. Start at `source.rs`: it
+//! checks the setup (`catalog/`), hands a thread the stream (`stream.rs`),
+//! which turns pgoutput (`pgoutput.rs`, `decode.rs`) into commits, and
+//! loads each table with one `COPY` (`load.rs`) while the thread reads
+//! on, as `watchdog.rs` keeps the slot from holding too much WAL.
+//! `source::check` runs the setup check alone, for `straum check`.
+//! `origin.rs` reads what a save file must agree with before a start
+//! serves it.
 //! `wire.rs` is the connection under all of it, on libpq through
 //! `straum-libpq`. `copy_scripts.rs` writes the psql scripts that copy
 //! the spec's tables into another database.
 
-// The test build counts allocations with the one `unsafe` it allows,
-// in `wal/test_support.rs` (ADR-0013); `forbid` would refuse even that.
-#![cfg_attr(not(test), forbid(unsafe_code))]
-#![cfg_attr(test, deny(unsafe_code))]
+#![forbid(unsafe_code)]
 
 mod catalog;
 mod copy_scripts;
@@ -24,7 +21,6 @@ mod load;
 mod major;
 mod origin;
 mod pgoutput;
-mod physical;
 mod plan;
 mod problem;
 mod report;
@@ -37,13 +33,16 @@ mod test_rng;
 mod tests;
 mod unexpected;
 mod value;
-mod wal;
 mod watchdog;
-// An ignored benchmark, never run by the tests that measure coverage;
-// cargo-llvm-cov sets `coverage`.
-#[cfg(all(test, not(coverage)))]
-mod wal_bench;
 mod wire;
+
+#[cfg(test)]
+impl test_rng::Rng {
+    /// A number below `limit`, for a length or an index.
+    pub(crate) fn below_usize(&mut self, limit: usize) -> usize {
+        usize::try_from(self.below(limit as u64)).unwrap()
+    }
+}
 
 pub use copy_scripts::{CopyScripts, copy_scripts};
 pub use plan::{plan, table_names};

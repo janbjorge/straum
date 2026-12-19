@@ -6,14 +6,13 @@
 use std::fmt;
 use std::io;
 
-use straum_app::{Lsn, WalRemoved, format_mebibytes};
+use straum_app::{Lsn, format_mebibytes};
 use straum_domain::RowError;
 
 use crate::pgoutput::DecodeError;
 use crate::problem::Problem;
 use crate::unexpected::Unexpected;
 use crate::value::ValueError;
-use crate::wal::WalError;
 use crate::watchdog::Verdict;
 
 /// Whatever stops straum-pg, and Straum with it.
@@ -34,7 +33,6 @@ pub(crate) enum Error {
     Protocol(Unexpected),
     Decode(DecodeError),
     Value(ValueError),
-    Wal(WalError),
     /// A loaded row that doesn't fit its table in straum.
     Row(RowError),
     /// The setup doesn't fit the spec; one line per problem, saying what to
@@ -56,13 +54,6 @@ pub(crate) enum Error {
         lsn: Lsn,
         limit: usize,
     },
-    /// The physical stream holds more rows than `--max-page-memory`
-    /// allows: pages, and changes of transactions not ended. Starting
-    /// again lets go of them all.
-    Memory {
-        held: usize,
-        limit: usize,
-    },
     /// The stream queued more bytes of commits than `--max-stream-memory`
     /// allows while the tables loaded. Starting again lets go of them.
     StreamMemory {
@@ -77,32 +68,6 @@ pub(crate) enum Error {
     SlotGone(String),
     /// The thread reading the stream has stopped.
     Stopped,
-    /// The server no longer holds WAL that the physical stream asks for.
-    /// The source gives the caller the inner error, so that it can choose.
-    Removed(WalRemoved),
-}
-
-/// SQLSTATE `undefined_file`: a WAL file that a walsender cannot open
-/// (`WalSndSegmentOpen` in `walsender.c`).
-const UNDEFINED_FILE: &str = "58P01";
-/// The text of that error. `CheckXLogRemoved` in `xlog.c` gives it with
-/// another SQLSTATE when `errno` is not `ENOENT`.
-const REMOVED: &str = "has already been removed";
-
-impl Error {
-    /// `self`, or [`Error::Removed`] when the server says that it removed
-    /// the WAL that the physical stream asks for, which it read up to
-    /// `reached`.
-    pub(crate) fn removed_after(self, reached: Lsn) -> Error {
-        match self {
-            Error::Server { code, message }
-                if code == UNDEFINED_FILE || message.contains(REMOVED) =>
-            {
-                Error::Removed(WalRemoved { reached })
-            }
-            other => other,
-        }
-    }
 }
 
 impl From<io::Error> for Error {
@@ -135,12 +100,6 @@ impl From<ValueError> for Error {
     }
 }
 
-impl From<WalError> for Error {
-    fn from(error: WalError) -> Error {
-        Error::Wal(error)
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -159,7 +118,6 @@ impl fmt::Display for Error {
             Error::Protocol(what) => write!(formatter, "PostgreSQL sent {what}"),
             Error::Decode(error) => write!(formatter, "{error}"),
             Error::Value(error) => write!(formatter, "{error}"),
-            Error::Wal(error) => write!(formatter, "{error}"),
             Error::Row(error) => write!(formatter, "loaded {error}"),
             Error::Setup(problems) => {
                 for (index, problem) in problems.iter().enumerate() {
@@ -179,11 +137,6 @@ impl fmt::Display for Error {
                 formatter,
                 "transaction {lsn} holds more than {limit} bytes of rows Straum reads, \
                  the --max-stream-memory limit"
-            ),
-            Error::Memory { held, limit } => write!(
-                formatter,
-                "the physical stream holds {held} bytes of rows, past the --max-page-memory \
-                 limit of {limit}"
             ),
             Error::StreamMemory { held, limit } => write!(
                 formatter,
@@ -208,7 +161,6 @@ impl fmt::Display for Error {
                 "slot {slot} is gone: PostgreSQL ended its session; the server log says why"
             ),
             Error::Stopped => formatter.write_str("the replication stream stopped"),
-            Error::Removed(removed) => removed.fmt(formatter),
         }
     }
 }
@@ -283,42 +235,6 @@ mod tests {
         }
     }
 
-    /// The server's error for WAL it removed is the caller's to choose
-    /// on, with the LSN the stream reached. Other errors stay as they are.
-    #[test]
-    fn a_removed_segment_is_its_own_error() {
-        let reached = Lsn(0x1_7A2A30);
-        let removed = |code: &str, message: &str| {
-            let error = Error::Server {
-                code: code.into(),
-                message: message.into(),
-            };
-            error.removed_after(reached)
-        };
-        let text = "requested WAL segment 000000010000000000000001 has already been removed";
-        for code in [UNDEFINED_FILE, "XX000"] {
-            let error = removed(code, text);
-            assert!(
-                matches!(error, Error::Removed(WalRemoved { reached: at }) if at == reached),
-                "{code}"
-            );
-        }
-        assert!(matches!(
-            removed(UNDEFINED_FILE, "could not open file"),
-            Error::Removed(_)
-        ));
-        for (code, message) in [("XX000", "internal error"), ("42P01", "no table")] {
-            assert!(
-                matches!(removed(code, message), Error::Server { .. }),
-                "{code}"
-            );
-        }
-        assert!(matches!(
-            Error::Stopped.removed_after(reached),
-            Error::Stopped
-        ));
-    }
-
     #[test]
     fn display() {
         let cases = [
@@ -338,14 +254,6 @@ mod tests {
                 "PostgreSQL sent a message that ended the stream",
             ),
             (
-                Error::Memory {
-                    held: 2048,
-                    limit: 1024,
-                },
-                "the physical stream holds 2048 bytes of rows, past the --max-page-memory \
-                 limit of 1024",
-            ),
-            (
                 Error::from(DecodeError::Short),
                 "pgoutput message ends early",
             ),
@@ -359,15 +267,15 @@ mod tests {
             ),
             (
                 Error::Setup(vec![
-                    Problem::Server(ServerProblem::WalCompressionZstd),
+                    Problem::Server(ServerProblem::Standby),
                     Problem::Wait {
                         waited_seconds: 60,
-                        problem: WaitProblem::NotLogged,
+                        problem: WaitProblem::Locked(vec!["a.t".into()]),
                     },
                 ]),
-                "wal_compression is zstd; --wal physical reads off, pglz and lz4\n\
-                 --wal physical waited 60 s for PostgreSQL to log which transactions run; \
-                 GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO Straum's role",
+                "the server is a standby in recovery; give Straum the primary's DSN\n\
+                 the start waited 60 s for a lock on a.t; another session holds or waits for \
+                 one that blocks a read, as ALTER TABLE takes",
             ),
             (
                 Error::Transaction {

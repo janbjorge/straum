@@ -219,9 +219,9 @@ class TryAllowedHosts(unittest.TestCase):
     Host names Straum answers, as a page rebound to 127.0.0.1 sends
     another."""
 
-    def straum(self, port: int) -> dict:
+    def straum(self, port: int, reload_every: int = 0) -> dict:
         args = argparse.Namespace(
-            wal="logical",
+            reload_every=reload_every,
             postgres="18",
             data=BENCH,
             spec=BENCH / "usage.sql",
@@ -256,6 +256,18 @@ class TryAllowedHosts(unittest.TestCase):
         for name in ["evil.example:49153", "0.0.0.0:49153", "localhost:8080"]:
             with self.subTest(name=name):
                 self.assertNotIn(name, allowed)
+
+    def test_the_reload_mode_passes_its_interval_and_a_longer_lag(self):
+        command = self.straum(49153, reload_every=600)["command"]
+        every = command.index("--reload-every")
+        self.assertEqual(command[every + 1], "600")
+        lag = command.index("--max-lag")
+        self.assertGreater(int(command[lag + 1]), 600)
+
+    def test_the_logical_stream_passes_no_interval_and_no_lag(self):
+        command = self.straum(49153)["command"]
+        self.assertNotIn("--reload-every", command)
+        self.assertNotIn("--max-lag", command)
 
     def test_a_free_port_can_be_bound(self):
         port = TRY.free_port()
@@ -415,7 +427,6 @@ CREATE ROLE "straum" LOGIN PASSWORD 'x';
 -- ALTER ROLE "straum" REPLICATION;
 GRANT USAGE ON SCHEMA "public" TO "straum";
 -- ALTER ROLE "straum" BYPASSRLS;
--- GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";
 
 CREATE PUBLICATION "straum" FOR TABLE "public"."yellow_trips";
 """
@@ -427,7 +438,6 @@ CREATE PUBLICATION "straum" FOR TABLE "public"."yellow_trips";
                 "CREATE ROLE \"straum\" LOGIN PASSWORD 'x';",
                 'ALTER ROLE "straum" REPLICATION;',
                 'GRANT USAGE ON SCHEMA "public" TO "straum";',
-                'GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO "straum";',
                 'CREATE PUBLICATION "straum" FOR TABLE "public"."yellow_trips";',
             ],
         )

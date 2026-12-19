@@ -1,13 +1,11 @@
 //! Dates and uuids as keys, joined and filtered: the load reads them in
-//! binary, the logical stream as text and the physical stream off the
-//! heap pages, and every answer equals the view body PostgreSQL runs.
+//! binary and the logical stream as text, and every answer equals the
+//! view body PostgreSQL runs.
 
-use straum_app::Writer;
 use straum_domain::Literal;
 
 use super::references::*;
 use super::support::*;
-use crate::source::Postgres;
 
 /// Riders keyed by uuid, one held twice and one never; rides by date and
 /// rider. A boolean before each date and uuid moves them off their
@@ -193,8 +191,8 @@ fn assert_layouts(db: &mut Db) {
     assert_eq!(found, expected);
 }
 
-/// Dates and uuids answer as PostgreSQL's view does, logical and
-/// physical alike, through rides and riders that come, move and go.
+/// Dates and uuids answer as PostgreSQL's view does, through rides and
+/// riders that come, move and go.
 #[test]
 fn dates_and_uuids_match_postgresql() {
     let pg = postgres();
@@ -208,19 +206,13 @@ fn dates_and_uuids_match_postgresql() {
     for id in 0..200 {
         db.run(&ride(id));
     }
-    let mut writers: [Writer<Postgres>; 2] = [db.writer(SPEC), db.physical_writer(SPEC)];
-    for writer in &mut writers {
-        started(writer);
-    }
+    let mut writer = db.writer(SPEC);
+    started(&mut writer);
     let references = oracles();
-    for writer in &writers {
-        compare(&mut db, writer.app(), &references).expect("ready");
-    }
+    compare(&mut db, writer.app(), &references).expect("ready");
     for change in changes() {
         db.run(&change);
-        for writer in &mut writers {
-            applied(writer);
-            compare_after(&mut db, writer.app(), &references, &change);
-        }
+        applied(&mut writer);
+        compare_after(&mut db, writer.app(), &references, &change);
     }
 }

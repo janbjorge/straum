@@ -82,29 +82,18 @@ pub(crate) enum ServerProblem {
     PublicationChanged {
         publication: String,
     },
-    /// The physical stream needs a page whole after each checkpoint.
-    FullPageWrites {
-        setting: String,
-    },
-    /// Newer than the majors the physical stream's layouts were tested
-    /// on, `Major::OLDEST` to `Major::NEWEST_PHYSICAL`.
-    TooNewForPhysical {
-        major: Major,
-    },
     /// `synchronous_standby_names`, as `setting`, could count Straum as
     /// a synchronous standby, whose word alone a commit then waits for.
     SynchronousStandby {
         setting: String,
     },
-    /// The physical stream can't read pages compressed with zstd.
-    WalCompressionZstd,
     /// `role` may not run a function that reads the system identifier
     /// or the timeline, which the save file of a reload holds.
     NoIdentity {
         role: String,
     },
-    /// The streams read text as UTF-8: the physical one from pages, the
-    /// logical one from `SQL_ASCII` bytes, which can be any bytes.
+    /// Straum reads text as UTF-8, and `SQL_ASCII` bytes can be any
+    /// bytes.
     Encoding {
         encoding: String,
     },
@@ -118,8 +107,6 @@ pub(crate) enum TableProblem {
     /// Another table inherits from it, whose rows a query of it reads.
     Children,
     NoSelect,
-    /// Unlogged, so the physical WAL holds none of its changes.
-    Unlogged,
     /// Row-level security filters what Straum's role, `role`, reads of
     /// it.
     RowSecurity {
@@ -178,9 +165,6 @@ pub(crate) enum ColumnProblem {
     },
     /// Dropped or changed type while the stream ran.
     Changed,
-    /// A virtual generated column, which the physical WAL holds no value
-    /// of.
-    Virtual,
 }
 
 /// What to change about a column's type.
@@ -237,16 +221,9 @@ pub(crate) enum Filter {
 /// What a start waited for in vain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WaitProblem {
-    /// PostgreSQL to log which transactions run.
-    NotLogged,
-    /// These transactions, open before the start, to end.
-    OpenTransactions(Vec<Xid>),
     /// These transactions, open on the server, to end before a logical
     /// slot could be made.
     SlotCreation(Vec<Xid>),
-    /// These transactions, whose commits the stream read, to show in a
-    /// snapshot: the load's, or that of the layouts read after DDL.
-    InvisibleCommits(Vec<Xid>),
     /// Locks on these spec tables, `schema.table`, that another session
     /// holds or waits for against a read.
     Locked(Vec<String>),
@@ -299,26 +276,12 @@ impl fmt::Display for ServerProblem {
                 "publication {publication} was altered after the load; \
                  a change made in between can be missing"
             ),
-            ServerProblem::FullPageWrites { setting } => write!(
-                formatter,
-                "full_page_writes is {setting}; --wal physical needs on"
-            ),
-            ServerProblem::TooNewForPhysical { major } => write!(
-                formatter,
-                "--wal physical reads the WAL of PostgreSQL {} to \
-                 {}, not {major}; \
-                 read it through logical decoding",
-                Major::OLDEST,
-                Major::NEWEST_PHYSICAL
-            ),
             ServerProblem::SynchronousStandby { setting } => write!(
                 formatter,
                 "synchronous_standby_names is '{setting}', which names Straum's connection, \
                  application_name {APPLICATION_NAME}: a commit only Straum confirmed could be \
                  lost on failover; name your standbys there, not * or {APPLICATION_NAME}"
             ),
-            ServerProblem::WalCompressionZstd => formatter
-                .write_str("wal_compression is zstd; --wal physical reads off, pglz and lz4"),
             ServerProblem::NoIdentity { role } => write!(
                 formatter,
                 "Straum's role can't read the system identifier and the timeline for the \
@@ -349,11 +312,6 @@ fn write_table(
         TableProblem::NoSelect => write!(
             formatter,
             "{name}: Straum's role can't read {qualified}: GRANT SELECT ON {qualified}"
-        ),
-        TableProblem::Unlogged => write!(
-            formatter,
-            "{name}: {qualified} is unlogged, so the WAL holds none of its changes: \
-             ALTER TABLE {qualified} SET LOGGED"
         ),
         TableProblem::RowSecurity { role } => write!(
             formatter,
@@ -411,8 +369,7 @@ fn write_column(
             write!(
                 formatter,
                 "{name}: column {column} of {qualified} is generated, which pgoutput on \
-                 PostgreSQL {major} can't publish: read the columns it is computed from, \
-                 or follow it with --wal physical"
+                 PostgreSQL {major} can't publish: read the columns it is computed from"
             )
         }
         ColumnProblem::GeneratedNotPublished { publication, .. } => write!(
@@ -438,11 +395,6 @@ fn write_column(
                 "{name}: column {column} of {qualified} is {type_name}{fix}"
             )
         }
-        ColumnProblem::Virtual => write!(
-            formatter,
-            "{name}: column {column} of {qualified} is virtual, so the WAL holds no value of it; \
-             --wal physical needs it STORED"
-        ),
         ColumnProblem::Changed => write!(
             formatter,
             "{name}: column {column} of {qualified} was dropped or changed type"
@@ -532,28 +484,11 @@ fn write_wait(
     formatter: &mut fmt::Formatter<'_>,
 ) -> fmt::Result {
     match problem {
-        WaitProblem::NotLogged => write!(
-            formatter,
-            "--wal physical waited {waited_seconds} s for PostgreSQL to log which transactions \
-             run; GRANT EXECUTE ON FUNCTION pg_log_standby_snapshot() TO Straum's role"
-        ),
-        WaitProblem::OpenTransactions(xids) => write!(
-            formatter,
-            "--wal physical waited {waited_seconds} s for transactions open before it started \
-             to end: xid {}; a long or prepared one (pg_prepared_xacts) holds the start back",
-            xid_list(xids)
-        ),
         WaitProblem::SlotCreation(xids) => write!(
             formatter,
             "the start waited {waited_seconds} s for transactions open on the server to end \
              before its slot could be made: xid {}; a long or prepared one \
              (pg_prepared_xacts) holds the start back",
-            xid_list(xids)
-        ),
-        WaitProblem::InvisibleCommits(xids) => write!(
-            formatter,
-            "--wal physical waited {waited_seconds} s for transactions it read the commits of \
-             to end: xid {}; a synchronous standby that doesn't answer holds them",
             xid_list(xids)
         ),
         WaitProblem::Locked(tables) => write!(

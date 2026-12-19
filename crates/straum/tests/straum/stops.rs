@@ -24,7 +24,7 @@ fn a_failure_ends_straum_with_exit_1() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     let publication = set_up(&pg, &spec, Some("CREATE PUBLICATION"));
-    let args = ["run", "--wal", "logical", &spec, "--listen", "127.0.0.1:0"];
+    let args = ["run", &spec, "--listen", "127.0.0.1:0"];
     let (code, log) = run(&args, &pg.dsn("straum")).exited();
     assert_eq!(code, Some(1), "{log}");
     assert!(log.contains("publication"), "{log}");
@@ -68,10 +68,7 @@ fn answers_not_ready_until_a_silent_server_ends_it() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
     let dsn = silent_server();
-    let straum = run(
-        &["run", "--wal", "logical", &spec, "--listen", "127.0.0.1:0"],
-        &dsn,
-    );
+    let straum = run(&["run", &spec, "--listen", "127.0.0.1:0"], &dsn);
     let (status, body) = straum.call("GET", "/readyz", "");
     assert_eq!(status, 503);
     assert!(body.starts_with("not ready: "), "{body}");
@@ -97,8 +94,6 @@ fn answers_not_ready_until_a_silent_server_ends_it() {
 fn run_with_one_kibibyte(spec: &str, dsn: &str) -> (Option<i32>, String) {
     let args = [
         "run",
-        "--wal",
-        "logical",
         spec,
         "--listen",
         "127.0.0.1:0",
@@ -145,7 +140,7 @@ fn a_stop_waits_for_requests_in_flight_at_most_ten_seconds() {
     set_up(&pg, &spec, None);
     for twice in [false, true] {
         let mut straum = run(
-            &["run", "--wal", "logical", &spec, "--listen", "127.0.0.1:0"],
+            &["run", &spec, "--listen", "127.0.0.1:0"],
             &pg.dsn("straum"),
         );
         straum.wait_for("ready", &Until::Ready);
@@ -184,7 +179,7 @@ fn a_stop_waits_for_requests_in_flight_at_most_ten_seconds() {
 fn sighup_stops_straum_as_sigterm_does() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    let args = ["run", "--wal", "logical", &spec, "--listen", "127.0.0.1:0"];
+    let args = ["run", &spec, "--listen", "127.0.0.1:0"];
     let straum = run(&args, &silent_server());
     assert_eq!(straum.call("GET", "/livez", "").0, 200);
     let (code, log) = straum.stop("-HUP");
@@ -195,45 +190,6 @@ fn sighup_stops_straum_as_sigterm_does() {
     );
 }
 
-/// The last save waits 10 s at most, but a signal during it ends Straum
-/// at once. A silent server holds the writer, as a slow save would. With
-/// no second signal, the wait ends with the writer's failure at 10 s.
-/// Needs no PostgreSQL.
-#[test]
-fn a_signal_during_the_last_save_ends_straum_at_once() {
-    let scratch = Scratch::new();
-    let spec = scratch.file("spec.sql", SPEC);
-    let saves = scratch.path.join("saves");
-    std::fs::create_dir(&saves).unwrap();
-    let saves = saves.to_str().unwrap();
-    for twice in [false, true] {
-        let args = [
-            "run",
-            "--wal",
-            "physical",
-            &spec,
-            "--listen",
-            "127.0.0.1:0",
-            "--save-dir",
-            saves,
-        ];
-        let mut straum = run(&args, &silent_server());
-        assert_eq!(straum.call("GET", "/livez", "").0, 200);
-        let clock = Instant::now();
-        straum.signal("-TERM");
-        thread::sleep(Duration::from_secs(1));
-        assert!(straum.running(), "stopped before the last save ended");
-        if twice {
-            straum.signal("-TERM");
-        }
-        let (code, log) = straum.exited();
-        let waited = clock.elapsed();
-        let (expected, within) = if twice { (0, 1..4) } else { (1, 6..14) };
-        assert_eq!(code, Some(expected), "{twice}: {log}");
-        assert!(within.contains(&waited.as_secs()), "{twice}: {waited:?}");
-    }
-}
-
 /// Output to a reader that has left, as `head` leaves, is no failure:
 /// each command that prints exits 0, and `straum run` keeps running with
 /// no one reading its log.
@@ -241,11 +197,7 @@ fn a_signal_during_the_last_save_ends_straum_at_once() {
 fn a_reader_that_left_is_no_failure() {
     let scratch = Scratch::new();
     let spec = scratch.file("spec.sql", SPEC);
-    for args in [
-        &["help"][..],
-        &["version"],
-        &["plan", "--wal", "logical", &spec],
-    ] {
+    for args in [&["help"][..], &["version"], &["plan", &spec]] {
         let (reader, writer) = io::pipe().unwrap();
         drop(reader);
         let status = straum(args).stdout(writer).status().unwrap();
@@ -253,7 +205,7 @@ fn a_reader_that_left_is_no_failure() {
     }
     let (reader, writer) = io::pipe().unwrap();
     drop(reader);
-    let mut child = straum(&["run", "--wal", "logical", &spec, "--listen", "127.0.0.1:0"])
+    let mut child = straum(&["run", &spec, "--listen", "127.0.0.1:0"])
         .env("STRAUM_DSN", silent_server())
         .stderr(writer)
         .spawn()
@@ -340,7 +292,6 @@ fn a_reloading_straum_with_saves_stops_during_a_round() {
              WHERE query = '{HOLD}'"
         ));
         assert_eq!(code, Some(0), "{log}");
-        assert!(!log.contains("the last save did not end in time"), "{log}");
         // A round waits LOCK_WAIT (5 s, straum-pg source.rs): the stop ends Straum first.
         assert!(!log.contains("the reload failed"), "{log}");
         assert!(waited < Duration::from_secs(20), "{waited:?}");

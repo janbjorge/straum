@@ -25,8 +25,9 @@ These steps remain:
 ## Now: the reload mode
 
 `straum run`, `straum check` and `straum plan` take
-`--reload-every` (ADR-0028), and a restart serves the save file. This
-step remains:
+`--reload-every` (ADR-0028), and a restart serves the save file. The
+reload mode replaced the physical stream (ADR-0008), which is removed.
+This step remains:
 
 1. A time bound of the load, so that a round reads only the rows that
    the store keeps. This step needs "keeping the widest width for a

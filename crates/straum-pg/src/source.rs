@@ -2,22 +2,17 @@
 //! `straum-app`. Logical: a temporary replication slot (PostgreSQL's
 //! bookmark in its WAL) exports its snapshot, a plain connection takes it
 //! up for the loads, then the slot's connection streams from its
-//! consistent point while they run. Physical: a temporary physical slot
-//! streams from the last redo point while the loads run in a snapshot
-//! taken once every later commit is whole in what it read. Either way the
-//! stream's thread reads beside the loads, and each load checks it has not
-//! failed. A resume of the physical stream streams from a saved redo
-//! point and loads nothing (ADR-0027). A plain connection on the side
-//! reads the server's WAL position. A reload reads every table in one
-//! snapshot on one plain connection, with no slot and no stream.
+//! consistent point while they run. The stream's thread reads beside the
+//! loads, and each load checks it has not failed. A plain connection on
+//! the side reads the server's WAL position. A reload reads every table in
+//! one snapshot on one plain connection, with no slot and no stream.
 //! The first connection of a start picks the server from the DSN, and each
 //! later connection of that start reaches that server.
 
 use std::mem;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Source, SourceError, Wal};
@@ -29,24 +24,18 @@ use crate::decode::Decoder;
 use crate::error::Error;
 use crate::load;
 use crate::origin;
-use crate::physical::{self, Physical};
 use crate::problem::{Problem, TableProblem, WaitProblem};
-use crate::stream::{Reader, Stream};
+use crate::stream::Stream;
 use crate::unexpected::Unexpected;
-use crate::wal::pipeline::{Pipeline, Sight};
-use crate::wal::record_end;
-use crate::wal::transactions::{Consistency, TransactionSnapshot};
 use crate::watchdog::{Closers, SlotGuard, UNWATCHED, Watching};
 use crate::wire::{Connection, ConnectionKind, first_row_value, plain_connection};
 
-/// Which WAL Straum streams: logical decoding's, through a publication,
-/// or the physical WAL, which `wal_level = replica` writes (ADR-0008).
+/// How Straum follows PostgreSQL: logical decoding's changes through a
+/// publication, or a reload of every table each round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replication {
     /// Logical decoding's changes, through the publication.
     Logical,
-    /// Past `max_page_memory` bytes of rows held, Straum stops.
-    Physical { max_page_memory: usize },
     /// No WAL: each round reads every table again in one snapshot. The
     /// writer keeps `every`; this crate does not read it. The interval
     /// rides here, so one value selects the mode of the source and of
@@ -67,9 +56,7 @@ const SNAPSHOT_TIME: &str = "SELECT floor(extract(epoch FROM now()))::int8";
 /// of a save from [`SNAPSHOT_TIME`] is never too short.
 const CLOCK: &str = "SELECT ceil(extract(epoch FROM clock_timestamp()))::int8";
 
-/// How long a physical stream waits for PostgreSQL to log which
-/// transactions run, which the background writer does every 15 seconds
-/// while the WAL moves, and `pg_log_standby_snapshot()` at once.
+/// How long a start waits for PostgreSQL to make its slot.
 const CONSISTENT_WAIT: Duration = Duration::from_secs(60);
 /// Where a logical slot's WAL counts from for the watchdog: all of it,
 /// as the slot keeps WAL only from its consistent point on.
@@ -81,9 +68,6 @@ pub(crate) const WAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// reads beside a reload, so a server that does not answer would hold
 /// a round for ever.
 const RELOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a physical start waits before it takes the load's snapshot
-/// again.
-const SNAPSHOT_AGAIN: Duration = Duration::from_millis(20);
 /// How long a start waits for a lock on a spec table as it reads the
 /// catalog and holds the tables. A lock request queues behind a waiting
 /// `ALTER TABLE`, which may itself wait on a long transaction.
@@ -95,6 +79,14 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const CHECK_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// The SQLSTATE of a statement that gave up at `lock_timeout`.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// `XLOG_BLCKSZ`, the size of a WAL page.
+const WAL_PAGE_SIZE: u64 = 8192;
+/// `SizeOfXLogShortPHD`: the header of a WAL page, past the first page
+/// of a segment, aligned to 8.
+const SHORT_PAGE_HEADER: u64 = 24;
+/// `SizeOfXLogLongPHD`: the header of the first page of a segment,
+/// aligned to 8.
+const LONG_PAGE_HEADER: u64 = 40;
 
 /// What a catalog read under the lock timeout goes on to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,15 +140,14 @@ pub(crate) struct Settings {
     /// The bytes of commits the stream may hold while the tables load, and
     /// the bytes of rows one transaction may hold; past it Straum stops.
     pub(crate) max_stream_memory: usize,
-    /// How long a start waits for its slot, and a physical start for a
-    /// consistent point.
+    /// How long a start waits for its slot.
     pub(crate) consistent_wait: Duration,
     /// How long each read of a reload waits for the server.
     pub(crate) reload_read_timeout: Duration,
 }
 
 impl Settings {
-    /// Waits `CONSISTENT_WAIT` for a slot or a consistent point.
+    /// Waits `CONSISTENT_WAIT` for a slot.
     pub(crate) fn new(
         dsn: Dsn,
         publication: &str,
@@ -264,7 +255,7 @@ fn snapshot(
     let slot = slot_name();
     // PostgreSQL makes the slot once every transaction that writes and
     // was open when it began has ended: at most `wait`, then the start
-    // names them, as a physical start does.
+    // names them.
     replication.set_read_timeout(wait);
     let created = replication.rows(&format!(
         "CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')"
@@ -304,13 +295,12 @@ fn snapshot(
     replication.copy_both(&format!(
         "START_REPLICATION SLOT {slot} LOGICAL {at} (proto_version '1', publication_names {names})"
     ))?;
-    let reader = Decoder::new(
+    let decoder = Decoder::new(
         checked(&tables),
         settings.max_transaction_rows,
         settings.max_stream_memory,
     );
-    let reader = Reader::Logical(reader);
-    let stream = Stream::start(replication, reader, at, settings.max_stream_memory)?;
+    let stream = Stream::start(replication, decoder, at, settings.max_stream_memory)?;
     let unloaded = unloaded(&tables);
     Ok(Snapshot {
         connection,
@@ -405,193 +395,24 @@ fn insert_lsn(connection: &mut Connection) -> Result<Lsn, Error> {
         .ok_or(Error::Protocol(Unexpected::NoWalPosition))
 }
 
-/// A physical stream reading from the last redo point, and a transaction
-/// on a plain connection whose snapshot is taken once every transaction
-/// committing after it is whole in the WAL the stream read (ADR-0008).
-/// It connects with `dsn`.
-fn physical_snapshot(
-    settings: &Settings,
-    dsn: &Dsn,
-    spec: &Spec,
-    pages: PageLimits,
-    guard: &mut SlotGuard,
-) -> Result<Snapshot, Error> {
-    let wait = settings.consistent_wait;
-    let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
-    let server = connection.same_server(dsn);
-    let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
-    let checked = checked(&tables);
-    let started = start_physical_stream(
-        &server,
-        settings,
-        &mut connection,
-        checked,
-        pages,
-        None,
-        guard,
-    )?;
-    let PhysicalStream {
-        mut stream,
-        slot,
-        from,
-    } = started;
-    // Logs which transactions run now, rather than at the next checkpoint
-    // or background writer round. Superusers, and roles granted it, may.
-    let _ = connection.execute("SELECT pg_log_standby_snapshot()");
-    wait_consistent(&mut stream, wait)?;
-    let at = seen_snapshot(&mut connection, &mut stream, wait)?;
-    let taken = snapshot_time(&mut connection)?;
-    let tables = read_in_time(&mut connection, spec, settings, AfterRead::HoldTables)?;
-    let unloaded = unloaded(&tables);
-    // The physical stream reads a rewrite in the WAL and stops.
-    Ok(Snapshot {
-        connection,
-        server,
-        slot,
-        from,
-        at,
-        taken,
-        tables,
-        logical: None,
-        unloaded,
-        stream: Some(stream),
-    })
-}
-
-/// A physical stream that resumes from a save: no load, so no snapshot.
-/// Returns the stream, the DSN kept on its server and the spec's tables.
-/// It connects with `dsn`.
-fn resumed(
-    settings: &Settings,
-    dsn: &Dsn,
-    spec: &Spec,
-    pages: PageLimits,
-    resume: Resume,
-    guard: &mut SlotGuard,
-) -> Result<(PhysicalStream, Dsn, Tables), Error> {
-    let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
-    let server = connection.same_server(dsn);
-    let tables = read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
-    let checked = checked(&tables);
-    let started = start_physical_stream(
-        &server,
-        settings,
-        &mut connection,
-        checked,
-        pages,
-        Some(resume),
-        guard,
-    )?;
-    Ok((started, server, tables))
-}
-
-/// What bounds a physical stream's rows: the row limit of a commit, and
-/// the bytes of rows its pages may hold.
-#[derive(Debug, Clone, Copy)]
-struct PageLimits {
-    limit: usize,
-    max_page_memory: usize,
-}
-
-/// Where a resume streams from, and the last commit that its saved cells
-/// hold (ADR-0027).
-#[derive(Debug, Clone, Copy)]
-struct Resume {
-    from: Lsn,
-    skip_through: Lsn,
-}
-
-/// A physical stream started, the name of its slot, and where the slot's
-/// retained WAL counts from.
-struct PhysicalStream {
-    stream: Stream,
-    slot: String,
-    from: Lsn,
-}
-
-/// Starts the physical stream from the last redo point for `checked`,
-/// whose layouts it reads on `connection`, and has the watchdog close it
-/// and `connection` once the slot holds too much WAL. Each connection
-/// connects with `dsn`.
-fn start_physical_stream(
-    dsn: &Dsn,
-    settings: &Settings,
-    connection: &mut Connection,
-    checked: Vec<Checked>,
-    pages: PageLimits,
-    resume: Option<Resume>,
-    guard: &mut SlotGuard,
-) -> Result<PhysicalStream, Error> {
-    // After the slot: a rewrite between the two would be in neither the
-    // layouts nor the WAL read.
-    let (stream, start) = match resume {
-        Some(resume) => (Physical::resume(dsn, resume.from)?, resume.from),
-        None => Physical::start(dsn)?,
+/// Where the last record before `insert` ends, which is where a stream
+/// that has read all WAL so far stands. `pg_current_wal_insert_lsn()` at
+/// the start of a page points past the page header, where no record
+/// ends: the long header at the start of a `segment_bytes` segment, the
+/// short one elsewhere. A record that ends on a page holds at least a
+/// byte of it, aligned to 8, so it ends past either.
+fn record_end(insert: Lsn, segment_bytes: u64) -> Lsn {
+    let Lsn(at) = insert;
+    let in_page = at % WAL_PAGE_SIZE;
+    let header = if segment_bytes > 0 && at % segment_bytes == in_page {
+        LONG_PAGE_HEADER
+    } else {
+        SHORT_PAGE_HEADER
     };
-    let from = stream.made();
-    // The stream thread reads layouts on this one after DDL: a server
-    // that falls silent there must not hold it, nor a stop that joins it.
-    let layouts_connection = Connection::connect(dsn, ConnectionKind::Sql)?;
-    layouts_connection.set_read_timeout(physical::DDL_WAIT);
-    let layouts_closer = layouts_connection.closer()?;
-    let closers = Closers {
-        stream: vec![stream.closer()?, layouts_connection.closer()?],
-        load: Some(connection.closer()?),
-    };
-    guard.watch(dsn, stream.slot(), from, closers)?;
-    let layouts = physical::read_layouts(connection, &checked)?;
-    let slot = stream.slot().to_owned();
-    let mut pipeline = Pipeline::new(
-        checked.clone(),
-        layouts,
-        stream.major(),
-        pages.limit,
-        pages.max_page_memory,
-        settings.max_stream_memory,
-    );
-    if let Some(resume) = resume {
-        pipeline.resume(resume.skip_through);
-    }
-    let (replication, replay) = stream.into_replay(pipeline, layouts_connection, checked);
-    let reader = Reader::Physical(Box::new(replay));
-    let memory = settings.max_stream_memory;
-    let mut stream = match resume {
-        Some(resume) => Stream::resume(replication, reader, start, resume.skip_through, memory)?,
-        None => Stream::start(replication, reader, start, memory)?,
-    };
-    stream.close_too(layouts_closer);
-    Ok(PhysicalStream { stream, slot, from })
-}
-
-/// Begins the load's transaction on `connection` once its snapshot sees
-/// every commit `stream` read before it, waiting at most `wait`, and
-/// returns where the stream's commits after the snapshot begin.
-fn seen_snapshot(
-    connection: &mut Connection,
-    stream: &mut Stream,
-    wait: Duration,
-) -> Result<Lsn, Error> {
-    // PostgreSQL logs a commit before snapshots see it, and waits for
-    // synchronous standbys in between: a snapshot blind to one the stream
-    // read as before its start would lose it, so another is taken.
-    let deadline = Instant::now() + wait;
-    loop {
-        connection.execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")?;
-        let taken = connection.rows("SELECT pg_current_snapshot(), pg_current_wal_insert_lsn()")?;
-        let seen = (first_row_value(&taken, 0).and_then(TransactionSnapshot::parse))
-            .ok_or(Error::Protocol(Unexpected::SnapshotShape))?;
-        let written = (first_row_value(&taken, 1).and_then(parse_lsn))
-            .ok_or(Error::Protocol(Unexpected::NoWalPosition))?;
-        let xids = match stream.see(seen, written)? {
-            Sight::Through(at) => return Ok(at),
-            Sight::Blind(xids) => xids,
-        };
-        connection.execute("ROLLBACK")?;
-        if Instant::now() >= deadline {
-            let problem = WaitProblem::InvisibleCommits(xids);
-            return Err(waited_for(wait.as_secs(), problem));
-        }
-        thread::sleep(SNAPSHOT_AGAIN);
+    if in_page == header {
+        Lsn(at - in_page)
+    } else {
+        insert
     }
 }
 
@@ -738,17 +559,6 @@ fn slot_wait(dsn: &Dsn, slot: &str) -> Result<WaitProblem, Error> {
     Ok(WaitProblem::SlotCreation(xids))
 }
 
-/// Waits at most `wait` for the physical stream to be consistent; past
-/// it, says what holds it back.
-fn wait_consistent(stream: &mut Stream, wait: Duration) -> Result<(), Error> {
-    let waited = wait.as_secs();
-    match stream.wait_consistent(wait)? {
-        Consistency::Consistent => Ok(()),
-        Consistency::Unknown => Err(waited_for(waited, WaitProblem::NotLogged)),
-        Consistency::Waiting(xids) => Err(waited_for(waited, WaitProblem::OpenTransactions(xids))),
-    }
-}
-
 /// The setup error of a start that waited `waited_seconds` in vain.
 pub(crate) fn waited_for(waited_seconds: u64, problem: WaitProblem) -> Error {
     Error::Setup(vec![Problem::Wait {
@@ -808,13 +618,6 @@ impl Source for Postgres {
         let settings = &self.settings;
         let opened = match settings.replication {
             Replication::Logical => snapshot(settings, &dsn, spec, &mut self.guard),
-            Replication::Physical { max_page_memory } => {
-                let pages = PageLimits {
-                    limit: settings.max_transaction_rows,
-                    max_page_memory,
-                };
-                physical_snapshot(settings, &dsn, spec, pages, &mut self.guard)
-            }
             Replication::Reload { .. } => reload_snapshot(settings, &dsn, spec),
         };
         let snapshot = match opened {
@@ -923,9 +726,7 @@ impl Source for Postgres {
                 Ok(read) => read,
                 Err(error) => return Err(self.refused_origin(spec, error).into()),
             },
-            Replication::Logical | Replication::Physical { .. } => {
-                origin::read(&self.settings.dsn, spec)?
-            }
+            Replication::Logical => origin::read(&self.settings.dsn, spec)?,
         };
         self.pinned = Some(server);
         Ok(origin)
@@ -942,55 +743,17 @@ impl Source for Postgres {
         Ok(server_time(&mut connection, CLOCK)?)
     }
 
-    /// Starts a physical stream from `from`, a redo point of a save, that
-    /// skips each commit at or below `skip_through`, the saved LSN. No
-    /// table loads: the save holds the cells. Drops any stream before it.
-    /// A [`straum_app::WalRemoved`] error says that the server no longer
-    /// holds the WAL, and [`straum_app::refused`] chooses what follows.
-    /// It fails when the setup does not fit the spec, the stream is
-    /// logical, or the server refuses the slot or the stream.
-    fn resume(&mut self, spec: &Spec, from: Lsn, skip_through: Lsn) -> Result<(), SourceError> {
+    /// No stream resumes: a new logical slot cannot decode older WAL, and
+    /// a reload has no stream. Drops any stream before it.
+    fn resume(&mut self, _spec: &Spec, _from: Lsn, _skip_through: Lsn) -> Result<(), SourceError> {
         self.guard.stop();
         self.state = State::Closed;
         self.plain = None;
         self.wal_segment_size = None;
-        let dsn = self.dsn();
-        let max_page_memory = match self.settings.replication {
-            Replication::Physical { max_page_memory } => max_page_memory,
-            Replication::Reload { .. } => return Err(RELOAD_CANNOT_RESUME.into()),
-            Replication::Logical => return Err(LOGICAL_CANNOT_RESUME.into()),
-        };
-        let pages = PageLimits {
-            limit: self.settings.max_transaction_rows,
-            max_page_memory,
-        };
-        let resume = Resume { from, skip_through };
-        let resumed = resumed(&self.settings, &dsn, spec, pages, resume, &mut self.guard);
-        let (started, server, tables) = match resumed {
-            Ok(resumed) => resumed,
-            Err(error) => return Err(self.failed(error)),
-        };
-        self.guard.loaded();
-        self.server = server;
-        self.slot = started.slot;
-        self.from = started.from;
-        self.followed = Followed {
-            tables: checked(&tables),
-            labels: tables.labels.clone(),
-            logical: None,
-        };
-        self.state = State::Streaming(started.stream);
-        Ok(())
-    }
-
-    /// The newest checkpoint redo point that a save at `applied` can
-    /// resume from (ADR-0027), if the physical stream knows one. `applied`
-    /// is a commit that the writer applied, and never falls.
-    fn redo(&self, applied: Lsn) -> Option<Lsn> {
-        match &self.state {
-            State::Loading(snapshot) => snapshot.stream.as_ref()?.redo(applied),
-            State::Streaming(stream) => stream.redo(applied),
-            State::Closed => None,
+        self.pinned = None;
+        match self.settings.replication {
+            Replication::Reload { .. } => Err(RELOAD_CANNOT_RESUME.into()),
+            Replication::Logical => Err(LOGICAL_CANNOT_RESUME.into()),
         }
     }
 }
@@ -1024,15 +787,11 @@ impl Postgres {
     /// Ends the snapshot or the stream after `error`, which starts Straum
     /// over: kept through the backoff, a snapshot would hold its tables'
     /// locks and the vacuum horizon, and the slot its WAL, up to a minute.
-    /// The caller can find a [`straum_app::WalRemoved`] in what it gets.
     fn failed(&mut self, error: Error) -> SourceError {
         let error = self.guard.blame(error);
         self.guard.stop();
         self.state = State::Closed;
-        match error {
-            Error::Removed(removed) => Box::new(removed),
-            error => error.into(),
-        }
+        error.into()
     }
 
     /// One reading of the WAL, and a check that the spec's tables are
@@ -1146,10 +905,8 @@ fn loaded(snapshot: &mut Snapshot, tables: &[Identifier]) -> Result<(), Error> {
 }
 
 /// The server's WAL position, then a check that the spec's tables are
-/// still followed. On logical streams, a table lock held past
-/// `CHECK_LOCK_WAIT` skips the check of the publication's tables alone.
-/// Physical streams do not query `pg_publication_tables` and need no
-/// transaction or lock timeout wrapper.
+/// still followed. A table lock held past `CHECK_LOCK_WAIT` skips the
+/// check of the publication's tables alone.
 fn read_wal_and_check(
     connection: &mut Connection,
     slot: &str,
@@ -1160,24 +917,19 @@ fn read_wal_and_check(
     wal_segment_size: &mut Option<u64>,
 ) -> Result<Wal, Error> {
     let wal = read_wal_cached(connection, slot, from, applied, wal_segment_size)?;
-    let publication = &settings.publication;
-    if settings.replication == Replication::Logical {
-        connection.execute(&format!(
-            "BEGIN; SET LOCAL lock_timeout = '{}ms'",
-            CHECK_LOCK_WAIT.as_millis()
-        ))?;
-        match catalog::still_followed(connection, followed, publication, settings.replication) {
-            Ok(()) => connection.execute("COMMIT")?,
-            // A lock held on a published table stops the check of the
-            // publication's tables, never the reading: the next reading checks
-            // again. The checks that read no table found nothing.
-            Err(Error::Server { code, .. }) if code == LOCK_NOT_AVAILABLE => {
-                connection.execute("ROLLBACK")?;
-            }
-            Err(error) => return Err(error),
+    connection.execute(&format!(
+        "BEGIN; SET LOCAL lock_timeout = '{}ms'",
+        CHECK_LOCK_WAIT.as_millis()
+    ))?;
+    match catalog::still_followed(connection, followed, &settings.publication) {
+        Ok(()) => connection.execute("COMMIT")?,
+        // A lock held on a published table stops the check of the
+        // publication's tables, never the reading: the next reading checks
+        // again. The checks that read no table found nothing.
+        Err(Error::Server { code, .. }) if code == LOCK_NOT_AVAILABLE => {
+            connection.execute("ROLLBACK")?;
         }
-    } else {
-        catalog::still_followed(connection, followed, publication, settings.replication)?;
+        Err(error) => return Err(error),
     }
     Ok(wal)
 }
@@ -1248,8 +1000,8 @@ fn read_wal_cached(
     Ok(Wal {
         written: record_end(inserted, segment_bytes),
         applied,
-        // A physical slot keeps WAL from a redo point before it was made,
-        // which the server recycles at its next checkpoint anyway.
+        // A logical slot keeps WAL from its consistent point on, and
+        // `from` counts from 0, so this is the slot's own restart.
         restart: restart.max(from),
     })
 }
@@ -1265,6 +1017,18 @@ fn no_wal_position(slot: &str) -> Error {
     Error::Protocol(Unexpected::NoWalPositionForSlot(slot.to_owned()))
 }
 
+/// `wal_segment_size` from the server. The insert position check divides
+/// by it, and PostgreSQL allows only a power of two from 1 MiB to 1 GiB.
+fn wal_segment_size(setting: Option<&str>) -> Result<u64, Error> {
+    let size = (setting.map(str::parse::<u64>))
+        .and_then(Result::ok)
+        .ok_or(Error::Protocol(Unexpected::NoWalSegmentSize))?;
+    if !(1 << 20..=1 << 30).contains(&size) || !size.is_power_of_two() {
+        return Err(Error::Protocol(Unexpected::BadWalSegmentSize));
+    }
+    Ok(size)
+}
+
 /// The first reading of a slot's row: both positions and a checked `wal_segment_size`.
 fn uncached_wal_row(slot: &str, row: &[Option<String>]) -> Result<(Lsn, Lsn, u64), Error> {
     let [inserted, restart, segment_bytes] = row else {
@@ -1276,7 +1040,7 @@ fn uncached_wal_row(slot: &str, row: &[Option<String>]) -> Result<(Lsn, Lsn, u64
     ) else {
         return Err(no_wal_position(slot));
     };
-    let size = physical::wal_segment_size(segment_bytes.as_deref())?;
+    let size = wal_segment_size(segment_bytes.as_deref())?;
     Ok((inserted, restart, size))
 }
 
@@ -1333,6 +1097,38 @@ mod tests {
                 uncached_wal_row("s", &row(bad)),
                 Err(Error::Protocol(Unexpected::BadWalSegmentSize))
             ));
+        }
+    }
+
+    #[test]
+    fn a_segment_size_that_is_not_a_power_of_two_from_1_mib_to_1_gib_is_refused() {
+        assert!(matches!(wal_segment_size(Some("16777216")), Ok(16_777_216)));
+        assert!(wal_segment_size(Some("1073741824")).is_ok());
+        assert!(matches!(
+            wal_segment_size(None),
+            Err(Error::Protocol(Unexpected::NoWalSegmentSize))
+        ));
+        for bad in ["0", "524288", "3145728", "2147483648"] {
+            assert!(matches!(
+                wal_segment_size(Some(bad)),
+                Err(Error::Protocol(Unexpected::BadWalSegmentSize))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_record_ends_before_the_next_page_header() {
+        let segment = 16 << 20;
+        for (insert, end) in [
+            (0x1_0000_0110, 0x1_0000_0110),
+            (0x1_0000_2018, 0x1_0000_2000),
+            (0x1_0100_0028, 0x1_0100_0000),
+            // Past a short header a record can end at 40, and at 24 is a
+            // long header's inside.
+            (0x1_0000_2028, 0x1_0000_2028),
+            (0x1_0100_0018, 0x1_0100_0018),
+        ] {
+            assert_eq!(record_end(Lsn(insert), segment), Lsn(end), "{insert:x}");
         }
     }
 

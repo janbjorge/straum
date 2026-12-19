@@ -111,7 +111,7 @@ fn a_stored_generated_column_is_followed_once_published() {
     let Fact { spec, .. } = fact("", "count(*) AS n, sum(t.doubled) AS total");
     let refused = if major() < 18 {
         "f: column doubled of generated.f is generated, which pgoutput on PostgreSQL 17 \
-         can't publish: read the columns it is computed from, or follow it with --wal physical"
+         can't publish: read the columns it is computed from"
     } else {
         "f: publication generated leaves out generated column doubled of generated.f: \
          ALTER PUBLICATION generated SET (publish_generated_columns = stored), \
@@ -1093,8 +1093,8 @@ fn logical_check_still_refuses_an_unlogged_table() {
     );
 }
 
-/// `SQL_ASCII` keeps any byte, so a reload refuses it as the streams do;
-/// another encoding is sent to Straum as UTF8 and passes.
+/// `SQL_ASCII` keeps any byte, so a reload refuses it as the logical
+/// stream does; another encoding is sent to Straum as UTF8 and passes.
 #[test]
 fn reload_check_refuses_sql_ascii() {
     let pg = postgres();

@@ -1,6 +1,6 @@
 # ADR-0009: A change that can't apply stops Straum
 
-Status: Accepted 2026-11-10; revised 2026-12-18
+Status: Accepted 2026-11-10; revised 2026-12-19
 
 ## Context
 
@@ -12,8 +12,8 @@ that exits.
 ## Decision
 
 A failure of the writer or the server ends Straum with exit 1. The next
-start makes a new slot and loads in full, or the physical stream
-resumes from the save file (ADR-0027). Straum also
+start makes a new slot and loads in full. In the reload mode, a start
+can serve the save file instead (ADR-0027). Straum also
 stops past `--max-transaction-rows`, `--max-stream-memory`,
 `--max-retained-wal` and `--max-memory` (ADR-0010). Azure fixes
 `max_slot_wal_keep_size` at `-1`, so there `--max-retained-wal` is the
@@ -32,8 +32,7 @@ ends Straum during a round.
 
 The stream reports the WAL that it has read, not the WAL that the writer
 has applied. A temporary slot never streams twice, so the server does
-not use that WAL again. A resume makes a new slot and starts at the
-redo point of the save file (ADR-0027).
+not use that WAL again.
 
 A watchdog on its own connection reads the WAL that the slot holds each
 second. Past the limit, or when it cannot read the slot for 10 seconds,
