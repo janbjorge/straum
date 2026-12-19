@@ -34,7 +34,22 @@ pub(crate) fn read_plain(dsn: &Dsn, spec: &Spec) -> Result<(Origin, Dsn), Error>
     let identified = connection.rows(IDENTITY)?;
     let system = first_row_value(&identified, 0).and_then(|value| value.parse().ok());
     let timeline = first_row_value(&identified, 1).and_then(timeline_of);
-    let origin = hashed(&mut connection, spec, system, timeline, IDENTITY)?;
+    let (Some(system), Some(timeline)) = (system, timeline) else {
+        return Err(Error::Protocol(Unexpected::CatalogShape(IDENTITY)));
+    };
+    let rows = connection.rows(&hashes(spec))?;
+    let spec_hash = first_row_value(&rows, 0).and_then(digest);
+    let schema = first_row_value(&rows, 1).and_then(digest);
+    let (Some(spec_hash), Some(schema)) = (spec_hash, schema) else {
+        return Err(Error::Protocol(Unexpected::CatalogShape(HASHES)));
+    };
+    let origin = Origin {
+        system,
+        timeline,
+        spec_hash,
+        format: Store::FORMAT_FINGERPRINT,
+        schema,
+    };
     Ok((origin, server))
 }
 
@@ -60,33 +75,6 @@ pub(crate) fn refused(connection: &mut Connection, error: Error) -> Error {
     let role = first_row_value(&rows, 0).unwrap_or_default().to_owned();
     let problem = ServerProblem::NoIdentity { role };
     Error::Setup(vec![Problem::Server(problem)])
-}
-
-/// The origin of `system` and `timeline`, which `identify` read, with
-/// the hashes that the server on `connection` gives.
-fn hashed(
-    connection: &mut Connection,
-    spec: &Spec,
-    system: Option<u64>,
-    timeline: Option<u32>,
-    identify: &'static str,
-) -> Result<Origin, Error> {
-    let (Some(system), Some(timeline)) = (system, timeline) else {
-        return Err(Error::Protocol(Unexpected::CatalogShape(identify)));
-    };
-    let rows = connection.rows(&hashes(spec))?;
-    let spec_hash = first_row_value(&rows, 0).and_then(digest);
-    let schema = first_row_value(&rows, 1).and_then(digest);
-    let (Some(spec_hash), Some(schema)) = (spec_hash, schema) else {
-        return Err(Error::Protocol(Unexpected::CatalogShape(HASHES)));
-    };
-    Ok(Origin {
-        system,
-        timeline,
-        spec_hash,
-        format: Store::FORMAT_FINGERPRINT,
-        schema,
-    })
 }
 
 /// The SQL that gives two hashes. The spec hash covers the spec as

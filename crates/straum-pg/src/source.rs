@@ -261,10 +261,7 @@ fn snapshot(
         Ok(created) => created,
         // Without the wal_level logical decoding needs, PostgreSQL's error
         // names no fix; the setup check says what to change.
-        Err(error) => {
-            read_in_time(&mut replication, spec, settings, AfterRead::Nothing)?;
-            return Err(error);
-        }
+        Err(error) => return Err(setup_check_or(&mut replication, spec, settings, |_| error)),
     };
     let at = (first_row_value(&created, 1).and_then(parse_lsn))
         .ok_or(Error::Protocol(Unexpected::SlotWithoutConsistentPoint))?;
@@ -309,6 +306,21 @@ fn snapshot(
         unloaded,
         stream: Some(stream),
     })
+}
+
+/// Runs the setup check on `connection`. A problem that it finds names its
+/// own fix, so that error comes first. If it finds none, `otherwise` gives
+/// the error.
+fn setup_check_or(
+    connection: &mut Connection,
+    spec: &Spec,
+    settings: &Settings,
+    otherwise: impl FnOnce(&mut Connection) -> Error,
+) -> Error {
+    match read_in_time(connection, spec, settings, AfterRead::Nothing) {
+        Ok(_) => otherwise(connection),
+        Err(problems) => problems,
+    }
 }
 
 /// The server's clock as the load's transaction on `connection` began:
@@ -357,10 +369,7 @@ fn reload_snapshot(settings: &Settings, dsn: &Dsn, spec: &Spec) -> Result<Snapsh
         Ok(at) => at,
         // A standby refuses the position with an error that names no
         // fix; the setup check says what to change.
-        Err(error) => {
-            read_in_time(&mut connection, spec, settings, AfterRead::Nothing)?;
-            return Err(error);
-        }
+        Err(error) => return Err(setup_check_or(&mut connection, spec, settings, |_| error)),
     };
     connection.execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")?;
     let taken = snapshot_time(&mut connection)?;
@@ -740,12 +749,9 @@ impl Postgres {
             return error;
         };
         connection.set_read_timeout(self.settings.reload_read_timeout);
-        if let Err(problems) =
-            read_in_time(&mut connection, spec, &self.settings, AfterRead::Nothing)
-        {
-            return problems;
-        }
-        origin::refused(&mut connection, error)
+        setup_check_or(&mut connection, spec, &self.settings, |connection| {
+            origin::refused(connection, error)
+        })
     }
 
     /// The DSN of a new stream: the server of the last origin once, else
