@@ -201,6 +201,8 @@ the body is whole, the ask also holds bytes for its parse, about 80
 for each JSON value that the body can hold. Many small parameters
 hold more than the length of the body. The ask gets 503 busy when
 too few bytes are free, and gives these bytes back once it is parsed.
+An ask that needs more bytes than the whole budget gets 400, because
+a retry never fits it.
 
 Straum serves a few subscriptions. Open them from a service that signs
 in its own clients and sends the events to them. Do not open a

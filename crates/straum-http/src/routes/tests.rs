@@ -162,6 +162,16 @@ fn a_body_holds_the_bytes_of_its_parse() {
     assert_eq!(hold_parse(&mut bytes, body.as_bytes()), Err(needs));
 }
 
+/// An ask that needs more bytes than the whole budget gets 400, since
+/// a retry never fits it; an ask that needs fewer gets 503 busy.
+#[test]
+fn an_ask_past_the_whole_budget_is_refused_with_400() {
+    let past = no_ask_bytes(Format::Json, 5, 4);
+    assert_eq!(past.status(), StatusCode::BAD_REQUEST);
+    let busy = no_ask_bytes(Format::Json, 4, 4);
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
 /// Two asks with HAVING at once hold their partials of one budget: the
 /// second is refused what the first holds, and that is 503 busy, while
 /// partials past one answer's bytes are 400.

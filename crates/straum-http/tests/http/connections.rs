@@ -564,9 +564,17 @@ fn a_body_that_outgrows_the_free_bytes_is_refused_as_it_comes() {
     let mut growing = stalled_body(server.address, 2 * BODY_BUDGET, &vec![b' '; BODY_BUDGET]);
     growing.write_all(b" ").unwrap();
     let reply = read_reply(&mut growing);
+    // The whole budget is less than the body, so no retry fits it: 400, not 503.
     assert_eq!(
         (reply.status, reply.body),
-        (503, busy_for_bytes(BODY_BUDGET + 1))
+        (
+            400,
+            format!(
+                "{{\"errors\":[\"this ask needs {} bytes, more than the {BODY_BUDGET} bytes \
+                 that one ask may use\"]}}",
+                BODY_BUDGET + 1
+            )
+        )
     );
     server.stop();
 }

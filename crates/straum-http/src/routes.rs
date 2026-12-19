@@ -337,7 +337,14 @@ fn hold_parse(bytes: &mut Reservation, body: &[u8]) -> Result<(), usize> {
 
 /// The reply when the asks and answers in flight leave too few bytes for
 /// this ask's body.
-fn no_ask_bytes(format: Format, count: usize) -> Reply {
+fn no_ask_bytes(format: Format, count: usize, max_bytes: usize) -> Reply {
+    if count > max_bytes {
+        // No retry fits it: the whole budget is less than the ask needs.
+        let error = format!(
+            "this ask needs {count} bytes, more than the {max_bytes} bytes that one ask may use"
+        );
+        return format.errors(StatusCode::BAD_REQUEST, &[error]);
+    }
     let error = format!(
         "busy: asks and unread answers hold the memory that this ask of at least {count} bytes needs; \
          ask again shortly"
@@ -545,7 +552,9 @@ async fn receive_ask(
             let error = format!("an ask is at most {MAX_ASK_BYTES} bytes");
             return Err(format.errors(StatusCode::PAYLOAD_TOO_LARGE, &[error]));
         }
-        Err(BodyStopped::NoBytes(count)) => return Err(no_ask_bytes(format, count)),
+        Err(BodyStopped::NoBytes(count)) => {
+            return Err(no_ask_bytes(format, count, bytes.max_bytes));
+        }
         Err(BodyStopped::Failed(error)) => {
             let error = format!("reading the ask: {error}");
             return Err(format.errors(StatusCode::BAD_REQUEST, &[error]));
@@ -553,7 +562,7 @@ async fn receive_ask(
     };
     // The parse of a body of many small values builds far more than its bytes.
     if let Err(count) = hold_parse(&mut bytes, &body) {
-        return Err(no_ask_bytes(format, count));
+        return Err(no_ask_bytes(format, count, bytes.max_bytes));
     }
     let Some(turn) = take_turn(&served.turns) else {
         return Err(busy(format));
