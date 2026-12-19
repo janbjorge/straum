@@ -16,8 +16,9 @@ pub type SaveError = Box<dyn error::Error + Send + Sync>;
 /// Why [`Saved::header`] gives no header.
 #[derive(Debug)]
 pub enum HeaderError {
-    /// The file cannot be moved aside. A serve that fails could then
-    /// repeat at each start, so the start stops.
+    /// The file cannot be moved aside, or the move cannot be made durable.
+    /// A serve that fails could then repeat at each start, so the start
+    /// stops. The file stays under the name of the save, if it can.
     Stuck(SaveError),
     /// The file cannot be used: it is damaged or of another layout. The
     /// start loads in full.

@@ -94,7 +94,11 @@ impl Saved for SaveDirectory {
                 return Err(HeaderError::Stuck(error));
             }
         }
-        self.sync(&path).map_err(HeaderError::Stuck)?;
+        if let Err(error) = self.sync(&path) {
+            // The next lock deletes the file aside, so put it back.
+            let _ = fs::rename(self.serving(), &path);
+            return Err(HeaderError::Stuck(error));
+        }
         match header_read(&self.serving()) {
             Ok((reader, save)) => {
                 self.open = Some(reader);

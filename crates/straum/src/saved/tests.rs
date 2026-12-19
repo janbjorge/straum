@@ -282,6 +282,31 @@ fn a_file_that_cannot_be_moved_aside_stays() {
     fs::remove_dir_all(path).unwrap();
 }
 
+/// A move aside that cannot be made durable stops the start, and the
+/// file goes back to its name, so a later start can serve it.
+#[cfg(unix)]
+#[test]
+fn a_file_aside_that_cannot_be_synced_goes_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = directory("sync-fails");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    // The directory can change but not open for a read, so a sync fails.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o300)).unwrap();
+    let error = saved.header();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = error.unwrap_err();
+    assert!(matches!(error, HeaderError::Stuck(_)), "{error}");
+    assert!(
+        error.to_string().contains("cannot sync the directory"),
+        "{error}"
+    );
+    assert!(path.join(NAME).exists());
+    assert!(!path.join(SERVING).exists());
+    fs::remove_dir_all(path).unwrap();
+}
+
 /// One process at a time holds the save directory.
 #[test]
 fn a_second_process_cannot_hold_the_directory() {
