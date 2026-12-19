@@ -142,5 +142,31 @@ class LocalK8sRunner(unittest.TestCase):
         self.assertIn("--persistent needs --reload-every", stderr.getvalue())
 
 
+class LocalK8sLoader(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("k8s_runner", K8S / "k8s.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.runner = module
+
+    def test_the_manifest_fetches_no_code_from_the_network(self):
+        manifest = (K8S / "postgres.yaml").read_text()
+        self.assertNotIn("raw.githubusercontent", manifest)
+
+    def test_the_job_runs_the_loader_of_this_checkout_from_a_config_map(self):
+        manifest = (K8S / "postgres.yaml").read_text()
+        name = self.runner.LOADER_CONFIGMAP
+        self.assertIn(f"name: {name}", manifest)
+        self.assertIn("/loader/load_taxi_trips.py", manifest)
+        command = self.runner.loader_command(["kubectl"], "straum")
+        self.assertIn(name, command)
+        self.assertIn(
+            f"--from-file=load_taxi_trips.py={self.runner.LOADER}", command
+        )
+        self.assertTrue(self.runner.LOADER.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

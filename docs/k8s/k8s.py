@@ -22,6 +22,9 @@ DIR = pathlib.Path(__file__).resolve().parent
 ROOT = DIR.parents[1]
 CHART = ROOT / "deploy" / "helm" / "straum"
 MANIFEST = DIR / "postgres.yaml"
+LOADER = ROOT / "bench" / "load_taxi_trips.py"
+# The ConfigMap that holds LOADER; postgres.yaml mounts it by this name.
+LOADER_CONFIGMAP = "straum-taxi-loader"
 DEFAULT_NAMESPACE = "straum"
 LOCAL_EXACT = frozenset(
     {"docker-desktop", "minikube", "colima", "orbstack", "rancher-desktop"}
@@ -67,6 +70,22 @@ def current_context() -> str:
     if done.returncode != 0 or not done.stdout.strip():
         raise SystemExit("k8s: no current kubectl context; pass --context NAME")
     return done.stdout.strip()
+
+
+def loader_command(kubectl: Sequence[str], namespace: str) -> list[str]:
+    """The kubectl command that prints the ConfigMap of the loader."""
+    return [
+        *kubectl,
+        "-n",
+        namespace,
+        "create",
+        "configmap",
+        LOADER_CONFIGMAP,
+        f"--from-file={LOADER.name}={LOADER}",
+        "--dry-run=client",
+        "-o",
+        "yaml",
+    ]
 
 
 def parse_args(
@@ -206,6 +225,10 @@ def main() -> int:
     run([*kubectl, "apply", "-f", "-"], input_text=ns_yaml)
 
     log("starting PostgreSQL 18 and loading January's taxi trips")
+    loader_yaml = subprocess.run(
+        loader_command(kubectl, ns), check=True, capture_output=True, text=True
+    ).stdout
+    run([*kubectl, "-n", ns, "apply", "-f", "-"], input_text=loader_yaml)
     run([*kubectl, "-n", ns, "apply", "-f", str(MANIFEST)])
     run(
         [

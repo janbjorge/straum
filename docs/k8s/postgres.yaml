@@ -1,7 +1,9 @@
 # Try Straum on a local Kubernetes cluster (1.30 or newer).
 # Starts PostgreSQL 18, creates the straum-dsn Secret, and loads one month
 # of New York taxi trips with the setup SQL of the logical stream.
-# Run `just k8s` to apply this file and install the chart. Run
+# Run `just k8s` to apply this file and install the chart. It first makes
+# the straum-taxi-loader ConfigMap from bench/load_taxi_trips.py of the
+# checkout, so the Job runs the code of this checkout. Run
 # `just k8s --help` for the flags, and `just k8s --down` to remove all.
 apiVersion: v1
 kind: Secret
@@ -119,7 +121,7 @@ spec:
           command:
             - /usr/local/bin/uv
             - run
-            - https://raw.githubusercontent.com/janbjorge/straum/main/bench/load_taxi_trips.py
+            - /loader/load_taxi_trips.py
             - --months
             - "1"
             - --data
@@ -132,9 +134,15 @@ spec:
               readOnly: true
             - name: data
               mountPath: /data
+            - name: loader
+              mountPath: /loader
+              readOnly: true
       volumes:
         - name: setup
           configMap:
             name: straum-taxi-setup
+        - name: loader
+          configMap:
+            name: straum-taxi-loader
         - name: data
           emptyDir: {}
