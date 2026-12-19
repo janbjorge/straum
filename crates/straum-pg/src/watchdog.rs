@@ -22,7 +22,6 @@ use postgres_protocol::escape::escape_literal;
 
 use crate::Dsn;
 use crate::error::Error;
-use straum_app::Lsn;
 
 use crate::wire::{Closer, Connection, first_row_value, plain_connection};
 
@@ -99,9 +98,6 @@ struct Shared {
 struct Watch {
     dsn: Dsn,
     slot: String,
-    /// Where the slot's WAL counts from: WAL the slot keeps from before
-    /// this is the server's to recycle at its next checkpoint.
-    from: Lsn,
     watching: Watching,
     /// Shut the sockets of the stream's sessions.
     closers: Vec<Closer>,
@@ -123,18 +119,11 @@ impl SlotGuard {
         }
     }
 
-    /// Watches `slot` in place of any slot watched before, counting its
-    /// WAL from `from`; `closers` shut the stream's sessions when the
-    /// watchdog ends it.
-    pub(crate) fn watch(
-        &mut self,
-        dsn: &Dsn,
-        slot: &str,
-        from: Lsn,
-        closers: Closers,
-    ) -> Result<(), Error> {
+    /// Watches `slot` in place of any slot watched before; `closers` shut
+    /// the stream's sessions when the watchdog ends it.
+    pub(crate) fn watch(&mut self, dsn: &Dsn, slot: &str, closers: Closers) -> Result<(), Error> {
         self.watchdog = None;
-        self.watchdog = Some(Watchdog::start(dsn, slot, from, self.watching, closers)?);
+        self.watchdog = Some(Watchdog::start(dsn, slot, self.watching, closers)?);
         Ok(())
     }
 
@@ -164,12 +153,10 @@ impl SlotGuard {
 }
 
 impl Watchdog {
-    /// Watches `slot`, counting its WAL from `from`; `closers` shut the
-    /// stream's sessions.
+    /// Watches `slot`; `closers` shut the stream's sessions.
     pub(crate) fn start(
         dsn: &Dsn,
         slot: &str,
-        from: Lsn,
         watching: Watching,
         closers: Closers,
     ) -> Result<Watchdog, Error> {
@@ -183,7 +170,6 @@ impl Watchdog {
         let watch = Arc::new(Watch {
             dsn: dsn.clone(),
             slot: slot.to_owned(),
-            from,
             watching,
             closers: closers.stream,
         });
@@ -302,12 +288,10 @@ fn read_slot(
 ) -> Result<Option<SlotReading>, Error> {
     // Its queries can't hang the reader.
     let connection = plain_connection(connection, &watch.dsn, QUERY_TIMEOUT)?;
-    // GREATEST passes a NULL restart_lsn by, so the CASE keeps it NULL.
+    // A NULL restart_lsn gives a NULL difference.
     let rows = connection.rows(&format!(
-        "SELECT active_pid, pg_wal_lsn_diff(pg_current_wal_lsn(), \
-         CASE WHEN restart_lsn IS NOT NULL THEN GREATEST(restart_lsn, {}::pg_lsn) END)::bigint \
+        "SELECT active_pid, pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint \
          FROM pg_replication_slots WHERE slot_name = {}",
-        escape_literal(&watch.from.to_string()),
         escape_literal(&watch.slot)
     ))?;
     if rows.is_empty() {

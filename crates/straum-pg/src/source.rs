@@ -54,9 +54,6 @@ const CLOCK: &str = "SELECT ceil(extract(epoch FROM clock_timestamp()))::int8";
 
 /// How long a start waits for PostgreSQL to make its slot.
 const CONSISTENT_WAIT: Duration = Duration::from_secs(60);
-/// Where a logical slot's WAL counts from for the watchdog: all of it,
-/// as the slot keeps WAL only from its consistent point on.
-const LOGICAL_FROM: Lsn = Lsn(0);
 /// How long a reading of the WAL position waits for its answer: as long
 /// as the watchdog gives the slot's.
 pub(crate) const WAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -105,8 +102,6 @@ pub struct Postgres {
     state: State,
     /// The slot of the last [`Source::open`].
     slot: String,
-    /// Where that slot's retained WAL counts from, as the watchdog counts.
-    from: Lsn,
     /// The spec's tables as the last [`Source::open`] checked them, which
     /// each reading of the WAL checks are still those tables.
     followed: Followed,
@@ -183,9 +178,6 @@ struct Snapshot {
     /// A reload has no slot and keeps it on the server it reached.
     server: Dsn,
     slot: String,
-    /// Where the slot's retained WAL counts from, as the watchdog counts.
-    /// A reload holds no WAL and keeps [`LOGICAL_FROM`].
-    from: Lsn,
     at: Lsn,
     /// The server's clock as the transaction began.
     taken: SystemTime,
@@ -225,7 +217,6 @@ impl Postgres {
             }),
             state: State::Closed,
             slot: String::new(),
-            from: LOGICAL_FROM,
             followed: Followed::default(),
             server: Dsn::default(),
             plain: None,
@@ -278,7 +269,7 @@ fn snapshot(
         stream: vec![replication.closer()?],
         load: Some(connection.closer()?),
     };
-    guard.watch(dsn, &slot, LOGICAL_FROM, closers)?;
+    guard.watch(dsn, &slot, closers)?;
     begin_in_snapshot(&mut connection, exported)?;
     let taken = snapshot_time(&mut connection)?;
     let tables = read_in_time(&mut connection, spec, settings, AfterRead::HoldTables)?;
@@ -302,7 +293,6 @@ fn snapshot(
         connection,
         server,
         slot,
-        from: LOGICAL_FROM,
         at,
         taken,
         tables,
@@ -374,7 +364,6 @@ fn reload_snapshot(settings: &Settings, dsn: &Dsn, spec: &Spec) -> Result<Snapsh
         connection,
         server,
         slot: String::new(),
-        from: LOGICAL_FROM,
         at,
         taken,
         tables,
@@ -624,7 +613,6 @@ impl Source for Postgres {
         let at = snapshot.taken;
         self.server.clone_from(&snapshot.server);
         self.slot.clone_from(&snapshot.slot);
-        self.from = snapshot.from;
         self.followed = Followed {
             tables: checked(&snapshot.tables),
             labels: snapshot.tables.labels.clone(),
@@ -794,7 +782,6 @@ impl Postgres {
             Ok(connection) => read_wal_and_check(
                 connection,
                 &self.slot,
-                self.from,
                 applied,
                 &self.followed,
                 &self.settings,
@@ -892,13 +879,12 @@ fn loaded(snapshot: &mut Snapshot, tables: &[Identifier]) -> Result<(), Error> {
 fn read_wal_and_check(
     connection: &mut Connection,
     slot: &str,
-    from: Lsn,
     applied: Lsn,
     followed: &Followed,
     settings: &Settings,
     wal_segment_size: &mut Option<u64>,
 ) -> Result<Wal, Error> {
-    let wal = read_wal_cached(connection, slot, from, applied, wal_segment_size)?;
+    let wal = read_wal_cached(connection, slot, applied, wal_segment_size)?;
     connection.execute(&format!(
         "BEGIN; SET LOCAL lock_timeout = '{}ms'",
         CHECK_LOCK_WAIT.as_millis()
@@ -916,17 +902,15 @@ fn read_wal_and_check(
     Ok(wal)
 }
 
-/// The server's WAL position and where the slot's retained WAL counts
-/// from, never before `from`, beside `applied`, how far the stream has
-/// applied.
+/// The server's WAL position and the slot's restart point, beside
+/// `applied`, how far the stream has applied.
 #[cfg(test)]
 pub(crate) fn read_wal(
     connection: &mut Connection,
     slot: &str,
-    from: Lsn,
     applied: Lsn,
 ) -> Result<Wal, Error> {
-    read_wal_cached(connection, slot, from, applied, &mut None)
+    read_wal_cached(connection, slot, applied, &mut None)
 }
 
 /// Builds the WAL position SQL query, omitting the `pg_settings` lookup
@@ -951,7 +935,6 @@ fn read_wal_sql(slot: &str, cached_segment_size: bool) -> String {
 fn read_wal_cached(
     connection: &mut Connection,
     slot: &str,
-    from: Lsn,
     applied: Lsn,
     wal_segment_size: &mut Option<u64>,
 ) -> Result<Wal, Error> {
@@ -982,9 +965,7 @@ fn read_wal_cached(
     Ok(Wal {
         written: record_end(inserted, segment_bytes),
         applied,
-        // A logical slot keeps WAL from its consistent point on, and
-        // `from` counts from 0, so this is the slot's own restart.
-        restart: restart.max(from),
+        restart,
     })
 }
 

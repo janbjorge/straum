@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use straum_app::{Lsn, Source};
+use straum_app::Source;
 
 use super::references::*;
 use super::support::*;
@@ -24,8 +24,6 @@ use crate::source::{Postgres, Replication};
 use crate::watchdog::{Closers, UNWATCHED, Verdict, Watchdog, Watching, past_limit};
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind};
 
-/// Counts every byte of WAL a slot keeps, as for a logical slot.
-const ALL_WAL: Lsn = Lsn(0);
 /// A `--max-retained-wal` the filler passes: 8 MiB.
 const SMALL_LIMIT_BYTES: u64 = 8 << 20;
 /// About 20 MiB of WAL, written by the superuser beside Straum.
@@ -89,8 +87,7 @@ fn the_clock_ends_the_stream_while_the_reader_hangs() {
         stream: vec![stream.closer().unwrap()],
         load: Some(load.closer().unwrap()),
     };
-    let watchdog =
-        Watchdog::start(&stalled.dsn, "straum_stalled", ALL_WAL, watching, closers).unwrap();
+    let watchdog = Watchdog::start(&stalled.dsn, "straum_stalled", watching, closers).unwrap();
     let verdict = loop {
         if let Some(verdict) = watchdog.verdict() {
             break verdict;
@@ -133,8 +130,7 @@ fn ends_the_session_that_owns_the_slot() {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog =
-        Watchdog::start(&dsn, "straum_owned", ALL_WAL, watching, Closers::default()).unwrap();
+    let watchdog = Watchdog::start(&dsn, "straum_owned", watching, Closers::default()).unwrap();
     db.run(FILLER);
     assert_slot_goes(&mut db, "the slot outlived the limit");
     assert!(matches!(
@@ -164,8 +160,7 @@ fn leaves_the_session_that_owns_a_slot_within_the_limit() {
         max_retained_wal: MAX_RETAINED_WAL_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog =
-        Watchdog::start(&dsn, "straum_kept", ALL_WAL, watching, Closers::default()).unwrap();
+    let watchdog = Watchdog::start(&dsn, "straum_kept", watching, Closers::default()).unwrap();
     db.run(FILLER);
     thread::sleep(ROUNDS);
     assert_eq!(watchdog.verdict(), None);
@@ -190,14 +185,8 @@ fn ends_a_walsender_whose_client_reads_nothing() {
         max_retained_wal: SMALL_LIMIT_BYTES,
         unwatched: UNWATCHED,
     };
-    let watchdog = Watchdog::start(
-        &dsn,
-        "straum_endedagain",
-        ALL_WAL,
-        watching,
-        Closers::default(),
-    )
-    .unwrap();
+    let watchdog =
+        Watchdog::start(&dsn, "straum_endedagain", watching, Closers::default()).unwrap();
     assert_slot_goes(&mut db, "the walsender outlived the watchdog");
     assert!(matches!(watchdog.verdict(), Some(Verdict::Retained { .. })));
 }
@@ -600,7 +589,7 @@ fn wal_reading_reports_watchdog_verdict_before_stream_error_arrives() {
     source.guard.watching.unwatched = Duration::from_millis(100);
     source
         .guard
-        .watch(&stalled.dsn, "straum_blamed", ALL_WAL, Closers::default())
+        .watch(&stalled.dsn, "straum_blamed", Closers::default())
         .unwrap();
     let wait = Wait::new("watchdog to time out");
     while !matches!(
