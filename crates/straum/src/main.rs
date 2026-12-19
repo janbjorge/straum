@@ -38,7 +38,7 @@ use std::process::{self, ExitCode};
 use std::thread;
 
 use rustyline::error::ReadlineError;
-use straum_app::{App, MemoryReadings, SourceError, Step, Writer};
+use straum_app::{App, MemoryReadings, Saved, SourceError, Step, Writer};
 use straum_disk::{LockError, ReadError};
 use straum_domain::{Ask, Definition, Literal, Spec};
 use straum_http::{AskSyntax, Listeners, QueryError, ServeLimits};
@@ -646,10 +646,8 @@ fn run(
     );
     let mut writer = Writer::new(app.clone(), postgres).reporting(log);
     if let Replication::Reload { every } = replication {
-        writer = writer.reloading(every);
-        if let Some(saved) = saved {
-            writer = writer.saving(Box::new(saved));
-        }
+        let saved = saved.map(|saved| Box::new(saved) as Box<dyn Saved + Send>);
+        writer = writer.reloading(every, saved);
     }
     // Before the writer, whose failure may end the process at once.
     log(&format!("listening on {address}"));

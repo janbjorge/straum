@@ -49,7 +49,7 @@ fn reload_source(db: &Db, dsn: Dsn) -> Postgres {
 
 /// A writer for `SPEC` that reloads every [`EVERY`].
 fn reload_writer(db: &Db, dsn: Dsn) -> Writer<Postgres> {
-    Writer::new(App::new(db.spec(SPEC), LIMITS), reload_source(db, dsn)).reloading(EVERY)
+    Writer::new(App::new(db.spec(SPEC), LIMITS), reload_source(db, dsn)).reloading(EVERY, None)
 }
 
 /// The next step, which must swap in a new store; gives its position.

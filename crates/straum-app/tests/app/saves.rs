@@ -150,8 +150,8 @@ const TWO_ROUNDS: usize = 2 * ONE_ROUND;
 /// A reloading writer over `database` with a round due each `every`,
 /// which saves to `disk`.
 fn reloading_saved(database: &Rc<RefCell<Database>>, disk: &Disk, every: Duration) -> Writer<Fake> {
-    let writer = Writer::new(App::new(spec(), LIMITS), Fake::new(database)).reloading(every);
-    writer.saving(Box::new(disk.clone()))
+    Writer::new(App::new(spec(), LIMITS), Fake::new(database))
+        .reloading(every, Some(Box::new(disk.clone())))
 }
 
 /// A commit, then a first writer that loads it and saves the store.

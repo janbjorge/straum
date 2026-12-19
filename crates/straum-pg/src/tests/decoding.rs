@@ -51,7 +51,7 @@ fn reloads_follow_random_workloads() {
         let mut db = random_db(&pg, &format!("reload{seed}"), &mut rng);
         let source = source_over(db.dsn.clone(), &db.name, RELOAD);
         let app = App::new(db.spec(SPEC), LIMITS);
-        let mut writer = Writer::new(app, source).reloading(EVERY);
+        let mut writer = Writer::new(app, source).reloading(EVERY, None);
         let mut workload = Workload::new(&db);
         let mut last = None;
         for round in 0..ROUNDS {

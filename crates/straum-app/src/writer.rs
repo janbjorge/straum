@@ -31,8 +31,6 @@ const STARTED: &str = "the writer applies commits only to a started stream";
 
 const FAILED: &str = "a writer that failed takes no more steps: start a new one";
 
-const SAVING: &str = "the writer serves only with a save file";
-
 /// How long after a reading of the server's WAL ends the writer reads it
 /// again. The lag can look up to this much longer than it is.
 const WAL_EVERY: Duration = Duration::from_secs(1);
@@ -63,9 +61,6 @@ pub struct Writer<S> {
     wal_due_at: Instant,
     /// Where the start says what it is doing, line by line.
     report: Report,
-    /// The save file, when the writer saves. `None` loads each start in
-    /// full and saves nothing.
-    saving: Option<Saving>,
     /// The interval of reload rounds, when the writer reloads in place of
     /// a stream: see [`Writer::reloading`].
     reload: Option<Reload>,
@@ -82,12 +77,11 @@ struct Reload {
     fitted: bool,
     /// The snapshot time of the served store, which each save writes.
     taken: Option<SystemTime>,
-}
-
-/// The save file of a reloading writer.
-struct Saving {
-    saved: Box<dyn Saved + Send>,
-    /// What the start read from the source, written in each save.
+    /// The save file, when the writer saves. `None` loads each start in
+    /// full and saves nothing.
+    saved: Option<Box<dyn Saved + Send>>,
+    /// What the start read from the source, written in each save. The
+    // source gives it after the builder ran, so it cannot be a plain value.
     origin: Option<Origin>,
 }
 
@@ -227,39 +221,25 @@ impl<S: Source> Writer<S> {
             wal_read_at: Instant::now(),
             wal_due_at: Instant::now(),
             report: report_nothing,
-            saving: None,
             reload: None,
-        }
-    }
-
-    /// The writer, with each reload start reading `saved` and each swap
-    /// a save to it. Only a reloading writer reads or writes the file:
-    /// the logical stream cannot resume. On a writer that does not
-    /// reload, it has no effect.
-    #[must_use]
-    pub fn saving(self, saved: Box<dyn Saved + Send>) -> Writer<S> {
-        let saving = Saving {
-            saved,
-            origin: None,
-        };
-        Writer {
-            saving: Some(saving),
-            ..self
         }
     }
 
     /// The writer, loading every table again each `every` in place of
     /// a stream, and swapping in each new store. A failed round keeps the
     /// last store in service, and the next round tries again (ADR-0009).
-    /// With [`Writer::saving`], each swap saves the store, and a start
-    /// serves a save younger than `every` (ADR-0027).
+    /// With `saved`, each swap saves the store, and a start serves a save
+    /// younger than `every` (ADR-0027). Only a reloading writer reads or
+    /// writes the file: the logical stream cannot resume.
     #[must_use]
-    pub fn reloading(self, every: Duration) -> Writer<S> {
+    pub fn reloading(self, every: Duration, saved: Option<Box<dyn Saved + Send>>) -> Writer<S> {
         let reload = Reload {
             every,
             due_at: Instant::now() + every,
             fitted: false,
             taken: None,
+            saved,
+            origin: None,
         };
         Writer {
             reload: Some(reload),
@@ -321,14 +301,14 @@ impl<S: Source> Writer<S> {
     /// [`serve`] allows it, and saves each new store.
     fn start(&mut self) -> Result<Step, Error> {
         let spec = Spec::clone(&self.app.spec);
-        if let Some(every) = self.reload.as_ref().map(|reload| reload.every)
-            && self.saving.is_some()
-            && let Some(lsn) = self.served(&spec, every)?
-        {
+        if let Some((store, save, opened)) = self.served(&spec)? {
+            let lsn = save.lsn;
+            self.swap_saved(store, &save, opened);
             return Ok(Step::Served(lsn));
         }
-        let lsn = self.load_all(&spec)?;
-        if self.reload.is_some() {
+        let reloads = self.reload.is_some();
+        let lsn = self.load_all(spec)?;
+        if reloads {
             self.save();
             Ok(Step::Reloaded(lsn))
         } else {
@@ -336,56 +316,54 @@ impl<S: Source> Writer<S> {
         }
     }
 
-    /// Reads the header of the save file, then deletes the file, so that
-    /// a start that fails on it never repeats: the next start loads in
-    /// full. A header that cannot be used counts as no file.
-    fn header(&mut self) -> Result<Option<Save>, Error> {
-        let saving = self.saving.as_mut().expect(SAVING);
-        let header = match saving.saved.header() {
+    /// Reads the save file of a reload, then deletes it, so that a start
+    /// that fails on it never repeats: the next start loads in full. A
+    /// header that cannot be used counts as no file. Gives the store of
+    /// the file when [`serve`] allows it, with its header and the
+    /// instant of its snapshot on the monotonic clock, or `None` to load
+    /// each table in full. The age of the save is the lag. Both times
+    /// come from the clock of the server.
+    fn served(&mut self, spec: &Spec) -> Result<Option<(Store, Save, Instant)>, Error> {
+        let Some(Reload {
+            every,
+            saved: Some(saved),
+            origin: read,
+            ..
+        }) = &mut self.reload
+        else {
+            return Ok(None);
+        };
+        let origin = self.source.origin(spec)?;
+        let clock = self.source.clock()?;
+        let checked_at = Instant::now();
+        *read = Some(origin);
+        let header = match saved.header() {
             Ok(header) => header,
             Err(error) => {
                 (self.report)(&format!("cannot use the save file: {error}"));
                 None
             }
         };
-        saving.saved.delete().map_err(Error::Save)?;
-        Ok(header)
-    }
-
-    /// Reads the save file of a reload, then deletes it, and serves its
-    /// store when [`serve`] allows it, with the age of the save as the
-    /// lag. The next round falls due one interval after the saved
-    /// snapshot. Gives the saved position, or `None` to load each table
-    /// in full. Both times come from the clock of the server.
-    fn served(&mut self, spec: &Spec, every: Duration) -> Result<Option<Lsn>, Error> {
-        let origin = self.source.origin(spec)?;
-        let clock = self.source.clock()?;
-        let checked_at = Instant::now();
-        self.saving.as_mut().expect(SAVING).origin = Some(origin);
-        let header = self.header()?;
-        let saving = self.saving.as_mut().expect(SAVING);
+        saved.delete().map_err(Error::Save)?;
         // The store decodes only after `serve` accepts the header.
-        let reason = match serve(header.as_ref(), &origin, clock, every) {
+        let reason = match serve(header.as_ref(), &origin, clock, *every) {
             Ok(age) => {
                 let opened = checked_at.checked_sub(age);
                 if let (Some(save), Some(opened)) = (header, opened) {
-                    match saving.saved.store(spec) {
-                        Ok(store) => {
-                            self.swap_saved(store, &save, opened, every);
-                            return Ok(Some(save.lsn));
-                        }
+                    match saved.store(spec) {
+                        Ok(store) => return Ok(Some((store, save, opened))),
                         Err(error) => {
                             (self.report)(&format!("cannot use the save file: {error}"));
                             Reason::NoFile
                         }
                     }
                 } else {
-                    saving.saved.forget();
+                    saved.forget();
                     Reason::Uptime
                 }
             }
             Err(reason) => {
-                saving.saved.forget();
+                saved.forget();
                 reason
             }
         };
@@ -396,7 +374,7 @@ impl<S: Source> Writer<S> {
     /// Swaps in `store` of the reload save `save`, whose snapshot the
     /// monotonic clock places at `opened`, and writes the save again, so
     /// that a second start before the next swap still finds it.
-    fn swap_saved(&mut self, store: Store, save: &Save, opened: Instant, every: Duration) {
+    fn swap_saved(&mut self, store: Store, save: &Save, opened: Instant) {
         let lsn = save.lsn;
         // No reading exists: the store is as of the saved position.
         let wal = Wal {
@@ -407,7 +385,7 @@ impl<S: Source> Writer<S> {
         let advanced = save.taken.map(unix_seconds);
         self.swap(store, lsn, Lag::new(opened), wal, advanced);
         if let Some(reload) = &mut self.reload {
-            reload.due_at = opened + every;
+            reload.due_at = opened + reload.every;
             reload.taken = save.taken;
         }
         self.save();
@@ -415,20 +393,20 @@ impl<S: Source> Writer<S> {
 
     /// Loads every dim and fact into a new store outside the lock, then
     /// swaps it in.
-    fn load_all(&mut self, spec: &Spec) -> Result<Lsn, Error> {
+    fn load_all(&mut self, spec: Spec) -> Result<Lsn, Error> {
         if let Some(reload) = &mut self.reload {
             reload.due_at = Instant::now() + reload.every;
         }
         // WAL the server writes from here on waits for the load.
         let opened = Instant::now();
-        let Opened { start, at } = self.source.open(spec)?;
+        let Opened { start, at } = self.source.open(&spec)?;
         // A swap at the position of the last one still gives a new
         // position, so an ask since the last one gets a whole answer.
         let start = self
             .app
             .applied()
             .map_or(start, |last| start.max(Lsn(last.0.saturating_add(1))));
-        let loads = loads(spec);
+        let loads = loads(&spec);
         let mut estimates = Vec::new();
         for load in &loads {
             estimates.push(self.source.estimate(&load.names)?);
@@ -440,7 +418,7 @@ impl<S: Source> Writer<S> {
             "a stream"
         };
         (self.report)(&format!("opened {opened_what} at {start}; {plan}"));
-        let mut store = Store::new(spec.clone());
+        let mut store = Store::new(spec);
         // Before the load, so no row older than the horizon makes a
         // narrow cell, and the load holds only what the store keeps.
         let advanced = unix_seconds(at);
@@ -565,7 +543,7 @@ impl<S: Source> Writer<S> {
             return Step::Kept;
         }
         let spec = Spec::clone(&self.app.spec);
-        match self.load_all(&spec) {
+        match self.load_all(spec) {
             Ok(lsn) => {
                 if let Some(reload) = &mut self.reload {
                     reload.fitted = true;
@@ -654,19 +632,25 @@ impl<S: Source> Writer<S> {
     /// nothing until it ends. A failed save keeps the old file, and
     /// Straum goes on.
     fn save(&mut self) {
-        let Some(saving) = &mut self.saving else {
-            return;
-        };
         // The start reads the origin, so a writer that follows has it.
-        let Some(origin) = saving.origin else {
+        let Some(Reload {
+            saved: Some(saved),
+            origin: Some(origin),
+            taken,
+            ..
+        }) = &mut self.reload
+        else {
             return;
         };
         let state = self.app.read();
         let lsn = state.applied.expect(STARTED);
-        let taken = self.reload.as_ref().and_then(|reload| reload.taken);
         let clock = Instant::now();
-        let save = Save { lsn, origin, taken };
-        let line = match saving.saved.write(&save, &state.store) {
+        let save = Save {
+            lsn,
+            origin: *origin,
+            taken: *taken,
+        };
+        let line = match saved.write(&save, &state.store) {
             Ok(()) => format!(
                 "saved the store at {lsn} in {:.1} s",
                 clock.elapsed().as_secs_f64()
@@ -1023,8 +1007,7 @@ mod tests {
         };
         let forgets = Arc::new(AtomicUsize::new(0));
         let saved = Counted(origin, reads.clone(), forgets.clone());
-        let writer = Writer::new(app(), Serving).reloading(EVERY);
-        let mut writer = writer.saving(Box::new(saved));
+        let mut writer = Writer::new(app(), Serving).reloading(EVERY, Some(Box::new(saved)));
         assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         assert_eq!(forgets.load(Ordering::SeqCst), 1);
@@ -1035,8 +1018,7 @@ mod tests {
     fn an_accepted_header_reads_the_store_once() {
         let reads = Arc::new(AtomicUsize::new(0));
         let saved = Counted(ORIGIN, reads.clone(), Arc::default());
-        let writer = Writer::new(app(), Serving).reloading(EVERY);
-        let mut writer = writer.saving(Box::new(saved));
+        let mut writer = Writer::new(app(), Serving).reloading(EVERY, Some(Box::new(saved)));
         assert_eq!(writer.step().unwrap(), Step::Served(Lsn(200)));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
@@ -1084,8 +1066,7 @@ mod tests {
     /// save file.
     #[test]
     fn a_source_without_an_origin_cannot_start_from_a_save_file() {
-        let writer = Writer::new(app(), StandingStill).reloading(EVERY);
-        let mut writer = writer.saving(Box::new(Kept));
+        let mut writer = Writer::new(app(), StandingStill).reloading(EVERY, Some(Box::new(Kept)));
         let error = writer.step().unwrap_err().to_string();
         assert_eq!(error, "this source cannot use a save file");
         assert_eq!(StandingStill.clock().unwrap_err().to_string(), error);

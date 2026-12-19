@@ -31,7 +31,7 @@ const LONG: Duration = Duration::from_secs(60);
 
 /// A writer over `database` with a round due each `every`.
 fn reloading(database: &Rc<RefCell<Database>>, every: Duration) -> Writer<Fake> {
-    Writer::new(App::new(spec(), LIMITS), Fake::new(database)).reloading(every)
+    Writer::new(App::new(spec(), LIMITS), Fake::new(database)).reloading(every, None)
 }
 
 /// As [`reloading`], and each load calls `on_load` with the app and the
@@ -42,7 +42,7 @@ fn reloading_watched(
     every: Duration,
     on_load: impl FnMut(&App, &str) + 'static,
 ) -> Writer<Fake> {
-    watching(App::new(spec(), LIMITS), database, on_load).reloading(every)
+    watching(App::new(spec(), LIMITS), database, on_load).reloading(every, None)
 }
 
 /// Counts the loads of `trips`: one in each round.
