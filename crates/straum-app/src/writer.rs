@@ -81,7 +81,7 @@ struct Reload {
     /// full and saves nothing.
     saved: Option<Box<dyn Saved + Send>>,
     /// What the start read from the source, written in each save. The
-    // source gives it after the builder ran, so it cannot be a plain value.
+    /// source gives it after the builder ran, so it cannot be a plain value.
     origin: Option<Origin>,
 }
 
