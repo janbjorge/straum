@@ -104,7 +104,7 @@ spec:
             {{- fail "save.persistent: takes replicaCount 1 at most, because the pods would share one save directory" }}
             {{- end }}
             {{- end }}
-            {{- if and .Values.save.enabled (gt (int .Values.reloadEvery) 0) }}
+            {{- if include "straum.saves" . }}
             - --save-dir
             - /var/lib/straum
             {{- end }}
@@ -173,7 +173,7 @@ spec:
               mountPath: /etc/straum-tls
               readOnly: true
             {{- end }}
-            {{- if and .Values.save.enabled (gt (int .Values.reloadEvery) 0) }}
+            {{- if include "straum.saves" . }}
             - name: save
               mountPath: /var/lib/straum
             {{- end }}
@@ -189,7 +189,7 @@ spec:
               - key: {{ $.Values.rootCert.key | quote }}
                 path: ca.pem
         {{- end }}
-        {{- if and .Values.save.enabled (gt (int .Values.reloadEvery) 0) }}
+        {{- if include "straum.saves" . }}
         - name: save
           {{- if .Values.save.persistent }}
           persistentVolumeClaim:

@@ -68,3 +68,11 @@ appVersion 0.0.0, which no release publishes, so it needs a tag.
 {{- printf "%s:%s" $repository $tag }}
 {{- end }}
 {{- end }}
+
+{{/*
+Whether the pod keeps a save file: saves are on and the reload mode runs.
+It prints true, or nothing.
+*/}}
+{{- define "straum.saves" -}}
+{{- if and .Values.save.enabled (gt (int .Values.reloadEvery) 0) }}true{{- end }}
+{{- end }}
