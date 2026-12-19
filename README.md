@@ -137,19 +137,21 @@ can join lookup tables and keep hourly, daily and weekly buckets side
 by side. One view answers many asks: any range, by any of its keys.
 
 Straum is a sidecar to your database. It keeps the aggregates current
-from the replication stream and answers the asks itself, so no trigger,
-refresh or dashboard query runs in PostgreSQL for them. It adds no
-extension, table, trigger or index, and your tables keep their columns
-and keys.
+from the replication stream, or by a new load on an interval, and
+answers the asks itself, so no trigger, refresh or dashboard query
+runs in PostgreSQL for them. It adds no extension, table, trigger or
+index, and your tables keep their columns and keys.
 [pg_ivm](https://github.com/sraoss/pg_ivm) and TimescaleDB's continuous
 aggregates keep such a summary inside the database instead; the
 [introduction](https://janbjorge.github.io/straum/index.html#what-you-gain)
 says when one of them fits better.
 
 Straum runs against PostgreSQL 17 or newer as shipped. It needs a role
-with `SELECT` and a publication, so managed services work. `--wal
-physical` reads the write-ahead log (WAL) a server you run already
-writes; RDS, Aurora and Cloud SQL do not hand out that stream
+with `SELECT` and a publication, so managed services work. The [reload
+mode](https://janbjorge.github.io/straum/postgresql.html#reload-mode)
+needs only `SELECT`. `--wal physical` reads the write-ahead log (WAL) a
+server you run already writes; RDS, Aurora and Cloud SQL do not hand
+out that stream
 ([setup](https://janbjorge.github.io/straum/postgresql.html)).
 
 Straum keeps no table rows on disk. Each start loads the tables again,

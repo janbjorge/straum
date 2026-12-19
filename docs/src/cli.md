@@ -276,7 +276,7 @@ Prints what the Straum at `--url` has done, from its `GET /status`.
 ```text
 $ straum status
 ready:        yes
-applied:      0/B81BDEB0, where the stream started
+applied:      0/B81BDEB0, commit time unknown
 as of:        2026-11-24T19:04:42.083217042Z, every commit before it applied
 lag:          0.8 s, at most 30 s; caught up to 0/B81BDF88
 applying:     0 commits and 0 changes a second
@@ -288,7 +288,7 @@ version:      0.18.1-dirty
 | Line | Shows |
 | --- | --- |
 | `ready` | `yes`, or `no` and why, as `/readyz` says. |
-| `applied` | The last commit applied and when it committed. |
+| `applied` | The last commit applied and when it committed. At the position where the stream started, and always in the [reload mode](how-it-works.md#the-reload-mode), the commit time is unknown. |
 | `as of` | The `as_of` answers carry. It keeps moving while the database is quiet. |
 | `lag`, `WAL retained` | Against `--max-lag` and `--max-retained-wal`. The lag counts to the position Straum has caught up to: every commit up to there is applied, WAL that holds nothing for Straum included. On a quiet server it runs ahead of `applied`, which only a commit to the spec's tables moves. |
 | `applying` | Commits and changes applied each second between the last two readings of PostgreSQL's WAL, about a second apart. With `lag`, it tells a Straum catching up from one falling further behind. Unknown in the stream's first second. |

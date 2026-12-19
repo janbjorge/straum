@@ -94,8 +94,10 @@ checks](postgresql.md#what-straum-checks-at-start)). The
 [setup](postgresql.md#1-run-the-setup-sql) is a few lines of SQL: a
 role that only reads, a publication, a setting on each table so updates
 and deletes log their old row, and on PostgreSQL 17 and 18 `wal_level =
-logical`, a restart where it is not set. The app writes as before; only
-the dashboard changes, its query now an ask.
+logical`, a restart where it is not set. The [reload
+mode](postgresql.md#reload-mode) needs only the role, and reads every
+table again on an interval. The app writes as before; only the
+dashboard changes, its query now an ask.
 
 On an ordinary day an app inserts an event. No trigger runs in its
 transaction, and milliseconds later Straum adds the event to three

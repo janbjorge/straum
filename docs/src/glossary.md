@@ -243,10 +243,13 @@ open.
 - **Start** (`Writer::start`): a new slot, a **load** of each table in
   its snapshot, then the stream
   ([Load once](how-it-works.md#load-once-follow-every-commit)).
+  In the **reload mode**, a **load** with no slot, then a **reload
+  round** on each interval
+  ([The reload mode](how-it-works.md#the-reload-mode)).
 - **Fail hard**: a failure ends the process with exit 1; whatever runs
-  Straum starts it again, a **restart**, from a new slot
-  ([States](deploy.md#states)). Straum retries in the process only a
-  failed **reload round**.
+  Straum starts it again, a **restart**, from a new slot, or with no
+  slot in the **reload mode** ([States](deploy.md#states)). Straum
+  retries in the process only a failed **reload round**.
 - **States**: Loading, Ready, Lagging, Exited, Stopping
   ([States](deploy.md#states)); no enum.
 - **Ready** (`Status::ready`): every table loaded and lag within

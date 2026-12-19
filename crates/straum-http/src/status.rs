@@ -142,7 +142,7 @@ fn ready(status: &Status) -> String {
 fn applied(status: &Status) -> String {
     match (status.applied, status.committed) {
         (None, _) => "nothing yet".to_owned(),
-        (Some(lsn), None) => format!("{lsn}, where the stream started"),
+        (Some(lsn), None) => format!("{lsn}, commit time unknown"),
         (Some(lsn), Some(time)) => format!("{lsn}, committed {}", timestamp(time)),
     }
 }
@@ -451,7 +451,7 @@ memory:       unknown; this system has neither /proc/self/status nor ps
     }
 
     #[test]
-    fn where_the_stream_started_and_broken_clocks() {
+    fn no_commit_time_and_broken_clocks() {
         let started = Status {
             committed: None,
             as_of: Some(UNIX_EPOCH + Duration::from_secs(400_000_000_000)),
@@ -459,7 +459,7 @@ memory:       unknown; this system has neither /proc/self/status nor ps
         };
         let text = write(&started);
         assert!(
-            text.contains("applied:      16/B374D848, where the stream started\n"),
+            text.contains("applied:      16/B374D848, commit time unknown\n"),
             "{text}"
         );
         assert!(

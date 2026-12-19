@@ -300,7 +300,8 @@ reach that LSN. It moves only when Straum applies a commit, so on a
 quiet database it can stay below that LSN.
 
 Send the status read and the ask to the same Straum. Each Straum
-follows its own replication slot, so one Straum can be behind another.
+follows its own replication slot, or in the reload mode runs its own
+rounds, so one Straum can be behind another.
 
 ## Errors
 

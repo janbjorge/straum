@@ -276,7 +276,8 @@ speaks HTTP/2 to the browser removes this limit.
 `--max-lag` and back when it catches up. Any failure, except a failed
 round of the [reload mode](#reload-mode), ends the process
 with exit 1, and the new process whatever runs Straum starts loads or
-resumes from a new slot. SIGTERM, SIGINT or SIGHUP leads to Stopping.*
+resumes from a new slot. In the reload mode, it loads with no slot.
+SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 
 | State | `/readyz` | Asks |
 | --- | --- | --- |

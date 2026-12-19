@@ -216,7 +216,7 @@ pub(crate) struct Following {
     /// Every commit up to here is applied.
     pub(crate) applied: Lsn,
     /// When the commit at `applied` committed. `None` when `applied` is
-    /// where the stream started.
+    /// where the stream started, and always in the reload mode.
     pub(crate) committed: Option<SystemTime>,
     /// How far behind the server the stream is.
     pub(crate) lag: Lag,
@@ -270,7 +270,7 @@ pub struct Status {
     /// loaded, and again after a failure.
     pub applied: Option<Lsn>,
     /// When the commit at `applied` committed. `None` when `applied` is
-    /// where the stream started.
+    /// where the stream started, and always in the reload mode.
     pub committed: Option<SystemTime>,
     /// As [`Answered::as_of`]. `None` until every table is loaded.
     pub as_of: Option<SystemTime>,
