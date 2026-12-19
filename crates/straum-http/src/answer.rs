@@ -369,13 +369,19 @@ pub(crate) fn table(
 
     let mut out = String::new();
     for (line_index, line) in lines.iter().enumerate() {
+        // The bytes are checked before the line is built, so one wide cell
+        // makes no copy of a line that the limit refuses.
+        let mut needs = line_bytes(line, &widths);
+        if line_index == 0 {
+            needs += widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1) + 1;
+        }
+        within(out.len() + needs, max_bytes)?;
+        // The cells stay until the table is written.
+        holds(hold, cell_bytes + out.len() + needs)?;
         out.push_str(&table_line(line, &widths));
         if line_index == 0 {
             out.push_str(&rule(&widths));
         }
-        within(out.len(), max_bytes)?;
-        // The cells stay until the table is written.
-        holds(hold, cell_bytes + out.len())?;
     }
     let rows = row_count(*cut);
     let _ = writeln!(out, "{rows}, as of {}", as_of_text(*as_of));
@@ -479,6 +485,24 @@ fn table_line(line: &[Cell], widths: &[usize]) -> String {
         cells.push(padded(cell, widths[index]));
     }
     format!("{}\n", cells.join(" | ").trim_end())
+}
+
+/// The bytes of `table_line(line, widths)`.
+fn line_bytes(line: &[Cell], widths: &[usize]) -> usize {
+    let mut bytes = 3 * line.len().saturating_sub(1) + 1;
+    for (index, cell) in line.iter().enumerate() {
+        bytes += cell.text.len() + widths[index] - cell.text.chars().count();
+    }
+    // The last cell loses its padding when the line is trimmed, and with
+    // no text it loses the space of the separator too.
+    let last = &line[line.len() - 1];
+    if matches!(last.align, Align::Left) {
+        bytes -= widths[line.len() - 1] - last.text.chars().count();
+        if last.text.is_empty() && line.len() > 1 {
+            bytes -= 1;
+        }
+    }
+    bytes
 }
 
 fn padded(cell: &Cell, width: usize) -> String {
@@ -823,6 +847,54 @@ mod tests {
         // The whole table is about 3 MB.
         assert!(too_big.written > max_bytes, "{too_big}");
         assert!(too_big.written < max_bytes + 2 * wide.len(), "{too_big}");
+    }
+
+    /// The bytes of a line are known before the line is built, with the
+    /// padding of wide characters and of a last cell that is trimmed.
+    #[test]
+    fn a_line_says_its_bytes_before_it_is_built() {
+        let cell = |text: &str, align| Cell {
+            text: text.to_owned(),
+            align,
+        };
+        let widths = [6, 4, 5];
+        let lines = [
+            vec![
+                cell("name", Align::Left),
+                cell("é", Align::Right),
+                cell("ab", Align::Left),
+            ],
+            vec![
+                cell("naïve", Align::Left),
+                cell("1234", Align::Right),
+                cell("x", Align::Right),
+            ],
+            vec![
+                cell("", Align::Left),
+                cell("日本", Align::Left),
+                cell("", Align::Left),
+            ],
+        ];
+        for line in &lines {
+            assert_eq!(line_bytes(line, &widths), table_line(line, &widths).len());
+        }
+    }
+
+    /// A table with one cell that passes the limit is refused with the
+    /// bytes of the line that it would build, not after the line.
+    #[test]
+    fn a_table_refuses_a_line_that_passes_the_limit_before_it_builds_it() {
+        let wide = "x".repeat(3_000);
+        let rows = vec![row(Datum::Text(wide.as_str().into()), Value::Int(1))];
+        let answered = answered(rows);
+        // The cells fit in 5,000 bytes. The header and its rule, each as
+        // wide as the cell, do not.
+        let max_bytes = 5_000;
+        let Err(Stopped::TooBig(too_big)) = table(&answered, max_bytes, &mut free) else {
+            panic!("the table writer passed the limit");
+        };
+        assert!(too_big.written > max_bytes, "{too_big}");
+        assert!(too_big.written < 2 * max_bytes, "{too_big}");
     }
 
     /// A cell counts its own size and its text: 1,000 short rows are cells
