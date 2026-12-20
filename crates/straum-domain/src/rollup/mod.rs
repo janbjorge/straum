@@ -556,13 +556,15 @@ impl Rollup {
         }
     }
 
-    /// Which of a part's codes some cell holds: the widest level holds
-    /// every key a narrower one does.
+    /// Which of a part's codes some cell holds. It reads every level, so
+    /// a save that breaks the widest-level rule cannot leave a dead code.
     fn live_codes(&self, part: PartIndex) -> Vec<bool> {
         let mut live = vec![false; self.codes[part.0].len()];
-        for cells in self.levels[self.widest().0].buckets.values() {
-            for cell in 0..cells.len() {
-                live[cells.code(cell, part) as usize] = true;
+        for level in &self.levels {
+            for cells in level.buckets.values() {
+                for cell in 0..cells.len() {
+                    live[cells.code(cell, part) as usize] = true;
+                }
             }
         }
         live

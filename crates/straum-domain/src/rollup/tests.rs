@@ -101,6 +101,26 @@ fn a_key_only_a_wider_level_holds_keeps_its_code() {
     assert_eq!(rollup.cells(), 1);
 }
 
+/// A rollup whose widest level lacks a key that a narrower level holds
+/// breaks the rule that the widest level holds every key. A recode must
+/// still leave a code in each cell that a value answers to.
+#[test]
+fn a_key_only_a_narrow_level_holds_keeps_its_code() {
+    let mut rollup = rollup_with_dead_codes();
+    let widest = rollup.widest();
+    let cells = rollup.levels[widest.0].buckets.remove(&Some(0));
+    rollup.level_cells[widest.0] -= cells.expect("the bucket holds a cell").len();
+    rollup.reclaim_codes();
+    assert_eq!(rollup.codes(PAY), 2);
+    let mut pays = Vec::new();
+    for cells in rollup.buckets(DATE_BIN).values() {
+        for cell in 0..cells.len() {
+            pays.push(rollup.value(PAY, cells.code(cell, PAY)).clone());
+        }
+    }
+    assert_eq!(pays, vec![Datum::Int(OLD_PAY), Datum::Int(NEW_PAY)]);
+}
+
 #[test]
 fn a_key_no_level_holds_loses_its_code() {
     let mut rollup = rollup_with_dead_codes();
