@@ -107,7 +107,7 @@ fn answer(server: &Server, line: &str, timings: Timings) -> Outcome {
             return Outcome::Failed(LineError::NoSuchCommand(line.to_owned()));
         }
         _ => {
-            let (query, words) = line.split_once(';').unwrap_or((line, ""));
+            let (query, words) = split_ask(line).unwrap_or((line, ""));
             let mut parameters = Vec::new();
             for word in parameter_words(words) {
                 parameters.push(word.to_owned());
@@ -120,6 +120,23 @@ fn answer(server: &Server, line: &str, timings: Timings) -> Outcome {
         Ok(text) => Outcome::Print(text),
         Err(error) => Outcome::Failed(LineError::from(error)),
     }
+}
+
+/// The ask and its parameters, split at the first semicolon outside a
+/// single-quoted string literal. A doubled quote inside a literal
+/// closes it and opens it again, so it needs no case of its own. A
+/// literal with no closing quote has no semicolon outside it: the
+/// whole line is the ask, and Straum says what is wrong.
+fn split_ask(line: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    for (index, character) in line.char_indices() {
+        match character {
+            '\'' => quoted = !quoted,
+            ';' if !quoted => return Some((&line[..index], &line[index + 1..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What an ask or a view's rows print: the table, and under it how long
@@ -174,13 +191,13 @@ enum Entry {
 
 /// Whether `entered`, its lines joined by newlines, is a whole command.
 /// A command that starts with a backslash is one line. An ask is whole
-/// at the line that holds its semicolon, so its parameters go on that
-/// line, or at a blank line, which ends an ask with no parameters. The
-/// semicolon is the shell's and never reaches Straum, which refuses one
-/// that ends an ask (ADR-0004).
+/// at the line that holds its semicolon outside a string literal, so its
+/// parameters go on that line, or at a blank line, which ends an ask
+/// with no parameters. The semicolon is the shell's and never reaches
+/// Straum, which refuses one that ends an ask (ADR-0004).
 fn entry(entered: &str) -> Entry {
     let command = entered.trim();
-    if command.is_empty() || command.starts_with('\\') || command.contains(';') {
+    if command.is_empty() || command.starts_with('\\') || split_ask(command).is_some() {
         return Entry::Whole;
     }
     let last_line = entered.rsplit('\n').next().unwrap_or_default();

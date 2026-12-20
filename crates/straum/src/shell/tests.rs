@@ -277,6 +277,53 @@ fn an_ask_takes_lines_until_its_semicolon_or_a_blank_line() {
     }
 }
 
+/// The shell's ask with `body` as its JSON.
+fn ask_of(body: &str) -> String {
+    POST_ASK.split("content-length").next().unwrap().to_owned()
+        + &format!("content-length: {}\r\n\r\n{body}", body.len())
+}
+
+#[test]
+fn a_semicolon_in_a_string_literal_stays_in_the_query() {
+    let reply = "HTTP/1.1 200 OK\r\n\r\n    1\n";
+    let cases = [
+        // The semicolon in the quotes is not the shell's.
+        (
+            "SELECT 'a;b'",
+            r#"{"query":"SELECT 'a;b'","parameters":[]}"#,
+        ),
+        (
+            "SELECT 'a;b'; 7",
+            r#"{"query":"SELECT 'a;b'","parameters":[7]}"#,
+        ),
+        // A doubled quote does not end the literal.
+        (
+            "SELECT 'it''s;x'; 7",
+            r#"{"query":"SELECT 'it''s;x'","parameters":[7]}"#,
+        ),
+        // The first semicolon outside the quotes splits.
+        (
+            "SELECT 'a'; 'b;c'",
+            r#"{"query":"SELECT 'a'","parameters":["b;c"]}"#,
+        ),
+        // Without a closing quote, the server gets the whole line and says why.
+        ("SELECT 'a;b", r#"{"query":"SELECT 'a;b","parameters":[]}"#),
+    ];
+    for (line, body) in cases {
+        let printed = at_a_terminal(&ask_of(body), reply, line);
+        assert!(printed.0.starts_with("    1\n"), "{line}: {printed:?}");
+        assert_eq!(printed.1, "", "{line}");
+    }
+}
+
+#[test]
+fn a_semicolon_in_a_string_literal_does_not_end_an_ask() {
+    assert_eq!(entry("SELECT 'a;b'"), Entry::Continued);
+    assert_eq!(entry("SELECT 'a;b"), Entry::Continued);
+    assert_eq!(entry("SELECT 'a;b'; 7"), Entry::Whole);
+    assert_eq!(entry("SELECT 'a;b'\n"), Entry::Whole);
+}
+
 #[test]
 fn an_ask_split_across_lines_is_answered() {
     let request = POST_ASK

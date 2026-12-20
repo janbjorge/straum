@@ -447,10 +447,11 @@ Time: 1.728 ms (in Straum: parse 0.370, answer 0.208, text 0.133, total 0.763)
 
 A command that starts with `\` is one line and runs at Enter. An ask
 may take several lines, so a pasted query works. It ends at the line
-holding its semicolon, so its parameters go on that line. Without
-one, Enter starts another line, and a blank line sends the ask with no
-parameters. The semicolon is the shell's: it never reaches Straum,
-which refuses one at the end of an ask.
+holding its semicolon, so its parameters go on that line. A semicolon
+in a single-quoted string literal, as in `'a;b'`, is part of the ask.
+Without one, Enter starts another line, and a blank line sends the ask
+with no parameters. The semicolon is the shell's: it never reaches
+Straum, which refuses one at the end of an ask.
 
 ```text
 straum> SELECT payment_type, trips
