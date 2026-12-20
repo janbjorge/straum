@@ -352,23 +352,23 @@ fn each_wrong_condition_says_what_is_wrong() {
         ],
     );
     // What each error says is straum-notation's; here, which errors.
-    let mut variants = Vec::new();
-    for error in store.ask(&wrong).unwrap_err() {
-        variants.push(variant(&error));
-    }
-    assert_eq!(
-        variants,
-        [
-            "MeasureInWhere",
-            "KeyInHaving",
-            "HavingNotSelected",
-            "UnknownMeasure",
-            "NotANumber",
-            "NotANumber",
-            "NotABoolean",
-            "BooleanOrder",
-            "TooManyDigits",
-        ]
+    let errors = store.ask(&wrong).unwrap_err();
+    assert!(
+        matches!(
+            errors[..],
+            [
+                AskError::MeasureInWhere(_),
+                AskError::KeyInHaving(_),
+                AskError::HavingNotSelected(_),
+                AskError::UnknownMeasure { .. },
+                AskError::NotANumber { .. },
+                AskError::NotANumber { .. },
+                AskError::NotABoolean { .. },
+                AskError::BooleanOrder { .. },
+                AskError::TooManyDigits { .. },
+            ]
+        ),
+        "{errors:?}"
     );
     let right = ask(
         vec![AskKey::Key(id("pay"))],
@@ -379,13 +379,6 @@ fn each_wrong_condition_says_what_is_wrong() {
         ],
     );
     assert!(store.ask(&right).is_ok());
-}
-
-/// The name of `error`'s variant.
-fn variant(error: &AskError) -> String {
-    let debug = format!("{error:?}");
-    let name = debug.split([' ', '(', '{']).next().unwrap_or_default();
-    name.to_owned()
 }
 
 /// The rows of `total` a window shows, as a Python slice gives them:
