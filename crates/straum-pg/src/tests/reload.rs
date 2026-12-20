@@ -12,6 +12,7 @@ use super::references::*;
 use super::support::*;
 use crate::Dsn;
 use crate::error::Error;
+use crate::origin::IDENTITY;
 use crate::source::Postgres;
 
 /// Whether `error` is [`Error::Stopped`].
@@ -464,11 +465,6 @@ fn a_refused_identity_gives_the_setup_problem() {
     db.run("GRANT EXECUTE ON FUNCTION pg_control_system() TO reloadrevoked");
     assert!(source.origin(&spec).is_ok());
 }
-
-/// The SQL that reads the system identifier and the timeline of the
-/// server on a plain connection.
-const IDENTITY: &str = "SELECT (pg_control_system()).system_identifier,
-    substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)";
 
 /// A server that sends nothing fails the round at the read timeout, and
 /// not later. A lock on a spec table holds the round; the source then

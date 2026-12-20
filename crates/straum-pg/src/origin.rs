@@ -18,7 +18,7 @@ use crate::wire::{Connection, ConnectionKind, first_row_value};
 const HASHES: &str = "the hashes of the spec and its tables";
 /// The system identifier, and the timeline as the first 8 hex digits
 /// of the name of the WAL file that PostgreSQL writes now.
-const IDENTITY: &str = "SELECT (pg_control_system()).system_identifier,
+pub(crate) const IDENTITY: &str = "SELECT (pg_control_system()).system_identifier,
                                substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)";
 /// The SQLSTATE of an action that the role may not do.
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
