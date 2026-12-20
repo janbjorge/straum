@@ -35,7 +35,7 @@ const EVERY_TYPE: [ColumnType; 12] = [
 #[test]
 fn binary_copies_read_as_text_does() {
     let pg = postgres();
-    let mut connection = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&pg.dsn);
     create_every_type(&mut connection);
     let columns = "a, b, c, d, e, f, g, h, i, j, k, l";
     let rows = connection
@@ -285,7 +285,7 @@ fn loads_whatever_timeouts_the_database_sets() {
     db.run(&Rng::new(1).trip(1));
     applied(&mut writer);
     // A session of its own takes the database's setting, and is cut.
-    let mut cut = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut cut = sql_connection(&pg.dsn);
     let error = cut.rows("SET statement_timeout = '1ms'; SELECT pg_sleep(0.1)");
     assert!(error.unwrap_err().to_string().contains("statement timeout"));
 }

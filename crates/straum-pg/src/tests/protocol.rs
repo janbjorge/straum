@@ -39,7 +39,7 @@ fn connection_errors() {
 /// password is new to this run, so no password in the environment or a
 /// password file knows it.
 fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
-    let mut source = source_over(pg.dsn_as("postgres", "wrong"), "p", Replication::Logical);
+    let mut source = source_logical(pg.dsn_as("postgres", "wrong"), "p");
     let error = source.open(spec).unwrap_err().to_string();
     assert!(
         error.contains("password authentication failed for user \"postgres\""),
@@ -47,7 +47,7 @@ fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
     );
 
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let mut admin = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut admin = sql_connection(&pg.dsn);
     admin
         .execute(&format!(
             "CREATE ROLE unknown LOGIN PASSWORD 'p{}'",
@@ -55,7 +55,7 @@ fn sign_in_needs_the_right_password(pg: &PostgresContainer, spec: &Spec) {
         ))
         .unwrap();
     let bare = pg.dsn_text("unknown", "x").replace(" password=x", "");
-    let error = source_over(Dsn::parse(&bare).unwrap(), "p", Replication::Logical)
+    let error = source_logical(Dsn::parse(&bare).unwrap(), "p")
         .open(spec)
         .unwrap_err()
         .to_string();
@@ -97,7 +97,7 @@ fn a_failed_connection_names_where_it_tried() {
              address: ",
         ),
     ] {
-        let error = source_over(Dsn::parse(dsn).unwrap(), "p", Replication::Logical)
+        let error = source_logical(Dsn::parse(dsn).unwrap(), "p")
             .open(&spec)
             .unwrap_err()
             .to_string();
@@ -141,7 +141,7 @@ fn nothing_to_read_before_open(db: &Db, spec: &Spec) {
 #[test]
 fn the_startup_turns_the_timeouts_off() {
     let server = scripted(Vec::new());
-    drop(Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap());
+    drop(sql_connection(&server.dsn));
     let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
     for sent in [
         "-c statement_timeout=0 ",
@@ -172,7 +172,7 @@ fn a_server_without_the_transaction_timeout_gets_a_second_startup() {
         "unrecognized configuration parameter \"transaction_timeout\"",
     );
     let (dsn, received) = served_twice(&unknown);
-    drop(Connection::connect(&dsn, ConnectionKind::Sql).unwrap());
+    drop(sql_connection(&dsn));
     let [first, second] = received
         .join()
         .unwrap()
@@ -275,7 +275,7 @@ fn a_server_silent_after_the_sign_in_fails_the_start() {
 #[test]
 fn the_start_takes_the_environment() {
     let server = scripted(Vec::new());
-    drop(Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap());
+    drop(sql_connection(&server.dsn));
     let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
     let straums = "-c row_security=off";
     let options = match env::var("PGOPTIONS") {
@@ -325,7 +325,7 @@ fn the_environment_reaches_the_start() {
 #[ignore = "a_service_file_reaches_the_start runs it with its own environment"]
 fn a_service_gives_its_keys() {
     let scripted = Dsn::parse("service=straum_scripted").unwrap();
-    drop(Connection::connect(&scripted, ConnectionKind::Sql).unwrap());
+    drop(sql_connection(&scripted));
     let silent = Dsn::parse("service=straum_silent").unwrap();
     let clock = Instant::now();
     let error = Connection::connect(&silent, ConnectionKind::Sql)
@@ -376,7 +376,7 @@ fn a_list_of_hosts_reaches_the_first_that_answers() {
     let hosts = "127.0.0.1,127.0.0.1";
     let ports = format!("{},{}", closed[0], server.port);
     let dsn = Dsn::parse(&fake_dsn_text(hosts, &ports)).unwrap();
-    let connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    let connection = sql_connection(&dsn);
     assert_eq!(connection.place(), format!("127.0.0.1:{}", server.port));
     drop(connection);
     server.received.join().unwrap();
@@ -698,7 +698,7 @@ fn reads_the_servers_wal() {
     assert!(source.wal().unwrap().applied >= commit.lsn);
 
     // A slot the server doesn't have.
-    let mut connection = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&pg.dsn);
     let error = read_wal(&mut connection, "nope", start)
         .unwrap_err()
         .to_string();
@@ -716,14 +716,14 @@ fn a_publication_named_with_a_backslash_streams() {
     let mut db = Db::new(&pg, "backslash", TABLES);
     db.run(r#"CREATE PUBLICATION "a\b'c" FOR TABLE $S.zones, $S.trips, $S.logins"#);
     let spec = db.spec(SPEC);
-    let mut source = source_over(db.dsn.clone(), r"a\b'c", Replication::Logical);
+    let mut source = source_logical(db.dsn.clone(), r"a\b'c");
     source.open(&spec).unwrap();
     let before_commit = db.run_committed(&Rng::new(1).trip(1));
     let commit = source.next_commit(LONG).unwrap().unwrap();
     assert!(commit.lsn > before_commit, "{commit:?}");
 
     // A name one character off is not that publication.
-    let mut other = source_over(db.dsn.clone(), r"a\b'd", Replication::Logical);
+    let mut other = source_logical(db.dsn.clone(), r"a\b'd");
     let error = other.open(&spec).unwrap_err().to_string();
     assert_eq!(
         error,
@@ -818,7 +818,7 @@ fn a_failed_catalog_read_resets_the_lock_timeout() {
         later(pause, failed),
         later(pause, set_done()),
     ]);
-    let mut connection = Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&server.dsn);
     let spec = straum_notation::parse(&SPEC.replace("$S", "p")).unwrap();
     let settings = Settings::new(
         server.dsn.clone(),

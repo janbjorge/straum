@@ -374,7 +374,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::pgoutput::RelationColumn;
+    use crate::pgoutput::build::{self, insert};
     use crate::test_rng::Rng;
 
     const INT4: u32 = 23;
@@ -427,25 +427,7 @@ mod tests {
 
     /// A Relation for `public.zones`.
     fn relation(id: u32, columns: &[(&str, u32)]) -> Message<'static> {
-        named_relation(id, "zones", columns)
-    }
-
-    /// A Relation for `public.<name>`.
-    fn named_relation(id: u32, name: &str, columns: &[(&str, u32)]) -> Message<'static> {
-        let mut relation_columns = Vec::new();
-        for &(name, type_oid) in columns {
-            relation_columns.push(RelationColumn {
-                name: name.into(),
-                type_oid,
-                typmod: -1,
-            });
-        }
-        Message::Relation(Relation {
-            id,
-            schema: "public".into(),
-            name: name.into(),
-            columns: relation_columns,
-        })
+        build::relation(id, "zones", columns)
     }
 
     fn zones() -> Message<'static> {
@@ -486,10 +468,7 @@ mod tests {
 
     /// An insert of zone 1, the Bronx.
     fn insert_bronx() -> Message<'static> {
-        Message::Insert {
-            relation: 7,
-            new: row(Field::Text("1"), Field::Text("Bronx")),
-        }
+        insert(7, row(Field::Text("1"), Field::Text("Bronx")))
     }
 
     /// The zones relation, then `count` inserts.
@@ -515,10 +494,7 @@ mod tests {
             &mut decoder,
             vec![
                 relation(7, &[("mood", 777)]),
-                Message::Insert {
-                    relation: 7,
-                    new: vec![Field::Text("ok")],
-                },
+                insert(7, vec![Field::Text("ok")]),
             ],
         )
         .unwrap();
@@ -546,10 +522,7 @@ mod tests {
             &mut decoder,
             vec![
                 zones(),
-                Message::Insert {
-                    relation: 7,
-                    new: row(Field::Text("1"), Field::Text("Bronx")),
-                },
+                insert(7, row(Field::Text("1"), Field::Text("Bronx"))),
                 // An unchanged TOASTed value comes from the old row.
                 Message::Update {
                     relation: 7,
@@ -616,10 +589,7 @@ mod tests {
             &mut decoder,
             vec![
                 zones(),
-                Message::Insert {
-                    relation: 7,
-                    new: unchanged(),
-                },
+                insert(7, unchanged()),
                 Message::Update {
                     relation: 7,
                     old: None,
@@ -657,7 +627,7 @@ mod tests {
     /// name, no longer reads as loaded; its rows aren't read.
     #[test]
     fn a_table_renamed_or_replaced_is_unfit() {
-        let renamed = named_relation(
+        let renamed = build::relation(
             ZONES_OID,
             "zones_old",
             &[("ref", UUID), ("id", INT4), ("name", TEXT)],
@@ -673,10 +643,7 @@ mod tests {
                 vec![
                     Message::Begin { final_lsn: 0x10 },
                     message,
-                    Message::Insert {
-                        relation: ZONES_OID,
-                        new: row(Field::Text("1"), Field::Text("Bronx")),
-                    },
+                    insert(ZONES_OID, row(Field::Text("1"), Field::Text("Bronx"))),
                 ],
             )
             .unwrap();
@@ -688,7 +655,7 @@ mod tests {
     fn relations_that_change() {
         let mut decoder = zones_decoder();
         // Not in the spec: its changes are skipped.
-        let other = named_relation(8, "other", &[("x", INT4)]);
+        let other = build::relation(8, "other", &[("x", INT4)]);
         // The same types in another order; then a column that reads
         // differently.
         let reordered = relation(
@@ -705,21 +672,18 @@ mod tests {
             &mut decoder,
             vec![
                 other,
-                Message::Insert {
-                    relation: 8,
-                    new: vec![Field::Text("1")],
-                },
+                insert(8, vec![Field::Text("1")]),
                 zones(),
                 reordered,
-                Message::Insert {
-                    relation: 7,
-                    new: vec![
+                insert(
+                    7,
+                    vec![
                         Field::Text("Bronx"),
                         Field::Null,
                         Field::Text("1"),
                         Field::Null,
                     ],
-                },
+                ),
                 retyped,
             ],
         )
@@ -794,10 +758,7 @@ mod tests {
     fn inserts_named(names: &[String]) -> Vec<Message<'_>> {
         let mut messages = vec![zones()];
         for name in names {
-            messages.push(Message::Insert {
-                relation: 7,
-                new: row(Field::Text("1"), Field::Text(name)),
-            });
+            messages.push(insert(7, row(Field::Text("1"), Field::Text(name))));
         }
         messages
     }
@@ -892,7 +853,7 @@ mod tests {
 
     /// A relation `public.<name>` of one `int4` column, `id`.
     fn one_column(id: u32, name: &str) -> Message<'static> {
-        named_relation(id, name, &[("id", INT4)])
+        build::relation(id, name, &[("id", INT4)])
     }
 
     /// `zones` inserts into `public.zones`, `boroughs` into
@@ -903,16 +864,10 @@ mod tests {
         messages.push(one_column(BOROUGHS_OID, "boroughs"));
         messages.push(one_column(OTHER_OID, "other"));
         for _ in 0..boroughs {
-            messages.push(Message::Insert {
-                relation: BOROUGHS_OID,
-                new: vec![Field::Text("1")],
-            });
+            messages.push(insert(BOROUGHS_OID, vec![Field::Text("1")]));
         }
         for _ in 0..LIMIT {
-            messages.push(Message::Insert {
-                relation: OTHER_OID,
-                new: vec![Field::Text("1")],
-            });
+            messages.push(insert(OTHER_OID, vec![Field::Text("1")]));
         }
         messages
     }
@@ -935,10 +890,7 @@ mod tests {
     fn tuples_that_dont_fit() {
         let cases = [
             (
-                Message::Insert {
-                    relation: 7,
-                    new: vec![Field::Null],
-                },
+                insert(7, vec![Field::Null]),
                 "PostgreSQL sent a tuple of 1 columns for a relation of 3",
             ),
             (
@@ -949,10 +901,7 @@ mod tests {
                 "PostgreSQL sent a tuple of 1 columns for a relation of 3",
             ),
             (
-                Message::Insert {
-                    relation: 7,
-                    new: row(Field::Text("x"), Field::Null),
-                },
+                insert(7, row(Field::Text("x"), Field::Null)),
                 r#"can't read "x" as an integer in column id of public.zones"#,
             ),
         ];

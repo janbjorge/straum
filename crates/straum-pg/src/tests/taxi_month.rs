@@ -10,8 +10,8 @@ use straum_app::{App, Writer};
 use super::references::*;
 use super::streams::apply_through;
 use super::support::*;
-use crate::source::{Postgres, Replication, parse_lsn};
-use crate::wire::{Connection, ConnectionKind};
+use crate::source::{Postgres, parse_lsn};
+use crate::wire::Connection;
 
 /// The taxi month through straum: load, stream inserts and dim changes, read
 /// the fact again after an update, and every time compare the whole
@@ -24,7 +24,7 @@ fn taxi_month() {
     let spec_text =
         std::fs::read_to_string(root.join("crates/straum-notation/tests/taxi.sql")).unwrap();
     let pg = taxi_month_postgres(&root);
-    let mut sql = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut sql = sql_connection(&pg.dsn);
     sql.execute(
         "ALTER TABLE yellow_trips REPLICA IDENTITY FULL;
          ALTER TABLE taxi_zones REPLICA IDENTITY FULL;
@@ -36,7 +36,7 @@ fn taxi_month() {
     let spec = straum_notation::parse(&spec_text).unwrap();
     let mut writer = Writer::new(
         App::new(spec, LIMITS),
-        source_over(pg.dsn.clone(), "straum", Replication::Logical),
+        source_logical(pg.dsn.clone(), "straum"),
     );
     let clock = Instant::now();
     started(&mut writer);
@@ -90,7 +90,7 @@ fn taxi_month_postgres(root: &Path) -> PostgresContainer {
     );
     let clock = Instant::now();
     load_taxi_month(root, &pg.container);
-    let mut sql = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut sql = sql_connection(&pg.dsn);
     let trips = sql.rows("SELECT count(*) FROM yellow_trips").unwrap();
     eprintln!("copied {:?} trips in {:.1?}", trips[0][0], clock.elapsed());
     pg

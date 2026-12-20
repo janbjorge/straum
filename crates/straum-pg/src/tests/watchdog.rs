@@ -73,10 +73,10 @@ fn a_slot_is_past_the_limit_only_above_it() {
 fn the_clock_ends_the_stream_while_the_reader_hangs() {
     let stalled = silent(SILENCE);
     let stream_server = scripted(vec![later(SILENCE, Vec::new())]);
-    let mut stream = Connection::connect(&stream_server.dsn, ConnectionKind::Sql).unwrap();
+    let mut stream = sql_connection(&stream_server.dsn);
     stream.set_read_timeout(SHORT_UNWATCHED);
     let load_server = scripted(vec![later(SILENCE, Vec::new())]);
-    let mut load = Connection::connect(&load_server.dsn, ConnectionKind::Sql).unwrap();
+    let mut load = sql_connection(&load_server.dsn);
     load.set_read_timeout(SHORT_UNWATCHED);
     let watching = Watching {
         max_retained_wal: SMALL_LIMIT_BYTES,
@@ -266,7 +266,7 @@ enum Reconnect {
 /// not, and checks the stream ends only when the watchdog can't come back.
 fn watchdog_cut_off(pg: &PostgresContainer, name: &str, reconnect: Reconnect) {
     let mut db = Db::new(pg, name, TABLES);
-    let mut source = source_over(reader(&mut db, pg), name, Replication::Logical);
+    let mut source = source_logical(reader(&mut db, pg), name);
     source.guard.watching.unwatched = SHORT_UNWATCHED;
     let spec = db.spec(SPEC);
     source.open(&spec).unwrap();
@@ -553,7 +553,7 @@ fn the_watchdog_releases_the_load_socket_when_streaming_starts() {
     let db = Db::new(&pg, name, TABLES);
     let tracker = SocketTracker::to(pg.container.port);
     let spec = db.spec(SPEC);
-    let mut source = source_over(tracker.dsn(), name, Replication::Logical);
+    let mut source = source_logical(tracker.dsn(), name);
     source.open(&spec).unwrap();
     let wait = Wait::new("watchdog connection to open");
     while tracker.taken() < during_load {

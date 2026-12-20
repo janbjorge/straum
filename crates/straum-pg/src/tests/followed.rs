@@ -18,7 +18,6 @@ use super::references::{SPEC, TABLES, TASKS, TASKS_SPEC};
 use super::support::*;
 use crate::catalog;
 use crate::source::{AfterRead, Postgres, Replication, Settings, hold_tables, read_in_time};
-use crate::wire::{Connection, ConnectionKind};
 
 /// Opens a source of `db` over the spec `text` and loads it.
 fn loaded(db: &Db, text: &str) -> Postgres {
@@ -275,7 +274,7 @@ fn a_rewrite_before_the_tables_are_held_fails_the_start() {
     let mut db = Db::new(&pg, "rewritten_before", TABLES);
     let spec = db.spec(SPEC);
     for rewrite in [false, true] {
-        let mut connection = Connection::connect(&db.dsn, ConnectionKind::Sql).unwrap();
+        let mut connection = sql_connection(&db.dsn);
         connection
             .execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
             .unwrap();
@@ -303,7 +302,7 @@ fn a_table_made_again_before_the_tables_are_held_fails_the_start() {
     let pg = postgres();
     let mut db = Db::new(&pg, "remade_before", TABLES);
     let spec = db.spec(SPEC);
-    let mut connection = Connection::connect(&db.dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&db.dsn);
     connection
         .execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
         .unwrap();
@@ -331,7 +330,7 @@ fn a_table_locked_away_fails_the_start_in_time() {
     let spec = db.spec(SPEC);
     let mut locker = db.another_connection();
     locker.run("BEGIN; LOCK TABLE $S.trips IN ACCESS EXCLUSIVE MODE");
-    let mut connection = Connection::connect(&db.dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&db.dsn);
     // A hang would otherwise outlast the test.
     let hang = Duration::from_secs(30);
     connection.set_read_timeout(hang);
@@ -521,7 +520,7 @@ fn a_lock_on_a_table_the_spec_does_not_read_is_named_at_the_start() {
     let spec = db.spec(SPEC);
     let mut locker = db.another_connection();
     locker.run("BEGIN; LOCK TABLE $S.other IN ACCESS EXCLUSIVE MODE");
-    let mut connection = Connection::connect(&db.dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&db.dsn);
     connection
         .execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
         .unwrap();
@@ -654,7 +653,7 @@ fn a_setup_failure_during_wal_read_does_not_reconnect() {
     let mut db = Db::new(&pg, "noretry", TABLES);
     let tracker = super::watchdog::SocketTracker::to(pg.container.port);
     let spec = db.spec(SPEC);
-    let mut source = source_over(tracker.dsn(), &db.name, Replication::Logical);
+    let mut source = source_logical(tracker.dsn(), &db.name);
     source.open(&spec).unwrap();
     load_all(&mut source, &spec).unwrap();
     source.wal().unwrap();

@@ -234,7 +234,7 @@ fn the_tcp_times_are_straums_unless_the_dsn_sets_them() {
 #[test]
 #[ignore = "straums_settings_win_over_a_service runs it with its own environment"]
 fn a_service_gives_the_server() {
-    let mut connection = Connection::connect(&Dsn::default(), ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&Dsn::default());
     let shown = connection
         .rows("SELECT current_setting('statement_timeout'), current_setting('work_mem')")
         .unwrap();

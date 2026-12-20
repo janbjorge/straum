@@ -68,7 +68,7 @@ fn stays_then_picks_again(
     let spec = dbs[0].spec(SPEC);
     let first = Proxy::new(first_server.container.port, 1);
     let second = Proxy::new(second_server.container.port, 0);
-    let mut source = source_over(listed(&first, &second, ""), NAME, Replication::Logical);
+    let mut source = source_logical(listed(&first, &second, ""), NAME);
     source.open(&spec).unwrap();
     load_all(&mut source, &spec).unwrap();
     source.wal().unwrap();
@@ -132,7 +132,7 @@ fn a_wait_for_the_slot_stays(
     let xid = holder.rows("SELECT pg_current_xact_id()::text")[0][0]
         .clone()
         .unwrap();
-    let mut source = source_over(listed(&first, &second, ""), NAME, Replication::Logical);
+    let mut source = source_logical(listed(&first, &second, ""), NAME);
     source.settings.consistent_wait = Duration::from_secs(1);
     let error = source.open(&dbs[1].spec(SPEC)).unwrap_err().to_string();
     assert!(error.contains(&format!(": xid {xid};")), "{error}");
@@ -195,7 +195,7 @@ fn a_start_over_hosts_in_random_order_keeps_one_server() {
         Proxy::new(second_server.container.port, 0),
     ];
     let dsn = listed(&proxies[0], &proxies[1], "load_balance_hosts=random");
-    let mut source = source_over(dsn, NAME, Replication::Logical);
+    let mut source = source_logical(dsn, NAME);
     source.open(&spec).unwrap();
     for _ in 0..ROUNDS {
         source.wal().unwrap();
@@ -236,12 +236,12 @@ fn a_host_name_with_two_addresses_stays_on_the_address_it_reached() {
     });
     let text = fake_dsn_text("localhost", &port.to_string());
     let dsn = Dsn::parse(&format!("{text} connect_timeout=2")).unwrap();
-    let connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    let connection = sql_connection(&dsn);
     let kept = connection.same_server(&dsn);
     drop(connection);
     let other = TcpListener::bind((first, port)).unwrap();
     other.set_nonblocking(true).unwrap();
-    drop(Connection::connect(&kept, ConnectionKind::Sql).unwrap());
+    drop(sql_connection(&kept));
     served.join().unwrap();
     assert!(
         nobody_came(other.accept()),
@@ -284,12 +284,12 @@ fn a_unix_socket_stays_in_the_directory_it_reached() {
         fake_dsn_text(&hosts, port)
     ))
     .unwrap();
-    let connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    let connection = sql_connection(&dsn);
     let kept = connection.same_server(&dsn);
     drop(connection);
     let other = UnixListener::bind(directories[0].0.join(&socket)).unwrap();
     other.set_nonblocking(true).unwrap();
-    let again = Connection::connect(&kept, ConnectionKind::Sql).unwrap();
+    let again = sql_connection(&kept);
     let place = format!("{}/{socket}", directories[1].0.display());
     assert_eq!(again.place(), place);
     drop(again);
@@ -323,9 +323,8 @@ fn a_kept_server_is_checked_against_its_name() {
         error.contains("does not match host name \"localhost\""),
         "{error}"
     );
-    let by_address = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
-    let mut again =
-        Connection::connect(&by_address.same_server(&pg.dsn), ConnectionKind::Sql).unwrap();
+    let by_address = sql_connection(&pg.dsn);
+    let mut again = sql_connection(&by_address.same_server(&pg.dsn));
     let rows = again
         .rows("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
         .unwrap();

@@ -10,7 +10,6 @@ use super::support::*;
 use crate::catalog;
 use crate::error::Error;
 use crate::source::Replication;
-use crate::wire::{Connection, ConnectionKind};
 
 #[test]
 fn plan_sets_up_what_straum_needs() {
@@ -55,8 +54,7 @@ CREATE PUBLICATION \"plan\" FOR TABLE \"plan\".\"zones\", \"plan\".\"trips\", \"
          ALTER TABLE $S.trips OWNER TO plan_owner;
          ALTER TABLE $S.logins OWNER TO plan_owner",
     );
-    let mut owner =
-        Connection::connect(&pg.dsn_as("plan_owner", "o"), ConnectionKind::Sql).unwrap();
+    let mut owner = sql_connection(&pg.dsn_as("plan_owner", "o"));
     for statement in sql.lines() {
         if !statement.starts_with("--") {
             owner
@@ -70,7 +68,7 @@ CREATE PUBLICATION \"plan\" FOR TABLE \"plan\".\"zones\", \"plan\".\"trips\", \"
     // Without the superuser line the role can't read the stream.
     let mut refused = Writer::new(
         App::new(spec.clone(), LIMITS),
-        source_over(dsn.clone(), "plan", Replication::Logical),
+        source_logical(dsn.clone(), "plan"),
     );
     let error = refused.step().unwrap_err().to_string();
     assert!(error.contains("WAL sender"), "{error}");
@@ -81,7 +79,7 @@ CREATE PUBLICATION \"plan\" FOR TABLE \"plan\".\"zones\", \"plan\".\"trips\", \"
             .as_deref()
             .unwrap(),
     );
-    let pg = source_over(dsn, "plan", Replication::Logical);
+    let pg = source_logical(dsn, "plan");
     let mut writer = Writer::new(App::new(spec, LIMITS), pg);
     writer.step().unwrap();
     db.run(&Rng::new(1).trip(1));
@@ -832,7 +830,7 @@ fn dim_role_problems(pg: &PostgresContainer) {
              GRANT SELECT ON $S.f TO $S; CREATE PUBLICATION",
     );
     let db = Db::new(pg, name, &tables);
-    let mut source = source_over(pg.dsn_as(name, "r"), name, Replication::Logical);
+    let mut source = source_logical(pg.dsn_as(name, "r"), name);
     assert_eq!(
         setup_problems(name, source.open(&db.spec(DIM_SPEC))),
         ["d: Straum's role can't read dimnoselect.d: GRANT SELECT ON dimnoselect.d"],
@@ -856,24 +854,21 @@ fn row_security_problems(pg: &PostgresContainer) {
     let dsn = pg.dsn_as(name, "r");
     let spec = db.spec(&spec);
     assert_eq!(
-        setup_problems(
-            name,
-            source_over(dsn.clone(), name, Replication::Logical).open(&spec)
-        ),
+        setup_problems(name, source_logical(dsn.clone(), name).open(&spec)),
         [
             "f: row-level security filters what policed reads of policed.f; \
              Straum needs every row: ALTER ROLE policed BYPASSRLS, as a superuser"
         ],
     );
     // Past the check, a read the policy would cut fails whole.
-    let mut connection = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&dsn);
     let error = connection
         .rows(&db.sql("SELECT count(*) FROM $S.f"))
         .unwrap_err()
         .to_string();
     assert!(error.contains("row-level security"), "{error}");
     db.run("ALTER ROLE $S BYPASSRLS");
-    let opened = source_over(dsn, name, Replication::Logical).open(&spec);
+    let opened = source_logical(dsn, name).open(&spec);
     assert_eq!(setup_problems(name, opened), Vec::<String>::new());
 }
 
@@ -1033,7 +1028,7 @@ fn the_role_must_read_every_table() {
     let mut db = Db::new(&pg, "access", TABLES);
     let spec = db.spec(SPEC);
     db.run("CREATE ROLE reader LOGIN REPLICATION PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO reader");
-    let mut reader = source_over(pg.dsn_as("reader", "r"), "access", Replication::Logical);
+    let mut reader = source_logical(pg.dsn_as("reader", "r"), "access");
     let error = reader.open(&spec).unwrap_err().to_string();
     for table in ["zones", "trips", "logins"] {
         let line =
@@ -1148,7 +1143,7 @@ fn reload_check_refuses_sql_ascii() {
 #[test]
 fn sql_ascii_is_the_problem_when_a_column_name_is_not_utf8() {
     let pg = postgres();
-    let mut admin = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    let mut admin = sql_connection(&pg.dsn);
     admin
         .execute("CREATE DATABASE asciicolumn TEMPLATE template0 ENCODING 'SQL_ASCII' LOCALE 'C'")
         .unwrap();
@@ -1159,7 +1154,7 @@ fn sql_ascii_is_the_problem_when_a_column_name_is_not_utf8() {
     );
     let dsn = crate::Dsn::parse(&text).unwrap();
     let mut db = Db {
-        connection: Connection::connect(&dsn, ConnectionKind::Sql).unwrap(),
+        connection: sql_connection(&dsn),
         name: "asciicolumn".to_owned(),
         dsn,
     };

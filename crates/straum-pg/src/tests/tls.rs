@@ -188,7 +188,7 @@ fn without_sslmode_a_server_without_tls_is_taken() {
     });
     let dsn =
         fake_dsn_text("127.0.0.1", &port).replace("sslmode=disable", "sslrootcert=/nonexistent");
-    Connection::connect(&Dsn::parse(&dsn).unwrap(), ConnectionKind::Sql).unwrap();
+    sql_connection(&Dsn::parse(&dsn).unwrap());
     // The request for TLS: its length, 8, and its code, 80877103.
     let asked = [0, 0, 0, 8, 4, 210, 22, 47];
     assert_eq!(server.join().unwrap()[..8], asked);
@@ -221,7 +221,7 @@ fn a_closer_wakes_a_waiting_read() {
         .enumerate()
     {
         let dsn = Dsn::parse(text).unwrap();
-        let mut sleeper = Connection::connect(&dsn, ConnectionKind::Sql).unwrap();
+        let mut sleeper = sql_connection(&dsn);
         let closer = sleeper.closer().unwrap();
         woken(&closer, move || sleeper.execute("SELECT pg_sleep(60)"));
 
@@ -275,8 +275,7 @@ fn a_unix_socket_connects_and_a_closer_wakes_its_read() {
     let server =
         thread::spawn(move || answered(&mut listener.accept().unwrap().0, vec![now(set_done())]));
     let text = fake_dsn_text(directory.0.to_str().unwrap(), port);
-    let mut connection =
-        Connection::connect(&Dsn::parse(&text).unwrap(), ConnectionKind::Sql).unwrap();
+    let mut connection = sql_connection(&Dsn::parse(&text).unwrap());
     connection.execute("SET search_path = straum").unwrap();
     let place = format!("{}/.s.PGSQL.{port}", directory.0.display());
     assert_eq!(connection.place(), place);

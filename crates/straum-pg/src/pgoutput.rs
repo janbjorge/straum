@@ -358,9 +358,13 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 #[cfg(test)]
+pub(crate) mod build;
+
+#[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
+    use super::build::insert;
     use super::*;
 
     /// Builds messages the way pgoutput writes them.
@@ -501,10 +505,7 @@ mod tests {
         assert_decodes(vec![
             (
                 Bytes::default().tag(b'I').u32(7).tag(b'N').tuple("1"),
-                Message::Insert {
-                    relation: 7,
-                    new: tuple("1"),
-                },
+                insert(7, tuple("1")),
             ),
             (
                 Bytes::default().tag(b'U').u32(7).tag(b'N').tuple("2"),

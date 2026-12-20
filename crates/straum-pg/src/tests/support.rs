@@ -283,7 +283,7 @@ impl Db {
     /// Connects to `pg` and creates schema `name` holding `tables`.
     pub(super) fn new(pg: &PostgresContainer, name: &str, tables: &str) -> Db {
         let mut db = Db {
-            connection: Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap(),
+            connection: sql_connection(&pg.dsn),
             name: name.to_owned(),
             dsn: pg.dsn.clone(),
         };
@@ -294,7 +294,7 @@ impl Db {
     /// A second connection to the same schema.
     pub(super) fn another_connection(&self) -> Db {
         Db {
-            connection: Connection::connect(&self.dsn, ConnectionKind::Sql).unwrap(),
+            connection: sql_connection(&self.dsn),
             name: self.name.clone(),
             dsn: self.dsn.clone(),
         }
@@ -348,7 +348,7 @@ impl Db {
 
     /// A source that streams pgoutput from the test's publication.
     pub(super) fn pg(&self) -> Postgres {
-        source_over(self.dsn.clone(), &self.name, Replication::Logical)
+        source_logical(self.dsn.clone(), &self.name)
     }
 
     /// A writer for `spec` over [`Db::pg`].
@@ -368,6 +368,17 @@ pub(super) fn source_over(dsn: Dsn, publication: &str, replication: Replication)
         replication,
         STREAM_MEMORY,
     )
+}
+
+/// A source over `dsn` that streams the publication `publication` by
+/// logical replication.
+pub(super) fn source_logical(dsn: Dsn, publication: &str) -> Postgres {
+    source_over(dsn, publication, Replication::Logical)
+}
+
+/// A SQL connection to `dsn`, which must accept it.
+pub(super) fn sql_connection(dsn: &Dsn) -> Connection {
+    Connection::connect(dsn, ConnectionKind::Sql).unwrap()
 }
 
 /// `name` as an identifier.
