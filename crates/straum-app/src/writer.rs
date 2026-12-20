@@ -438,7 +438,14 @@ impl<S: Source> Writer<S> {
                 held_bytes: 0,
                 max_stream_memory: self.app.limits.max_stream_memory,
             };
+            if load.kind == "dim" {
+                self.check_dim(load, estimate.rows, true)?;
+            }
             self.load(load, loading, &mut store)?;
+            if load.kind == "dim" {
+                let read = self.app.counts.rows.load(Ordering::Relaxed);
+                self.check_dim(load, Some(read), false)?;
+            }
         }
         self.follow(store, start, opened, Some(advanced))?;
         if let Some(reload) = &mut self.reload {
@@ -513,6 +520,23 @@ impl<S: Source> Writer<S> {
         let rows = counts.rows.load(Ordering::Relaxed);
         (self.report)(&loaded(load, rows, bytes, seconds));
         Ok(())
+    }
+
+    /// Stops a dim of more than [`Limits::max_dim_rows`] rows. The
+    /// estimate can be unknown, so the load checks its count too.
+    fn check_dim(&self, load: &Load, rows: Option<u64>, estimated: bool) -> Result<(), Error> {
+        let limit = self.app.limits.max_dim_rows;
+        match rows {
+            Some(rows) if rows > u64::try_from(limit).unwrap_or(u64::MAX) => {
+                Err(Error::DimTooBig {
+                    table: load.table.clone(),
+                    rows,
+                    estimated,
+                    limit,
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Waits until the round falls due at `due_at`, then runs it.
@@ -711,6 +735,15 @@ pub enum Error {
         retained: u64,
         limit: u64,
     },
+    /// A dim holds more rows than
+    /// [`Limits::max_dim_rows`](crate::Limits::max_dim_rows), as the server
+    /// estimated before the load or as the load counted.
+    DimTooBig {
+        table: String,
+        rows: u64,
+        estimated: bool,
+        limit: usize,
+    },
     /// The save file could not be moved aside at the start. A serve that
     /// fails could then repeat, so Straum stops.
     Save(SaveError),
@@ -746,6 +779,22 @@ impl fmt::Display for Error {
             Error::Source(error) | Error::Save(error) => write!(formatter, "{error}"),
             Error::Unfit { table, why } => {
                 write!(formatter, "a change no longer fits {table}: {why}")
+            }
+            Error::DimTooBig {
+                table,
+                rows,
+                estimated,
+                limit,
+            } => {
+                let source = if *estimated {
+                    "PostgreSQL estimates"
+                } else {
+                    "the load counted"
+                };
+                write!(
+                    formatter,
+                    "{source} {rows} rows in the dim {table}, past the --max-dim-rows limit of {limit}"
+                )
             }
             Error::Retained { retained, limit } => write!(
                 formatter,

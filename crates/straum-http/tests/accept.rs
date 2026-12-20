@@ -32,6 +32,7 @@ fn serve_returns_an_accept_that_fails_for_want_of_files() {
         max_lag: Duration::from_secs(30),
         max_retained_wal: 1 << 30,
         max_stream_memory: 1 << 30,
+        max_dim_rows: 5_000_000,
     };
     let app = App::new(straum_notation::parse(SPEC).unwrap(), limits);
     let syntax = AskSyntax {

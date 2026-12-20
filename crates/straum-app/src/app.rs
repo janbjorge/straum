@@ -46,6 +46,10 @@ pub struct Limits {
     /// bytes of rows one transaction may hold. The source stops past it;
     /// the status shows how close the load is.
     pub max_stream_memory: usize,
+    /// Rows one dim may hold. Straum keeps every row of a dim in memory,
+    /// so a load of a dim past this stops Straum instead of filling its
+    /// memory.
+    pub max_dim_rows: usize,
 }
 
 /// Values that asks and status checks read without taking the store or
@@ -601,6 +605,7 @@ pub(crate) mod tests {
                 max_lag: std::time::Duration::from_secs(30),
                 max_retained_wal: 4 * BYTES_PER_GIB,
                 max_stream_memory: 1 << 30,
+                max_dim_rows: 5_000_000,
             },
         )
     }

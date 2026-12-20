@@ -5,15 +5,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use straum_app::{AnswerError, App, Held, HeldDim, HeldKey, HeldView, Lsn, Step, ViewKey, Writer};
+use straum_app::{
+    AnswerError, App, Held, HeldDim, HeldKey, HeldView, Limits, Lsn, Step, ViewKey, Writer,
+};
 use straum_domain::{
     AnswerRow, Ask, AskError, ColumnType, Condition, Cut, Instead, Literal, Start, Table, Value,
     Width, Window,
 };
 
 use crate::common::{
-    Harness, LIMITS, REPORTED, again, ask, count, count_aside, int, login, record, setup, spec,
-    text, trip, watched, zone,
+    Harness, LIMITS, REPORTED, again, ask, count, count_aside, database, int, login, record, setup,
+    spec, text, trip, watched, zone,
 };
 use crate::fake::{Database, Fake, Identity, Published, id};
 
@@ -355,4 +357,44 @@ fn views_of_one_table_load_together() {
         "{loaded}"
     );
     assert_eq!(database.borrow().loads, ["trips", "fares"]);
+}
+
+/// A dim past `--max-dim-rows` stops the start. With the server's estimate,
+/// no row loads; where the table was never analysed, the load counts its
+/// rows and stops before the facts. A dim at the limit loads.
+#[test]
+fn a_dim_past_the_row_limit_stops_the_start() {
+    // Three zones: one more than the limit.
+    for (unanalysed, source, loaded) in [
+        (false, "PostgreSQL estimates", Vec::<&str>::new()),
+        (true, "the load counted", vec!["zones"]),
+    ] {
+        let database = database();
+        database
+            .borrow_mut()
+            .commit(vec![zone(1, "Bronx"), zone(2, "Queens"), zone(3, "Soho")]);
+        database.borrow_mut().unanalysed = unanalysed;
+        let limits = Limits {
+            max_dim_rows: 2,
+            ..LIMITS
+        };
+        let mut writer = Writer::new(App::new(spec(), limits), Fake::new(&database));
+        assert_eq!(
+            writer.step().unwrap_err().to_string(),
+            format!(
+                "{source} 3 rows in the dim public.zones, \
+                 past the --max-dim-rows limit of 2"
+            )
+        );
+        assert_eq!(database.borrow().loads, loaded);
+        assert!(!writer.app().status().ready);
+
+        let limits = Limits {
+            max_dim_rows: 3,
+            ..LIMITS
+        };
+        let mut writer = Writer::new(App::new(spec(), limits), Fake::new(&database));
+        let lsn = database.borrow().lsn();
+        assert_eq!(writer.step().unwrap(), Step::Started(lsn));
+    }
 }

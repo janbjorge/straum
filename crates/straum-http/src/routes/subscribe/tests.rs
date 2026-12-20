@@ -380,6 +380,7 @@ fn status(applied: Option<u64>) -> Status {
             max_lag: Duration::from_secs(30),
             max_retained_wal: 1 << 30,
             max_stream_memory: 1 << 30,
+            max_dim_rows: 5_000_000,
         },
     }
 }

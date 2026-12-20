@@ -50,6 +50,7 @@ const MAX_RETAINED_WAL_FLAG: &str = "--max-retained-wal";
 const MAX_TRANSACTION_ROWS_FLAG: &str = "--max-transaction-rows";
 const MAX_ANSWER_ROWS_FLAG: &str = "--max-answer-rows";
 const MAX_STREAM_MEMORY_FLAG: &str = "--max-stream-memory";
+const MAX_DIM_ROWS_FLAG: &str = "--max-dim-rows";
 const MAX_MEMORY_FLAG: &str = "--max-memory";
 const SAVE_DIR_FLAG: &str = "--save-dir";
 const URL_FLAG: &str = "--url";
@@ -59,7 +60,7 @@ pub(crate) const URL_VARIABLE: &str = "STRAUM_URL";
 /// Each flag of `straum run` and the variable that sets it when the line
 /// does not. Each name is `STRAUM_` and the flag in capitals, so that an
 /// orchestrator can set each flag in the environment.
-pub(crate) const RUN_VARIABLES: [(&str, &str); 13] = [
+pub(crate) const RUN_VARIABLES: [(&str, &str); 14] = [
     (LISTEN_FLAG, "STRAUM_LISTEN"),
     (HEALTH_LISTEN_FLAG, "STRAUM_HEALTH_LISTEN"),
     (ALLOW_HOSTS_FLAG, "STRAUM_ALLOW_HOSTS"),
@@ -71,6 +72,7 @@ pub(crate) const RUN_VARIABLES: [(&str, &str); 13] = [
     (MAX_TRANSACTION_ROWS_FLAG, "STRAUM_MAX_TRANSACTION_ROWS"),
     (MAX_ANSWER_ROWS_FLAG, "STRAUM_MAX_ANSWER_ROWS"),
     (MAX_STREAM_MEMORY_FLAG, "STRAUM_MAX_STREAM_MEMORY"),
+    (MAX_DIM_ROWS_FLAG, "STRAUM_MAX_DIM_ROWS"),
     (MAX_MEMORY_FLAG, "STRAUM_MAX_MEMORY"),
     (SAVE_DIR_FLAG, "STRAUM_SAVE_DIR"),
 ];
@@ -79,6 +81,7 @@ const LIMITS: Limits = Limits {
     max_lag: Duration::from_secs(30),
     max_retained_wal: FOUR_GIBIBYTES,
     max_stream_memory: MAX_STREAM_MEMORY,
+    max_dim_rows: MAX_DIM_ROWS,
 };
 /// Rows one transaction may change before Straum stops instead of applying
 /// it, so the next start brings its rows in through the load;
@@ -89,14 +92,17 @@ const MAX_TRANSACTION_ROWS: usize = 100_000;
 /// memory, so one ask over every key of a large view could take more than
 /// the process may hold; past this it is refused.
 const MAX_ANSWER_ROWS: usize = 100_000;
-/// What `--max-transaction-rows` and `--max-answer-rows` take, as their
-/// errors say.
+/// What `--max-transaction-rows`, `--max-answer-rows` and `--max-dim-rows`
+/// take, as their errors say.
 const ROW_COUNT_TAKES: &str = "a count of rows above 0";
 /// Bytes of commits the stream holds while the tables load before
 /// Straum stops: a guard on a long load of busy tables.
 const MAX_STREAM_MEMORY: usize = 1 << 30;
 /// What `--max-stream-memory` takes, as its error says.
 const MEMORY_LIMIT_TAKES: &str = "bytes above 0, as 1073741824 or 1Gi";
+/// Rows one dim may hold. Straum holds every row of a dim in memory, so a
+/// dim past this stops the load before it fills the memory of the process.
+const MAX_DIM_ROWS: usize = 5_000_000;
 /// The longest `--timeout`: a day. A timeout is added to the clock, and
 /// one near `u64::MAX` seconds would overflow it.
 const MAX_TIMEOUT: Duration = Duration::from_hours(24);
@@ -183,6 +189,7 @@ const RUN: Facts = Facts {
         MAX_TRANSACTION_ROWS_FLAG,
         MAX_ANSWER_ROWS_FLAG,
         MAX_STREAM_MEMORY_FLAG,
+        MAX_DIM_ROWS_FLAG,
         MAX_MEMORY_FLAG,
         SAVE_DIR_FLAG,
     ],
@@ -788,6 +795,12 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
         memory,
         MEMORY_LIMIT_TAKES,
     )?;
+    let max_dim_rows = flags.parsed(
+        MAX_DIM_ROWS_FLAG,
+        LIMITS.max_dim_rows,
+        count,
+        ROW_COUNT_TAKES,
+    )?;
     Ok(Command::Run(Run {
         spec,
         listen: flags.text_or(LISTEN_FLAG, LISTEN),
@@ -802,6 +815,7 @@ fn run_command(flags: &Flags) -> Result<Command, UsageError> {
             max_lag,
             max_retained_wal,
             max_stream_memory,
+            max_dim_rows,
         },
         max_transaction_rows,
         max_answer_rows,

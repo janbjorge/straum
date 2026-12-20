@@ -62,6 +62,8 @@ on the line wins, and an empty variable is unset.
   --max-stream-memory BYTES    commits held while the tables load, or
                                one transaction's rows, before Straum
                                stops (1Gi)
+  --max-dim-rows ROWS          rows one dim may hold before Straum
+                               stops (5000000)
   --max-memory BYTES           resident memory before Straum stops (off;
                                takes Ki, Mi, Gi or Ti)
   --save-dir DIRECTORY         with --reload-every: where each reload

@@ -42,6 +42,7 @@ pub(crate) const LIMITS: Limits = Limits {
     max_lag: Duration::from_secs(30),
     max_retained_wal: FOUR_GIBIBYTES,
     max_stream_memory: 1 << 30,
+    max_dim_rows: 5_000_000,
 };
 
 /// Loads fixed zones and trips at [`START`], then streams its commits.

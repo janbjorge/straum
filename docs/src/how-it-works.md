@@ -94,6 +94,8 @@ column is in the cell key, so one with many distinct values means many
 cells. [Joining a dim](spec.md#joining-a-dim) has the rules for writing
 a join.
 
+Straum holds every row of a dim in memory, so a dim is a small table, such as `accounts`, and not a log. A load of a dim with more than `--max-dim-rows` rows stops Straum with a message ([`straum run`](cli.md#straum-run)).
+
 A view that selects `a.region` but not `e.account_id` would make every
 ask by region add up the cells of each account. For such a view, when
 its joins all read fact columns, Straum also keeps bound cells: the same

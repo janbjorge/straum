@@ -39,6 +39,7 @@ pub const LIMITS: Limits = Limits {
     max_lag: Duration::from_secs(30),
     max_retained_wal: 4 * BYTES_PER_GIB,
     max_stream_memory: 1 << 30,
+    max_dim_rows: 5_000_000,
 };
 
 const SPEC: &str = "

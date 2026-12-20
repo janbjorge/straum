@@ -40,7 +40,7 @@ fn variable_of(flag: &str) -> String {
 
 /// Each flag of `straum run`, a value for it, and a different value. The
 /// line has `--reload-every 10` for `--save-dir`, which needs it.
-const RUN_VALUES: [(&str, &str, &str); 13] = [
+const RUN_VALUES: [(&str, &str, &str); 14] = [
     ("--listen", "0.0.0.0:8080", "127.0.0.1:9"),
     ("--health-listen", "0.0.0.0:8081", "127.0.0.1:10"),
     ("--allow-hosts", "straum:8080,localhost:8080", "straum"),
@@ -52,6 +52,7 @@ const RUN_VALUES: [(&str, &str, &str); 13] = [
     ("--max-transaction-rows", "2500", "7"),
     ("--max-answer-rows", "50", "8"),
     ("--max-stream-memory", "512Mi", "3Gi"),
+    ("--max-dim-rows", "250000", "7"),
     ("--max-memory", "2Gi", "4Ki"),
     ("--save-dir", "/data", "/other"),
 ];
@@ -301,7 +302,7 @@ fn reads_run_and_plan() {
              --health-listen 127.0.0.1:10 \
              --max-lag 5 --max-retained-wal 512Mi --max-transaction-rows 2500 \
              --reload-every 4 --max-memory 2Gi --max-answer-rows 50 \
-             --max-stream-memory 512Mi --save-dir /data"
+             --max-stream-memory 512Mi --max-dim-rows 250000 --save-dir /data"
         )),
         Ok(Command::Run(Run {
             spec: "s".into(),
@@ -315,6 +316,7 @@ fn reads_run_and_plan() {
                 max_lag: Duration::from_secs(5),
                 max_retained_wal: 536_870_912,
                 max_stream_memory: 512 << 20,
+                max_dim_rows: 250_000,
             },
             max_transaction_rows: 2500,
             max_answer_rows: 50,
@@ -829,6 +831,7 @@ fn help_names_each_default() {
         format!("({};", gibibytes(LIMITS.max_retained_wal)),
         format!("({MAX_TRANSACTION_ROWS})"),
         format!("({MAX_ANSWER_ROWS})"),
+        format!("({MAX_DIM_ROWS})"),
         format!("({})", gibibytes(MAX_STREAM_MEMORY as u64)),
         "(off;".to_owned(),
     ] {
@@ -1214,6 +1217,11 @@ fn number_flags_say_what_they_take() {
     for rows in ["0", "-1", "1.5", "10k", "1Ki", "lots"] {
         let line = format!("run s --max-answer-rows {rows}");
         let error = format!("--max-answer-rows takes a count of rows above 0, not {rows:?}");
+        assert_eq!(usage(&line), error, "{rows}");
+    }
+    for rows in ["0", "-1", "1.5", "10k", "1Ki", "lots"] {
+        let line = format!("run s --max-dim-rows {rows}");
+        let error = format!("--max-dim-rows takes a count of rows above 0, not {rows:?}");
         assert_eq!(usage(&line), error, "{rows}");
     }
     assert_eq!(
