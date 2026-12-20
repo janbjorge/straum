@@ -32,7 +32,7 @@ use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::panic;
 use std::path::Path;
 use std::process::{self, ExitCode};
@@ -495,14 +495,18 @@ fn write_or_print(path: Option<&str>, text: &str) -> Result<(), Failure> {
     let Some(path) = path else {
         return print(text);
     };
-    // Mode 0600: the setup SQL can hold a SCRAM-SHA-256 verifier.
+    // Mode 0600: the setup SQL can hold a SCRAM-SHA-256 verifier. The mode
+    // of open applies only to a new file, so set it on an old file too.
     let written = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()));
+        .and_then(|mut file| {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.write_all(text.as_bytes())
+        });
     match written {
         Ok(()) => Ok(()),
         Err(error) => Err(writing(path, error)),
@@ -1194,14 +1198,17 @@ mod tests {
     }
 
     #[test]
-    fn the_out_file_is_created_with_mode_0600() {
-        use std::os::unix::fs::PermissionsExt;
+    fn the_out_file_has_mode_0600() {
         let path = env::temp_dir().join(format!("straum-out-{}.sql", process::id()));
         let name = path.to_str().unwrap();
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         write_or_print(Some(name), "PASSWORD 'x'").unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_or_print(Some(name), "PASSWORD 'x'").unwrap();
+        let after = mode();
         fs::remove_file(&path).unwrap();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(after, 0o600);
         assert!(write_or_print(Some("/no/such/dir/out.sql"), "x").is_err());
     }
 
