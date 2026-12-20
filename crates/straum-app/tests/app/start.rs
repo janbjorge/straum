@@ -14,8 +14,8 @@ use straum_domain::{
 };
 
 use crate::common::{
-    Harness, LIMITS, REPORTED, again, ask, count, count_aside, database, int, login, record, setup,
-    spec, text, trip, watched, zone,
+    AskEveryRow, Harness, LIMITS, REPORTED, again, ask, count, count_aside, database, int, login,
+    record, setup, spec, text, trip, watched, zone,
 };
 use crate::fake::{Database, Fake, Identity, Published, id};
 

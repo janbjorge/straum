@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use straum_app::{App, Since, Step, Writer};
-use straum_domain::{Answer, Ask, AskKey, Datum, Start, Width, Window};
+use straum_domain::{Answer, Ask, AskKey, Datum, Width};
 
 use super::references::*;
 use super::streams::*;
@@ -147,10 +147,6 @@ fn parts_merged_into_the_last_answer_follow_a_random_workload() {
         "-c",
         "max_prepared_transactions=8",
     ]));
-    let every_row = Window {
-        start: Start::FromFirst(0),
-        count: usize::MAX,
-    };
     let mut parts = 0;
     for seed in seeds() {
         let mut rng = Rng::new(4_000 + seed);
@@ -161,7 +157,7 @@ fn parts_merged_into_the_last_answer_follow_a_random_workload() {
         let asks = part_asks();
         let mut held = Vec::new();
         for ask in &asks {
-            held.push(app.ask(ask).unwrap());
+            held.push(ask_every_row(&app, ask).unwrap());
         }
         let mut workload = Workload::new(&db);
         let mut next = FIRST_ID_AFTER_THE_WORKLOAD;
@@ -175,7 +171,7 @@ fn parts_merged_into_the_last_answer_follow_a_random_workload() {
                 &Wait::new(&format!("{written} applied")),
             );
             for (ask, held) in asks.iter().zip(&mut held) {
-                match app.ask_since(ask, every_row, held.applied).unwrap() {
+                match (app.ask_since_within(ask, EVERY_ROW, held.applied, &mut |_| true)).unwrap() {
                     Since::Same(applied) => held.applied = applied,
                     Since::Part { part, spans } => {
                         held.answer = merged(&held.answer, &part.answer, &spans);
@@ -184,7 +180,7 @@ fn parts_merged_into_the_last_answer_follow_a_random_workload() {
                     }
                     Since::Whole(whole) => *held = whole,
                 }
-                let now = app.ask(ask).unwrap().answer;
+                let now = ask_every_row(&app, ask).unwrap().answer;
                 assert_eq!(held.answer, now, "seed {seed}, step {step}, {ask:?}");
             }
         }

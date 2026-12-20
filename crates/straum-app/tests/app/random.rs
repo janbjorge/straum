@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use straum_app::{AnswerError, App, Error, Lsn, Since, Step, Writer};
-use straum_domain::{Ask, Condition, Datum, Literal, Start, Window};
+use straum_domain::{Ask, Condition, Datum, Literal};
 
 use crate::common::{
-    BOROUGHS, DAY, Harness, LIMITS, RANGE, RIDERS, aside, ask, database, int, merged, spec, text,
-    watching, zone,
+    AskEveryRow, BOROUGHS, DAY, EVERY_ROW, Harness, LIMITS, RANGE, RIDERS, aside, ask, database,
+    int, merged, spec, text, watching, zone,
 };
 use crate::fake::{Database, Fake, Row, Write, id};
 
@@ -329,12 +329,6 @@ fn check_aside(app: &App) -> usize {
     2
 }
 
-/// Every row of an answer.
-const EVERY_ROW: Window = Window {
-    start: Start::FromFirst(0),
-    count: usize::MAX,
-};
-
 /// Asks against a fresh load of the database at `lsn`, and since an LSN
 /// that the stream `reached` before.
 fn check(app: &App, database: &Database, reached: &[Lsn], random: &mut Rng, tally: &mut Seen) {
@@ -350,7 +344,7 @@ fn check(app: &App, database: &Database, reached: &[Lsn], random: &mut Rng, tall
         assert_eq!(answered.answer, reference.ask(&ask).unwrap(), "{ask:?}");
         tally.answered += 1;
         let since = random.pick(reached).unwrap();
-        match app.ask_since(&ask, EVERY_ROW, since) {
+        match app.ask_since_within(&ask, EVERY_ROW, since, &mut |_| true) {
             Ok(Since::Same(applied)) => {
                 assert_eq!(applied, lsn);
                 let then = database.store_at(&spec(), since).ask(&ask).unwrap();

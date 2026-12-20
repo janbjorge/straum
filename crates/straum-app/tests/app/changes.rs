@@ -6,8 +6,8 @@ use straum_app::{AnswerError, Change, Error, Step};
 use straum_domain::{AnswerRow, Datum, Value};
 
 use crate::common::{
-    DAY, Harness, again, ask, by_borough, count, insert, int, login, reference_answer, row, setup,
-    text, trip, update, zone,
+    AskEveryRow, DAY, Harness, again, ask, by_borough, count, insert, int, login, reference_answer,
+    row, setup, text, trip, update, zone,
 };
 use crate::fake::{Row, Write, id};
 

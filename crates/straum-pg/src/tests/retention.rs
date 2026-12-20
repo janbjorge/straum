@@ -55,7 +55,7 @@ fn hour_horizon(app: &App, from: i64, to: i64) -> i64 {
     let mut old = ask("trips", &["trips"], &["bucket"]);
     old.from = Some(from);
     old.to = Some(to);
-    let errors = match app.ask(&old) {
+    let errors = match ask_every_row(app, &old) {
         Err(AnswerError::Invalid(errors)) => errors,
         other => panic!("expected a refusal, got {other:?}"),
     };

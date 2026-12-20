@@ -208,7 +208,7 @@ fn check_taxi_month(sql: &mut Connection, app: &App, references: &[Reference], w
 /// time `ask` holds the read lock.
 fn compare_timed(sql: &mut Connection, app: &App, reference: &Reference, when: &str) {
     let clock = Instant::now();
-    let answered = app.ask(&reference.ask).unwrap();
+    let answered = ask_every_row(app, &reference.ask).unwrap();
     let asked = clock.elapsed();
     let mut got = printed(&answered.answer, &reference.scales);
     let clock = Instant::now();

@@ -252,7 +252,14 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
     use std::sync::atomic::Ordering;
 
-    use super::LoadCounts;
+    use super::{LoadCounts, Lsn};
+
+    #[test]
+    fn lsn_display() {
+        assert_eq!(Lsn(0x16_B374_D848).to_string(), "16/B374D848");
+        assert_eq!(Lsn(0x1_0000_0000).to_string(), "1/0");
+        assert_eq!(Lsn(0).to_string(), "0/0");
+    }
 
     #[test]
     fn load_counts_sits_on_separate_cache_lines_and_counts_accurately() {

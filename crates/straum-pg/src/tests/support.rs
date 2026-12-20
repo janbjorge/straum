@@ -15,10 +15,12 @@ use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use straum_app::{App, Limits, LoadCounts, Lsn, Source, SourceError, Step, Writer};
+use straum_app::{
+    AnswerError, Answered, App, Limits, LoadCounts, Lsn, Source, SourceError, Step, Writer,
+};
 use straum_domain::{
-    Ask, AskKey, Comparison, Condition, Datum, Identifier, Literal, MeasureCondition, Spec, Store,
-    Value, decimal, format_date, format_uuid, push_wide_decimal,
+    Ask, AskKey, Comparison, Condition, Datum, Identifier, Literal, MeasureCondition, Spec, Start,
+    Store, Value, Window, decimal, format_date, format_uuid, push_wide_decimal,
 };
 
 use crate::Dsn;
@@ -28,6 +30,18 @@ use crate::source::{Postgres, Replication, parse_lsn};
 use crate::test_rng::Rng as SplitMix;
 pub(crate) use crate::tests::compose::{Service, Stack};
 use crate::wire::{Connection, ConnectionKind};
+
+/// Every row of an answer.
+pub(crate) const EVERY_ROW: Window = Window {
+    start: Start::FromFirst(0),
+    count: usize::MAX,
+};
+
+/// `App::ask_window_within` over every row, with no limit on the bytes of
+/// partials, as most tests ask.
+pub(crate) fn ask_every_row(app: &App, ask: &Ask) -> Result<Answered, AnswerError> {
+    app.ask_window_within(ask, EVERY_ROW, &mut |_| true)
+}
 
 /// The password of the `postgres` role in every container.
 pub(super) const PASSWORD: &str = "straum";

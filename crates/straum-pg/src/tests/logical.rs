@@ -142,7 +142,7 @@ fn follows_the_task_tables() {
         compare_after(&mut db, writer.app(), &task_oracles(), &change);
     }
     // The key is a boolean, whatever its column is.
-    assert!(writer.app().ask(&done_is(Literal::Bool(true))).is_ok());
+    assert!(ask_every_row(writer.app(), &done_is(Literal::Bool(true))).is_ok());
     assert_eq!(
         refused(writer.app(), &done_is(Literal::Int(1))),
         ["done is a boolean, so it can't be the integer 1"]
@@ -156,7 +156,7 @@ fn assert_edge_buckets(app: &App) {
         to: Some(START + 3_600),
         ..ask("tasks", &["tasks"], &["bucket"])
     };
-    let answered = app.ask(&edges).unwrap();
+    let answered = ask_every_row(app, &edges).unwrap();
     assert_eq!(answered.answer.rows.len(), 2);
     assert_eq!(
         answered.answer.rows[0],
@@ -454,7 +454,7 @@ fn tasks_of_a_gone_group_read_null(app: &App) {
         to: Some(START + 3_600),
         ..organization_2
     };
-    let answered = app.ask(&null_tasks).unwrap();
+    let answered = ask_every_row(app, &null_tasks).unwrap();
     let mut nulls = None;
     for row in &answered.answer.rows {
         if row.keys[0] == Datum::Null {
@@ -517,7 +517,7 @@ fn the_snapshot_and_the_stream_split_exactly() {
         }
         let mut writer = db.writer(SPEC);
         started(&mut writer);
-        let loaded = writer.app().ask(&ask("trips", &["trips"], &[])).unwrap();
+        let loaded = ask_every_row(writer.app(), &ask("trips", &["trips"], &[])).unwrap();
         let Value::Int(loaded) = loaded.answer.rows[0].values[0] else {
             panic!("round {round}: {:?}", loaded.answer.rows[0].values[0]);
         };
@@ -540,7 +540,7 @@ fn the_snapshot_and_the_stream_split_exactly() {
         let marker = ask("trips", &["trips"], &["kind"]);
         loop {
             applied(&mut writer);
-            let answered = writer.app().ask(&marker).unwrap();
+            let answered = ask_every_row(writer.app(), &marker).unwrap();
             if holds_the_marker(&answered.answer.rows) {
                 break;
             }
@@ -614,7 +614,7 @@ fn an_unfit_change_stops_the_writer() {
     let error = writer.step().unwrap_err().to_string();
     assert_eq!(error, no_longer_fits("logins"));
     assert_eq!(
-        writer.app().ask(&ask("trips", &["trips"], &[])),
+        ask_every_row(writer.app(), &ask("trips", &["trips"], &[])),
         Err(AnswerError::NotReady)
     );
     writer = db.writer(SPEC);
@@ -710,9 +710,9 @@ fn takes_only_its_type(app: &App, case: TypeCase) {
         wrong,
         column,
     } = case;
-    let answered = app.ask(&filtered("trips", "trips", key, right));
+    let answered = ask_every_row(app, &filtered("trips", "trips", key, right));
     assert!(answered.is_ok(), "{key}: {answered:?}");
-    let refused = app.ask(&filtered("trips", "trips", key, wrong.clone()));
+    let refused = ask_every_row(app, &filtered("trips", "trips", key, wrong.clone()));
     let Err(AnswerError::Invalid(errors)) = refused else {
         panic!("{key}: {refused:?}");
     };
@@ -725,7 +725,7 @@ fn takes_only_its_type(app: &App, case: TypeCase) {
 
 /// Why `app` refuses `asked`, each error as a client reads it.
 fn refused(app: &App, asked: &Ask) -> Vec<String> {
-    let Err(AnswerError::Invalid(errors)) = app.ask(asked) else {
+    let Err(AnswerError::Invalid(errors)) = ask_every_row(app, asked) else {
         panic!("not refused as invalid: {asked:?}");
     };
     let mut lines = Vec::with_capacity(errors.len());

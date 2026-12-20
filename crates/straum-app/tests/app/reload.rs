@@ -9,20 +9,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use straum_app::{AnswerError, App, Memory, Since, Step, Writer};
-use straum_domain::{Start, Value, Window};
+use straum_domain::Value;
 
 use crate::common::{
-    Harness, LIMITS, MIB, REPORTED, ask, count, count_aside, database, record, setup, spec, trip,
-    watching, zone,
+    AskEveryRow, EVERY_ROW, Harness, LIMITS, MIB, REPORTED, ask, count, count_aside, database,
+    record, setup, spec, trip, watching, zone,
 };
 use crate::fake::{Database, Fake};
 use crate::random::{Rng, random_ask, random_writes};
-
-/// Every row of an answer.
-const EVERY_ROW: Window = Window {
-    start: Start::FromFirst(0),
-    count: usize::MAX,
-};
 
 /// An interval that each test waits out at once.
 const SHORT: Duration = Duration::from_millis(10);
@@ -210,7 +204,8 @@ fn two_rounds_at_one_position_publish_a_greater_lsn() {
     let app = writer.app().clone();
     let by_kind = ask("trips", &["trips"], &["kind"]);
     assert!(matches!(
-        app.ask_since(&by_kind, EVERY_ROW, first).unwrap(),
+        app.ask_since_within(&by_kind, EVERY_ROW, first, &mut |_| true)
+            .unwrap(),
         Since::Same(_)
     ));
 
@@ -220,7 +215,8 @@ fn two_rounds_at_one_position_publish_a_greater_lsn() {
     assert!(second > first, "{second} after {first}");
     assert_eq!(app.applied(), Some(second));
     assert!(matches!(
-        app.ask_since(&by_kind, EVERY_ROW, first).unwrap(),
+        app.ask_since_within(&by_kind, EVERY_ROW, first, &mut |_| true)
+            .unwrap(),
         Since::Whole(_)
     ));
 }
@@ -343,8 +339,10 @@ fn reload_answers_equal_a_fresh_store() {
                 if let Some(before) = before
                     && before < lsn
                 {
-                    let Since::Whole(whole) =
-                        writer.app().ask_since(&ask, EVERY_ROW, before).unwrap()
+                    let Since::Whole(whole) = writer
+                        .app()
+                        .ask_since_within(&ask, EVERY_ROW, before, &mut |_| true)
+                        .unwrap()
                     else {
                         panic!("seed {seed}: a part since {before}");
                     };

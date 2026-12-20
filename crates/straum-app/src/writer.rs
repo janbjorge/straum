@@ -931,7 +931,7 @@ mod tests {
         App, Change, Commit, Drift, Lsn, Step, WAL_EVERY, Wal, Writer, apply_commit, unix_seconds,
     };
     use crate::app::AnswerError;
-    use crate::app::tests::{WAITING, app, count, follow, id};
+    use crate::app::tests::{AskEveryRow, WAITING, app, count, follow, id};
     use crate::serve::Origin;
     use crate::source::{Estimate, LoadCounts, Opened, Source, SourceError};
 

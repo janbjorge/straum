@@ -14,7 +14,7 @@ use std::time::Duration;
 use straum_app::{AnswerError, App, HeldKept, Step, Writer};
 use straum_domain::{AnswerRow, Ask, AskError, AskKey, Spec, Start, Store, Value, Width, Window};
 
-use crate::common::{DAY, LIMITS, database, insert, int, row};
+use crate::common::{AskEveryRow, DAY, LIMITS, database, insert, int, row};
 use crate::fake::{Fake, Write, id};
 
 /// Seconds in an hour.

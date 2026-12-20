@@ -1,19 +1,19 @@
 //! What the app reports about itself: ready or not, how far behind, the
-//! WAL the slot holds, how far a load is; and how its values print.
+//! WAL the slot holds, how far a load is.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use straum_app::{AnswerError, App, Error, Limits, Lsn, Memory, Status, Step, Wal, Writer};
-use straum_domain::{AskError, Instead, Value};
+use straum_app::{App, Error, Limits, Lsn, Memory, Status, Step, Wal, Writer};
+use straum_domain::Value;
 
 use crate::common::{
-    BYTES_PER_GIB, Harness, LIMITS, again, ask, count, database, login, setup, spec, trip, wal,
-    watched, watching, zone,
+    AskEveryRow, BYTES_PER_GIB, Harness, LIMITS, again, ask, count, database, login, setup, spec,
+    trip, wal, watched, watching, zone,
 };
-use crate::fake::{Database, Fake, id, time};
+use crate::fake::{Database, Fake, time};
 
 /// The status shows how fast the writer applied between the last two
 /// readings of the server's WAL, a second apart, and nothing before the
@@ -234,27 +234,6 @@ fn too_much_wal_stops_the_writer() {
     database.borrow_mut().commit(vec![trip(1, 1, 1, 10)]);
     assert_eq!(writer.step().unwrap_err().to_string(), message);
     assert!(!writer.app().status().ready);
-}
-
-#[test]
-fn lsn_display() {
-    assert_eq!(Lsn(0x16_B374_D848).to_string(), "16/B374D848");
-    assert_eq!(Lsn(0x1_0000_0000).to_string(), "1/0");
-    assert_eq!(Lsn(0).to_string(), "0/0");
-}
-
-#[test]
-fn answer_error_display() {
-    assert_eq!(AnswerError::NotReady.to_string(), "not ready");
-    let invalid = AnswerError::Invalid(vec![
-        AskError::UnknownMeasure {
-            name: id("nope"),
-            instead: Instead::Every(vec![]),
-        },
-        AskError::NoMeasures,
-    ]);
-    // Each error's words name Straum SQL, so straum-notation says them.
-    assert_eq!(invalid.to_string(), "errors in the ask: 2");
 }
 
 /// The reason each table gives in the middle of its load, as `/readyz`

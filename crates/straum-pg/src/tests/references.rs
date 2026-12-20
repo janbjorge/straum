@@ -458,7 +458,7 @@ pub(super) fn picks_oracles() -> Vec<Reference> {
 /// rows. `None` when Straum isn't ready.
 pub(super) fn compare(db: &mut Db, app: &App, references: &[Reference]) -> Option<()> {
     for Reference { sql, ask, scales } in references {
-        let answered = match app.ask(ask) {
+        let answered = match ask_every_row(app, ask) {
             Ok(answered) => answered,
             Err(AnswerError::NotReady) => return None,
             Err(error) => panic!("{error}"),

@@ -415,7 +415,7 @@ never wait for asks and never keep them waiting. Subscriptions
 one ([A subscription](#a-subscription)). On a blocking thread, it
 parses the
 query with the parameters bound to `$n`. Then it refuses a range jiff
-can't print, and `App::ask_window` takes the read lock and checks the
+can't print, and `App::ask_window_within` takes the read lock and checks the
 ask against the spec, refusing any ask it can't answer exactly; an
 invalid ask is 400 even while loading. Until a load is in, with no
 applied LSN in the `State`, the answer is 503 not ready.
@@ -518,7 +518,7 @@ task fills through a tokio channel that holds one chunk. So `Reply` is
 `Response<Either<Full<Bytes>, Events>>`.
 
 The route refuses a range that jiff cannot write before it takes a turn
-of the subscriptions, as `POST /ask` does. `App::ask_window` checks the
+of the subscriptions, as `POST /ask` does. `App::ask_window_within` checks the
 ask against the spec only as it runs the ask, with that turn. So while
 no such turn is free, an ask that the spec refuses gets 503, not 400.
 
@@ -549,7 +549,7 @@ The task repeats these steps:
    if each client with room in its channel has the rows at that LSN.
 3. Take one of the turns that subscriptions may hold, and an ask turn,
    with `try_acquire`. Go to step 1 if either is not free.
-4. On a blocking thread, call `App::ask_since` with the LSN of the
+4. On a blocking thread, call `App::ask_since_within` with the LSN of the
    oldest state. It answers the ask as `POST /ask` does, unless no
    commit after that LSN touched what the ask reads (`Since::Same`).
    For an ask by the time with both ends, it answers only the spans of
@@ -741,7 +741,7 @@ a property test.
 | Bound cells are the keyed cells, bound as the dims are now. | They exist only for a fact whose joins all read fact columns, one of them no key; any other fact's would be as many as its keyed cells (`Bound::new`). A dim change moves the ones that name its key (`Store::retarget`): one walk for an update that keeps the key, none for a key the join columns never coded. A dim truncate or load makes them again (`Store::rebuild_dim`). An ask reads them whenever the fact keeps them (`Store::reading`). |
 | Lag never understates. | Readings merge only toward older (`Lag::read`); `matches_every_reading_kept` checks it against a reference that keeps every reading. |
 | A process loads once. | The writer loads one new store and swaps it in for the empty one, and a step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. A start after a failure is a new process. |
-| A skipped or partial run misses no change. | Each `&mut` method of `Store` marks the views and `date_bin` buckets that it changed (`Touched`), and a failed change marks every view. `App::ask_since` skips an ask only when no commit after its LSN touched the view or a bucket of its range. For an ask by the time with both ends, it reads only the spans of the touched buckets. The ring of the last 1024 commits holds each such commit (ADR-0024). Property tests hold this rule against the answers in the domain, the app, the feed and PostgreSQL (`an_ask_answers_as_before_outside_the_touched_spans`, `follows_the_database`, `events_give_the_rows_of_a_new_ask_at_each_id`, `parts_merged_into_the_last_answer_follow_a_random_workload`). |
+| A skipped or partial run misses no change. | Each `&mut` method of `Store` marks the views and `date_bin` buckets that it changed (`Touched`), and a failed change marks every view. `App::ask_since_within` skips an ask only when no commit after its LSN touched the view or a bucket of its range. For an ask by the time with both ends, it reads only the spans of the touched buckets. The ring of the last 1024 commits holds each such commit (ADR-0024). Property tests hold this rule against the answers in the domain, the app, the feed and PostgreSQL (`an_ask_answers_as_before_outside_the_touched_spans`, `follows_the_database`, `events_give_the_rows_of_a_new_ask_at_each_id`, `parts_merged_into_the_last_answer_follow_a_random_workload`). |
 | The events of a subscription give its answer. | The `rows` event and each `patch` after it, up to an LSN, give the rows of a new ask at that LSN. A property test holds this rule for the clients of one feed, which join at random steps, one of them slow, after runs of the whole ask and of parts (`events_give_the_rows_of_a_new_ask_at_each_id`, ADR-0022). |
 | One name, one thing, per view. | The time, keys, dim columns and measures share a namespace, and an answer's columns are its names (`Spec::new`, `Spec::check_ask`). |
 

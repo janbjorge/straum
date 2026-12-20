@@ -36,11 +36,11 @@ the lock of the store, beside the applied LSN, a ring keeps them for the
 last 1024 commits. The ring holds no rows and no values (ADR-0003). A start
 empties the ring.
 
-`App::ask_since` reads the ring, the applied LSN and the store under one
+`App::ask_since_within` reads the ring, the applied LSN and the store under one
 read lock. It gives `Since::Same` when no commit after the LSN touched the
 view, or a bucket in the range of the ask. An open end reads to the
 buckets held, which any change can move. So any mark of its view runs such
-an ask in full, as `App::ask_window` does (`Since::Whole`). An LSN before
+an ask in full, as `App::ask_window_within` does (`Since::Whole`). An LSN before
 the ring, or after the applied LSN, also runs the ask in full.
 
 An ask by the time, `bucket` or `buckets()`, with both ends gives

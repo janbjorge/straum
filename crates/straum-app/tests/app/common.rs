@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use straum_app::{AnswerError, Answered, App, Limits, Lsn, Wal, Writer};
-use straum_domain::{Answer, AnswerRow, Ask, AskKey, Datum, Spec, Value};
+use straum_domain::{Answer, AnswerRow, Ask, AskKey, Datum, Spec, Start, Value, Window};
 
 use crate::fake::{Database, Fake, Identity, Published, Row, Write, id};
 
@@ -190,6 +190,24 @@ pub fn trip(key: i64, kind: i64, zone: i64, fare: i64) -> Write {
 /// `[at, zone_id]`.
 pub fn login(key: i64, zone: i64) -> Write {
     insert("logins", key, vec![int(0), int(zone)])
+}
+
+/// Every row of an answer.
+pub const EVERY_ROW: Window = Window {
+    start: Start::FromFirst(0),
+    count: usize::MAX,
+};
+
+/// `App::ask_window_within` over every row, with no limit on the bytes of
+/// partials, as most tests ask.
+pub trait AskEveryRow {
+    fn ask(&self, ask: &Ask) -> Result<Answered, AnswerError>;
+}
+
+impl AskEveryRow for App {
+    fn ask(&self, ask: &Ask) -> Result<Answered, AnswerError> {
+        self.ask_window_within(ask, EVERY_ROW, &mut |_| true)
+    }
 }
 
 /// An ask of the fact's measures by these keys, over the whole range.

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use straum_app::{App, Error, HeaderError, Lsn, Memory, Save, SaveError, Saved, Step, Writer};
 use straum_domain::{Spec, Store};
 
-use crate::common::{LIMITS, MIB, REPORTED, ask, database, record, spec, trip, zone};
+use crate::common::{AskEveryRow, LIMITS, MIB, REPORTED, ask, database, record, spec, trip, zone};
 use crate::fake::{Database, Fake, time};
 
 /// The bytes of one piece of an encoded store.

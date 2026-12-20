@@ -347,40 +347,31 @@ impl App {
         self.memory.clone()
     }
 
-    /// Answers once every table is loaded.
-    pub fn ask(&self, ask: &Ask) -> Result<Answered, AnswerError> {
-        self.answer(ask, None, &mut |_| true)
-    }
-
-    /// As [`App::ask`], building only the rows `window` shows.
-    pub fn ask_window(&self, ask: &Ask, window: Window) -> Result<Answered, AnswerError> {
-        self.ask_window_within(ask, window, &mut |_| true)
-    }
-
-    /// As [`App::ask_window`]. An ask with HAVING stops with
-    /// `AskError::GroupsPastBytes` when `hold`, which it calls with the bytes
-    /// of its partials as they grow, says no.
+    /// Answers once every table is loaded, building only the rows `window`
+    /// shows. An ask with HAVING stops with `AskError::GroupsPastBytes` when
+    /// `hold`, which it calls with the bytes of its partials as they grow,
+    /// says no.
     pub fn ask_window_within(
         &self,
         ask: &Ask,
         window: Window,
         hold: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Answered, AnswerError> {
-        self.answer(ask, Some(window), hold)
+        // An ask the spec refuses is refused without taking the store's
+        // lock, and even while loading; only a load knows the types the
+        // store checks.
+        self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
+        self.answer_checked(&self.read(), ask, Some(window), hold)
     }
 
-    /// As [`App::ask_window`], unless commits after `since` touched only
-    /// some buckets of what the ask reads. With no bucket touched, the
+    /// As [`App::ask_window_within`], unless commits after `since` touched
+    /// only some buckets of what the ask reads. With no bucket touched, the
     /// answer is the one at `since`, and no cell is read. Else an ask by
     /// the time with both ends reads only the spans of those buckets. An
     /// error or a window that cuts their rows reads the whole ask. One
     /// lock holds the store, the applied LSN and what each commit
-    /// touched, so they agree.
-    pub fn ask_since(&self, ask: &Ask, window: Window, since: Lsn) -> Result<Since, AnswerError> {
-        self.ask_since_within(ask, window, since, &mut |_| true)
-    }
-
-    /// As [`App::ask_since`], with the `hold` of [`App::ask_window_within`].
+    /// touched, so they agree. The `hold` is that of
+    /// [`App::ask_window_within`].
     pub fn ask_since_within(
         &self,
         ask: &Ask,
@@ -408,20 +399,7 @@ impl App {
             .map(Since::Whole)
     }
 
-    fn answer(
-        &self,
-        ask: &Ask,
-        window: Option<Window>,
-        hold: &mut dyn FnMut(usize) -> bool,
-    ) -> Result<Answered, AnswerError> {
-        // An ask the spec refuses is refused without taking the store's
-        // lock, and even while loading; only a load knows the types the
-        // store checks.
-        self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
-        self.answer_checked(&self.read(), ask, window, hold)
-    }
-
-    /// As [`App::answer`], from the store that `state` holds.
+    /// As [`App::ask_window_within`], from the store that `state` holds.
     pub(crate) fn answer_in(
         &self,
         state: &State,
@@ -596,9 +574,9 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
-    use straum_domain::{Ask, Cut, Identifier, Start, Window};
+    use straum_domain::{Ask, AskError, Cut, Identifier, Instead, Start, Window};
 
-    use super::{App, Following, Limits, Lsn, Wal};
+    use super::{AnswerError, Answered, App, Following, Limits, Lsn, Wal};
     use crate::lag::Lag;
     use crate::rate::Applying;
 
@@ -607,6 +585,20 @@ pub(crate) mod tests {
     }
 
     const BYTES_PER_GIB: u64 = 1 << 30;
+
+    #[test]
+    fn answer_error_display() {
+        assert_eq!(AnswerError::NotReady.to_string(), "not ready");
+        let invalid = AnswerError::Invalid(vec![
+            AskError::UnknownMeasure {
+                name: id("nope"),
+                instead: Instead::Every(vec![]),
+            },
+            AskError::NoMeasures,
+        ]);
+        // Each error's words name Straum SQL, so straum-notation says them.
+        assert_eq!(invalid.to_string(), "errors in the ask: 2");
+    }
 
     fn spec() -> straum_domain::Spec {
         straum_notation::parse(
@@ -646,6 +638,22 @@ pub(crate) mod tests {
             to: Some(3_600),
             bounded: None,
             bound_zone: straum_domain::BoundZone::Utc,
+        }
+    }
+
+    /// `App::ask_window_within` over every row, with no limit on the
+    /// bytes of partials, as most tests ask.
+    pub(crate) trait AskEveryRow {
+        fn ask(&self, ask: &Ask) -> Result<Answered, AnswerError>;
+    }
+
+    impl AskEveryRow for App {
+        fn ask(&self, ask: &Ask) -> Result<Answered, AnswerError> {
+            let every_row = Window {
+                start: Start::FromFirst(0),
+                count: usize::MAX,
+            };
+            self.ask_window_within(ask, every_row, &mut |_| true)
         }
     }
 
@@ -699,7 +707,9 @@ pub(crate) mod tests {
             start: Start::FromLast(5),
             count: 1,
         };
-        let answered = app.ask_window(&count(), window).unwrap();
+        let answered = app
+            .ask_window_within(&count(), window, &mut |_| true)
+            .unwrap();
         assert_eq!(answered.answer.rows.len(), 1);
         let cut = Cut {
             first: 0,
@@ -805,11 +815,11 @@ pub(crate) mod tests {
         let held = app.write();
         assert!(matches!(app.ask(&bad), Err(super::AnswerError::Invalid(_))));
         assert!(matches!(
-            app.ask_window(&bad, window),
+            app.ask_window_within(&bad, window, &mut |_| true),
             Err(super::AnswerError::Invalid(_))
         ));
         assert!(matches!(
-            app.ask_since(&bad, window, Lsn(1)),
+            app.ask_since_within(&bad, window, Lsn(1), &mut |_| true),
             Err(super::AnswerError::Invalid(_))
         ));
         drop(held);

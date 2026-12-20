@@ -10,13 +10,8 @@ use straum_app::{App, Since, Step};
 use straum_domain::{Ask, Start, Window};
 
 use crate::common::{
-    DAY, Harness, ask, insert, int, login, merged, setup, text, trip, update, zone,
-};
-
-/// Every row of an answer.
-const EVERY_ROW: Window = Window {
-    start: Start::FromFirst(0),
-    count: usize::MAX,
+    AskEveryRow, DAY, EVERY_ROW, Harness, ask, insert, int, login, merged, setup, text, trip,
+    update, zone,
 };
 
 /// How many of the last commits the app keeps what each touched.
@@ -32,7 +27,10 @@ fn trips_on(day: i64) -> Ask {
 
 /// Whether `ask` since `since` is the same at `applied`.
 fn same(app: &App, ask: &Ask, since: straum_app::Lsn, applied: straum_app::Lsn) -> bool {
-    match app.ask_since(ask, EVERY_ROW, since).unwrap() {
+    match app
+        .ask_since_within(ask, EVERY_ROW, since, &mut |_| true)
+        .unwrap()
+    {
         Since::Same(at) => {
             assert_eq!(at, applied);
             true
@@ -69,7 +67,9 @@ fn an_ask_by_the_bucket_reads_only_the_touched_spans() {
         .borrow_mut()
         .commit(vec![insert("trips", 2, later)]);
     writer.step().unwrap();
-    let Since::Part { part, spans } = app.ask_since(&by_hour, EVERY_ROW, start).unwrap() else {
+    let Since::Part { part, spans } =
+        (app.ask_since_within(&by_hour, EVERY_ROW, start, &mut |_| true)).unwrap()
+    else {
         panic!("a trip touches one bucket");
     };
     let end = hour + 3_600;
@@ -83,12 +83,15 @@ fn an_ask_by_the_bucket_reads_only_the_touched_spans() {
         start: Start::FromFirst(0),
         count: 0,
     };
-    let cut = app.ask_since(&by_hour, none, start).unwrap();
+    let cut = app
+        .ask_since_within(&by_hour, none, start, &mut |_| true)
+        .unwrap();
     assert!(matches!(cut, Since::Whole(_)));
     let mut open = by_hour.clone();
     open.to = None;
     assert!(matches!(
-        app.ask_since(&open, EVERY_ROW, start).unwrap(),
+        app.ask_since_within(&open, EVERY_ROW, start, &mut |_| true)
+            .unwrap(),
         Since::Whole(_)
     ));
     database
@@ -96,7 +99,8 @@ fn an_ask_by_the_bucket_reads_only_the_touched_spans() {
         .commit(vec![update("zones", 1, vec![int(1), text("Queens")])]);
     writer.step().unwrap();
     assert!(matches!(
-        app.ask_since(&by_hour, EVERY_ROW, tripped).unwrap(),
+        app.ask_since_within(&by_hour, EVERY_ROW, tripped, &mut |_| true)
+            .unwrap(),
         Since::Whole(_)
     ));
 }
