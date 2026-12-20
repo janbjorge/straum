@@ -538,8 +538,8 @@ and `sample-v2.straum` again and compares each byte. It also compares them
 with the reference encoder in `tests/disk/reference.rs`. Each change of
 the bytes makes these tests fail. A new `VERSION` also changes the
 bytes, so the tests fail until the golden files have the new bytes.
-The golden files of version 1 stay. A test checks that the reader
-finds them unsupported.
+A test in `tests/disk/unsupported.rs` checks that the reader finds a
+file of version 1 unsupported.
 
 To change the layout, do these steps in one commit:
 

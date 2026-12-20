@@ -249,7 +249,7 @@ pub(crate) fn sample_sections() -> Vec<Section> {
     ]
 }
 
-/// The small file of the sweeps and the golden file `sample.straum`.
+/// The small file of the sweeps and the golden file `sample-v2.straum`.
 pub(crate) fn sample() -> Vec<u8> {
     write(ID, &header(), &sample_sections())
 }
