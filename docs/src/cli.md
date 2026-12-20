@@ -192,7 +192,9 @@ with the columns both read.
 | `--tables` | | Print the tables the specs name instead of the SQL: one per line, quoted, in the order the setup lists them, for `pg_dump -t`. No DSN is read. |
 | `--out FILE` | stdout | Write the SQL, or the tables, to this file. Straum creates a new file with mode 0600, because the SQL can hold a password hash. |
 
-`--copy` goes with neither `--tables` nor `--out`.
+`--copy` goes with neither `--tables` nor `--out`. Neither `--copy` nor
+`--tables` goes with `--reload-every`, `--publication`, `--role` or
+`--dsn-file`, which only the setup reads: Straum refuses the line.
 
 ### Copying the tables
 

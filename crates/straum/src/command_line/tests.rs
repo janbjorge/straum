@@ -596,6 +596,38 @@ fn reads_plan_with_several_specs() {
 }
 
 #[test]
+fn plan_tables_and_copy_refuse_the_flags_that_only_the_setup_reads() {
+    for mode in ["--tables", "--copy out"] {
+        let flag_of_mode = mode.split(' ').next().unwrap();
+        for flag in [
+            "--role r",
+            "--publication p",
+            "--dsn-file d",
+            "--reload-every 60",
+        ] {
+            let line = format!("plan a b {mode} {flag}");
+            let flag = flag.split(' ').next().unwrap();
+            let error = format!("{flag_of_mode} and {flag} don't go together");
+            assert_eq!(usage(&line), error, "{line}");
+        }
+    }
+    // The setup reads each of them, and the modes read their other flags.
+    for flag in [
+        "--role r",
+        "--publication p",
+        "--dsn-file d",
+        "--reload-every 60",
+    ] {
+        assert!(
+            command_of(&args(&format!("plan s {flag}"))).is_ok(),
+            "{flag}"
+        );
+    }
+    assert!(command_of(&args("plan a b --tables --out t.txt")).is_ok());
+    assert!(command_of(&args("plan a b --copy out")).is_ok());
+}
+
+#[test]
 fn reads_the_commands_that_talk_to_a_running_straum() {
     assert_eq!(
         command_of(&args("status")),

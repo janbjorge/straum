@@ -95,6 +95,9 @@ one CSV per table, with only the columns the specs read, in one
 read-only snapshot; load.sql runs on the destination and loads them.
 psql connects, so Straum reads no database.
 
+--copy and --tables go with none of --reload-every, --publication,
+--role and --dsn-file, which only the setup reads.
+
   --reload-every SECONDS
                       the interval at which straum run reads every
                       table again, in place of the logical stream

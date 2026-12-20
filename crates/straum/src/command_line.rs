@@ -721,6 +721,7 @@ fn printed(flags: &Flags) -> Result<Printed, UsageError> {
     let tables = flags.switch(TABLES_FLAG);
     let Some(directory) = flags.text(COPY_FLAG) else {
         if tables {
+            refuse_setup_flags(flags, TABLES_FLAG)?;
             return Ok(Printed::Tables);
         }
         if flags.specs.len() > 1 {
@@ -741,7 +742,25 @@ fn printed(flags: &Flags) -> Result<Printed, UsageError> {
             other: OUT_FLAG,
         });
     }
+    refuse_setup_flags(flags, COPY_FLAG)?;
     Ok(Printed::Copy { directory })
+}
+
+/// Only the setup reads the role, the publication, the DSN file and the
+/// reload interval. `--tables` and `--copy` read none of them, so a
+/// flag that is given is an error, not a flag that does nothing.
+fn refuse_setup_flags(flags: &Flags, mode: &'static str) -> Result<(), UsageError> {
+    for other in [
+        ROLE_FLAG,
+        PUBLICATION_FLAG,
+        DSN_FILE_FLAG,
+        RELOAD_EVERY_FLAG,
+    ] {
+        if flags.value(other).is_some() {
+            return Err(UsageError::Together { flag: mode, other });
+        }
+    }
+    Ok(())
 }
 
 fn check_command(flags: &Flags) -> Result<Command, UsageError> {
