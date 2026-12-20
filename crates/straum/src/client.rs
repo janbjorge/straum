@@ -675,7 +675,7 @@ const READ_AT_ONCE: usize = 8192;
 /// on each read would let a byte at a time run forever.
 fn exchange(address: &str, request: &str, timeout: Duration) -> Result<String, Exchange> {
     let deadline = Instant::now() + timeout;
-    let mut stream = connect(address, deadline).map_err(Exchange::Failed)?;
+    let mut stream = connect(address, deadline)?;
     write_within(&mut stream, request.as_bytes(), deadline)?;
     let bytes = read_within(&mut stream, deadline, MAX_REPLY_BYTES)?;
     String::from_utf8(bytes).map_err(|_| Exchange::NotText)
@@ -753,20 +753,17 @@ enum Exchange {
 
 /// A connection to `address`. Every address shares `deadline`, so a
 /// host that drops packets cannot hold `connect` for minutes, and
-/// several addresses cannot each take a full timeout.
-fn connect(address: &str, deadline: Instant) -> io::Result<TcpStream> {
+/// several addresses cannot each take a full timeout. The name lookup
+/// takes no timeout, so a deadline that it passes is the timeout too.
+fn connect(address: &str, deadline: Instant) -> Result<TcpStream, Exchange> {
     let mut failure = io::Error::new(io::ErrorKind::NotFound, "no address");
-    for socket_address in address.to_socket_addrs()? {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
-        }
-        match TcpStream::connect_timeout(&socket_address, left) {
+    for socket_address in address.to_socket_addrs().map_err(Exchange::Failed)? {
+        match TcpStream::connect_timeout(&socket_address, time_left(deadline)?) {
             Ok(stream) => return Ok(stream),
             Err(error) => failure = error,
         }
     }
-    Err(failure)
+    Err(Exchange::Failed(failure))
 }
 
 #[cfg(test)]

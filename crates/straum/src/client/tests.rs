@@ -158,6 +158,17 @@ fn a_silent_server_is_given_the_timeout() {
     holder.thread.join().unwrap();
 }
 
+/// A name lookup can pass the deadline, as it takes no timeout. Then the
+/// client says that the timeout passed, not that the connection failed.
+#[test]
+fn a_deadline_past_after_the_lookup_is_the_timeout() {
+    let past = exchange("localhost:1", "", Duration::ZERO);
+    assert!(matches!(past, Err(Exchange::Silent)));
+    // Nothing listens on port 1: that is a failed connection.
+    let refused = exchange("127.0.0.1:1", "", SHORT_TIMEOUT);
+    assert!(matches!(refused, Err(Exchange::Failed(_))));
+}
+
 /// Gaps shorter than the timeout, over a reply that takes longer, are
 /// still cut off: the timeout bounds the whole reply, not each read.
 #[test]
@@ -213,8 +224,10 @@ fn a_deadline_already_past_is_silent() {
         .checked_sub(Duration::from_millis(1))
         .unwrap();
     assert!(matches!(time_left(deadline), Err(Exchange::Silent)));
-    let error = connect("127.0.0.1:9", deadline).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(matches!(
+        connect("127.0.0.1:9", deadline),
+        Err(Exchange::Silent)
+    ));
 }
 
 /// A peer that never reads, and a deadline already past, end the write.

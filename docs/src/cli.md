@@ -61,9 +61,11 @@ rewrites the reply into chunks, which the client refuses. When nothing
 answers, the error ends with `try: --url URL, or set STRAUM_URL`.
 
 Connecting, sending and reading share one `--timeout` wait; a byte
-that arrives does not restart it. The shell reads the views before
-each prompt, so each prompt may wait that long on a Straum that has
-stopped answering.
+that arrives does not restart it. The wait also starts before the name
+lookup of the host, but it cannot stop the lookup. A lookup that uses
+up the wait ends the request with the timeout error. The shell reads
+the views before each prompt, so each prompt may wait that long on a
+Straum that has stopped answering.
 
 ## Exit status
 
