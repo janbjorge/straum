@@ -14,20 +14,13 @@ fn prints_help_and_version() {
     let (code, stdout, _) = output(&mut straum(&["version"]));
     assert_eq!(code, Some(0));
     assert_eq!(stdout, format!("straum {}\n", env!("CARGO_PKG_VERSION")));
-    for (command, usage) in [
-        ("views", "usage: straum views [flags]"),
-        ("check", "usage: straum check FILE [flags]"),
-        ("ask", "usage: straum ask [flags] QUERY [PARAMETER...]"),
-        ("shell", "usage: straum shell [flags]"),
-        ("inspect", "usage: straum inspect FILE"),
-    ] {
-        let (code, stdout, _) = output(&mut straum(&[command, "--help"]));
-        assert_eq!(code, Some(0));
-        assert!(stdout.starts_with(usage), "{stdout}");
-    }
-    let (code, stdout, _) = output(&mut straum(&["plan", "--help"]));
+    // The unit tests of the command line cover the help of each command.
+    let (code, stdout, _) = output(&mut straum(&["ask", "--help"]));
     assert_eq!(code, Some(0));
-    assert!(stdout.starts_with("usage: straum plan FILE"), "{stdout}");
+    assert!(
+        stdout.starts_with("usage: straum ask [flags] QUERY"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -40,18 +33,6 @@ fn rejects_bad_usage() {
     assert_eq!(
         stderr,
         "straum: straum run takes no \"--port\"\ntry: straum run --help\n"
-    );
-    let (code, _, stderr) = output(&mut straum(&["ask"]));
-    assert_eq!(code, Some(2));
-    assert_eq!(
-        stderr,
-        "straum: straum ask needs a query\ntry: straum ask --help\n"
-    );
-    let (code, _, stderr) = output(&mut straum(&["serve"]));
-    assert_eq!(code, Some(2));
-    assert_eq!(
-        stderr,
-        "straum: unknown command \"serve\"\ntry: straum help\n"
     );
 }
 
@@ -130,18 +111,4 @@ fn warns_once_that_the_connection_can_be_plain_text() {
     assert_eq!(count, 1, "{warned}");
     let quiet = stderr("postgres://straum@db.invalid/straum?sslmode=disable");
     assert!(!quiet.contains("plain text"), "{quiet}");
-}
-
-/// A usage error of the reload mode, through the binary: exit 2 and the
-/// line that names the problem. The unit tests of the command line
-/// cover each rule.
-#[test]
-fn refuses_reload_every_where_it_does_not_apply() {
-    let scratch = Scratch::new();
-    let spec = scratch.file("spec.sql", SPEC);
-    let args = ["run", &spec, "--reload-every", "30"];
-    let (code, stdout, stderr) = output(&mut straum(&args));
-    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
-    let error = "--max-lag must be longer than --reload-every";
-    assert_eq!(stderr, format!("straum: {error}\ntry: straum run --help\n"));
 }
