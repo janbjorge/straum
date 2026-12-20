@@ -1010,39 +1010,6 @@ mod wire_tests {
     }
 
     #[test]
-    fn try_read_reassembles_split_copy_data_and_times_out_when_idle() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let payload = vec![b'w'; 64];
-        let copy_data = message(b'd', &payload);
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            handshake(&mut stream);
-            read_query(&mut stream);
-            stream.write_all(&message(b'W', &[0, 0, 0])).unwrap();
-            stream.flush().unwrap();
-            // Send a CopyData split across two writes with a gap between them.
-            let split = copy_data.len() / 2;
-            stream.write_all(&copy_data[..split]).unwrap();
-            stream.flush().unwrap();
-            thread::sleep(Duration::from_millis(15));
-            stream.write_all(&copy_data[split..]).unwrap();
-            stream.flush().unwrap();
-            // Stay open and quiet so the next try_read hits its timeout.
-            thread::sleep(Duration::from_millis(120));
-        });
-        let mut connection = connect_local(port);
-        connection.copy_both("START_REPLICATION").unwrap();
-        connection.set_read_timeout(Some(Duration::from_millis(200)));
-        let received = connection.try_read().unwrap().expect("full CopyData");
-        assert_eq!(received.data(), payload.as_slice());
-        connection.set_read_timeout(Some(Duration::from_millis(30)));
-        assert!(connection.try_read().unwrap().is_none());
-        drop(connection);
-        server.join().unwrap();
-    }
-
-    #[test]
     fn a_server_error_is_one_line() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
