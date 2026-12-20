@@ -287,54 +287,20 @@ pub(crate) fn scaled(
     }
     let last_place = weight.checked_sub(count)?.checked_add(1)?;
     let exponent = DECIMAL_DIGITS.checked_mul(last_place)?.checked_add(scale)?;
-    if !is_wide {
-        return scale_u64(small, exponent, negative);
-    }
-    scale_u128(wide, exponent, negative)
+    let value = if is_wide { wide } else { u128::from(small) };
+    scale_u128(value, exponent, negative)
 }
 
-/// Scales a `u64` mantissa by `10^exponent` into a signed `i64`.
-fn scale_u64(value: u64, exponent: i32, negative: bool) -> Option<i64> {
-    let magnitude = match exponent {
-        0 => value,
-        -1 => exact_div_u64(value, 10)?,
-        -2 => exact_div_u64(value, 100)?,
-        -3 => exact_div_u64(value, 1_000)?,
-        -4 => exact_div_u64(value, 10_000)?,
-        neg if neg < 0 => {
-            let index = usize::try_from(neg.unsigned_abs()).ok()?;
-            exact_div_u64(value, *POW10_U64.get(index)?)?
-        }
-        pos => {
-            let index = usize::try_from(pos).ok()?;
-            value.checked_mul(*POW10_U64.get(index)?)?
-        }
-    };
-    signed_i64_u64(magnitude, negative)
-}
-
-/// Scales a `u128` mantissa (known to exceed `u64::MAX`) by `10^exponent`
-/// into a signed `i64`.
+/// Scales a mantissa by `10^exponent` into a signed `i64`.
 fn scale_u128(value: u128, exponent: i32, negative: bool) -> Option<i64> {
-    if exponent >= 0 {
-        return None;
-    }
-    let magnitude = match exponent {
-        -1 => exact_div_u128(value, 10)?,
-        -2 => exact_div_u128(value, 100)?,
-        -3 => exact_div_u128(value, 1_000)?,
-        -4 => exact_div_u128(value, 10_000)?,
-        neg => {
-            let index = usize::try_from(neg.unsigned_abs()).ok()?;
-            exact_div_u128(value, *POW10_U128.get(index)?)?
-        }
+    let index = usize::try_from(exponent.unsigned_abs()).ok()?;
+    let power = *POW10_U128.get(index)?;
+    let magnitude = if exponent < 0 {
+        exact_div_u128(value, power)?
+    } else {
+        value.checked_mul(power)?
     };
-    let magnitude = u64::try_from(magnitude).ok()?;
-    signed_i64_u64(magnitude, negative)
-}
-
-fn exact_div_u64(value: u64, unit: u64) -> Option<u64> {
-    value.is_multiple_of(unit).then_some(value / unit)
+    signed_i64_u64(u64::try_from(magnitude).ok()?, negative)
 }
 
 fn exact_div_u128(value: u128, unit: u128) -> Option<u128> {
@@ -755,6 +721,95 @@ mod tests {
         }
         // Both answers, so neither side is vacuous.
         assert!(read > 20_000, "{read}");
+    }
+
+    /// The exact decimal text of base-10000 `digits` at `weight`.
+    fn numeric_text(digits: &[u16], weight: i32, negative: bool) -> String {
+        let count = i32::try_from(digits.len()).unwrap();
+        let top = weight.max(0);
+        let bottom = (weight - count + 1).min(-1);
+        let (mut whole, mut fraction) = (String::new(), String::new());
+        for place in (bottom..=top).rev() {
+            let digit = usize::try_from(weight - place)
+                .ok()
+                .and_then(|index| digits.get(index))
+                .copied()
+                .unwrap_or(0);
+            let group = format!("{digit:04}");
+            if place >= 0 {
+                whole.push_str(&group);
+            } else {
+                fraction.push_str(&group);
+            }
+        }
+        let whole = whole.trim_start_matches('0');
+        let whole = if whole.is_empty() { "0" } else { whole };
+        let fraction = fraction.trim_end_matches('0');
+        let sign = if negative { "-" } else { "" };
+        if fraction.is_empty() {
+            format!("{sign}{whole}")
+        } else {
+            format!("{sign}{whole}.{fraction}")
+        }
+    }
+
+    /// A binary numeric and its text scale to the same integer, or both to
+    /// none, for edge cases and for random digits of every width.
+    #[test]
+    fn binary_numerics_scale_as_their_text_does() {
+        let agree = |digits: &[u16], weight: i32, negative: bool, scale: u32| {
+            let text = numeric_text(digits, weight, negative);
+            let from_text = decimal(&text, scale).and_then(|units| i64::try_from(units).ok());
+            let from_bytes = scaled(digits.iter().copied(), weight, negative, scale);
+            assert_eq!(from_bytes, from_text, "{text} at scale {scale}");
+            from_bytes
+        };
+        // Zero, the largest digits, and the `i64` limits, at the scales
+        // that bound the exponent: none, small, and the largest.
+        let limits: [(&[u16], i32); 7] = [
+            (&[], 0),
+            (&[0], 3),
+            (&[9999; 7], 6),
+            (&[922, 3372, 368, 5477, 5807], 4),
+            (&[922, 3372, 368, 5477, 5808], 4),
+            (&[922, 3372, 368, 5477, 5808, 0], 5),
+            (&[1], -9),
+        ];
+        for (digits, weight) in limits {
+            for scale in [0, 1, 4, 18, 19, 38] {
+                for negative in [false, true] {
+                    agree(digits, weight, negative, scale);
+                }
+            }
+        }
+        assert_eq!(
+            agree(&[922, 3372, 368, 5477, 5808], 4, true, 0),
+            Some(i64::MIN)
+        );
+        assert_eq!(agree(&[922, 3372, 368, 5477, 5808], 4, false, 0), None);
+        assert_eq!(agree(&[1], 4, false, 18), None);
+
+        let mut rng = Rng::new(11);
+        let mut read = 0;
+        for _ in 0..100_000 {
+            let count = rng.below(8) + 1;
+            let digits: Vec<u16> = (0..count)
+                .map(|_| match rng.below(3) {
+                    0 => u16::try_from(rng.below(10) * 1000).unwrap(),
+                    1 => u16::try_from(rng.below(100) * 100).unwrap(),
+                    _ => u16::try_from(rng.below(10_000)).unwrap(),
+                })
+                .collect();
+            // The last digit is near the scale, so many values are exact.
+            let scale = u32::try_from(rng.below(10)).unwrap();
+            let last_place =
+                -i32::try_from(scale).unwrap() / 4 + i32::try_from(rng.below(3)).unwrap() - 1;
+            let weight = last_place + i32::try_from(count).unwrap() - 1;
+            let negative = rng.below(2) == 0;
+            read += usize::from(agree(&digits, weight, negative, scale).is_some());
+        }
+        // Both answers, so neither side is vacuous.
+        assert!(read > 10_000, "{read}");
     }
 
     /// Text numerics read whole up to an `i128`, and none past it.
@@ -1266,8 +1321,8 @@ mod tests {
     }
 
     #[test]
-    fn scaled_u64_u128_boundaries_and_exponents() {
-        // Exponents -4..=0..=18 on the u64 fast path.
+    fn scaled_boundaries_and_exponents() {
+        // Exponents -4..=18, with a mantissa that fits u64.
         for exponent in -4_i32..=18_i32 {
             let (digits, weight, scale) = if exponent < 0 {
                 // Single digit 10_000 divisible by 10^1..=10^4? Use 10^4 via [1, 0].
@@ -1298,7 +1353,7 @@ mod tests {
         for scale in 0..=3 {
             assert_eq!(scaled([1234].into_iter(), -1, false, scale), None);
         }
-        // Exact i64::MAX and i64::MIN in u64 fast path (5 digits, fits u64).
+        // Exact i64::MAX and i64::MIN for a mantissa that fits u64 (5 digits).
         let max_digits = [922, 3372, 368, 5477, 5807];
         assert_eq!(scaled(max_digits.into_iter(), 4, false, 0), Some(i64::MAX));
         let min_digits = [922, 3372, 368, 5477, 5808];
