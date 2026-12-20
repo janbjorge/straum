@@ -57,25 +57,21 @@ const URL_FLAG: &str = "--url";
 const TIMEOUT_FLAG: &str = "--timeout";
 /// The environment variable that names the URL when `--url` doesn't.
 pub(crate) const URL_VARIABLE: &str = "STRAUM_URL";
-/// Each flag of `straum run` and the variable that sets it when the line
-/// does not. Each name is `STRAUM_` and the flag in capitals, so that an
-/// orchestrator can set each flag in the environment.
-pub(crate) const RUN_VARIABLES: [(&str, &str); 14] = [
-    (LISTEN_FLAG, "STRAUM_LISTEN"),
-    (HEALTH_LISTEN_FLAG, "STRAUM_HEALTH_LISTEN"),
-    (ALLOW_HOSTS_FLAG, "STRAUM_ALLOW_HOSTS"),
-    (RELOAD_EVERY_FLAG, "STRAUM_RELOAD_EVERY"),
-    (PUBLICATION_FLAG, "STRAUM_PUBLICATION"),
-    (DSN_FILE_FLAG, "STRAUM_DSN_FILE"),
-    (MAX_LAG_FLAG, "STRAUM_MAX_LAG"),
-    (MAX_RETAINED_WAL_FLAG, "STRAUM_MAX_RETAINED_WAL"),
-    (MAX_TRANSACTION_ROWS_FLAG, "STRAUM_MAX_TRANSACTION_ROWS"),
-    (MAX_ANSWER_ROWS_FLAG, "STRAUM_MAX_ANSWER_ROWS"),
-    (MAX_STREAM_MEMORY_FLAG, "STRAUM_MAX_STREAM_MEMORY"),
-    (MAX_DIM_ROWS_FLAG, "STRAUM_MAX_DIM_ROWS"),
-    (MAX_MEMORY_FLAG, "STRAUM_MAX_MEMORY"),
-    (SAVE_DIR_FLAG, "STRAUM_SAVE_DIR"),
-];
+/// The variable that sets `flag` of `straum run` when the line does not.
+/// It is `STRAUM_` and the flag in capitals, so that an orchestrator can
+/// set each flag in the environment.
+fn variable_of(flag: &str) -> String {
+    let name = flag.trim_start_matches("--").to_uppercase();
+    format!("STRAUM_{}", name.replace('-', "_"))
+}
+
+/// Each flag of `straum run` and its variable.
+pub(crate) fn run_variables() -> impl Iterator<Item = (&'static str, String)> {
+    Name::Run
+        .flags()
+        .iter()
+        .map(|flag| (*flag, variable_of(flag)))
+}
 const FOUR_GIBIBYTES: u64 = 4 << 30;
 const LIMITS: Limits = Limits {
     max_lag: Duration::from_secs(30),
@@ -448,7 +444,7 @@ pub(crate) enum UsageError {
     NeedsValue(String),
     SwitchTakesNoValue(String),
     BadValue {
-        flag: &'static str,
+        flag: String,
         takes: &'static str,
         value: String,
     },
@@ -522,7 +518,7 @@ impl Display for UsageError {
 pub(crate) struct Environment {
     /// `STRAUM_URL`, if set.
     pub(crate) url: Option<String>,
-    /// The variables of `RUN_VARIABLES` that are set, each with its value.
+    /// The variables of `run_variables` that are set, each with its value.
     pub(crate) variables: Vec<(String, String)>,
 }
 
@@ -885,7 +881,7 @@ struct Given {
     flag: String,
     value: String,
     /// The variable that gave the value, if the line did not.
-    variable: Option<&'static str>,
+    variable: Option<String>,
 }
 
 /// The flags on one command's line, each with its value, the switches,
@@ -963,11 +959,11 @@ impl Flags {
     /// Adds the variable of each flag of `straum run` that the line
     /// leaves out, so that a flag on the line wins.
     fn add_variables(&mut self, environment: &Environment) {
-        for (flag, variable) in RUN_VARIABLES {
+        for (flag, variable) in run_variables() {
             if self.value(flag).is_some() {
                 continue;
             }
-            if let Some(value) = environment.variable(variable) {
+            if let Some(value) = environment.variable(&variable) {
                 self.given.push(Given {
                     flag: flag.to_owned(),
                     value: value.to_owned(),
@@ -1025,7 +1021,7 @@ impl Flags {
         };
         let Some(parsed) = parse(&given.value) else {
             return Err(UsageError::BadValue {
-                flag: given.variable.unwrap_or(flag),
+                flag: given.variable.clone().unwrap_or_else(|| flag.to_owned()),
                 takes,
                 value: given.value.clone(),
             });
@@ -1065,7 +1061,7 @@ impl Flags {
         if address_of(&url).is_none() {
             let on_line = self.value(URL_FLAG).is_some();
             return Err(UsageError::BadValue {
-                flag: if on_line { URL_FLAG } else { URL_VARIABLE },
+                flag: (if on_line { URL_FLAG } else { URL_VARIABLE }).to_owned(),
                 takes: "http://HOST:PORT with a port",
                 value: url,
             });

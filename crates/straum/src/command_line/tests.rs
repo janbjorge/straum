@@ -100,6 +100,35 @@ fn each_run_flag_reads_its_variable() {
     assert!(Name::Run.help().contains(&variable_of(MAX_LAG_FLAG)));
 }
 
+/// The variables are the ones that orchestrators already set: one for each
+/// flag of `straum run`, with no flag left out.
+#[test]
+fn run_variables_are_the_known_names() {
+    let known = [
+        "STRAUM_LISTEN",
+        "STRAUM_HEALTH_LISTEN",
+        "STRAUM_ALLOW_HOSTS",
+        "STRAUM_RELOAD_EVERY",
+        "STRAUM_PUBLICATION",
+        "STRAUM_DSN_FILE",
+        "STRAUM_MAX_LAG",
+        "STRAUM_MAX_RETAINED_WAL",
+        "STRAUM_MAX_TRANSACTION_ROWS",
+        "STRAUM_MAX_ANSWER_ROWS",
+        "STRAUM_MAX_STREAM_MEMORY",
+        "STRAUM_MAX_DIM_ROWS",
+        "STRAUM_MAX_MEMORY",
+        "STRAUM_SAVE_DIR",
+    ];
+    let derived: Vec<(&str, String)> = run_variables().collect();
+    assert_eq!(derived.len(), Name::Run.flags().len());
+    for (flag, variable) in &derived {
+        assert_eq!(*variable, variable_of(flag));
+    }
+    let names: Vec<&str> = derived.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(names, known);
+}
+
 /// A flag on the line wins over its variable, and Straum does not check
 /// the variable then.
 #[test]

@@ -48,7 +48,7 @@ use straum_pg::{Dsn, Postgres, Replication};
 
 use crate::client::{ClientError, Server};
 use crate::command_line::{
-    Check, Command, Environment, Plan, Printed, ROLE, RUN_VARIABLES, Run, URL_VARIABLE, command,
+    Check, Command, Environment, Plan, Printed, ROLE, Run, URL_VARIABLE, command, run_variables,
 };
 use crate::help::HELP;
 use crate::memory::MemoryError;
@@ -214,9 +214,9 @@ impl From<ClientError> for Failure {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut variables = Vec::new();
-    for (_, variable) in RUN_VARIABLES {
-        if let Ok(value) = env::var(variable) {
-            variables.push((variable.to_owned(), value));
+    for (_, variable) in run_variables() {
+        if let Ok(value) = env::var(&variable) {
+            variables.push((variable, value));
         }
     }
     let environment = Environment {

@@ -34,8 +34,8 @@ ignores each other `STRAUM_` name. A Kubernetes Service adds
 Only `run` reads these variables. The DSN
 comes from `--dsn-file`, else `STRAUM_DSN_FILE`, else `STRAUM_DSN`.
 With none, libpq takes each key from its variables, the service file
-and its defaults, as for psql. `RUN_VARIABLES` in `command_line.rs` lists each
-variable, and the guide's `cli.md` owns the rules.
+and its defaults, as for psql. `run_variables` in `command_line.rs`
+derives each variable, and the guide's `cli.md` owns the rules.
 
 The first SIGTERM, SIGINT or SIGHUP stops new connections. SIGHUP acts as
 SIGTERM, so a closed terminal stops Straum as the other signals do.
@@ -83,7 +83,8 @@ Straum does not take these alternatives:
   `environment` and a systemd `EnvironmentFile` can set each flag of
   `run`. The spec stays an argument.
 - A misspelt variable does nothing and gives no warning.
-- A new flag of `run` needs a row in `RUN_VARIABLES`, else a test fails.
+- A new flag of `run` has a variable at once, as `run_variables`
+  derives it from the flag.
 - `plan` reads no run variable, so the variables of `run` do not set
   `--publication` or `--reload-every` for `plan`.
 - A value that is not UTF-8 counts as unset, as for `STRAUM_URL`.
