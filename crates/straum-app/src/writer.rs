@@ -84,8 +84,9 @@ struct Reload {
     /// The save file, when the writer saves. `None` loads each start in
     /// full and saves nothing.
     saved: Option<Box<dyn Saved + Send>>,
-    /// What the start read from the source, written in each save. The
-    /// source gives it after the builder ran, so it cannot be a plain value.
+    /// What the start and each round read from the source, written in
+    /// the next save. The source gives it after the builder ran, so it
+    /// cannot be a plain value.
     origin: Option<Origin>,
 }
 
@@ -610,6 +611,9 @@ impl<S: Source> Writer<S> {
             return Step::Kept;
         }
         let spec = Spec::clone(&self.app.spec);
+        // Before the load: a change of the server during the load then
+        // makes the next start load in full, not serve wrong cells.
+        self.read_origin();
         match self.load_all(spec) {
             Ok(lsn) => {
                 if let Some(reload) = &mut self.reload {
@@ -703,13 +707,36 @@ impl<S: Source> Writer<S> {
         Ok(last_lsn)
     }
 
+    /// Reads the origin again before the load of a round, so that its save
+    /// names the server that gives the data and not the one of the start.
+    /// With no origin the save is skipped: a file never gets an origin that
+    /// is not the data's.
+    fn read_origin(&mut self) {
+        let Some(Reload {
+            saved: Some(_),
+            origin,
+            ..
+        }) = &mut self.reload
+        else {
+            return;
+        };
+        *origin = match self.source.origin(&self.app.spec) {
+            Ok(read) => Some(read),
+            Err(error) => {
+                (self.report)(&format!("cannot read the origin, so no save: {error}"));
+                None
+            }
+        };
+    }
+
     /// Saves the store of a reload at the last commit applied, with the
     /// snapshot time of the store, when saves are on. A save holds the
     /// store's lock for reading: asks go on, and the writer applies
     /// nothing until it ends. A failed save keeps the old file, and
     /// Straum goes on.
     fn save(&mut self) {
-        // The start reads the origin, so a writer that follows has it.
+        // The start reads the origin, so a writer that follows has it, unless
+        // the last round could not read it.
         let Some(Reload {
             saved: Some(saved),
             origin: Some(origin),

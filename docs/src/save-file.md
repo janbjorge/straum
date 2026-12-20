@@ -343,10 +343,11 @@ one thread computes the check fast.
 
 `Store::decode` checks each value before it uses it. It never
 allocates from a length or a count before the bytes are there. A code
-must be one that its column gave, and a count of values or nulls must
-not be more than the rows of its cell. Keys, values and bucket starts
-must be in ascending order, and a bucket must be on an edge of its
-width. A shape of other views is an error too. Each error is a
+must be one that its column gave. A code that a narrow level holds
+must be a code of the widest level too. A count of values or nulls
+must not be more than the rows of its cell. Keys, values and bucket
+starts must be in ascending order, and a bucket must be on an edge
+of its width. A shape of other views is an error too. Each error is a
 `DecodeError::Invalid` with the byte and the `Problem`. Then the caller
 loads in full.
 
@@ -409,7 +410,9 @@ of a store the size of the taxi month takes about 7 ms
 ### The origin
 
 The origin is what the cells agree with. A start reads it first, and
-each save of that run writes it. Each later connection of the start
+the save of that start writes it. A round reads it again before its
+load, and the save of that round writes it. Each later connection of
+the start
 goes to the server that the origin came from. Thus a
 list of hosts cannot give the origin of one server to the cells of
 another:
@@ -460,8 +463,8 @@ first load when each check passes (`serve` in `serve.rs`):
    the server minus the snapshot time.
 
 Both times come from the clock of the server, so the clock of the
-host that runs Straum has no effect. The start reads the origin one
-time, on a plain connection, with this statement:
+host that runs Straum has no effect. The start and each round read the
+origin, on a plain connection, with this statement:
 
 ```sql
 SELECT (pg_control_system()).system_identifier,
@@ -492,9 +495,9 @@ The checks have these limits:
 - A restore of PostgreSQL from a disk snapshot, or a clone, keeps the
   system identifier and the timeline. A start inside the interval does
   not find it, and serves the save. The next round corrects the store.
-- Each save of a run writes the origin of its start. So a schema
-  change or a failover during the run makes the next start load in
-  full.
+- Each save of a run writes the origin that its round read before its
+  load. So a schema change or a failover during a round makes the
+  next start load in full.
 - A stop during a save leaves no save that is younger than the
   interval, so the next start loads in full.
 
@@ -509,6 +512,9 @@ and Straum goes on. The log says each outcome, and a failed save says
 ```text
 straum: saved the store at 0/17BE3F8 in 0.0 s
 ```
+
+A round that cannot read the origin makes no save. The log says
+`cannot read the origin, so no save:` and the error.
 
 A stop with SIGTERM, SIGINT or SIGHUP makes no save: the save of the
 last swap stays. A kill or a crash saves nothing, and the file of the

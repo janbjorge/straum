@@ -450,3 +450,50 @@ fn the_memory_guard_checks_the_first_round_after_a_serve() {
     assert_eq!(writer.step().unwrap(), Step::Kept);
     assert_eq!(database.borrow().loads.len(), ONE_ROUND, "no round loaded");
 }
+
+/// Each swap of a reload saves the origin that the server has now, not the
+/// one that the start read: a switch of the server between two rounds shows
+/// in the next save.
+#[test]
+fn a_swap_saves_the_origin_the_server_has_then() {
+    let database = database();
+    let disk = Disk::default();
+    let mut writer = reloading_saved(&database, &disk, Duration::ZERO);
+    let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
+    assert_eq!(disk.save().unwrap().origin, database.borrow().origin);
+    database.borrow_mut().origin.timeline += 1;
+    let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
+    let save = disk.save().unwrap();
+    assert_eq!(save.lsn, second);
+    assert_eq!(save.origin, database.borrow().origin);
+}
+
+/// A round that cannot read the origin keeps serving its new store, and
+/// the old file stays: it never gets an origin that is not the data's.
+#[test]
+fn a_round_that_cannot_read_the_origin_does_not_save() {
+    let database = database();
+    let disk = Disk::default();
+    let mut writer = reloading_saved(&database, &disk, Duration::ZERO).reporting(record);
+    let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
+    database.borrow_mut().origin_fails = true;
+    REPORTED.take();
+    let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
+    assert_eq!(disk.save().unwrap().lsn, first);
+    answers_as_loaded(writer.app(), &database.borrow(), second);
+    let lines = REPORTED.take();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("cannot read the origin")),
+        "{lines:?}"
+    );
+    database.borrow_mut().origin_fails = false;
+    let third = database.borrow_mut().commit(vec![zone(3, "Bronx")]);
+    assert_eq!(writer.step().unwrap(), Step::Reloaded(third));
+    assert_eq!(disk.save().unwrap().lsn, third);
+}

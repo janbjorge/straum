@@ -604,7 +604,8 @@ with a check of each part, and makes each save durable (ADR-0026).
 `saved.rs` in the binary implements `Saved` on it. It puts the snapshot
 time in one section and the store in a second.
 
-In a start, `Source::origin` (`origin.rs` in `straum-pg`) gives the
+In a start and in each round, `Source::origin` (`origin.rs` in
+`straum-pg`) gives the
 origin, and `serve` in `straum-app` (`serve.rs`) chooses a serve or a
 full load, with the clock of the server from `Source::clock`. Each
 step, each failure and each log line is in

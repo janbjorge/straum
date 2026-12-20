@@ -129,6 +129,8 @@ pub struct Database {
     /// How far the server's clock is past [`time`]'s: added to the time
     /// of each commit logged from now on and of each snapshot opened.
     pub clock: Duration,
+    /// The next read of the origin fails, as of a dropped connection.
+    pub origin_fails: bool,
     /// What a start reads as the origin of the server and the spec.
     pub origin: Origin,
 }
@@ -186,6 +188,7 @@ impl Database {
             wal: None,
             loads: Vec::new(),
             unanalysed: false,
+            origin_fails: false,
             clock: Duration::ZERO,
             origin: Origin {
                 system: 1,
@@ -455,6 +458,9 @@ impl Source for Fake {
     }
 
     fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
+        if self.database.borrow().origin_fails {
+            return Err("origin dropped".into());
+        }
         let mut database = self.database.borrow_mut();
         database.connect()?;
         Ok(database.origin)

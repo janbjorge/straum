@@ -1,6 +1,6 @@
 # ADR-0027: A restart serves the save file
 
-Status: Accepted 2026-12-08; revised 2026-12-19
+Status: Accepted 2026-12-08; revised 2026-12-20
 
 ## Context
 
@@ -31,10 +31,11 @@ A save holds the cells and the snapshot time of the store, in a
 critical section before the store.
 
 The age is the clock of the server minus the snapshot time, so one
-clock gives both times. The start reads the origin one time, in one
+clock gives both times. The start reads the origin in one
 SQL statement with `pg_control_system()` and `pg_walfile_name(pg_lsn)`
-on a plain connection. Each save of the run writes that origin, so a
-change during the run gives a full load at the next start. After a
+on a plain connection. Each round reads it again before its load, and
+its save writes that origin. So a change during a round gives a full
+load at the next start. After a
 serve, Straum puts the file back, so that a second restart before
 the next swap finds it. A serve writes no new store.
 
@@ -65,8 +66,6 @@ Rejected:
   differ from the clock of the server.
 - A new header version for the snapshot time. A new critical section
   makes an older build load in full, and the container stays as it is.
-- A read of the origin in each round. It adds a statement to each
-  round, and the next start finds a change anyway.
 - A file that stays in place during a decode. A decode that crashes
   would then crash each start.
 - A new write after each serve. It encodes and syncs the whole store
