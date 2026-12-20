@@ -662,10 +662,10 @@ fn request_text(address: &str, request: &Request) -> String {
     text
 }
 
-/// The most bytes of a reply that the client keeps: twice the 1 GiB that
-/// `--max-stream-memory` gives an answer by default. A server that sends more
-/// is no Straum.
-const MAX_REPLY_BYTES: usize = 2 << 30;
+/// The most bytes of a reply that the client keeps: the `u32::MAX` bytes
+/// of the largest answer that Straum sends, and 64 KiB for the head. A
+/// server that sends more is no Straum.
+const MAX_REPLY_BYTES: usize = (4 << 30) + (64 << 10);
 
 /// Bytes one read takes from the socket.
 const READ_AT_ONCE: usize = 8192;

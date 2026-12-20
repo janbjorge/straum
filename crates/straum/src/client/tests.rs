@@ -662,3 +662,11 @@ fn status_errors() {
             .contains("STRAUM_URL")
     );
 }
+
+#[test]
+fn the_reply_limit_takes_the_largest_answer_straum_sends() {
+    // Straum sends an answer of up to u32::MAX bytes, then a head.
+    let largest_answer = usize::try_from(u32::MAX).unwrap();
+    assert!(MAX_REPLY_BYTES > largest_answer + 4096);
+    assert!(MAX_REPLY_BYTES < largest_answer + (1 << 20));
+}
