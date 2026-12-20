@@ -102,7 +102,8 @@ document describes the change, say so.
     `docker compose -p NAME exec`, `port`, `ps`, `logs`, `cp`.
   - Do not use plain `docker` commands or testcontainers. The only
     exception is `docker login`, because Compose does not have it.
-- Keep the crate layers of ADR-0002. `scripts/check-layers.py` and
+- We use clean architecture: crates depend inward only. See ADR-0002
+  for the layers. `scripts/check-layers.py` and
   `scripts/check-domain-syntax.py` enforce them. Ask before you change
   `ALLOWED`, `PURE` or `RUNTIMES`.
 - Write code as `docs/src/reading-the-code.md` and ADR-0013 tell. When
