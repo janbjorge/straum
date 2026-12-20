@@ -1,6 +1,6 @@
 # ADR-0022: A subscription pushes the changes of an answer
 
-Status: Accepted 2026-11-30; revised 2026-12-18
+Status: Accepted 2026-11-30; revised 2026-12-20
 
 ## Context
 
@@ -122,6 +122,13 @@ event. If the client did not read the last event, it receives no event from
 the run, and it keeps its state. Its next patch starts from that state. After
 a reconnect, the client receives a `rows` event. Straum does not use
 `Last-Event-ID`, because it has no log.
+
+A client that does not read holds the feed at its old state: each run reads
+from the oldest state of a client. So Straum ends a client that has had no
+room in its channel for 30 s in a row. The task sends it an `error` event
+and drops it. Room again resets the time. The next run then reads from the
+oldest state of a client that reads. Until 2026-12-20 no limit ended such a
+client before its connection deadline.
 
 The deadline of the connection and a stop both end a subscription. The service
 function gives the feed the stop signal and the deadline of each connection.
