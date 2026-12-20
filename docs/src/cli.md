@@ -375,10 +375,12 @@ Unknown       |   527 |    9738.86 |  18.47981
 ```
 
 The table holds what the [JSON answer](asks.md#the-answer) holds, text
-without its quotes and a null as `null`. In text, a backslash and each
-control character print as JSON writes them, `\\`, `\n` or `\u001b`, so
-data can't break a table line or reach the terminal as an escape
-sequence. The text `null` prints as `\null`.
+without its quotes and a null as `null`. In text, a backslash, each
+control character and each text mark print as JSON writes them, `\\`,
+`\n` or `\u001b`. So data can't break a table line, reach the terminal
+as an escape sequence, or turn the text of a line. A text mark is a
+direction mark, an embedding, an isolate, or a line or paragraph
+separator. The text `null` prints as `\null`.
 
 At a terminal, `straum` also writes each other control character of a
 server reply as `\xNN`, but not a newline or a tab. A pipe or a file

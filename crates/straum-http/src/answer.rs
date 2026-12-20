@@ -432,10 +432,11 @@ fn key_cell(column: &AnswerColumn, key: &Datum) -> Cell {
 /// text shows as two, so no other text shows as this.
 const NULL_TEXT: &str = "\\null";
 
-/// Text as a cell shows it: a backslash and each control character as
-/// JSON writes them, `\\`, `\n` or `\u001b`, so data can't break a line
-/// of the table or reach the terminal as an escape sequence; the text
-/// `null` as [`NULL_TEXT`].
+/// Text as a cell shows it: a backslash, each control character and each
+/// text mark as JSON writes them, `\\`, `\n` or `\u001b`, so data can't
+/// break a line of the table or reach the terminal as an escape
+/// sequence; the text `null` as [`NULL_TEXT`]. A text mark is a direction
+/// mark, an embedding, an isolate, or a line or paragraph separator.
 fn escaped(text: &str) -> String {
     if text == "null" {
         return NULL_TEXT.to_owned();
@@ -447,13 +448,25 @@ fn escaped(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            control if control.is_control() => {
+            control if control.is_control() || is_text_mark(control) => {
                 let _ = write!(out, "\\u{:04x}", u32::from(control));
             }
             other => out.push(other),
         }
     }
     out
+}
+
+/// A character that turns the text around it, or ends a line, though it
+/// is not a control character: a direction mark, a line or paragraph
+/// separator, an embedding or an isolate.
+fn is_text_mark(character: char) -> bool {
+    matches!(
+        character,
+        '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn value_cell(column: &AnswerColumn, value: &Value) -> Cell {
@@ -1082,6 +1095,33 @@ bucket               | shared | fare
             "{text}"
         );
         assert_eq!(escaped("plain | text"), "plain | text");
+    }
+
+    /// A mark that turns the text around it, or a line separator, shows
+    /// as `\uXXXX`, so data can't make a table line read in another order.
+    /// Other text that is not ASCII shows as it is.
+    #[test]
+    fn a_table_escapes_direction_marks_and_line_separators() {
+        let marks = [
+            ('\u{200e}', r"\u200e"),
+            ('\u{200f}', r"\u200f"),
+            ('\u{2028}', r"\u2028"),
+            ('\u{2029}', r"\u2029"),
+            ('\u{202a}', r"\u202a"),
+            ('\u{202b}', r"\u202b"),
+            ('\u{202c}', r"\u202c"),
+            ('\u{202d}', r"\u202d"),
+            ('\u{202e}', r"\u202e"),
+            ('\u{2066}', r"\u2066"),
+            ('\u{2067}', r"\u2067"),
+            ('\u{2068}', r"\u2068"),
+            ('\u{2069}', r"\u2069"),
+        ];
+        for (mark, shown) in marks {
+            assert_eq!(escaped(&format!("a{mark}b")), format!("a{shown}b"));
+        }
+        assert_eq!(escaped("Å æ ø"), "Å æ ø");
+        assert_eq!(escaped("\u{2065}\u{206a}"), "\u{2065}\u{206a}");
     }
 
     /// A null prints as `null`, and the text `null` otherwise, so the two
