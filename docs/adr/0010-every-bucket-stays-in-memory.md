@@ -21,10 +21,10 @@ A width written `keep('<width>', '<duration>')` keeps its buckets from
 a horizon on: PostgreSQL's time less the duration, floored to the
 next wider width, never moving back. PostgreSQL's time is the
 snapshot's `now()` at the load and each streamed commit's time after,
-so a quiet database moves no horizon. A commit more than a day ahead
-of the clock of Straum moves none, because one wrong time would drop
-every such bucket until a restart. Buckets before the horizon are
-dropped and
+so a quiet database moves no horizon. A snapshot or a commit more than
+a day ahead of the clock of Straum moves none, because one wrong time
+would drop every such bucket until a restart. Buckets before the
+horizon are dropped and
 never made again; the wider widths keep every row, and an ask that
 would read a dropped bucket is refused, naming the horizon. The
 narrowest width holds most cells, so keeping it for a recent window

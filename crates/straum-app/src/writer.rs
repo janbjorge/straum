@@ -436,9 +436,13 @@ impl<S: Source> Writer<S> {
         (self.report)(&format!("opened {opened_what} at {start}; {plan}"));
         let mut store = Store::new(spec);
         // Before the load, so no row older than the horizon makes a
-        // narrow cell, and the load holds only what the store keeps.
-        let advanced = unix_seconds(at);
-        store.advance(advanced);
+        // narrow cell, and the load holds only what the store keeps. A
+        // snapshot far past the clock moves no horizon, as a commit.
+        let second = unix_seconds(at);
+        let advanced = (!ahead_of_clock(second)).then(|| {
+            store.advance(second);
+            second
+        });
         for (index, (load, estimate)) in loads.iter().zip(estimates).enumerate() {
             let loading = Loading {
                 table: load.table.clone(),
@@ -458,7 +462,7 @@ impl<S: Source> Writer<S> {
                 self.check_dim(load, Some(read), false)?;
             }
         }
-        self.follow(store, start, opened, Some(advanced))?;
+        self.follow(store, start, opened, advanced)?;
         if let Some(reload) = &mut self.reload {
             reload.taken = Some(at);
         }

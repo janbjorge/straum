@@ -144,6 +144,8 @@ thread starts there and reads beside the loads.
 (`Store::advance`) before any table loads, so a row before a horizon
 never makes a bucket of a width kept for a time
 ([Keeping a width for a time](spec.md#keeping-a-width-for-a-time)).
+A snapshot time more than one day ahead of the clock of Straum moves
+no horizon.
 
 Before the first copy the writer asks `Source::estimate` for each
 table's rows and bytes, which PostgreSQL reads in the snapshot's

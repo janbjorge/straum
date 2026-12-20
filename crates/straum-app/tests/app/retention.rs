@@ -351,3 +351,25 @@ fn a_commit_far_in_the_future_does_not_move_the_horizon() {
     assert!(matches!(writer.step(), Ok(Step::Applied(_))));
     assert_eq!(hour_horizon(&app), Some(11 * DAY));
 }
+
+/// A snapshot taken far past the clock of Straum must not move the
+/// horizon either. Else a server clock more than a day ahead drops the
+/// hours of the last days at each start. A snapshot of a normal time
+/// moves it.
+#[test]
+fn a_snapshot_far_in_the_future_does_not_move_the_horizon() {
+    // About 274 years on, then ten days on.
+    for (clock, horizon) in [(days(100_000), None), (days(10), Some(9 * DAY))] {
+        let database = database();
+        database
+            .borrow_mut()
+            .commit(vec![trip_at(1, 2 * DAY + 600)]);
+        database.borrow_mut().clock = clock;
+        let mut writer = writer_of(Fake::new(&database));
+        assert!(matches!(writer.step(), Ok(Step::Started(_))));
+        let app = writer.app();
+        assert_eq!(hour_horizon(app), horizon);
+        let hours = app.ask(&by_hour(2 * DAY, 3 * DAY));
+        assert_eq!(hours.is_ok(), horizon.is_none(), "{hours:?}");
+    }
+}

@@ -248,10 +248,10 @@ edge of the wider buckets. PostgreSQL's time is the snapshot's `now()`
 when the tables load, then each streamed commit's time, before its
 changes apply. With `now()` at 2024-03-15T05:47:13Z, the hours above
 are kept from 2024-03-01T00:00:00Z. The horizon never moves back, and
-a database that commits nothing moves none. A commit that is more than
-one day ahead of the clock of Straum moves none too, and Straum logs a
-line. Else one wrong time would drop each bucket kept for a time until
-a restart.
+a database that commits nothing moves none. A snapshot or a commit
+that is more than one day ahead of the clock of Straum moves none too.
+Straum logs a line for such a commit. Else one wrong time would drop
+each bucket kept for a time until a restart.
 
 The horizon follows the server's clock, not the times in the rows. A
 table of past data, loaded today under `keep('1 hour', '14 days')`,
