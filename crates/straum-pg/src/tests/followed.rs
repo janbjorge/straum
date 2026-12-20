@@ -17,8 +17,22 @@ use straum_domain::{Ask, Value};
 use super::references::{SPEC, TABLES, TASKS, TASKS_SPEC};
 use super::support::*;
 use crate::catalog;
-use crate::source::{AfterRead, Replication, Settings, hold_tables, read_in_time};
+use crate::source::{AfterRead, Postgres, Replication, Settings, hold_tables, read_in_time};
 use crate::wire::{Connection, ConnectionKind};
+
+/// Opens a source of `db` over the spec `text` and loads it.
+fn loaded(db: &Db, text: &str) -> Postgres {
+    let spec = db.spec(text);
+    let mut source = db.pg();
+    source.open(&spec).unwrap();
+    load_all(&mut source, &spec).unwrap();
+    source
+}
+
+/// The next reading of the WAL fails with `text`.
+fn assert_stops(source: &mut Postgres, db: &Db, text: &str) {
+    assert_eq!(source.wal().unwrap_err().to_string(), db.sql(text));
+}
 
 /// The table made again under its name: the same columns as the one
 /// renamed away, published.
@@ -33,18 +47,13 @@ ALTER PUBLICATION $S ADD TABLE $S.trips;
 fn a_table_left_out_of_the_publication_stops_the_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "unpublished", TABLES);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     assert!(source.wal().is_ok());
     db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql(
-            "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips"
-        )
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips",
     );
 }
 
@@ -56,27 +65,23 @@ fn a_table_left_out_of_the_publication_stops_the_stream() {
 fn a_publication_narrowed_stops_the_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "narrowed", TABLES);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     db.run("ALTER PUBLICATION $S SET (publish = 'insert')");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("publication $S must publish insert, update, delete and truncate")
+    assert_stops(
+        &mut source,
+        &db,
+        "publication $S must publish insert, update, delete and truncate",
     );
     db.run("ALTER PUBLICATION $S SET (publish = 'insert, update, delete, truncate')");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(error, db.sql(CHANGED));
+    assert_stops(&mut source, &db, CHANGED);
     db.run(
         "ALTER PUBLICATION $S DROP TABLE $S.trips;
          ALTER PUBLICATION $S ADD TABLE $S.trips WHERE (fare > 0)",
     );
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("trips: publication $S filters the rows of $S.trips; Straum needs every row")
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: publication $S filters the rows of $S.trips; Straum needs every row",
     );
 }
 
@@ -116,10 +121,7 @@ fn a_publication_changed_and_changed_back_stops_the_stream() {
     for (index, [change, write, back]) in UNDONE.into_iter().enumerate() {
         let mut db = Db::new(&pg, &format!("changedback{index}"), TABLES);
         db.run(&Rng::new(3).trip(1));
-        let spec = db.spec(SPEC);
-        let mut source = db.pg();
-        source.open(&spec).unwrap();
-        load_all(&mut source, &spec).unwrap();
+        let mut source = loaded(&db, SPEC);
         db.run("ALTER PUBLICATION $S SET TABLE $S.zones, $S.trips, $S.logins");
         assert!(source.wal().is_ok());
         db.run(change);
@@ -138,10 +140,7 @@ fn a_publication_changed_and_changed_back_stops_the_stream() {
 fn a_table_renamed_away_and_made_again_stops_the_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "replaced", TABLES);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     db.run(MADE_AGAIN);
     db.run(&Rng::new(1).trip(1).replace("$S.trips", "$S.trips_old"));
     let commit = source.next_commit(LONG).unwrap().unwrap();
@@ -152,10 +151,10 @@ fn a_table_renamed_away_and_made_again_stops_the_stream() {
             drift: Drift::Altered,
         }]
     );
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("trips: $S.trips is another table than the one Straum loaded")
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: $S.trips is another table than the one Straum loaded",
     );
 }
 
@@ -169,15 +168,11 @@ const CHILDREN: &str = "trips: tables inherit from $S.trips; Straum reads a tabl
 fn a_child_made_after_the_load_stops_the_logical_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "child_logical", TABLES);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     assert!(source.wal().is_ok());
     db.run("CREATE TABLE $S.trips_child () INHERITS ($S.trips)");
     db.run(&Rng::new(7).trip(100).replace("$S.trips", "$S.trips_child"));
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(error, db.sql(CHILDREN));
+    assert_stops(&mut source, &db, CHILDREN);
 }
 
 /// A table made a child of a spec table after the load is a child too.
@@ -186,14 +181,10 @@ fn a_table_made_to_inherit_from_a_spec_table_stops_the_logical_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "inherit_logical", TABLES);
     db.run("CREATE TABLE $S.extra (LIKE $S.trips)");
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     assert!(source.wal().is_ok());
     db.run("ALTER TABLE $S.extra INHERIT $S.trips");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(error, db.sql(CHILDREN));
+    assert_stops(&mut source, &db, CHILDREN);
 }
 
 /// A spec table made a child of another table still reads its own rows
@@ -203,10 +194,7 @@ fn a_spec_table_made_a_child_keeps_the_logical_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "inherit_parent", TABLES);
     db.run("CREATE TABLE $S.base ()");
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     db.run("ALTER TABLE $S.trips INHERIT $S.base");
     source.wal().unwrap();
 }
@@ -227,19 +215,16 @@ fn a_label_renamed_stops_the_logical_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "relabelled", TASKS);
     db.run(SOME_TASKS);
-    let spec = db.spec(TASKS_SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, TASKS_SPEC);
     assert!(source.wal().is_ok());
     // A label added is nothing: no row loaded holds it.
     db.run("ALTER TYPE $S.kind ADD VALUE 'bin'");
     assert!(source.wal().is_ok());
     db.run("ALTER TYPE $S.kind RENAME VALUE 'shelf' TO 'rack'");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("tasks: a label of an enum $S.tasks reads was renamed")
+    assert_stops(
+        &mut source,
+        &db,
+        "tasks: a label of an enum $S.tasks reads was renamed",
     );
 }
 
@@ -384,18 +369,15 @@ fn a_column_altered_to_its_own_type_stops_the_logical_stream() {
     for id in 1..=5 {
         db.run(&rng.trip(id));
     }
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     db.run("VACUUM FULL $S.trips");
     db.run("ALTER TABLE $S.trips ADD COLUMN note text");
     assert!(source.wal().is_ok());
     db.run("ALTER TABLE $S.trips ALTER COLUMN fare TYPE numeric(10, 2) USING fare + 1");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("trips: a column Straum reads of $S.trips was altered")
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: a column Straum reads of $S.trips was altered",
     );
 }
 
@@ -408,10 +390,7 @@ fn a_column_granted_keeps_the_logical_stream_and_one_retyped_stops_it() {
     let pg = postgres();
     let mut db = Db::new(&pg, "granted", TABLES);
     db.run(&Rng::new(3).trip(1));
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     for kept in [
         "GRANT SELECT (fare) ON $S.trips TO PUBLIC",
         "ALTER TABLE $S.trips ALTER COLUMN fare SET STATISTICS 500",
@@ -426,10 +405,10 @@ fn a_column_granted_keeps_the_logical_stream_and_one_retyped_stops_it() {
             .unwrap_or_else(|error| panic!("{kept}: {error}"));
     }
     db.run("ALTER TABLE $S.trips ALTER COLUMN fare TYPE numeric(12, 2)");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("trips: a column Straum reads of $S.trips was altered")
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: a column Straum reads of $S.trips was altered",
     );
 }
 
@@ -451,10 +430,7 @@ fn a_column_read_at_another_place_stops_the_logical_stream() {
         let mut db = Db::new(&pg, &format!("moved{index}"), TABLES);
         db.run(&Rng::new(3).trip(1));
         db.run("ALTER TABLE $S.trips ADD extra int");
-        let spec = db.spec(SPEC);
-        let mut source = db.pg();
-        source.open(&spec).unwrap();
-        load_all(&mut source, &spec).unwrap();
+        let mut source = loaded(&db, SPEC);
         db.run("ALTER TABLE $S.trips DROP extra; ALTER TABLE $S.trips ADD extra int");
         assert!(source.wal().is_ok());
         db.run(moved);
@@ -482,10 +458,7 @@ fn a_lock_on_a_published_table_keeps_the_reading_of_the_wal() {
     let pg = postgres();
     let mut db = Db::new(&pg, "lockedreading", TABLES);
     with_other(&mut db);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     let mut locker = db.another_connection();
     for lock in [
         "ALTER TABLE $S.trips ADD COLUMN note text",
@@ -510,15 +483,11 @@ fn a_table_left_out_under_a_lock_stops_the_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "leftunderlock", TABLES);
     with_other(&mut db);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     let mut locker = db.another_connection();
     locker.run("BEGIN; LOCK TABLE $S.other IN ACCESS EXCLUSIVE MODE");
     db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(error, db.sql(CHANGED));
+    assert_stops(&mut source, &db, CHANGED);
 }
 
 /// A lock on one spec table holds the check of the publication. A column
@@ -530,10 +499,7 @@ fn a_column_altered_while_another_table_is_locked_stops_the_logical_stream() {
     let pg = postgres();
     let mut db = Db::new(&pg, "alteredunderlock", TABLES);
     db.run(&Rng::new(3).trip(1));
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     let mut locker = db.another_connection();
     locker.run("BEGIN; LOCK TABLE $S.zones IN ACCESS EXCLUSIVE MODE");
     db.run("ALTER TABLE $S.trips ALTER COLUMN fare TYPE numeric(10, 2) USING fare + 1");
@@ -592,10 +558,7 @@ fn reading_after_the_stream_failed(schema: &str, committed: bool) {
     let pg = postgres();
     let mut db = Db::new(&pg, schema, TABLES);
     db.run(&Rng::new(3).trip(1));
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, SPEC);
     if committed {
         assert_eq!(source.next_commit(Duration::ZERO).unwrap(), None);
     }
@@ -610,10 +573,10 @@ fn reading_after_the_stream_failed(schema: &str, committed: bool) {
         .unwrap();
 
     db.run("ALTER TABLE $S.trips DROP COLUMN rider");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("trips: a column Straum reads of $S.trips was altered")
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: a column Straum reads of $S.trips was altered",
     );
 
     db.run(
@@ -624,10 +587,10 @@ fn reading_after_the_stream_failed(schema: &str, committed: bool) {
     while !db.rows(&left).is_empty() {
         wait.poll();
     }
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql("trips: column rider of $S.trips was dropped or changed type")
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: column rider of $S.trips was dropped or changed type",
     );
 }
 
@@ -662,10 +625,7 @@ fn dropping_or_renaming_all_read_columns_stops_the_logical_stream() {
     .enumerate()
     {
         let mut db = Db::new(&pg, &format!("allcols{index}"), ONE_COLUMN_TABLE);
-        let spec = db.spec(ONE_COLUMN_SPEC);
-        let mut source = db.pg();
-        source.open(&spec).unwrap();
-        load_all(&mut source, &spec).unwrap();
+        let mut source = loaded(&db, ONE_COLUMN_SPEC);
         db.run(
             "ALTER TABLE $S.events ADD COLUMN note text; ALTER TABLE $S.events DROP COLUMN note",
         );
@@ -680,10 +640,7 @@ fn dropping_or_renaming_all_read_columns_stops_the_logical_stream() {
     }
 
     let mut db = Db::new(&pg, "allcols_dropped", ONE_COLUMN_TABLE);
-    let spec = db.spec(ONE_COLUMN_SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
+    let mut source = loaded(&db, ONE_COLUMN_SPEC);
     db.run("DROP TABLE $S.events");
     let error = source.wal().unwrap_err().to_string();
     assert_eq!(error, db.sql("events: table $S.events does not exist"));
@@ -720,12 +677,10 @@ fn a_setup_failure_during_wal_read_does_not_reconnect() {
 
     // A catalog setup failure must not open another connection to retry.
     db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    let error = source.wal().unwrap_err().to_string();
-    assert_eq!(
-        error,
-        db.sql(
-            "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips"
-        )
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips",
     );
     assert_eq!(tracker.taken(), 5);
 }
