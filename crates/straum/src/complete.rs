@@ -14,9 +14,9 @@ use std::fmt;
 use serde_json::Value;
 use straum_domain::Identifier;
 
+use crate::help::SHELL_HELP;
 use crate::line::{has_open_quote, parameter_words};
 
-const COMMANDS: [&str; 4] = ["\\d", "\\rows ", "\\?", "\\q"];
 /// What HAVING compares a measure with, as the ask writes it.
 const COMPARISONS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
 
@@ -341,11 +341,18 @@ fn query_candidates(views: &[View], line: &str, before: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// What a line may start with: a query or a shell command.
+/// What a line may start with: a query or a shell command. The shell help
+/// lists the commands.
 fn line_starts() -> Vec<String> {
     let mut starts = vec!["SELECT ".to_owned()];
-    for command in COMMANDS {
-        starts.push(command.to_owned());
+    for line in SHELL_HELP.lines() {
+        let Some(entry) = line.strip_prefix("  \\") else {
+            continue;
+        };
+        let name = format!("\\{}", entry.split_whitespace().next().unwrap_or_default());
+        if !starts.contains(&name) {
+            starts.push(name);
+        }
     }
     starts
 }
