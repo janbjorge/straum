@@ -304,17 +304,22 @@ fn an_answer_within_one_answers_bytes_can_take_them() {
     assert_eq!(one_answer_bytes(1000), 1000);
 }
 
-/// An answer past the bytes one answer may hold gets 400: a retry
-/// cannot make it fit.
+/// An answer past the bytes one answer may hold, or with a time key that
+/// RFC 3339 can't write, gets 400: a retry cannot change either.
 #[test]
-fn an_answer_past_one_answers_bytes_is_refused_with_400() {
+fn an_answer_that_cannot_be_written_is_refused_with_400() {
     let too_big = answer::TooBig {
         written: 5,
         max_bytes: 4,
     };
+    let key = answer::UnwritableTime {
+        seconds: 253_402_300_800,
+    };
     let describe: DescribeAskError = |_| String::new();
-    let reply = answer_error(&Unwritten::TooBig(too_big), describe, Format::Json);
-    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    for unwritten in [Unwritten::TooBig(too_big), Unwritten::from(key)] {
+        let reply = answer_error(&unwritten, describe, Format::Json);
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 #[test]
@@ -536,16 +541,4 @@ fn stack_headers_format_lsn_and_server_timing() {
     assert!(write!(small, "abcd").is_ok());
     assert_eq!(small.as_bytes(), b"abcd");
     assert!(write!(small, "e").is_err());
-}
-
-/// An answer with a time key that RFC 3339 can't write gets 400: a retry
-/// cannot change the key.
-#[test]
-fn an_answer_with_an_unwritable_time_key_is_refused_with_400() {
-    let key = answer::UnwritableTime {
-        seconds: 253_402_300_800,
-    };
-    let describe: DescribeAskError = |_| String::new();
-    let reply = answer_error(&Unwritten::from(key), describe, Format::Json);
-    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
 }
