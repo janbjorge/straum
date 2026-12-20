@@ -15,7 +15,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use straum_domain::Identifier;
+use straum_domain::{Identifier, is_digits_nonempty};
 
 /// How long a request waits for the whole exchange, connect and the
 /// reply together, when `--timeout` doesn't say.
@@ -428,26 +428,13 @@ fn is_decimal(text: &str) -> bool {
     let Some((whole, fraction)) = unsigned.split_once('.') else {
         return false;
     };
-    is_whole(whole) && all_digits(fraction)
+    is_whole(whole) && is_digits_nonempty(fraction)
 }
 
 /// Digits as JSON writes the whole part of a number: `0` or without a
 /// leading zero.
 fn is_whole(text: &str) -> bool {
-    all_digits(text) && (text == "0" || !text.starts_with('0'))
-}
-
-/// At least one character, every one an ASCII digit.
-fn all_digits(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    for byte in text.bytes() {
-        if !byte.is_ascii_digit() {
-            return false;
-        }
-    }
-    true
+    is_digits_nonempty(text) && (text == "0" || !text.starts_with('0'))
 }
 
 /// `text` without the single quotes around it, if it has them.
@@ -476,7 +463,7 @@ pub(crate) fn address_of(url: &str) -> Option<&str> {
         return None;
     }
     let (host, port) = address.rsplit_once(':')?;
-    (!host.is_empty() && all_digits(port)).then_some(address)
+    (!host.is_empty() && is_digits_nonempty(port)).then_some(address)
 }
 
 /// The body of the reply to one request.

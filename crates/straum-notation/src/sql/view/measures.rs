@@ -4,11 +4,13 @@
 //! Straum SQL has no use for before its arguments are read here.
 
 use sqlparser::ast as sql;
-use straum_domain::{Aggregate, Condition, Fraction, Identifier, Measure, Time};
+use straum_domain::{
+    Aggregate, Condition, Fraction, Identifier, Measure, Time, is_digits_nonempty,
+};
 
 use super::Scope;
 use crate::sql::calls::{Call, KeptWidth, function_name};
-use crate::sql::{Clause, Reported, Walker, all_digits, line, written_digits};
+use crate::sql::{Clause, Reported, Walker, line, written_digits};
 
 /// What DISTINCT on any other aggregate is refused as.
 const DISTINCT_OUTSIDE: &str = "DISTINCT outside count, sum and avg";
@@ -334,7 +336,10 @@ impl Walker {
         let at = line(expression);
         let text = written_digits(expression).unwrap_or_default();
         let Decimal { whole, places } = split_decimal(text);
-        if whole.is_empty() || !all_digits(whole) || !all_digits(places) || text.ends_with('.') {
+        if !is_digits_nonempty(whole)
+            || !(places.is_empty() || is_digits_nonempty(places))
+            || text.ends_with('.')
+        {
             self.refuse(at, "fraction, write a number from 0 to 1,", expression);
             return Err(Reported);
         }

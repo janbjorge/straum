@@ -41,7 +41,7 @@ use std::thread;
 use rustyline::error::ReadlineError;
 use straum_app::{App, MemoryReadings, Saved, SourceError, Step, Writer};
 use straum_disk::{LockError, ReadError};
-use straum_domain::{Ask, Definition, Literal, Spec};
+use straum_domain::{Ask, Definition, Literal, Spec, is_digits_nonempty};
 use straum_http::{AskSyntax, Listeners, QueryError, ServeLimits};
 use straum_notation::SqlError;
 use straum_pg::{Dsn, Postgres, Replication};
@@ -567,7 +567,7 @@ fn stray_at(dsn: &str) -> Option<Failure> {
             let hosts = rest.split(['/', '?']).next().unwrap_or(rest);
             let bad_port = |host: &str| {
                 host.rsplit_once(':').is_some_and(|(_, port)| {
-                    !port.contains(']') && !port.bytes().all(|byte| byte.is_ascii_digit())
+                    !port.contains(']') && !port.is_empty() && !is_digits_nonempty(port)
                 })
             };
             if hosts.split(',').any(bad_port) {

@@ -520,6 +520,13 @@ impl Walker {
         }
     }
 
+    /// `select_clauses` for a view and its joins, which also reject HAVING.
+    fn view_select_clauses(&mut self, select: &sql::Select) -> u64 {
+        let at = self.select_clauses(select);
+        self.reject_if_present(at, select.having.is_some(), "HAVING");
+        at
+    }
+
     /// Rejects every `SELECT` clause but the list, FROM, WHERE, GROUP BY
     /// and HAVING, which each caller reads its own way. Returns its line.
     fn select_clauses(&mut self, select: &sql::Select) -> u64 {
@@ -771,16 +778,6 @@ fn written_digits(expression: &sql::Expr) -> Option<&str> {
         return None;
     };
     Some(digits)
-}
-
-/// Whether `text` is ASCII digits only, with no sign; an empty text is.
-fn all_digits(text: &str) -> bool {
-    for byte in text.bytes() {
-        if !byte.is_ascii_digit() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Whether `text` holds any ASCII uppercase letter.

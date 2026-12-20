@@ -9,9 +9,9 @@
 //! is refused, naming the one place it goes.
 
 use sqlparser::ast as sql;
-use straum_domain::{Retention, UNITS, Width};
+use straum_domain::{Retention, UNITS, Width, is_digits_nonempty};
 
-use super::{Reported, Walker, all_digits, has_ascii_uppercase, line};
+use super::{Reported, Walker, has_ascii_uppercase, line};
 
 /// The function a view's time is written with, and an ask's wider width.
 pub(super) const BUCKETS: &str = "buckets";
@@ -277,7 +277,7 @@ fn parse_width(text: &str) -> Result<Width, String> {
             break;
         }
     }
-    let (Some(scale), true) = (scale, !count_text.is_empty() && all_digits(count_text)) else {
+    let (Some(scale), true) = (scale, is_digits_nonempty(count_text)) else {
         return Err(WIDTH_FORM.into());
     };
     let Ok(count) = count_text.parse::<u32>() else {

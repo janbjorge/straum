@@ -234,8 +234,7 @@ impl Walker {
         text: &str,
         offsets: &Offsets,
     ) -> Result<Body, Reported> {
-        let at = self.select_clauses(select);
-        self.reject_if_present(at, select.having.is_some(), "HAVING");
+        let at = self.view_select_clauses(select);
         let [from] = select.from.as_slice() else {
             self.error(
                 at,
