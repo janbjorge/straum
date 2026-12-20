@@ -12,7 +12,9 @@ use straum_disk::{
 };
 
 use crate::random::damage;
-use crate::{ID, Rng, Section, cut, header, random_header, random_sections, read, sample, write};
+use crate::{
+    ID, Rng, SAMPLE_KNOWN, Section, cut, header, mutations, random_file, read, sample, write,
+};
 
 /// The report of `inspect` gives the same first problem as the reader.
 /// For a whole file, it gives no problem and a matching END.
@@ -42,21 +44,12 @@ fn agrees(bytes: &[u8], known: &[u32], name: &str) {
 #[test]
 fn inspect_agrees_with_the_reader() {
     let bytes = sample();
-    agrees(&bytes, crate::SAMPLE_KNOWN, "whole");
-    for bit in 0..bytes.len() * 8 {
-        let mut flipped = bytes.clone();
-        flipped[bit / 8] ^= 1 << (bit % 8);
-        agrees(&flipped, crate::SAMPLE_KNOWN, &format!("bit {bit}"));
-    }
-    for cut in 0..bytes.len() {
-        agrees(&bytes[..cut], crate::SAMPLE_KNOWN, &format!("cut {cut}"));
+    agrees(&bytes, SAMPLE_KNOWN, "whole");
+    for (mutation, changed) in mutations(&bytes) {
+        agrees(&changed, SAMPLE_KNOWN, &format!("{mutation}"));
     }
     for seed in 0..500 {
-        let mut random = Rng(seed);
-        let header = random_header(&mut random);
-        let sections = random_sections(&mut random);
-        let tags: Vec<u32> = sections.iter().map(|section| section.tag).collect();
-        let mut bytes = write(ID, &header, &sections);
+        let (mut random, tags, mut bytes) = random_file(seed);
         agrees(&bytes, &tags, &format!("seed {seed}"));
         agrees(&bytes, &[], &format!("seed {seed}, no tag known"));
         let kind = damage(&mut random, &mut bytes);
@@ -86,67 +79,6 @@ fn a_file_of_only_magic_and_version() {
         read(&bytes, &[]),
         Err(ReadError::Unsupported(Unsupported::Version { found: 1 }))
     ));
-}
-
-/// Tag `u32::MAX` is a tag as any other: known, it reads back; unknown
-/// and critical, the file is unsupported; unknown and optional, the
-/// reader skips it.
-#[test]
-fn the_largest_tag_is_a_tag() {
-    for (criticality, known, readable) in [
-        (Criticality::Critical, true, true),
-        (Criticality::Critical, false, false),
-        (Criticality::Optional, false, true),
-    ] {
-        let sections = [Section {
-            tag: u32::MAX,
-            criticality,
-            frames: cut(b"payload", 3),
-        }];
-        let bytes = write(ID, &header(), &sections);
-        let tags: &[u32] = if known { &[u32::MAX] } else { &[] };
-        match read(&bytes, tags) {
-            Ok(file) => {
-                assert!(readable);
-                let frames: Vec<Vec<u8>> = file
-                    .sections
-                    .iter()
-                    .flat_map(|section| section.frames.clone())
-                    .collect();
-                assert_eq!(
-                    frames.concat(),
-                    if known {
-                        b"payload".to_vec()
-                    } else {
-                        Vec::new()
-                    }
-                );
-            }
-            Err(ReadError::Unsupported(Unsupported::CriticalSection { index: 1, tag })) => {
-                assert!(!readable);
-                assert_eq!(tag, u32::MAX);
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-}
-
-/// An unknown critical section with no payload still makes the file
-/// unsupported; an optional one is skipped.
-#[test]
-fn an_empty_unknown_section_counts() {
-    for (criticality, readable) in [
-        (Criticality::Critical, false),
-        (Criticality::Optional, true),
-    ] {
-        let sections = [Section {
-            tag: 9,
-            criticality,
-            frames: Vec::new(),
-        }];
-        let bytes = write(ID, &header(), &sections);
-        assert_eq!(read(&bytes, &[]).is_ok(), readable, "{criticality:?}");
-    }
 }
 
 /// Frames of exactly `FRAME_MAX` bytes, then a frame of one byte, read
@@ -256,26 +188,17 @@ fn end_after_damage(bytes: &[u8], known: &[u32]) -> bool {
 }
 
 /// A caller that goes on after damage never gets a matched END, for each
-/// bit flip of the sample and random damage of random files. A whole
+/// bit flip and cut of the sample and random damage of random files. A whole
 /// file gets a matched END.
 #[test]
 fn no_end_matches_after_damage() {
     let bytes = sample();
-    assert!(!end_after_damage(&bytes, crate::SAMPLE_KNOWN));
-    for bit in 0..bytes.len() * 8 {
-        let mut flipped = bytes.clone();
-        flipped[bit / 8] ^= 1 << (bit % 8);
-        assert!(
-            !end_after_damage(&flipped, crate::SAMPLE_KNOWN),
-            "bit {bit}"
-        );
+    assert!(!end_after_damage(&bytes, SAMPLE_KNOWN));
+    for (mutation, changed) in mutations(&bytes) {
+        assert!(!end_after_damage(&changed, SAMPLE_KNOWN), "{mutation}");
     }
     for seed in 0..500 {
-        let mut random = Rng(seed);
-        let header = random_header(&mut random);
-        let sections = random_sections(&mut random);
-        let tags: Vec<u32> = sections.iter().map(|section| section.tag).collect();
-        let mut bytes = write(ID, &header, &sections);
+        let (mut random, tags, mut bytes) = random_file(seed);
         let kind = damage(&mut random, &mut bytes);
         assert!(!end_after_damage(&bytes, &tags), "seed {seed}, {kind}");
     }

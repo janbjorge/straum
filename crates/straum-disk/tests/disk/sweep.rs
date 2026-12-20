@@ -4,38 +4,28 @@
 
 use straum_disk::{Criticality, Problem, ReadError, Unsupported};
 
-use crate::{ID, Rng, SAMPLE_KNOWN, Section, corrupt, cut, header, read, sample, write};
+use crate::{
+    ID, Mutation, Rng, SAMPLE_KNOWN, Section, corrupt, cut, header, mutations, read, sample, write,
+};
 
 /// The bytes of the version, at offset 8.
 const VERSION_BYTES: std::ops::Range<usize> = 8..12;
 
-/// Each single bit flip of the sample gives damage. A flip in the version
-/// gives an unsupported version, because the reader checks the version
-/// before any CRC.
+/// Each single bit flip and each cut of the sample, from no bytes to one
+/// byte short, gives damage. A flip in the version gives an unsupported
+/// version, because the reader checks the version before any CRC.
 #[test]
-fn each_bit_flip_is_damage_or_another_version() {
+fn each_bit_flip_and_cut_is_damage_or_another_version() {
     let bytes = sample();
     assert!(read(&bytes, SAMPLE_KNOWN).is_ok());
-    for byte in 0..bytes.len() {
-        for bit in 0..8 {
-            let mut flipped = bytes.clone();
-            flipped[byte] ^= 1 << bit;
-            match read(&flipped, SAMPLE_KNOWN) {
-                Err(ReadError::Corrupt(_)) if !VERSION_BYTES.contains(&byte) => {}
-                Err(ReadError::Unsupported(Unsupported::Version { .. }))
-                    if VERSION_BYTES.contains(&byte) => {}
-                other => panic!("byte {byte}, bit {bit}: {other:?}"),
-            }
+    for (mutation, changed) in mutations(&bytes) {
+        let in_version =
+            matches!(mutation, Mutation::Bit(bit) if VERSION_BYTES.contains(&(bit / 8)));
+        match read(&changed, SAMPLE_KNOWN) {
+            Err(ReadError::Corrupt(_)) if !in_version => {}
+            Err(ReadError::Unsupported(Unsupported::Version { .. })) if in_version => {}
+            other => panic!("{mutation}: {other:?}"),
         }
-    }
-}
-
-/// Each cut of the sample, from no bytes to one byte short, gives damage.
-#[test]
-fn each_cut_is_damage() {
-    let bytes = sample();
-    for length in 0..bytes.len() {
-        corrupt(&bytes[..length], SAMPLE_KNOWN);
     }
 }
 

@@ -4,7 +4,7 @@
 
 use straum_disk::{ReadError, Unsupported};
 
-use crate::{ID, Rng, random_header, random_sections, read, write};
+use crate::{Rng, random_file, read};
 
 /// One random change of `bytes`, and its name for a failure message.
 pub(crate) fn damage(random: &mut Rng, bytes: &mut Vec<u8>) -> &'static str {
@@ -50,11 +50,7 @@ pub(crate) fn damage(random: &mut Rng, bytes: &mut Vec<u8>) -> &'static str {
 #[test]
 fn random_damage_never_reads_as_written() {
     for seed in 0..2000 {
-        let mut random = Rng(seed);
-        let header = random_header(&mut random);
-        let sections = random_sections(&mut random);
-        let tags: Vec<u32> = sections.iter().map(|section| section.tag).collect();
-        let bytes = write(ID, &header, &sections);
+        let (mut random, tags, bytes) = random_file(seed);
         let mut damaged = bytes.clone();
         let kind = damage(&mut random, &mut damaged);
         if damaged == bytes {

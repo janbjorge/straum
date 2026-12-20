@@ -26,6 +26,7 @@ mod writer;
 
 use std::time::Duration;
 
+use reference::RawFile;
 use straum_disk::{Corrupt, Criticality, FileId, FileReader, FileWriter, Header, ReadError};
 
 /// splitmix64 from a fixed seed, as in the other crates: a test helper
@@ -247,6 +248,59 @@ pub(crate) fn sample_sections() -> Vec<Section> {
             frames: Vec::new(),
         },
     ]
+}
+
+/// A change of a file, as a failure message names it: bit `n` flipped,
+/// or the file cut to `n` bytes.
+#[derive(Debug)]
+pub(crate) enum Mutation {
+    Bit(usize),
+    Cut(usize),
+}
+
+impl std::fmt::Display for Mutation {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bit(bit) => write!(out, "bit {bit} flipped"),
+            Self::Cut(length) => write!(out, "cut to {length} bytes"),
+        }
+    }
+}
+
+/// Each single bit flip and each cut of `bytes`, from no bytes to one
+/// byte short.
+pub(crate) fn mutations(bytes: &[u8]) -> impl Iterator<Item = (Mutation, Vec<u8>)> + '_ {
+    let flips = (0..bytes.len() * 8).map(|bit| {
+        let mut flipped = bytes.to_vec();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        (Mutation::Bit(bit), flipped)
+    });
+    let cuts = (0..bytes.len()).map(|length| (Mutation::Cut(length), bytes[..length].to_vec()));
+    flips.chain(cuts)
+}
+
+/// The random file of `seed`: the random source after it, the tags of its
+/// sections and its bytes.
+pub(crate) fn random_file(seed: u64) -> (Rng, Vec<u32>, Vec<u8>) {
+    let mut random = Rng(seed);
+    let header = random_header(&mut random);
+    let sections = random_sections(&mut random);
+    let tags = sections.iter().map(|section| section.tag).collect();
+    let bytes = write(ID, &header, &sections);
+    (random, tags, bytes)
+}
+
+impl RawFile {
+    /// The reference encoder's file with the same sections as `sections`.
+    pub(crate) fn from_sections(file_id: FileId, header: &Header, sections: &[Section]) -> Self {
+        let mut raw = Self::new(file_id, header);
+        for section in sections {
+            let frames: Vec<&[u8]> = section.frames.iter().map(Vec::as_slice).collect();
+            let flags = u32::from(section.criticality == Criticality::Critical);
+            raw = raw.section(section.tag, flags, &frames);
+        }
+        raw
+    }
 }
 
 /// The small file of the sweeps and the golden file `sample-v2.straum`.

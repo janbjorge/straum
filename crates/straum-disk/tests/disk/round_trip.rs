@@ -63,12 +63,7 @@ fn random_files_read_back_as_written() {
             write(ID, &header, &sections),
             "seed {seed}: not the same bytes"
         );
-        let mut raw = RawFile::new(ID, &header);
-        for section in &sections {
-            let frames: Vec<&[u8]> = section.frames.iter().map(Vec::as_slice).collect();
-            let flags = u32::from(section.criticality == straum_disk::Criticality::Critical);
-            raw = raw.section(section.tag, flags, &frames);
-        }
+        let raw = RawFile::from_sections(ID, &header, &sections);
         assert_eq!(bytes, raw.encode(), "seed {seed}: the reference differs");
         let tags: Vec<u32> = sections.iter().map(|section| section.tag).collect();
         let file = read(&bytes, &tags).unwrap_or_else(|error| panic!("seed {seed}: {error}"));

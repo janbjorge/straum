@@ -29,12 +29,7 @@ fn a_file_with_only_header_matches_its_golden_file() {
 #[test]
 fn the_sample_matches_its_golden_file() {
     assert_eq!(sample(), SAMPLE);
-    let mut raw = RawFile::new(ID, &header());
-    for section in sample_sections() {
-        let frames: Vec<&[u8]> = section.frames.iter().map(Vec::as_slice).collect();
-        let flags = u32::from(section.criticality == straum_disk::Criticality::Critical);
-        raw = raw.section(section.tag, flags, &frames);
-    }
+    let raw = RawFile::from_sections(ID, &header(), &sample_sections());
     assert_eq!(raw.encode(), SAMPLE);
     assert_eq!(&SAMPLE[..12], b"STRAUM\0\0\x02\0\0\0");
     assert_eq!(&SAMPLE[12..28], &ID.0);
