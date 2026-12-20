@@ -1005,26 +1005,16 @@ fn the_role_must_read_every_table() {
     }
 }
 
-/// A reload reads no WAL: it needs no publication, no replica identity
-/// and no `wal_level`, and a synchronous standby name does not apply.
+/// A reload reads no WAL: it needs no publication and no replica
+/// identity. `a_reload_needs_no_wal_setting` in `server.rs` covers the
+/// WAL settings.
 #[test]
 fn reload_check_passes_without_a_publication_or_identity() {
     let pg = postgres();
-    let mut db = Db::new(&pg, "reloaded", &unpublished_tables());
+    let db = Db::new(&pg, "reloaded", &unpublished_tables());
     let spec = db.spec(SPEC);
     let checked = crate::check(db.dsn.clone(), &spec, &db.name, RELOAD);
     assert!(checked.is_ok(), "{checked:?}");
-    let mut catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
-    catalog.wal_level = "minimal".into();
-    catalog.synchronous_standby_names = "straum".into();
-    assert_eq!(check_lines(&spec, &catalog, &db.name, RELOAD), None);
-    let logical = check_lines(&spec, &catalog, &db.name, Replication::Logical).unwrap();
-    for problem in ["wal_level", "publication reloaded does not exist", "straum"] {
-        assert!(
-            logical.iter().any(|line| line.contains(problem)),
-            "{problem}: {logical:?}"
-        );
-    }
 }
 
 /// A role with only `SELECT` passes the reload check; the logical check
@@ -1102,6 +1092,9 @@ fn logical_check_still_refuses_an_unlogged_table() {
     );
 }
 
+/// The line of the check for a database in `SQL_ASCII`.
+const SQL_ASCII_LINE: &str = "the database's encoding is SQL_ASCII; Straum reads UTF8 text";
+
 /// `SQL_ASCII` keeps any byte, so a reload refuses it as the logical
 /// stream does; another encoding is sent to Straum as UTF8 and passes.
 #[test]
@@ -1115,9 +1108,7 @@ fn reload_check_refuses_sql_ascii() {
     catalog.server_encoding = "SQL_ASCII".into();
     assert_eq!(
         check_lines(&spec, &catalog, &db.name, RELOAD),
-        Some(vec![
-            "the database's encoding is SQL_ASCII; Straum reads UTF8 text".to_owned()
-        ])
+        Some(vec![SQL_ASCII_LINE.to_owned()])
     );
 }
 
@@ -1150,9 +1141,7 @@ fn sql_ascii_is_the_problem_when_a_column_name_is_not_utf8() {
     let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
     assert_eq!(
         check_lines(&spec, &catalog, &db.name, RELOAD),
-        Some(vec![
-            "the database's encoding is SQL_ASCII; Straum reads UTF8 text".to_owned()
-        ])
+        Some(vec![SQL_ASCII_LINE.to_owned()])
     );
 }
 
