@@ -358,7 +358,8 @@ served store, as `Writer::start` does, then swaps it in
 writer drops the old store after it releases the locks.
 
 The next round falls due one interval after the last round started.
-So a round that ends late starts the next round at once. The position
+A round that takes longer than the interval logs a line. The next round
+then falls due one interval after that round ends. The position
 of a swap is the larger of the position that `Source::open` gives and
 the last position plus 1. Thus a subscriber gets a whole answer after
 each swap. Between rounds the writer reads no WAL, so the lag grows

@@ -74,7 +74,7 @@ pub struct Writer<S> {
 struct Reload {
     every: Duration,
     /// When the next round falls due: one interval after the last round
-    /// started.
+    /// started, or after it ended when it took longer than the interval.
     due_at: Instant,
     /// Set when a round succeeds: from then on, the memory guard
     /// checks no round.
@@ -318,7 +318,9 @@ impl<S: Source> Writer<S> {
             return Ok(Step::Served(lsn));
         }
         let reloads = self.reload.is_some();
+        let began = Instant::now();
         let lsn = self.load_all(spec)?;
+        self.next_round(began);
         if reloads {
             self.save();
             Ok(Step::Reloaded(lsn))
@@ -410,9 +412,6 @@ impl<S: Source> Writer<S> {
     /// Loads every dim and fact into a new store outside the lock, then
     /// swaps it in.
     fn load_all(&mut self, spec: Spec) -> Result<Lsn, Error> {
-        if let Some(reload) = &mut self.reload {
-            reload.due_at = Instant::now() + reload.every;
-        }
         // WAL the server writes from here on waits for the load.
         let opened = Instant::now();
         let Opened { start, at } = self.source.open(&spec)?;
@@ -561,6 +560,36 @@ impl<S: Source> Writer<S> {
     /// stays, and the next round tries again. Until one round succeeds,
     /// a round that two stores would push past the memory limit is skipped.
     fn round(&mut self) -> Step {
+        let began = Instant::now();
+        let step = self.try_round();
+        self.next_round(began);
+        step
+    }
+
+    /// Sets when the next round falls due: one interval after the round
+    /// that began at `began`. A round that took the whole interval or
+    /// longer is reported, and the next round falls due one interval after
+    /// it ends, so rounds never run back to back.
+    fn next_round(&mut self, began: Instant) {
+        let Some(reload) = &mut self.reload else {
+            return;
+        };
+        let now = Instant::now();
+        reload.due_at = began + reload.every;
+        if reload.due_at > now {
+            return;
+        }
+        reload.due_at = now + reload.every;
+        (self.report)(&format!(
+            "a reload round took {:.1} s, longer than the interval of {:.1} s: \
+             the next round waits one interval after this round",
+            (now - began).as_secs_f64(),
+            reload.every.as_secs_f64()
+        ));
+    }
+
+    /// Runs one round, or skips it.
+    fn try_round(&mut self) -> Step {
         // shortcut: only the rounds before the first one that fits are
         // checked; a later round that outgrows the memory limit costs one
         // restart, then this check holds the new process.
@@ -572,7 +601,6 @@ impl<S: Source> Writer<S> {
             }) = self.app.memory_readings().last()
             && resident_bytes.saturating_mul(STORES_IN_A_ROUND) > limit
         {
-            reload.due_at = Instant::now() + reload.every;
             (self.report)(&format!(
                 "skipped a reload: two stores need about {} of resident memory, \
                  and the memory limit is {}",

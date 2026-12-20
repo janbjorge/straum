@@ -1,6 +1,6 @@
 # ADR-0028: A reload reads every table again when no stream is available
 
-Status: Accepted 2026-12-18; revised 2026-12-19
+Status: Accepted 2026-12-18; revised 2026-12-20
 
 ## Context
 
@@ -35,8 +35,9 @@ round runs at the next interval. This is the exception that ADR-0009
 names. A failed first load still ends Straum.
 
 The next round falls due one interval after the last round started. A
-round that takes longer than the interval starts the next round at
-once. Lag counts from the start of the round that made the served
+round that takes longer than the interval logs a line. The next round
+then falls due one interval after it ends, so rounds never run back to
+back. Lag counts from the start of the round that made the served
 store. So it grows to about the interval plus the time of a round, and
 `--max-lag` at or below `--reload-every` is a usage error. The
 operator sets `--max-lag` above the interval plus the time of a round.

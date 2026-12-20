@@ -225,11 +225,13 @@ fn two_rounds_at_one_position_publish_a_greater_lsn() {
     ));
 }
 
-/// The second round takes longer than the interval, so the third round is
-/// due before the second ends, and starts at once.
+/// The second round takes longer than the interval. Straum says so, and
+/// the third round waits a full interval after the second ends, so that
+/// rounds never run back to back. The first round, which fits, says
+/// nothing.
 #[test]
-fn an_overrun_starts_the_next_round_at_once() {
-    let every = Duration::from_secs(1);
+fn an_overrun_waits_a_full_interval_after_the_round() {
+    let every = Duration::from_millis(200);
     let database = database();
     let seen = rounds();
     let mut writer = reloading_watched(&database, every, move |_, table| {
@@ -239,13 +241,25 @@ fn an_overrun_starts_the_next_round_at_once() {
                 thread::sleep(every * 3 / 2);
             }
         }
-    });
+    })
+    .reporting(record);
     writer.step().unwrap();
+    REPORTED.take();
     assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
+    let lines = REPORTED.take();
+    let overruns = lines
+        .iter()
+        .filter(|line| line.contains("longer than the interval"));
+    assert_eq!(overruns.count(), 1, "{lines:?}");
     let asked = Instant::now();
     assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
     let waited = asked.elapsed();
-    assert!(waited < every / 2, "{waited:?}");
+    assert!(waited >= every, "{waited:?}");
+    let lines = REPORTED.take();
+    assert!(
+        !lines.iter().any(|line| line.contains("longer than")),
+        "{lines:?}"
+    );
 }
 
 /// The round that reloads, the round that fails and the round after it

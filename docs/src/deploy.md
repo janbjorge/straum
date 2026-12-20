@@ -372,8 +372,9 @@ of an answer that your clients accept. An answer can be as old as the
 interval plus the time of a round. Each round reads every table
 again, so a shorter interval puts more load on the server ([What
 Straum costs the server](postgresql.md#what-straum-costs-the-server)).
-A round that takes longer than the interval starts the next round at
-once.
+A round that takes longer than the interval makes Straum log a line.
+The next round then waits one interval after that round ends. So the
+lag can reach the interval plus two times the time of a round.
 
 Asks answer the served store during a round. A failed round logs the
 error and keeps the served store, and the next round runs at the next
