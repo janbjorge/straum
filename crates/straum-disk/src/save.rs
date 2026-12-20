@@ -215,42 +215,62 @@ mod tests {
     use std::fs;
     use std::io::{self, Write};
 
-    /// The real calls, with the name of each one noted before it runs.
-    /// The call named in `fail` fails.
-    struct Noting {
-        seen: Vec<&'static str>,
-        fail: Option<&'static str>,
+    const ALL: [StepKind; 4] = [
+        StepKind::Write,
+        StepKind::SyncFile,
+        StepKind::Rename,
+        StepKind::SyncDirectory,
+    ];
+
+    /// The kind of a `Step`, to name a call in a test.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StepKind {
+        Write,
+        SyncFile,
+        Rename,
+        SyncDirectory,
     }
 
-    impl Noting {
-        fn note(&mut self, name: &'static str) -> io::Result<()> {
-            self.seen.push(name);
-            match self.fail {
-                Some(failing) if failing == name => Err(io::Error::other(name)),
-                _ => Ok(()),
+    impl From<&Step<'_>> for StepKind {
+        fn from(step: &Step<'_>) -> Self {
+            match step {
+                Step::Write(_) => Self::Write,
+                Step::SyncFile(_) => Self::SyncFile,
+                Step::Rename(..) => Self::Rename,
+                Step::SyncDirectory(_) => Self::SyncDirectory,
             }
         }
     }
 
+    /// The real calls, with the kind of each one noted before it runs.
+    /// The call of the kind in `fail` fails.
+    struct Noting {
+        seen: Vec<StepKind>,
+        fail: Option<StepKind>,
+    }
+
     impl Noting {
         fn call(&mut self, step: Step<'_>) -> io::Result<()> {
-            let name = match step {
-                Step::Write(_) => "write",
-                Step::SyncFile(_) => "sync_file",
-                Step::Rename(..) => "rename",
-                Step::SyncDirectory(_) => "sync_directory",
-            };
-            self.note(name)?;
+            let kind = StepKind::from(&step);
+            self.seen.push(kind);
+            if self.fail == Some(kind) {
+                return Err(io::Error::other(format!("{kind:?}")));
+            }
             disk(step)
+        }
+
+        /// Stops the test if the call in `fail` never ran, so that a
+        /// failure that names no call cannot pass with no effect.
+        fn assert_failure_ran(&self) {
+            if let Some(kind) = self.fail {
+                assert!(self.seen.contains(&kind), "{kind:?} never ran");
+            }
         }
     }
 
     /// Publishes a small file with `fail` failing, and tells the calls in
     /// order, the result, and the text of the file `state` after.
-    fn publish(
-        name: &str,
-        fail: Option<&'static str>,
-    ) -> (Vec<&'static str>, bool, Option<String>) {
+    fn publish(name: &str, fail: Option<StepKind>) -> (Vec<StepKind>, bool, Option<String>) {
         let path = std::env::temp_dir().join(format!("straum-disk-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("a temp directory");
@@ -259,6 +279,7 @@ mod tests {
         temp.write_all(b"new").expect("writes");
         let mut steps = Noting { seen: vec![], fail };
         let result = directory.publish_with(&mut |step| steps.call(step), temp, "state");
+        steps.assert_failure_ran();
         let text = fs::read_to_string(path.join("state")).ok();
         drop(directory);
         let _ = fs::remove_dir_all(&path);
@@ -270,7 +291,7 @@ mod tests {
     #[test]
     fn a_publish_makes_its_calls_in_the_order_that_keeps_the_save() {
         let (seen, ok, text) = publish("steps-order", None);
-        assert_eq!(seen, ["write", "sync_file", "rename", "sync_directory"]);
+        assert_eq!(seen, ALL);
         assert!(ok);
         assert_eq!(text.as_deref(), Some("new"));
     }
@@ -279,17 +300,27 @@ mod tests {
     /// rename leaves no new file.
     #[test]
     fn a_failed_call_stops_the_calls_after_it() {
-        let calls = ["write", "sync_file", "rename", "sync_directory"];
-        for (index, failing) in calls.into_iter().enumerate() {
-            let (seen, ok, text) = publish(&format!("steps-fail-{failing}"), Some(failing));
-            assert_eq!(seen, calls[..=index], "failing {failing}");
+        for (index, failing) in ALL.into_iter().enumerate() {
+            let (seen, ok, text) = publish(&format!("steps-fail-{failing:?}"), Some(failing));
+            assert_eq!(seen, ALL[..=index], "failing {failing:?}");
             assert!(!ok);
             // After the rename, the new file is in place.
             assert_eq!(
                 text.is_some(),
-                failing == "sync_directory",
-                "failing {failing}"
+                failing == StepKind::SyncDirectory,
+                "failing {failing:?}"
             );
         }
+    }
+
+    /// A failure that names a call that never ran is a test error.
+    #[test]
+    #[should_panic(expected = "Rename never ran")]
+    fn a_failure_that_names_a_call_that_never_ran_stops_the_test() {
+        let steps = Noting {
+            seen: vec![StepKind::Write],
+            fail: Some(StepKind::Rename),
+        };
+        steps.assert_failure_ran();
     }
 }
