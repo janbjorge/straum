@@ -265,12 +265,22 @@ fn an_ask_takes_lines_until_its_semicolon_or_a_blank_line() {
         "SELECT \"x\"\n",
         "SELECT \"x\"\n  ",
         "SELECT \"x\"\r\n\r",
+        // A semicolon in a string literal does not end an ask.
+        "SELECT 'a;b'; 7",
+        "SELECT 'a;b'\n",
     ];
     for entered in whole {
         assert_eq!(entry(entered), Entry::Whole, "{entered:?}");
         assert!(matches!(validation(entered), ValidationResult::Valid(None)));
     }
-    let continued = ["SELECT \"x\"", "SELECT\n\"x\"", "\nSELECT", "SELECT\n\\d"];
+    let continued = [
+        "SELECT \"x\"",
+        "SELECT\n\"x\"",
+        "\nSELECT",
+        "SELECT\n\\d",
+        "SELECT 'a;b'",
+        "SELECT 'a;b",
+    ];
     for entered in continued {
         assert_eq!(entry(entered), Entry::Continued, "{entered:?}");
         assert!(matches!(validation(entered), ValidationResult::Incomplete));
@@ -314,14 +324,6 @@ fn a_semicolon_in_a_string_literal_stays_in_the_query() {
         assert!(printed.0.starts_with("    1\n"), "{line}: {printed:?}");
         assert_eq!(printed.1, "", "{line}");
     }
-}
-
-#[test]
-fn a_semicolon_in_a_string_literal_does_not_end_an_ask() {
-    assert_eq!(entry("SELECT 'a;b'"), Entry::Continued);
-    assert_eq!(entry("SELECT 'a;b"), Entry::Continued);
-    assert_eq!(entry("SELECT 'a;b'; 7"), Entry::Whole);
-    assert_eq!(entry("SELECT 'a;b'\n"), Entry::Whole);
 }
 
 #[test]
