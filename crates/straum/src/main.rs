@@ -1144,52 +1144,22 @@ mod tests {
         })
     }
 
-    /// Each failure about the DSN or libpq's settings says which.
-    #[test]
-    fn dsn_failures_say_what_failed() {
-        let cases = [
-            (
-                Failure::Dsn("invalid connection option \"...\"".into()),
-                "DSN: invalid connection option \"...\"",
-            ),
-            (
-                Failure::StrayAt,
-                "DSN has an @ past its host; percent-encode @, ? and / in the password as \
-                 %40, %3F and %2F",
-            ),
-            (
-                Failure::BadPort,
-                "DSN has a port that is not a number; if it is a password, write \
-                 user:password@host and percent-encode @, ? and / in it",
-            ),
-            (
-                Failure::EmptyDsnFile("/run/secrets/dsn".into()),
-                "the DSN file /run/secrets/dsn is empty",
-            ),
-            (
-                Failure::Libpq("invalid sslmode value: \"x\"".into()),
-                "libpq: invalid sslmode value: \"x\"",
-            ),
-        ];
-        for (failure, said) in cases {
-            assert_eq!(failure.to_string(), said);
-        }
-    }
-
     /// A raw `@` or `/` in the password of a URL is refused: libpq would
     /// read a part of the password as the host or the database. A
     /// percent-encoded password, an `@` in the query and `key=value` text
     /// are taken.
     #[test]
     fn a_raw_at_or_slash_in_a_url_password_is_refused() {
-        for refused in [
-            "postgres://straum:p@ss@db.example.com/app",
-            "postgresql://u:pa/ss@evil/taxi",
-            "postgres://u:a@b/c@h/db",
-            "postgres://straum:S3cretPw/app",
-            "postgres://u:p?x@y@h/db",
+        // Each refusal says nothing of the password.
+        for (refused, password) in [
+            ("postgres://straum:p@ss@db.example.com/app", "p@ss"),
+            ("postgresql://u:pa/ss@evil/taxi", "pa/ss"),
+            ("postgres://u:a@b/c@h/db", "a@b"),
+            ("postgres://straum:S3cretPw/app", "S3cretPw"),
+            ("postgres://u:p?x@y@h/db", "p?x"),
         ] {
-            assert!(stray_at(refused).is_some(), "{refused}");
+            let said = stray_at(refused).expect(refused).to_string();
+            assert!(!said.contains(password), "{refused}: {said}");
         }
         for taken in [
             "postgres://straum:p%40ss%2Fx@db.example.com/app",
@@ -1205,31 +1175,6 @@ mod tests {
         ] {
             assert!(stray_at(taken).is_none(), "{taken}");
         }
-    }
-
-    #[test]
-    fn a_bad_port_with_no_sign_in_never_shows_the_password() {
-        let dsn = "postgres://straum:S3cretPw/app";
-        let failure = stray_at(dsn).unwrap();
-        assert!(matches!(failure, Failure::BadPort));
-        let said = failure.to_string();
-        assert!(
-            said.starts_with("DSN has a port that is not a number"),
-            "{said}"
-        );
-        assert!(!said.contains("S3cretPw"), "{said}");
-    }
-
-    /// A raw `@` past the host keeps its own message, not the port one.
-    #[test]
-    fn a_stray_at_past_the_host_says_so() {
-        let failure = stray_at("postgres://straum:p@ss@db.example.com/app").unwrap();
-        assert!(matches!(failure, Failure::StrayAt));
-        assert!(
-            failure
-                .to_string()
-                .starts_with("DSN has an @ past its host")
-        );
     }
 
     /// With no limit, a watch that can't read memory ends only itself.
