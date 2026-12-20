@@ -52,32 +52,39 @@ impl Store {
     /// Empty when no commit touched what the ask reads. `None` when a
     /// commit can change any row: it touched the whole view, or a bucket
     /// that an ask with an open end or with no time key reads. More than
-    /// [`MOST_SPANS`] spans also give `None`.
+    /// [`MOST_SPANS`] spans also give `None`. A touched bucket outside the
+    /// range of the ask counts for nothing.
     pub fn spans(&self, commits: &[&[Touched]], ask: &Ask) -> Option<Vec<Range<i64>>> {
         // An ask of no view, or of an empty range, runs, so that the spec
         // refuses it.
         let fact = self.fact_index(ask.view.as_str())?;
+        let bounds = ask.from.zip(ask.to);
+        if bounds.is_some_and(|(from, to)| from >= to) {
+            return None;
+        }
+        // A bucket outside the range joins no span, so it is not kept.
         let mut starts = BTreeSet::new();
         for touched in commits {
             let Some(Touched::Buckets(touched)) = touched.get(fact.0) else {
                 return None;
             };
-            starts.extend(touched);
+            match bounds {
+                Some((from, to)) => starts.extend(touched.range(from..to)),
+                // An open end reads to the buckets held, and any change
+                // can move them.
+                None if touched.is_empty() => {}
+                None => return None,
+            }
         }
-        // An open end reads to the buckets held, and any change can move
-        // them.
-        let (Some(from), Some(to)) = (ask.from, ask.to) else {
-            return starts.is_empty().then(Vec::new);
+        let Some((from, to)) = bounds else {
+            return Some(Vec::new());
         };
-        if from >= to {
-            return None;
-        }
         let mut width = None;
         for key in &ask.keys {
             width = width.or(self.fact(fact).time_width(key));
         }
         let mut spans: Vec<Range<i64>> = Vec::new();
-        for &start in starts.range(from..to) {
+        for &start in &starts {
             // Each row of an ask with no time key adds up the whole range.
             let width = width?;
             let row = width.bucket_start(start)?;
@@ -86,8 +93,12 @@ impl Store {
                 Some(last) if last.end >= row => last.end = end,
                 _ => spans.push(row.max(from)..end),
             }
+            // The count of spans only grows from here.
+            if spans.len() > MOST_SPANS {
+                return None;
+            }
         }
-        (spans.len() <= MOST_SPANS).then_some(spans)
+        Some(spans)
     }
 
     /// Marks the `date_bin` bucket of `row`, a row of `fact`. No ask

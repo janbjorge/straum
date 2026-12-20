@@ -361,6 +361,32 @@ fn an_ask_with_no_time_key_or_many_spans_runs_in_full() {
     assert_eq!(store.spans(&[&sixteen], &no_time), None);
 }
 
+/// A bucket outside the range of the ask makes no span and counts toward
+/// no limit: 20 touched days before the range, in one commit or in two,
+/// leave the one span of the day in it, or none. 17 days in it run the ask
+/// in full, as they do when commits give them in turn.
+#[test]
+fn buckets_outside_the_range_are_not_spans() {
+    let mut store = typed(&spec());
+    let day = i64::from(DAY);
+    let before: Vec<i64> = (0..20).map(|at| START + 2 * day * at).collect();
+    let inside = START + 100 * day + 1;
+    let by_day = by_bucket(DAY, START + 90 * day..START + 130 * day);
+    let mut times = before.clone();
+    times.push(inside);
+    let touched = touched_at(&mut store, &times);
+    let span = one_span(START + 100 * day, START + 101 * day);
+    assert_eq!(store.spans(&[&touched], &by_day), Some(span));
+    let first = touched_at(&mut store, &before[..10]);
+    let second = touched_at(&mut store, &before[10..]);
+    assert_eq!(store.spans(&[&first, &second], &by_day), Some(Vec::new()));
+    let days: Vec<i64> = (0..17).map(|at| START + 90 * day + 2 * day * at).collect();
+    let low = touched_at(&mut store, &days[..9]);
+    let high = touched_at(&mut store, &days[9..]);
+    assert_eq!(store.spans(&[&low, &high], &by_day), None);
+    assert_eq!(store.spans(&[&low], &by_day).unwrap().len(), 9);
+}
+
 /// After one new trip, the part reads the cells of one bucket of the
 /// ask's rows, and not the cells of the range.
 #[test]
