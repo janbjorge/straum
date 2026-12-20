@@ -6,4 +6,4 @@ It loads every table before /readyz turns 200; this waits for that:
 Asks go to http://{{ include "straum.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/ask.
 What straum has done, its lag and the WAL PostgreSQL holds for it:
 
-  kubectl --namespace {{ .Release.Namespace }} exec deployment/{{ include "straum.fullname" . }} -- /straum status
+  kubectl --namespace {{ .Release.Namespace }} exec deployment/{{ include "straum.fullname" . }} -- /straum status --url http://127.0.0.1:{{ .Values.healthPort }}

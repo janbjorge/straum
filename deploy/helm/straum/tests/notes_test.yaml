@@ -1,0 +1,21 @@
+suite: notes
+templates:
+  - NOTES.txt
+release:
+  name: demo
+tests:
+  - it: reads the status on the health port, which allowHosts does not guard
+    set:
+      allowHosts: ["localhost:8080"]
+    asserts:
+      - matchRegexRaw:
+          pattern: "-- /straum status --url http://127.0.0.1:8081\\n?$"
+
+  - it: follows healthPort
+    set:
+      healthPort: 9000
+    asserts:
+      - matchRegexRaw:
+          pattern: "/straum status --url http://127.0.0.1:9000"
+      - notMatchRegexRaw:
+          pattern: "/straum status --url http://127.0.0.1:8081"
