@@ -231,14 +231,23 @@ class LayerCheck(unittest.TestCase):
     # The pure domain.
 
     def test_the_domain_takes_no_outside_crate(self):
-        self.workspace.depend("straum-domain", "jiff")
-        self.assert_refused(
-            "straum-domain: reaches outside crate straum-domain -> jiff"
-        )
-
-    def test_the_domain_takes_no_optional_outside_crate(self):
-        self.workspace.depend("straum-domain", "serde", resolved=False)
-        self.assert_refused("straum-domain: depends on outside crate serde")
+        for options, dependency, words in [
+            (
+                {},
+                "jiff",
+                "straum-domain: reaches outside crate straum-domain -> jiff",
+            ),
+            (
+                # An optional crate that the resolve leaves out.
+                {"resolved": False},
+                "serde",
+                "straum-domain: depends on outside crate serde",
+            ),
+        ]:
+            with self.subTest(dependency=dependency):
+                self.setUp()
+                self.workspace.depend("straum-domain", dependency, **options)
+                self.assert_refused(words)
 
     def test_the_use_cases_take_no_outside_crate_and_do_no_io(self):
         self.workspace.depend("straum-app", "reqwest")
@@ -317,20 +326,30 @@ class LayerCheck(unittest.TestCase):
 
     # Runtimes.
 
-    def test_tokio_directly_outside_straum_http_fails(self):
-        self.workspace.depend("straum-pg", "tokio")
-        self.assert_refused(
-            "straum-pg: reaches a runtime not through straum-http: straum-pg -> tokio"
-        )
-
-    def test_tokio_through_another_crate_fails(self):
-        self.workspace.depend("straum-app", "reqwest")
-        self.workspace.depend("reqwest", "tokio")
-        self.assert_refused("straum-app -> reqwest -> tokio")
-
-    def test_tokio_in_tests_outside_straum_http_fails(self):
-        self.workspace.depend("straum-pg", "tokio", kind="dev")
-        self.assert_refused("straum-pg: reaches a runtime")
+    def test_tokio_outside_straum_http_fails(self):
+        for name, dependencies, words in [
+            (
+                "directly",
+                [("straum-pg", "tokio", {})],
+                "straum-pg: reaches a runtime not through straum-http: "
+                "straum-pg -> tokio",
+            ),
+            (
+                "through another crate",
+                [("straum-app", "reqwest", {}), ("reqwest", "tokio", {})],
+                "straum-app -> reqwest -> tokio",
+            ),
+            (
+                "in tests",
+                [("straum-pg", "tokio", {"kind": "dev"})],
+                "straum-pg: reaches a runtime",
+            ),
+        ]:
+            with self.subTest(name):
+                self.setUp()
+                for crate, dependency, options in dependencies:
+                    self.workspace.depend(crate, dependency, **options)
+                self.assert_refused(words)
 
     def test_another_runtime_fails(self):
         for runtime in ["mio", "async-std", "smol"]:
@@ -1159,16 +1178,13 @@ class TestFilterCheck(unittest.TestCase):
         self.assertEqual(filter_errors(call), [])
 
     def test_an_ignored_test_without_ignored_fails(self):
-        call = '(test "straum-pg" "--" "follows_at_random")'
-        self.assert_refused(
-            call, "'follows_at_random' selects no test that is not ignored"
-        )
-
-    def test_an_ignore_before_the_test_attribute_counts(self):
-        call = '(test "straum-pg" "--" "skips_at_random")'
-        self.assert_refused(
-            call, "'skips_at_random' selects no test that is not ignored"
-        )
+        # The second test has its ignore before its test attribute.
+        for name in ["follows_at_random", "skips_at_random"]:
+            with self.subTest(name):
+                call = f'(test "straum-pg" "--" "{name}")'
+                self.assert_refused(
+                    call, f"'{name}' selects no test that is not ignored"
+                )
 
     def test_an_ignored_test_with_ignored_passes(self):
         call = (
