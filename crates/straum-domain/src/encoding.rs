@@ -68,6 +68,8 @@ pub enum Problem {
     BadState,
     /// A code is not one that its column gave.
     UnknownCode,
+    /// A narrow level holds a key code that the widest level does not.
+    NotInWidest,
     /// A bucket start is not on an edge of its width, is out of range, or
     /// is before the horizon.
     BadBucket,
@@ -96,6 +98,7 @@ impl fmt::Display for Problem {
             Problem::Empty => "a cell, a bucket, an entry or a dim key holds nothing",
             Problem::BadState => "a cell state does not agree with the rows of its cell",
             Problem::UnknownCode => "a code is not one that its column gave",
+            Problem::NotInWidest => "a narrow level holds a code that the widest level does not",
             Problem::BadBucket => "a bucket start is not on its width, or is before the horizon",
             Problem::BadHorizon => "a horizon is not on an edge of the next wider width",
             Problem::BadNull => "a null is where the store never keeps one",

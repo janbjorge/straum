@@ -201,6 +201,7 @@ fn each_problem_has_its_own_text() {
         Problem::Empty,
         Problem::BadState,
         Problem::UnknownCode,
+        Problem::NotInWidest,
         Problem::BadBucket,
         Problem::BadHorizon,
         Problem::BadNull,

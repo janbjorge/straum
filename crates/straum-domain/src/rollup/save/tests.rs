@@ -317,6 +317,15 @@ fn an_unknown_code_is_refused() {
     assert_eq!(broken(&rollup), Problem::UnknownCode);
 }
 
+/// The hour holds the cells of both pays. With its bucket gone, the
+/// quarter hours hold codes that the widest level lacks.
+#[test]
+fn a_code_only_a_narrow_level_holds_is_refused() {
+    let mut rollup = loaded(&fact());
+    rollup.levels[HOUR_LEVEL].buckets.remove(&Some(AT));
+    assert_eq!(broken(&rollup), Problem::NotInWidest);
+}
+
 #[test]
 fn a_value_two_times_among_the_codes_is_refused() {
     let fact = fact();

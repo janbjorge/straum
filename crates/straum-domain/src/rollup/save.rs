@@ -16,7 +16,7 @@ use super::cells::Cells;
 use super::distinct::DistinctCells;
 use super::level::{Horizon, new_states};
 use super::state::{State, StateKind};
-use super::{LevelIndex, Rollup};
+use super::{LevelIndex, PartIndex, Rollup};
 
 #[cfg(test)]
 mod tests;
@@ -97,6 +97,30 @@ impl Rollup {
         }
         for level in 0..self.levels.len() {
             self.decode_level(LevelIndex(level), reader)?;
+        }
+        self.check_widest_codes(reader)
+    }
+
+    /// Each code a narrower level holds, the widest level holds too. A
+    /// recode relies on it, so a file that breaks it is refused.
+    fn check_widest_codes(&self, reader: &Reader<'_>) -> Result<(), Fault> {
+        let (widest, narrower) = self.levels.split_last().expect("a level");
+        for (part, codes) in self.codes.iter().enumerate() {
+            let mut live = vec![false; codes.len()];
+            for cells in widest.buckets.values() {
+                for cell in 0..cells.len() {
+                    live[cells.code(cell, PartIndex(part)) as usize] = true;
+                }
+            }
+            for level in narrower {
+                for cells in level.buckets.values() {
+                    for cell in 0..cells.len() {
+                        if !live[cells.code(cell, PartIndex(part)) as usize] {
+                            return Err(reader.fault(Problem::NotInWidest));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
