@@ -157,6 +157,9 @@ pub(crate) enum ColumnProblem {
         publication: String,
         major: Major,
     },
+    /// A virtual generated column, which no row on disk holds: pgoutput
+    /// publishes none, and a column list can't name one.
+    VirtualGenerated,
     /// A type the spec can't read the column as. `type_name` is as
     /// `format_type` prints it.
     Type {
@@ -377,6 +380,11 @@ fn write_column(
             "{name}: publication {publication} leaves out generated column {column} of \
              {qualified}: ALTER PUBLICATION {publication} SET (publish_generated_columns = \
              stored), or name it in the publication's column list"
+        ),
+        ColumnProblem::VirtualGenerated => write!(
+            formatter,
+            "{name}: column {column} of {qualified} is a virtual generated column, which \
+             pgoutput can't publish: read the columns it is computed from"
         ),
         ColumnProblem::Type { type_name, fix } => {
             let fix = match fix {

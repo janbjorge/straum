@@ -30,7 +30,7 @@ What else the logical stream needs:
 | --- | --- |
 | Setup SQL | A role, `SELECT`, a publication and `REPLICA IDENTITY FULL` |
 | Where | Any server, managed ones included |
-| Generated columns | Stored ones from 18, once the publication sets `publish_generated_columns = stored`; none on 17 |
+| Generated columns | Stored ones from 18, once the publication sets `publish_generated_columns = stored`; none on 17; never virtual ones |
 
 ### Reload mode
 
@@ -320,6 +320,7 @@ wal_level is replica; Straum needs logical, which takes a restart
 publication straum does not exist; run the SQL straum plan prints
 usage: column amount of public.events is generated, which pgoutput on PostgreSQL 17 can't publish: read the columns it is computed from
 usage: publication straum leaves out generated column amount of public.events: ALTER PUBLICATION straum SET (publish_generated_columns = stored), or name it in the publication's column list
+usage: column amount of public.events is a virtual generated column, which pgoutput can't publish: read the columns it is computed from
 fact usage: Straum needs the whole old row of every update and delete: ALTER TABLE public.events REPLICA IDENTITY FULL
 dim accounts: Straum needs the whole old row of every update and delete: ALTER TABLE public.accounts REPLICA IDENTITY FULL
 usage: publication straum leaves out public.events: ALTER PUBLICATION straum ADD TABLE public.events

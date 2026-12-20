@@ -146,6 +146,35 @@ fn a_stored_generated_column_is_followed_once_published() {
     compare_after(&mut db, writer.app(), &totals, "the insert and update");
 }
 
+/// pgoutput publishes no virtual generated column, and a column list
+/// can't name one. So the check tells the user to read the columns that
+/// it is computed from. A stored one beside it keeps its own fix.
+#[test]
+fn a_virtual_generated_column_says_to_read_its_sources() {
+    if major() < 18 {
+        return;
+    }
+    let pg = postgres();
+    let tables = GENERATED.replace(
+        "STORED\n",
+        "STORED,\n    tripled int GENERATED ALWAYS AS (x * 3) VIRTUAL\n",
+    );
+    let db = Db::new(&pg, "generatedvirtual", &tables);
+    let Fact { spec, .. } = fact("", "sum(t.doubled) AS d, sum(t.tripled) AS tr");
+    let found = setup_problems("generatedvirtual", db.pg().open(&db.spec(&spec)));
+    assert_eq!(
+        found,
+        [
+            "f: publication generatedvirtual leaves out generated column doubled of \
+             generatedvirtual.f: ALTER PUBLICATION generatedvirtual SET \
+             (publish_generated_columns = stored), or name it in the publication's \
+             column list",
+            "f: column tripled of generatedvirtual.f is a virtual generated column, \
+             which pgoutput can't publish: read the columns it is computed from",
+        ]
+    );
+}
+
 /// The fixes of the check, run in their order, never leave a published
 /// table with no identity, which refuses each update.
 #[test]

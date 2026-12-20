@@ -669,13 +669,13 @@ impl ColumnReader<'_> {
             && !published.contains(&column.name)
         {
             let publication = self.publication.to_owned();
-            let problem = if column.generated == "s" {
-                ColumnProblem::GeneratedNotPublished {
+            let problem = match column.generated.as_str() {
+                "s" => ColumnProblem::GeneratedNotPublished {
                     publication,
                     major: self.major,
-                }
-            } else {
-                ColumnProblem::NotPublished { publication }
+                },
+                "v" => ColumnProblem::VirtualGenerated,
+                _ => ColumnProblem::NotPublished { publication },
             };
             return Err(self.problem(column_name, problem));
         }
