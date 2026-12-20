@@ -450,7 +450,9 @@ event has the text of the `busy` error for memory above. Then open a
 new subscription.
 
 One event may hold at most half of these bytes, and less than 4 GiB. A
-first answer past that limit gets 400 with the error
+first answer gets 400 when its event and its row keys and hashes pass
+that limit. It also gets 400 when twice its row keys and hashes pass
+the limit, because a run holds the old and the new ones. The error is
 `the answer has at least N bytes, past the M that one answer may hold`.
 Here M is that limit. A later event past the limit ends only the
 subscription of that event, with an `error` event with the same text.

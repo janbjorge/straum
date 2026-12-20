@@ -235,6 +235,8 @@ impl BuiltRows {
 
     /// Takes the bytes of these rows from `budget` and makes a state.
     pub(super) fn hold(self, mut budget: Budget) -> Result<State, Unwritten> {
+        // Rows past the most bytes of one event never fit: no retry helps.
+        answer::within(self.bytes, budget.share.max_bytes).map_err(Unwritten::TooBig)?;
         if !budget.hold(self.bytes) {
             return Err(Unwritten::NoBytes { needs: self.bytes });
         }
@@ -288,6 +290,9 @@ pub(super) fn first(
     }
     out.push_str("]}\n\n");
     fits(out.len(), 0, max_bytes, &mut event)?;
+    // The event and the state, and then the old and the new state of a
+    // run, hold their bytes at one time. Past `max_bytes`, no retry fits.
+    answer::within(out.len().max(bytes) + bytes, max_bytes).map_err(Unwritten::TooBig)?;
     // Trim the event reservation before holding state bytes so chunk
     // headroom does not block the state under a tight budget.
     let event = written(out, event);

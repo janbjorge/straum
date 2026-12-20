@@ -576,15 +576,15 @@ leaves (`prune`). So it does not hold the feed at its old state. Every
 later run ends the body of each client with an `error` event, and ends
 the feed.
 
-Subscriptions may hold at most half of the turns, rounded down and at
-least one, and half of the bytes that answers may hold (`Shares`). Each
-state holds its bytes in that half and in all the bytes while a client
-has it (`Budget`). One event may hold at most that half, so a first
-answer past it gets 400. A run holds the old states and the new state
-at the same time. A run that has too few bytes for these and its
-events ends the feed with an `error` event with the busy text. If the
-task skipped that run, each later run could find the bytes full again,
-and no client would receive an event.
+Subscriptions may hold at most half of the turns, rounded down and at least
+one, and half of the bytes that answers may hold (`Shares`). Each state holds
+its bytes in that half and in all the bytes while a client has it (`Budget`).
+One event may hold at most that half. A first answer gets 400 when its event
+and its state, or two of its states, pass that half (`first`): no retry fits
+it. A run holds the old states and the new state at the same time. A run that
+has too few bytes for these and its events ends the feed with an `error` event
+with the busy text. If the task skipped that run, each later run could find
+the bytes full again, and no client would receive an event.
 
 The feed ends when its last client leaves. It leaves the list of feeds
 under the lock of that list (`Listed`), so no client joins a feed that

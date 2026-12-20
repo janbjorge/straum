@@ -91,12 +91,14 @@ the status of `POST /ask` before the 200. The feed keeps no rows, so it cannot
 write a `rows` event without a run.
 
 Each state holds a reservation of the answer byte budget while a client has
-it. So the bytes of equal asks count once. Subscriptions share at most half
-of the ask turns and half of that budget. A request past a limit receives
-503 `busy`. One event holds at most that half of the budget, so a first
-answer past it receives 400. A later patch past it ends only the clients
-of that patch, with an `error` event. Each client has its own patch, so
-the other clients receive their patches.
+it. So the bytes of equal asks count once. Subscriptions share at most half of
+the ask turns and half of that budget. A request past a limit receives 503
+`busy`. One event holds at most that half of the budget. A first answer
+receives 400 when its event and its state pass that half. It also receives 400
+when two of its states pass it, because a run holds the old and the new state.
+No retry fits such an answer, so it does not receive 503. A later patch past
+the half ends only the clients of that patch, with an `error` event. Each
+client has its own patch, so the other clients receive their patches.
 
 A bench on 2026-12-01 kept the gap of 250 ms: with 100 subscriptions and 10
 commits a second, the median time from a commit to its event was 173.3 ms.

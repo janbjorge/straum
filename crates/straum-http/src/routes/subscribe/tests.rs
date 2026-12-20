@@ -475,6 +475,52 @@ fn an_event_past_the_most_bytes_of_one_event_is_too_big() {
     assert!(matches!(refused, Err(Unwritten::TooBig(_))));
 }
 
+/// An answer whose event fits, but whose event and state, or old and new
+/// state, pass the most bytes of one event, never fits. So it is too big,
+/// and not busy. An answer at the limit fits.
+#[test]
+fn an_answer_whose_event_and_state_pass_the_most_bytes_is_too_big() {
+    let mut many = Vec::new();
+    for kind in 0..30 {
+        many.push(row(0, Datum::Int(kind), 1, 100, 1));
+    }
+    let big_value = row(0, Datum::Int(1), i128::MAX, 1, 1);
+    for rows in [vec![big_value], many] {
+        let first = answered(1, rows);
+        let First { state, event, .. } = super::first(ask(), &first, budget(), usize::MAX).unwrap();
+        let needs = event.len().max(state.bytes()) + state.bytes();
+        let tight = |max_bytes: usize| {
+            let share = Arc::new(Semaphore::new(max_bytes));
+            let all = Arc::new(Semaphore::new(max_bytes));
+            super::first(
+                ask(),
+                &first,
+                Budget::new(&share, &all, max_bytes),
+                max_bytes,
+            )
+        };
+        assert!(matches!(tight(needs - 1), Err(Unwritten::TooBig(_))));
+        assert!(tight(needs).is_ok());
+    }
+}
+
+/// New rows past the most bytes of one event never fit, so they are too
+/// big, and not busy.
+#[test]
+fn rows_past_the_most_bytes_are_too_big() {
+    let new = || BuiltRows::of(&answered(2, vec![row(0, Datum::Int(1), 1, 1, 1)]));
+    let bytes = held_bytes(&[Datum::Int(0), Datum::Int(1)]);
+    let tight = |max_bytes: usize| {
+        let share = Arc::new(Semaphore::new(1 << 30));
+        Budget::new(&share, &share, max_bytes)
+    };
+    assert!(matches!(
+        new().hold(tight(bytes - 1)),
+        Err(Unwritten::TooBig(_))
+    ));
+    assert!(new().hold(tight(bytes)).is_ok());
+}
+
 /// A patch past the most bytes of one event ends only its client, with
 /// an `error` event. The other client receives its patch and stays.
 #[test]
@@ -1150,9 +1196,10 @@ fn a_run_that_no_commit_touched_takes_no_new_bytes_of_the_budget() {
     let event_bytes = probe_event.len();
     assert!(
         held > event_bytes,
-        "state ({held}) must hold more than half of held + event ({event_bytes})"
+        "state ({held}) must hold more bytes than the event ({event_bytes})"
     );
-    let total = held + event_bytes;
+    // A run of a patch holds the old and the new state at one time.
+    let total = 2 * held;
 
     let share = Arc::new(Semaphore::new(total));
     let all = Arc::new(Semaphore::new(total));
