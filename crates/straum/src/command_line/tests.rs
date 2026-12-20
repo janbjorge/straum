@@ -400,10 +400,6 @@ fn max_memory_is_off_unless_set() {
         };
         assert_eq!(run.max_memory, expected, "{line}");
     }
-    assert_eq!(
-        usage("plan s --max-memory 1Gi"),
-        "straum plan takes no \"--max-memory\""
-    );
 }
 
 /// `--max-stream-memory` is 1 GiB unless set, with either WAL, takes bytes
@@ -432,10 +428,6 @@ fn max_stream_memory_defaults_to_a_gibibyte() {
             format!("--max-stream-memory takes bytes above 0, as 1073741824 or 1Gi, not {value:?}")
         );
     }
-    assert_eq!(
-        usage("plan s --max-stream-memory 1Gi"),
-        "straum plan takes no \"--max-stream-memory\""
-    );
 }
 
 /// `--allow-hosts` takes `Host` names split at commas, and is empty
@@ -479,10 +471,6 @@ fn allow_hosts_takes_names_with_their_port() {
             "{value}"
         );
     }
-    assert_eq!(
-        usage("plan s --allow-hosts localhost:8080"),
-        "straum plan takes no \"--allow-hosts\""
-    );
 }
 
 /// The address `straum run` serves on for `line`.
@@ -1038,10 +1026,6 @@ fn the_timeout_is_the_flag_else_ten_seconds() {
         panic!("status");
     };
     assert_eq!(server.timeout, Duration::from_secs(10));
-    assert_eq!(
-        usage("run s --timeout 3"),
-        "straum run takes no \"--timeout\""
-    );
 }
 
 /// A timeout is added to the clock: one past the maximum is refused on
@@ -1073,10 +1057,6 @@ fn max_lag_is_at_least_two_seconds() {
         panic!("--max-lag 2");
     };
     assert_eq!(run.limits.max_lag, Duration::from_secs(2));
-    assert_eq!(
-        usage("run s --max-lag 1"),
-        "--max-lag takes whole seconds of 2 or more, not \"1\""
-    );
 }
 
 /// The reload mode, every `seconds`.
@@ -1104,28 +1084,30 @@ fn run_takes_reload_every() {
     assert_eq!(run.replication, reload(10));
 }
 
+/// `run`, `check` and `plan` take `--reload-every`, and `check` keeps its
+/// other defaults.
 #[test]
-fn check_takes_reload_every() {
-    assert_eq!(
-        command_of(&args("check s --reload-every 60")),
-        Ok(Command::Check(Check {
-            spec: "s".into(),
-            replication: reload(60),
-            publication: PUBLICATION.into(),
-            dsn_file: None,
-        }))
-    );
-}
-
-#[test]
-fn plan_takes_reload_every() {
-    let Ok(Command::Plan(plan)) = command_of(&args("plan s --reload-every 60")) else {
-        panic!("plan s --reload-every 60");
-    };
-    let setup = Printed::Setup {
-        replication: reload(60),
-    };
-    assert_eq!(plan.printed, setup);
+fn each_command_takes_reload_every() {
+    for (line, seconds) in [
+        ("run s --reload-every 10", 10),
+        ("check s --reload-every 60", 60),
+        ("plan s --reload-every 60", 60),
+    ] {
+        let replication = match command_of(&args(line)) {
+            Ok(Command::Run(run)) => run.replication,
+            Ok(Command::Check(check)) => {
+                assert_eq!(check.publication, PUBLICATION, "{line}");
+                assert_eq!(check.dsn_file, None, "{line}");
+                check.replication
+            }
+            Ok(Command::Plan(Plan {
+                printed: Printed::Setup { replication },
+                ..
+            })) => replication,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(replication, reload(seconds), "{line}");
+    }
 }
 
 /// `straum run` reads `STRAUM_RELOAD_EVERY`, and `plan` and `check` do
@@ -1214,52 +1196,79 @@ fn save_dir_with_reload_every_is_taken() {
     assert_eq!(run.save_dir.as_deref(), Some("/data"));
     assert_eq!(run.replication, reload(10));
 }
+/// Each number flag, the line that reads it, the values it refuses and
+/// what it says it takes.
 #[test]
 fn number_flags_say_what_they_take() {
-    for lag in ["0", "1", "-1", "1.5", "30s", ""] {
-        let line = format!("run s --max-lag {lag}");
-        let error = if lag.is_empty() {
-            "--max-lag needs a value".to_owned()
-        } else {
-            format!("--max-lag takes whole seconds of 2 or more, not {lag:?}")
-        };
-        assert_eq!(usage(&line), error, "{lag}");
+    const BYTES: &str = "bytes above 0, as 4294967296 or 4Gi";
+    const ROWS: &str = "a count of rows above 0";
+    let cases: [(&str, &str, &[&str], &str); 7] = [
+        (
+            "run s",
+            "--max-lag",
+            &["0", "1", "-1", "1.5", "30s"],
+            "whole seconds of 2 or more",
+        ),
+        (
+            "status",
+            "--timeout",
+            &["0", "-1", "1.5", "10s"],
+            TIMEOUT_TAKES,
+        ),
+        (
+            "run s",
+            "--max-retained-wal",
+            &["0", "0Gi", "4GB", "4gi", "Gi", "16777216Ti"],
+            BYTES,
+        ),
+        (
+            "run s",
+            "--max-memory",
+            &["0", "0Gi", "4GB", "4gi", "Gi", "16777216Ti", "-1", "lots"],
+            BYTES,
+        ),
+        (
+            "run s",
+            "--max-transaction-rows",
+            &["0", "-1", "1.5", "10k", "1Ki"],
+            ROWS,
+        ),
+        (
+            "run s",
+            "--max-answer-rows",
+            &["0", "-1", "1.5", "10k", "1Ki", "lots"],
+            ROWS,
+        ),
+        (
+            "run s",
+            "--max-dim-rows",
+            &["0", "-1", "1.5", "10k", "1Ki", "lots"],
+            ROWS,
+        ),
+    ];
+    for (command, flag, refused, takes) in cases {
+        for value in refused {
+            let error = format!("{flag} takes {takes}, not {value:?}");
+            assert_eq!(
+                usage(&format!("{command} {flag} {value}")),
+                error,
+                "{flag} {value}"
+            );
+        }
     }
-    for timeout in ["0", "-1", "1.5", "10s"] {
-        let line = format!("status --timeout {timeout}");
-        let error = format!("--timeout takes {TIMEOUT_TAKES}, not {timeout:?}");
-        assert_eq!(usage(&line), error, "{timeout}");
+    assert_eq!(usage("run s --max-lag "), "--max-lag needs a value");
+}
+
+/// A command refuses each flag that only other commands take.
+#[test]
+fn a_command_takes_no_flag_of_the_others() {
+    for name in Name::ALL {
+        for flag in flags_of_others(name) {
+            let line = format!("{} {flag}", name.as_str());
+            let error = format!("straum {} takes no {flag:?}", name.as_str());
+            assert_eq!(usage(&line), error, "{line}");
+        }
     }
-    for size in ["0", "0Gi", "4GB", "4gi", "Gi", "16777216Ti"] {
-        let line = format!("run s --max-retained-wal {size}");
-        let error =
-            format!("--max-retained-wal takes bytes above 0, as 4294967296 or 4Gi, not {size:?}");
-        assert_eq!(usage(&line), error, "{size}");
-    }
-    for size in ["0", "0Gi", "4GB", "4gi", "Gi", "16777216Ti", "-1", "lots"] {
-        let line = format!("run s --max-memory {size}");
-        let error = format!("--max-memory takes bytes above 0, as 4294967296 or 4Gi, not {size:?}");
-        assert_eq!(usage(&line), error, "{size}");
-    }
-    for rows in ["0", "-1", "1.5", "10k", "1Ki"] {
-        let line = format!("run s --max-transaction-rows {rows}");
-        let error = format!("--max-transaction-rows takes a count of rows above 0, not {rows:?}");
-        assert_eq!(usage(&line), error, "{rows}");
-    }
-    for rows in ["0", "-1", "1.5", "10k", "1Ki", "lots"] {
-        let line = format!("run s --max-answer-rows {rows}");
-        let error = format!("--max-answer-rows takes a count of rows above 0, not {rows:?}");
-        assert_eq!(usage(&line), error, "{rows}");
-    }
-    for rows in ["0", "-1", "1.5", "10k", "1Ki", "lots"] {
-        let line = format!("run s --max-dim-rows {rows}");
-        let error = format!("--max-dim-rows takes a count of rows above 0, not {rows:?}");
-        assert_eq!(usage(&line), error, "{rows}");
-    }
-    assert_eq!(
-        usage("plan s --max-answer-rows 5"),
-        "straum plan takes no \"--max-answer-rows\""
-    );
 }
 
 #[test]
