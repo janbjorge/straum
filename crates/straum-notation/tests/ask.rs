@@ -748,7 +748,6 @@ fn having_takes_one_spelling() {
     let three = [Literal::Int(JAN), Literal::Int(FEB), Literal::Int(7)];
     let ask = "SELECT trips FROM t WHERE bucket >= $1 AND bucket < $2 HAVING ";
     let cases = [
-        ("trips != $3", "write <> for not equal, not !="),
         (
             "trips > $3 OR trips < $3",
             "HAVING condition, write a measure, = <> < <= > or >=, and $n, joined by AND, `trips > $3 OR trips < $3`",
@@ -792,16 +791,11 @@ fn having_takes_one_spelling() {
         &errors(&format!("{wide}<> $3"), &three),
         bang
     ));
-    // A refused != still uses its parameter.
-    assert_eq!(
-        errors(&format!("{ask}trips != $3"), &three),
-        ["line 1: write <> for not equal, not !="]
-    );
 }
 
-/// PostgreSQL has no `==`, and `NOTNULL` is its second spelling of `IS
-/// NOT NULL`: an ask that writes either is refused before it is read,
-/// naming the one to write.
+/// PostgreSQL has no `==` and no `!=`, and `NOTNULL` is its second spelling
+/// of `IS NOT NULL`: an ask that writes any is refused before it is read,
+/// naming the one to write. A refused `!=` still uses its parameter.
 #[test]
 fn an_operator_has_one_spelling() {
     let three = [Literal::Int(JAN), Literal::Int(FEB), Literal::Int(7)];
@@ -816,6 +810,11 @@ fn an_operator_has_one_spelling() {
             format!("SELECT trips FROM t WHERE {range} HAVING trips == $3"),
             format!("SELECT trips FROM t WHERE {range} HAVING trips = $3"),
             "line 1: write = for equal, not ==",
+        ),
+        (
+            format!("SELECT trips FROM t WHERE {range} HAVING trips != $3"),
+            format!("SELECT trips FROM t WHERE {range} HAVING trips <> $3"),
+            "line 1: write <> for not equal, not !=",
         ),
         (
             format!("SELECT trips FROM t WHERE done_at NOTNULL AND {range}"),
