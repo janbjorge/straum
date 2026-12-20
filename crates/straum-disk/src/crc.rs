@@ -230,11 +230,14 @@ mod tests {
 
     /// The compiler builds `TABLES` and `SHIFT_MATRICES` before any test
     /// runs. This call builds them again at run time, so that a coverage
-    /// run sees each line.
+    /// run sees each line. It also checks the first and last entries of
+    /// table 0 against the published CRC-32C table.
     #[test]
     fn the_tables_build_the_same_at_run_time() {
         assert_eq!(tables(), TABLES);
         assert_eq!(shift_matrices(), SHIFT_MATRICES);
+        assert_eq!(tables()[0][1], 0xF26B_8303);
+        assert_eq!(tables()[0][255], 0xAD7D_5351);
     }
 
     /// Shifting a state across zero bytes equals updating with that many

@@ -6,7 +6,8 @@ use straum_disk::{Crc32c, crc32c};
 use crate::Rng;
 use crate::reference::bitwise_crc;
 
-/// The check value of CRC-32C: the CRC of "123456789" is 0xE3069283.
+/// The check value of CRC-32C: the CRC of "123456789" is 0xE3069283. The
+/// CRC of no bytes is 0, and `Default` starts as `new` does.
 #[test]
 fn gives_the_check_value() {
     assert_eq!(crc32c(b"123456789"), 0xE306_9283);
@@ -16,6 +17,11 @@ fn gives_the_check_value() {
         0xE306_9283,
         "the reference is right too"
     );
+    assert_eq!(crc32c(b""), 0);
+    let mut crc = Crc32c::default();
+    assert_eq!(crc.finish(), 0);
+    crc.update(b"123456789");
+    assert_eq!(crc.finish(), 0xE306_9283);
 }
 
 /// The examples of RFC 3720, appendix B.4, fetched from rfc-editor.org on
@@ -44,16 +50,6 @@ fn gives_the_examples_of_rfc_3720() {
         changed[5] ^= 0x10;
         assert_ne!(crc32c(&changed).to_le_bytes(), wire, "{bytes:02x?} changed");
     }
-}
-
-/// The CRC of no bytes is 0, and `Default` starts as `new` does.
-#[test]
-fn starts_from_the_standard_value() {
-    assert_eq!(crc32c(b""), 0);
-    let mut crc = Crc32c::default();
-    assert_eq!(crc.finish(), 0);
-    crc.update(b"123456789");
-    assert_eq!(crc.finish(), 0xE306_9283);
 }
 
 /// At random lengths up to 300 bytes, the CRC of eight bytes a step
