@@ -39,7 +39,8 @@ pub trait Source {
     /// source reads once for all of them. The rows are as of the LSN
     /// [`Source::open`] returned: every commit up to it and none after.
     /// They hold [`Fact::columns`] or [`Dim::columns`] and go through
-    /// [`Store::add_rows`]. The source counts into `counts` as it reads.
+    /// [`Store::add_rows`]. The source counts into `counts` as it reads,
+    /// and fails once the rows read pass `counts.max_rows`.
     fn load(
         &mut self,
         tables: &[Identifier],
@@ -109,12 +110,25 @@ impl<T> Deref for CacheLine<T> {
 /// What a load has read so far. The source counts as it reads; the status
 /// reads it from another thread meanwhile. Each counter sits on its own
 /// cache line to prevent false sharing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LoadCounts {
     /// Rows read of the table loading now.
     pub rows: CacheLine<AtomicU64>,
     /// Bytes of commits the stream holds while the tables load.
     pub held_bytes: CacheLine<AtomicUsize>,
+    /// The load fails once `rows` passes this, so a dim past
+    /// `--max-dim-rows` never fills memory. `u64::MAX` by default.
+    pub max_rows: CacheLine<AtomicU64>,
+}
+
+impl Default for LoadCounts {
+    fn default() -> LoadCounts {
+        LoadCounts {
+            rows: CacheLine::default(),
+            held_bytes: CacheLine::default(),
+            max_rows: CacheLine(AtomicU64::new(u64::MAX)),
+        }
+    }
 }
 
 /// The server's WAL and the stream's slot, read at one moment.
@@ -249,6 +263,7 @@ mod tests {
         let counts = LoadCounts::default();
         assert_eq!(counts.rows.load(Ordering::Relaxed), 0);
         assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.max_rows.load(Ordering::Relaxed), u64::MAX);
 
         counts.rows.fetch_add(42, Ordering::Relaxed);
         counts.held_bytes.store(1_024, Ordering::Relaxed);

@@ -155,6 +155,9 @@ columns read. While a table loads, `/readyz` says which, its place,
 the share of its estimated rows read and the bytes of commits the
 stream holds: the load counts both after each batch into the
 `LoadCounts` the writer passes, which the status reads without a lock.
+A dim load stops before the batch that takes its count past
+`--max-dim-rows` (`LoadCounts::max_rows`), so a dim with no estimate
+never fills memory.
 
 `Source::load` reads each dim, then each fact table once for all the
 views that read it (`Spec::facts_by_table`). It sets the column types

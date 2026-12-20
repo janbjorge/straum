@@ -456,11 +456,13 @@ impl<S: Source> Writer<S> {
             if load.kind == "dim" {
                 self.check_dim(load, estimate.rows, true)?;
             }
-            self.load(load, loading, &mut store)?;
+            // A dim's count stops its load once it passes the limit.
+            let loaded = self.load(load, loading, &mut store);
             if load.kind == "dim" {
                 let read = self.app.counts.rows.load(Ordering::Relaxed);
                 self.check_dim(load, Some(read), false)?;
             }
+            loaded?;
         }
         self.follow(store, start, opened, advanced)?;
         if let Some(reload) = &mut self.reload {
@@ -527,6 +529,12 @@ impl<S: Source> Writer<S> {
     fn load(&mut self, load: &Load, loading: Loading, store: &mut Store) -> Result<(), Error> {
         let counts = &self.app.counts;
         counts.rows.store(0, Ordering::Relaxed);
+        let max_rows = if load.kind == "dim" {
+            u64::try_from(self.app.limits.max_dim_rows).unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        };
+        counts.max_rows.store(max_rows, Ordering::Relaxed);
         let bytes = loading.estimate.bytes;
         self.app.progress().loading = Some(loading);
         let clock = Instant::now();
@@ -538,7 +546,8 @@ impl<S: Source> Writer<S> {
     }
 
     /// Stops a dim of more than [`Limits::max_dim_rows`] rows. The
-    /// estimate can be unknown, so the load checks its count too.
+    /// estimate can be unknown, so the load stops once its count passes
+    /// the limit, and this check names the count.
     fn check_dim(&self, load: &Load, rows: Option<u64>, estimated: bool) -> Result<(), Error> {
         let limit = self.app.limits.max_dim_rows;
         match rows {

@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use straum_app::{Estimate, LoadCounts, Source};
+use straum_app::{App, Error as AppError, Estimate, Limits, LoadCounts, Source, Step, Writer};
 use straum_domain::{ColumnType, Datum, Store};
 
 use super::references::*;
@@ -148,6 +148,43 @@ fn a_failed_load_closes_the_source() {
             .to_string(),
         stopped
     );
+}
+
+/// A dim with no estimate stops its copy once the rows read pass
+/// `--max-dim-rows`, before the copy reads each row. A dim at the limit
+/// loads.
+#[test]
+fn a_dim_past_the_row_limit_stops_its_copy() {
+    // Three batches, so the copy stops well before its end.
+    let zones = 3 * load::BATCH;
+    let pg = postgres();
+    let mut db = Db::new(&pg, "dimrows", TABLES);
+    // No `ANALYZE` gives the dim an estimate.
+    db.run(&format!(
+        "ALTER TABLE $S.zones SET (autovacuum_enabled = false);
+         INSERT INTO $S.zones SELECT n, 'Bronx', 0 FROM generate_series(1, {zones}) AS n;"
+    ));
+    for max_dim_rows in [10, zones] {
+        let limits = Limits {
+            max_dim_rows,
+            ..LIMITS
+        };
+        let mut writer = Writer::new(App::new(db.spec(SPEC), limits), db.pg());
+        let step = writer.step();
+        if max_dim_rows == zones {
+            assert!(matches!(step, Ok(Step::Started(_))), "{step:?}");
+            continue;
+        }
+        let Err(AppError::DimTooBig {
+            rows,
+            estimated: false,
+            ..
+        }) = step
+        else {
+            panic!("{step:?}");
+        };
+        assert!(rows < u64::try_from(zones).unwrap(), "{rows}");
+    }
 }
 
 /// A fact table two views read is copied once for both: PostgreSQL counts

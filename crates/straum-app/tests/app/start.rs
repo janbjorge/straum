@@ -360,19 +360,23 @@ fn views_of_one_table_load_together() {
 }
 
 /// A dim past `--max-dim-rows` stops the start. With the server's estimate,
-/// no row loads; where the table was never analysed, the load counts its
-/// rows and stops before the facts. A dim at the limit loads.
+/// no row loads. Where the table was never analysed, the load stops once
+/// its count passes the limit, before it reads each row. A dim at the
+/// limit loads.
 #[test]
 fn a_dim_past_the_row_limit_stops_the_start() {
-    // Three zones: one more than the limit.
-    for (unanalysed, source, loaded) in [
-        (false, "PostgreSQL estimates", Vec::<&str>::new()),
-        (true, "the load counted", vec!["zones"]),
+    // Four zones: two more than the limit. The load stops at the third.
+    for (unanalysed, counted, loaded) in [
+        (false, "PostgreSQL estimates 4", Vec::<&str>::new()),
+        (true, "the load counted 3", vec!["zones"]),
     ] {
         let database = database();
-        database
-            .borrow_mut()
-            .commit(vec![zone(1, "Bronx"), zone(2, "Queens"), zone(3, "Soho")]);
+        database.borrow_mut().commit(vec![
+            zone(1, "Bronx"),
+            zone(2, "Queens"),
+            zone(3, "Soho"),
+            zone(4, "Harlem"),
+        ]);
         database.borrow_mut().unanalysed = unanalysed;
         let limits = Limits {
             max_dim_rows: 2,
@@ -382,7 +386,7 @@ fn a_dim_past_the_row_limit_stops_the_start() {
         assert_eq!(
             writer.step().unwrap_err().to_string(),
             format!(
-                "{source} 3 rows in the dim public.zones, \
+                "{counted} rows in the dim public.zones, \
                  past the --max-dim-rows limit of 2"
             )
         );
@@ -390,7 +394,7 @@ fn a_dim_past_the_row_limit_stops_the_start() {
         assert!(!writer.app().status().ready);
 
         let limits = Limits {
-            max_dim_rows: 3,
+            max_dim_rows: 4,
             ..LIMITS
         };
         let mut writer = Writer::new(App::new(spec(), limits), Fake::new(&database));

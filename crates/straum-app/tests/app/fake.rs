@@ -359,6 +359,12 @@ impl Fake {
         let start = self.stream.as_ref().expect("open first").start;
         let rows = database.rows_at(start, table.as_str());
         drop(database);
+        // As a copy: it stops once the rows read pass the limit.
+        let max_rows = counts.max_rows.load(Ordering::Relaxed);
+        if rows.len() as u64 > max_rows {
+            counts.rows.fetch_add(max_rows + 1, Ordering::Relaxed);
+            return Err("the rows read passed the limit".into());
+        }
         let half = rows.len() as u64 / 2;
         counts.rows.fetch_add(half, Ordering::Relaxed);
         if let Some(on_load) = &mut self.on_load {

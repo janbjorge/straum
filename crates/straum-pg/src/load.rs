@@ -64,8 +64,9 @@ pub(crate) fn estimate(connection: &mut Connection, table: &Checked) -> Result<E
 /// into the store, in the connection's snapshot: one copy of the table
 /// carries the columns of them all. The stream, if any, reads on
 /// meanwhile and is checked after each batch, and `counts` takes the
-/// batch's rows and what the stream holds. A reload has no stream.
-/// `max_stream_memory` bounds the bytes of a batch.
+/// batch's rows and what the stream holds. A load whose rows pass
+/// `counts.max_rows` stops before that batch goes in. A reload has no
+/// stream. `max_stream_memory` bounds the bytes of a batch.
 pub(crate) fn tables(
     connection: &mut Connection,
     tables: &[&Checked],
@@ -87,11 +88,15 @@ pub(crate) fn tables(
     let mut rows = Vec::new();
     let width = copied.columns.len();
     copy(connection, &copied, max_stream_memory, |batch| {
+        let read = u64::try_from(batch.len() / width).unwrap_or(u64::MAX);
+        let counted = counts.rows.fetch_add(read, Ordering::Relaxed);
+        // Before the batch goes in: the caller names the table and limit.
+        if counted.saturating_add(read) > counts.max_rows.load(Ordering::Relaxed) {
+            return Err(Error::Stopped);
+        }
         for reader in &readers {
             reader.add(batch, width, &mut rows, store)?;
         }
-        let read = u64::try_from(batch.len() / width).unwrap_or(u64::MAX);
-        counts.rows.fetch_add(read, Ordering::Relaxed);
         let Some(stream) = stream.as_deref_mut() else {
             return Ok(());
         };
