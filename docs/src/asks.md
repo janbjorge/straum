@@ -415,10 +415,11 @@ holds each change after the last `rows` or `patch` event that Straum
 sent. Straum keeps the row key and a 128-bit hash of each row that it
 sent, not the row ([Limits of the hash](#limits-of-the-hash)).
 
-Straum ends the subscription of a client that has not read an event
-for 30 s in a row. It sends an `error` event with the text `the client
-did not read an event for 30 s`. A client that reads again before the
-30 s end is not ended. Open a new subscription to go on.
+Straum ends the subscription of a client that reads no part of an
+event for 30 s in a row while the next event waits. It sends an
+`error` event with the text `the client did not read an event for
+30 s`. A client that reads slowly, also a long event, is not ended.
+Open a new subscription to go on.
 
 Read the reply with `fetch`: `EventSource` cannot send a `POST`.
 Straum does not read `Last-Event-ID`, because it keeps no log of

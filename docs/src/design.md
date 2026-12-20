@@ -566,15 +566,17 @@ The task repeats these steps:
    the rows of the part. Rows share their keys (`Arc<[Datum]>`), so a
    new state copies no key.
 
-The rows of an answer are unique and sorted by row key, so one pass
-over the two lists finds each change. If a client did not read the
-last event, its channel is full. It receives no patch and keeps its
-state, so its next patch starts from that state. A client that has had
-no room for 30 s in a row (`STALL_LIMIT`) gets an `error` event and
-leaves (`prune`). So it does not hold the feed at its old state. Every
-15 s with no new commit, the task sends an `as_of` event. An error of a
-later run ends the body of each client with an `error` event, and ends
-the feed.
+The rows of an answer are unique and sorted by row key, so one pass over the
+two lists finds each change. If a client did not read the last event, its
+channel is full. It receives no patch and keeps its state, so its next patch
+starts from that state. A client that has had no room for 30 s in a row
+(`STALL_LIMIT`), and read no part of an event in that time
+(`Sender::read_at`), gets an `error` event and leaves (`prune`). The body
+gives hyper each event in parts of 64 KiB (`SLICE`), so a client that reads a
+long event slowly still reads. A client that stops reading does not hold the
+feed at its old state. Every 15 s with no new commit, the task sends an
+`as_of` event. An error of a later run ends the body of each client with an
+`error` event, and ends the feed.
 
 Subscriptions may hold at most half of the turns, rounded down and at least
 one, and half of the bytes that answers may hold (`Shares`). Each state holds

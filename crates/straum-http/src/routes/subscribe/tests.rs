@@ -90,13 +90,30 @@ fn answered(lsn: u64, rows: Vec<AnswerRow>) -> Answered {
     }
 }
 
-/// The next chunk of the body, if one is in the channel.
-fn next_bytes(events: &mut Events) -> Option<Bytes> {
+/// The next part of a chunk of the body, if one is ready.
+fn next_part(events: &mut Events) -> Option<Bytes> {
     let mut context = Context::from_waker(Waker::noop());
     let Poll::Ready(Some(Ok(frame))) = Pin::new(events).poll_frame(&mut context) else {
         return None;
     };
     Some(frame.into_data().unwrap())
+}
+
+/// The next event of the body, of one or more parts, if one is in the
+/// channel.
+fn next_bytes(events: &mut Events) -> Option<Bytes> {
+    let first = next_part(events)?;
+    if first.ends_with(b"\n\n") {
+        // One part: the bytes that the feed sent, not a copy.
+        return Some(first);
+    }
+    let mut data = first.to_vec();
+    while !data.ends_with(b"\n\n")
+        && let Some(part) = next_part(events)
+    {
+        data.extend_from_slice(&part);
+    }
+    Some(Bytes::from(data))
 }
 
 fn next_chunk(events: &mut Events) -> Option<String> {
@@ -1448,6 +1465,33 @@ fn prune_ends_a_client_that_had_no_room_for_the_limit() {
         std::str::from_utf8(&end).unwrap(),
         "id: 0/1\nevent: error\ndata: \"the client did not read an event for 30 s\"\n\n"
     );
+}
+
+/// A client that reads one long event slowly takes a part of it now and
+/// then. Each part resets the time, though the next event waits in the
+/// channel. A client that then stops reading is ended.
+#[test]
+fn prune_keeps_a_client_that_reads_a_long_event_slowly() {
+    let runtime = crate::runtime().unwrap();
+    let _entered = runtime.enter();
+    let base = answered(1, vec![row(0, Datum::Int(1), 1, 100, 1)]);
+    let (mut slow, mut slow_events) = subscriber(&base);
+    slow.deadline = Instant::now() + Duration::from_secs(3600);
+    next_chunk(&mut slow_events).unwrap();
+    let long = Bytes::from(vec![b'x'; 3 * events::SLICE]);
+    slow.sender.try_send(long).unwrap();
+    assert_eq!(next_part(&mut slow_events).unwrap().len(), events::SLICE);
+    slow.sender.try_send(event("patch", Lsn(1), "{}")).unwrap();
+
+    let first = Instant::now() - Duration::from_secs(1);
+    let mut subscribers = vec![slow];
+    prune(&mut subscribers, first);
+    next_part(&mut slow_events).unwrap();
+    assert!(!subscribers[0].sender.has_room(), "the patch still waits");
+    prune(&mut subscribers, first + STALLED);
+    assert_eq!(subscribers.len(), 1);
+    prune(&mut subscribers, Instant::now() + STALLED);
+    assert!(subscribers.is_empty());
 }
 
 /// A client that reads, though slowly, is not ended: room again resets

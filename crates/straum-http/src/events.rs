@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use hyper::body::{Body, Bytes, Frame};
@@ -15,20 +16,33 @@ use tokio::sync::mpsc::{
     self,
     error::{SendError, TrySendError},
 };
+use tokio::time::Instant;
 
 /// The chunks that the channel holds: one, so a slow client receives
 /// fewer events (ADR-0022).
 const CHUNKS_IN_FLIGHT: usize = 1;
 
-/// A body that hyper reads from the channel, one chunk at a time.
+/// The most bytes of a chunk that the body gives hyper at a time. hyper
+/// takes the next part only when it has sent most of the last one. So
+/// the time of the last part shows that a client reads a long event.
+pub(crate) const SLICE: usize = 64 * 1024;
+
+/// When the body last gave hyper a part of a chunk.
+type ReadAt = Arc<Mutex<Instant>>;
+
+/// A body that hyper reads from the channel, one part at a time.
 pub(crate) struct Events {
     receiver: mpsc::Receiver<Sent>,
     finished: bool,
+    /// The part of the chunk that hyper did not take yet.
+    rest: Bytes,
+    read_at: ReadAt,
 }
 
 /// The end of the channel that the task sends the chunks into.
 pub(crate) struct Sender {
     sender: mpsc::Sender<Sent>,
+    read_at: ReadAt,
 }
 
 /// One message in the channel.
@@ -54,11 +68,14 @@ impl Error for Broken {}
 /// A channel with a sender at one end and a body at the other end.
 pub(crate) fn channel() -> (Sender, Events) {
     let (sender, receiver) = mpsc::channel(CHUNKS_IN_FLIGHT);
+    let read_at = Arc::new(Mutex::new(Instant::now()));
     let events = Events {
         receiver,
         finished: false,
+        rest: Bytes::new(),
+        read_at: Arc::clone(&read_at),
     };
-    (Sender { sender }, events)
+    (Sender { sender, read_at }, events)
 }
 
 impl Sender {
@@ -76,6 +93,11 @@ impl Sender {
     /// Whether the channel has room for a chunk: hyper took the last one.
     pub(crate) fn has_room(&self) -> bool {
         self.sender.capacity() > 0
+    }
+
+    /// When the body last gave hyper a part of a chunk.
+    pub(crate) fn read_at(&self) -> Instant {
+        *self.read_at.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the body is gone, because the client closed the
@@ -99,21 +121,28 @@ impl Body for Events {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Broken>>> {
-        if self.finished {
-            return Poll::Ready(None);
-        }
-        let Poll::Ready(sent) = self.receiver.poll_recv(context) else {
-            return Poll::Pending;
-        };
-        match sent {
-            Some(Sent::Chunk(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-            Some(Sent::Last(last)) => {
-                self.finished = true;
-                Poll::Ready(Some(Ok(Frame::data(last))))
+        if self.rest.is_empty() {
+            if self.finished {
+                return Poll::Ready(None);
             }
-            // The sender is gone with no last chunk: it panicked or stopped.
-            None => Poll::Ready(Some(Err(Broken))),
+            let Poll::Ready(sent) = self.receiver.poll_recv(context) else {
+                return Poll::Pending;
+            };
+            match sent {
+                Some(Sent::Chunk(chunk)) => self.rest = chunk,
+                Some(Sent::Last(last)) => {
+                    self.finished = true;
+                    self.rest = last;
+                }
+                // The sender is gone with no last chunk: it panicked or
+                // stopped.
+                None => return Poll::Ready(Some(Err(Broken))),
+            }
         }
+        let part = self.rest.len().min(SLICE);
+        let part = self.rest.split_to(part);
+        *self.read_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        Poll::Ready(Some(Ok(Frame::data(part))))
     }
 }
 

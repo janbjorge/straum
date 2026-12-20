@@ -71,10 +71,10 @@ use patch::{
 /// sets the final value.
 const GAP: Duration = Duration::from_millis(250);
 
-/// How long a client may have no room for an event, with no break,
-/// before the feed ends it. A client that does not read holds the
-/// feed at its old rows, which each run reads from. A test sets the
-/// time by the argument of `prune`.
+/// How long a client may have no room for an event, and read no part
+/// of an event, with no break, before the feed ends it. A client that
+/// does not read holds the feed at its old rows, which each run reads
+/// from. A test sets the time by the argument of `prune`.
 const STALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// The data of the `error` event of a client that stalled, as JSON.
@@ -313,14 +313,17 @@ struct Subscriber {
 
 impl Subscriber {
     /// Whether the client has had no room since [`STALL_LIMIT`] before
-    /// `now`, with no break. A call that finds room clears the time.
+    /// `now`, with no break, and read no part of an event in that time.
+    /// A call that finds room clears the time.
     fn stalled(&mut self, now: Instant) -> bool {
         if self.sender.has_room() {
             self.stalled_since = None;
             return false;
         }
         let since = *self.stalled_since.get_or_insert(now);
-        now.duration_since(since) >= STALL_LIMIT
+        // A client that reads a long event slowly still reads.
+        let since = since.max(self.sender.read_at());
+        now.saturating_duration_since(since) >= STALL_LIMIT
     }
 
     /// Sends the last event, `end` or `error`, from a task of its own,
