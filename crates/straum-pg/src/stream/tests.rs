@@ -218,6 +218,19 @@ fn past_the_stream_memory_the_stream_fails() {
     );
 }
 
+/// While the tables load an empty queue takes a transaction at the byte
+/// limit of the decoder, though its commit counts more bytes than its
+/// changes. A second such commit still fails the stream.
+#[test]
+fn while_loading_an_empty_queue_takes_a_transaction_at_the_limit() {
+    let wide = || commit_with_text(&"x".repeat(1_000));
+    let limit = wide().changes.iter().map(decode::footprint).sum();
+    let (_stream, mut thread) = ends(limit);
+    assert!(thread.deliver(Ok(wide())).unwrap());
+    let error = thread.deliver(Ok(wide())).unwrap_err();
+    assert!(matches!(error, Error::StreamMemory { .. }), "{error}");
+}
+
 /// Once the writer takes its first commit the queue's bounds hold
 /// again: the thread may queue more of a backlog from the load only
 /// once the writer has taken it below them, in commits and in changes.

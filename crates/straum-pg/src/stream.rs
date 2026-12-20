@@ -366,14 +366,15 @@ impl StreamThread {
     }
 
     /// Whether an item of `size` may be queued now. While the tables load
-    /// it may, unless it takes the queue past `--max-stream-memory`; after,
-    /// only within the queue's bounds in commits, changes and bytes.
+    /// it may, unless it takes a queue that is not empty past
+    /// `--max-stream-memory`. After, only within the queue's bounds in
+    /// commits, changes and bytes.
     fn room(&self, size: Size) -> Result<Room, Error> {
         let shared = &self.shared;
         if shared.loading.load(Ordering::Acquire) {
             let queued = shared.queued_bytes.load(Ordering::Acquire);
             let held = queued.saturating_add(size.bytes);
-            if held > self.max_stream_memory {
+            if queued != 0 && held > self.max_stream_memory {
                 let limit = self.max_stream_memory;
                 return Err(Error::StreamMemory { held, limit });
             }
