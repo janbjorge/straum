@@ -5,7 +5,8 @@
 use straum_disk::{HEADER, Problem, ReadError, Unsupported};
 
 use crate::reference::RawFile;
-use crate::{ID, corrupt, header, read};
+use crate::{ID, Section, corrupt, cut, header, read, write};
+use straum_disk::Criticality;
 
 fn unsupported(raw: &RawFile, known: &[u32]) -> Unsupported {
     match read(&raw.encode(), known) {
@@ -39,16 +40,53 @@ fn another_version_is_unsupported() {
 }
 
 /// A critical section with an unknown tag is unsupported. The same
-/// section with its tag known reads.
+/// section with its tag known reads. An unknown optional section is
+/// skipped. Tag `u32::MAX` and a section with no payload are no
+/// different. An outcome is the payload that the reader gives, or the
+/// tag of the unsupported section.
 #[test]
 fn an_unknown_critical_section_is_unsupported() {
-    let raw = RawFile::new(ID, &header()).section(9, 1, &[b"cells"]);
-    assert_eq!(
-        unsupported(&raw, &[]),
-        Unsupported::CriticalSection { index: 1, tag: 9 }
+    use Criticality::{Critical, Optional};
+    type Row = (
+        u32,
+        Criticality,
+        &'static [u8],
+        bool,
+        Result<&'static [u8], u32>,
     );
-    let file = read(&raw.encode(), &[9]).expect("reads");
-    assert_eq!(file.sections[0].frames, vec![b"cells".to_vec()]);
+    let rows: [Row; 7] = [
+        (9, Critical, b"cells", true, Ok(b"cells")),
+        (9, Critical, b"cells", false, Err(9)),
+        (u32::MAX, Critical, b"payload", true, Ok(b"payload")),
+        (u32::MAX, Critical, b"payload", false, Err(u32::MAX)),
+        (u32::MAX, Optional, b"payload", false, Ok(b"")),
+        (9, Critical, b"", false, Err(9)),
+        (9, Optional, b"", false, Ok(b"")),
+    ];
+    for (tag, criticality, payload, known, expected) in rows {
+        let frames = cut(payload, 3);
+        let bytes = write(
+            ID,
+            &header(),
+            &[Section {
+                tag,
+                criticality,
+                frames,
+            }],
+        );
+        let tags = [tag];
+        let found = match read(&bytes, if known { &tags } else { &[] }) {
+            Ok(file) => Ok(file
+                .sections
+                .iter()
+                .flat_map(|section| section.frames.concat())
+                .collect()),
+            Err(ReadError::Unsupported(Unsupported::CriticalSection { index: 1, tag })) => Err(tag),
+            Err(error) => panic!("tag {tag}, {criticality:?}, known {known}: {error}"),
+        };
+        let message = format!("tag {tag}, {criticality:?}, known {known}");
+        assert_eq!(found, expected.map(<[u8]>::to_vec), "{message}");
+    }
 }
 
 /// An optional section with an unknown tag is skipped, and the file reads.
