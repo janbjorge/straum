@@ -58,6 +58,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The SQLSTATE of a statement that gave up at `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+/// Whether `code`, the SQLSTATE of a server error, is a lock timeout.
+pub fn is_lock_timeout(code: &str) -> bool {
+    code == LOCK_NOT_AVAILABLE
+}
+
+impl Error {
+    /// Whether the server ended a statement at its `lock_timeout`.
+    pub fn is_lock_timeout(&self) -> bool {
+        matches!(self, Error::Server { code, .. } if is_lock_timeout(code))
+    }
+}
+
 /// An open connection. `Drop` calls `PQfinish`, which sends Terminate:
 /// PostgreSQL then ends the session, and its temporary slot, at once.
 pub struct Connection {

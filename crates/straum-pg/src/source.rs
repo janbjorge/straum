@@ -76,8 +76,6 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// `ALTER TABLE` holds its lock until it commits. The writer reads the
 /// WAL each second.
 const CHECK_LOCK_WAIT: Duration = Duration::from_millis(200);
-/// The SQLSTATE of a statement that gave up at `lock_timeout`.
-const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// `XLOG_BLCKSZ`, the size of a WAL page.
 const WAL_PAGE_SIZE: u64 = 8192;
 /// `SizeOfXLogShortPHD`: the header of a WAL page, past the first page
@@ -458,35 +456,27 @@ pub(crate) fn read_in_time(
     settings: &Settings,
     after: AfterRead,
 ) -> Result<Tables, Error> {
-    connection.execute(&format!("SET lock_timeout = '{}s'", LOCK_WAIT.as_secs()))?;
-    let read = catalog::read(
-        connection,
-        spec,
-        &settings.publication,
-        settings.replication,
-    );
-    let tables = match read {
-        Ok(tables) => tables,
-        Err(error) => {
-            return Err(name_locked(error, connection, spec, &settings.publication));
-        }
-    };
-    if after == AfterRead::HoldTables
-        && let Err(error) = hold_tables(connection, &tables)
-    {
-        return Err(name_locked(error, connection, spec, &settings.publication));
-    }
-    connection.execute("SET lock_timeout = 0")?;
-    Ok(tables)
+    connection.with_lock_timeout(LOCK_WAIT, |connection| {
+        let read = catalog::read(
+            connection,
+            spec,
+            &settings.publication,
+            settings.replication,
+        )
+        .and_then(|tables| {
+            if after == AfterRead::HoldTables {
+                hold_tables(connection, &tables)?;
+            }
+            Ok(tables)
+        });
+        read.map_err(|error| name_locked(error, connection, spec, &settings.publication))
+    })
 }
 
 /// `error`, or, when it gave up at the lock timeout, the spec tables and
 /// the tables of `publication` that another session locks against a read.
 fn name_locked(error: Error, connection: &mut Connection, spec: &Spec, publication: &str) -> Error {
-    let Error::Server { code, .. } = &error else {
-        return error;
-    };
-    if code != LOCK_NOT_AVAILABLE {
+    if !error.is_lock_timeout() {
         return error;
     }
     // The failed statement ended any transaction; the locks read outside.
@@ -923,7 +913,7 @@ fn read_wal_and_check(
         // A lock held on a published table stops the check of the
         // publication's tables, never the reading: the next reading checks
         // again. The checks that read no table found nothing.
-        Err(Error::Server { code, .. }) if code == LOCK_NOT_AVAILABLE => {
+        Err(error) if error.is_lock_timeout() => {
             connection.execute("ROLLBACK")?;
         }
         Err(error) => return Err(error),

@@ -18,7 +18,9 @@ use super::references::*;
 use super::support::*;
 use crate::Dsn;
 use crate::decode::Decoder;
-use crate::source::{Replication, WAL_READ_TIMEOUT, plain, read_wal};
+use crate::source::{
+    AfterRead, Replication, Settings, WAL_READ_TIMEOUT, plain, read_in_time, read_wal,
+};
 use crate::stream::{REPORT_INTERVAL, Stream};
 use crate::wire::{CONNECT_TIMEOUT, Connection, ConnectionKind, TCP_TIMES};
 
@@ -800,6 +802,40 @@ fn a_slot_row_that_does_not_read_is_no_wal_position() {
     let reading = plain(&mut connection, &server.dsn).unwrap();
     let error = read_wal(reading, "straum", Lsn(0)).unwrap_err().to_string();
     assert_eq!(error, "PostgreSQL sent no WAL position for slot straum");
+}
+
+/// A catalog read that fails still resets the lock timeout, for a later
+/// statement on the connection waits on no lock timeout.
+#[test]
+fn a_failed_catalog_read_resets_the_lock_timeout() {
+    let mut failed = error_response("42P01", "relation does not exist");
+    failed.extend(message(b'Z', b"I"));
+    // Each part waits for the query that it answers: libpq drops what it
+    // gets while it is idle.
+    let pause = Duration::from_millis(100);
+    let server = scripted(vec![
+        now(set_done()),
+        later(pause, failed),
+        later(pause, set_done()),
+    ]);
+    let mut connection = Connection::connect(&server.dsn, ConnectionKind::Sql).unwrap();
+    let spec = straum_notation::parse(&SPEC.replace("$S", "p")).unwrap();
+    let settings = Settings::new(
+        server.dsn.clone(),
+        "straum",
+        ROW_LIMIT,
+        Replication::Logical,
+        STREAM_MEMORY,
+    );
+    let error = read_in_time(&mut connection, &spec, &settings, AfterRead::Nothing).unwrap_err();
+    assert!(!error.is_lock_timeout(), "{error}");
+    drop(connection);
+    let received = String::from_utf8_lossy(&server.received.join().unwrap()).into_owned();
+    let set = received
+        .find("SET lock_timeout = '5000ms'")
+        .expect(&received);
+    let reset = received.find("SET lock_timeout = 0").expect(&received);
+    assert!(set < reset, "{received:?}");
 }
 
 #[test]

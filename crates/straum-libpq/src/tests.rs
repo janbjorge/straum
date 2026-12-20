@@ -186,6 +186,18 @@ fn each_error_says_what_stopped() {
     }
 }
 
+#[test]
+fn only_the_lock_timeout_sqlstate_is_a_lock_timeout() {
+    let server = |code: &str| Error::Server {
+        code: code.to_owned(),
+        message: "x".to_owned(),
+    };
+    assert!(server("55P03").is_lock_timeout());
+    assert!(!server("57014").is_lock_timeout());
+    assert!(!Error::TimedOut.is_lock_timeout());
+    assert!(!Error::Libpq("55P03".to_owned()).is_lock_timeout());
+}
+
 /// libpq takes a URL, `key=value` pairs, quotes, several hosts, a Unix
 /// socket, a service and the empty string, which leaves each key to it.
 /// `Debug` shows no part of the string.

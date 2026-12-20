@@ -71,6 +71,13 @@ pub(crate) enum Error {
     Stopped,
 }
 
+impl Error {
+    /// Whether the server ended a statement at its `lock_timeout`.
+    pub(crate) fn is_lock_timeout(&self) -> bool {
+        matches!(self, Error::Server { code, .. } if straum_libpq::is_lock_timeout(code))
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Error {
         Error::Io(error)

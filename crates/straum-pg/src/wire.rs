@@ -159,6 +159,22 @@ impl Connection {
         Ok(self.0.rows(sql)?)
     }
 
+    /// Sets `lock_timeout` to `timeout`, runs `run`, and sets it back to 0 on
+    /// every exit. A failed `run` keeps its own error, and a reset that
+    /// fails then is no news: the connection is in an error state still.
+    pub(crate) fn with_lock_timeout<T>(
+        &mut self,
+        timeout: Duration,
+        run: impl FnOnce(&mut Connection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.execute(&format!("SET lock_timeout = '{}ms'", timeout.as_millis()))?;
+        let result = run(self);
+        let reset = self.execute("SET lock_timeout = 0");
+        let value = result?;
+        reset?;
+        Ok(value)
+    }
+
     /// Runs a `COPY ... TO STDOUT`, calling `each` with every `CopyData` as
     /// it comes, so a load holds one message of the table at a time. After
     /// an error the connection is mid-copy; drop it.
