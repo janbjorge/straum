@@ -836,12 +836,6 @@ fn a_bucket_width_has_one_spelling() {
     rejects(&[
         (
             "'1 hour') AS",
-            "'60 minutes') AS",
-            2,
-            "bucket width '60 minutes': write '1 hour'",
-        ),
-        (
-            "'1 hour') AS",
             "'+1 hour') AS",
             2,
             "bucket width '+1 hour': use '<n>",

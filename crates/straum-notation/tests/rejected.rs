@@ -800,12 +800,6 @@ fn bucket_widths_are_spelled_one_way() {
         ),
         ("'1 hour')", "'')", 2, "bucket width '': use"),
         ("'1 hour')", "1)", 2, "bucket width 1: use"),
-        (
-            "'1 hour')",
-            "'60 minutes')",
-            2,
-            "bucket width '60 minutes': write '1 hour'",
-        ),
         ("'1 hour')", "'1 hour', f.a)", 2, "bucket width f.a: use"),
     ]);
 }

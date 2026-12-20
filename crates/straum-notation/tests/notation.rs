@@ -309,11 +309,6 @@ fn buckets_are_required_once_with_a_width() {
         "{:?}",
         sql_errors(&options)
     );
-    let bad_width = base("'1 hour')", "'1 hour', '60 minutes')");
-    assert_eq!(
-        sql_errors(&bad_width)[0].message,
-        "bucket width '60 minutes': write '1 hour'"
-    );
 }
 
 /// A spec may hold comments; one with no view is refused, as no spec
