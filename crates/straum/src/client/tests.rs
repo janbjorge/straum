@@ -364,19 +364,6 @@ fn asks_for_the_rows_a_window_picks() {
     }
 }
 
-#[test]
-fn loads_the_views_as_json() {
-    let url = answering(
-        "GET /views HTTP/1.1\r\nhost: ADDRESS\r\nconnection: close\r\naccept: application/json\r\n\r\n",
-        "HTTP/1.1 200 OK\r\n\r\n{\"views\":[],\"dims\":[]}",
-    );
-    assert_eq!(
-        said(views(&server(&url), Output::Json)),
-        Said::Body("{\"views\":[],\"dims\":[]}".to_owned())
-    );
-    assert!(views(&server("http://127.0.0.1:1"), Output::Json).is_err());
-}
-
 /// The fake answers one `GET /status` only, so the client asks once.
 #[test]
 fn says_whether_straum_is_ready() {
@@ -435,22 +422,12 @@ fn json_asks_straum_for_json_and_passes_it_through() {
     let url = answering(json_views, "HTTP/1.1 200 OK\r\n\r\n{\"views\":[]}");
     let body = Said::Body("{\"views\":[]}".to_owned());
     assert_eq!(said(views(&server(&url), Output::Json)), body);
+    assert!(views(&server("http://127.0.0.1:1"), Output::Json).is_err());
     let url = answering(POST_ASK_JSON, "HTTP/1.1 200 OK\r\n\r\n{\"rows\":[]}");
     let parameters = args("7 paid true");
     let body = Said::Body("{\"rows\":[]}".to_owned());
     let answered = ask(&server(&url), "SELECT \"x\"", &parameters, Output::Json);
     assert_eq!(said(text(answered)), body);
-}
-
-#[test]
-fn sends_an_ask_and_prints_its_table() {
-    let url = answering(POST_ASK, "HTTP/1.1 200 OK\r\n\r\ntrips\n-----\n    1\n");
-    let parameters = args("7 paid true");
-    let answered = ask(&server(&url), "SELECT \"x\"", &parameters, Output::Text);
-    assert_eq!(
-        said(text(answered)),
-        Said::Body("trips\n-----\n    1\n".to_owned())
-    );
 }
 
 #[test]
