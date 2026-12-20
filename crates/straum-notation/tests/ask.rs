@@ -806,23 +806,32 @@ fn having_takes_one_spelling() {
 fn an_operator_has_one_spelling() {
     let three = [Literal::Int(JAN), Literal::Int(FEB), Literal::Int(7)];
     let range = "bucket >= $1 AND bucket < $2";
-    for (written, error) in [
+    for (written, corrected, error) in [
         (
             format!("SELECT trips FROM t WHERE kind == $3 AND {range}"),
+            format!("SELECT trips FROM t WHERE kind = $3 AND {range}"),
             "line 1: write = for equal, not ==",
         ),
         (
             format!("SELECT trips FROM t WHERE {range} HAVING trips == $3"),
+            format!("SELECT trips FROM t WHERE {range} HAVING trips = $3"),
             "line 1: write = for equal, not ==",
         ),
         (
             format!("SELECT trips FROM t WHERE done_at NOTNULL AND {range}"),
+            format!("SELECT trips FROM t WHERE done_at IS NOT NULL AND {range}"),
             "line 1: write IS NOT NULL, not NOTNULL",
         ),
     ] {
         assert_eq!(errors(&written, &three), [error], "{written}");
-        let one = written.replace("==", "=");
-        assert!(one == written || parse_ask(&one, &three).is_ok(), "{one}");
+        // The corrected form no longer meets this error. An ask may still
+        // meet another, as the `IS NOT NULL` filter does.
+        let found = parse_ask(&corrected, &three)
+            .err()
+            .map(|refused| strings(&refused));
+        let spelling = error.trim_start_matches("line 1: ");
+        let found = found.unwrap_or_default();
+        assert!(!any_contains(&found, spelling), "{corrected}: {found:?}");
     }
 }
 
