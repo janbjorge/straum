@@ -53,7 +53,7 @@ rules apply:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--url URL` | `STRAUM_URL`, else `http://127.0.0.1:8080` | Where Straum serves HTTP, as `http://HOST:PORT`. The port is not optional, and a user name is not allowed. An empty `STRAUM_URL` counts as unset. |
+| `--url URL` | `STRAUM_URL`, else `http://127.0.0.1:8080` | Where Straum serves HTTP, as `http://HOST:PORT`. The port is not optional, and a user name is not allowed. For a URL of a different form, also in `STRAUM_URL`, `straum` exits with 2 before it sends a request. An empty `STRAUM_URL` counts as unset. |
 | `--timeout SECONDS` | `10` | How long each request may take, from 1 to 86400. |
 
 The URL reaches Straum directly: plain HTTP, no TLS, and no proxy that

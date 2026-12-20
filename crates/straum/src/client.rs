@@ -468,7 +468,7 @@ fn json_string(text: &str) -> String {
 
 /// The `HOST:PORT` of an `http://HOST:PORT` URL, which may end in `/`. A
 /// URL with no port, no host or a sign-in part has none.
-fn address_of(url: &str) -> Option<&str> {
+pub(crate) fn address_of(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("http://")?;
     let address = rest.trim_end_matches('/');
     // A sign-in part is not for the socket, and a port is needed.

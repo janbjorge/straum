@@ -118,6 +118,23 @@ fn a_flag_wins_over_its_variable() {
     assert_eq!(run.max_memory, Some(1 << 30));
 }
 
+/// A URL that is not `http://HOST:PORT` is a usage error before a request,
+/// and the error names `--url` or `STRAUM_URL`, where the URL came from.
+#[test]
+fn a_bad_url_is_a_usage_error_that_names_its_source() {
+    let takes = "takes http://HOST:PORT with a port, not \"localhost:8080\"";
+    for (command, query) in [("status", ""), ("views", ""), ("shell", ""), ("ask", " q")] {
+        let line = format!("{command} --url localhost:8080{query}");
+        let error = usage_with(&line, &Environment::default());
+        assert_eq!(error, format!("--url {takes}"), "{line}");
+        let line = format!("{command}{query}");
+        let error = usage_with(&line, &with_url("localhost:8080"));
+        assert_eq!(error, format!("STRAUM_URL {takes}"), "{line}");
+    }
+    assert!(command_of(&args("status --url http://straum:8080/")).is_ok());
+    assert!(command(&args("status"), &with_url("http://straum:8080")).is_ok());
+}
+
 /// A bad value in a variable is a usage error, as on the line, and the
 /// error names the variable.
 #[test]

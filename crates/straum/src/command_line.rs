@@ -14,7 +14,7 @@ use straum_app::Limits;
 use straum_domain::closest;
 use straum_pg::Replication;
 
-use crate::client::{Output, Server, TIMEOUT};
+use crate::client::{Output, Server, TIMEOUT, address_of};
 use crate::help::{
     ASK_HELP, CHECK_HELP, HELP, INSPECT_HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP,
     VIEWS_HELP,
@@ -1057,10 +1057,21 @@ impl Flags {
     }
 
     /// `--url`, else `default`, which the environment may have set, and
-    /// `--timeout`.
+    /// `--timeout`. A bad URL is a usage error, so it exits with 2 as a
+    /// bad flag does. The default of the code is good, so a bad URL
+    /// without `--url` came from `STRAUM_URL`.
     fn server(&self, default: &str) -> Result<Server, UsageError> {
+        let url = self.text_or(URL_FLAG, default);
+        if address_of(&url).is_none() {
+            let on_line = self.value(URL_FLAG).is_some();
+            return Err(UsageError::BadValue {
+                flag: if on_line { URL_FLAG } else { URL_VARIABLE },
+                takes: "http://HOST:PORT with a port",
+                value: url,
+            });
+        }
         Ok(Server {
-            url: self.text_or(URL_FLAG, default),
+            url,
             timeout: self.parsed(TIMEOUT_FLAG, TIMEOUT, timeout, TIMEOUT_TAKES)?,
         })
     }
