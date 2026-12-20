@@ -284,13 +284,5 @@ GRANT SELECT ON "a"."t" TO "r";
 -- ALTER ROLE "r" BYPASSRLS;
 "#
         );
-        for absent in [
-            "REPLICATION",
-            "PUBLICATION",
-            "REPLICA IDENTITY",
-            "wal_level",
-        ] {
-            assert!(!sql.contains(absent), "{absent}: {sql}");
-        }
     }
 }
