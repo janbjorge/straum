@@ -144,14 +144,8 @@ impl Built {
                 Pick::Rank(fraction),
             ) => {
                 let rank = rank_of(fraction, *total);
-                let mut reached = 0;
-                for (offset, &count) in (0_i64..).zip(counts.iter()) {
-                    reached += count;
-                    if reached >= rank {
-                        return Value::Int(least.wrapping_add(offset).into());
-                    }
-                }
-                unreachable!("the rank is at most the count of the entries")
+                let offset = pick_rank(rank, (0_i64..).zip(counts.iter().copied()));
+                Value::Int(least.wrapping_add(offset).into())
             }
             // The first of those tied is the least value.
             (Built::Histogram { least, counts, .. }, Pick::Mode) => {
@@ -293,11 +287,17 @@ fn percentile_in_order(fraction: f64, counts: &ValueCounts) -> Value {
         return Value::Null;
     }
     let rank = rank_of(fraction, total);
+    Value::Int(pick_rank(rank, counts.iter().map(|entry| (entry.value, entry.count))).into())
+}
+
+/// The value whose running count first reaches the 1-based `rank`, over
+/// `entries` of a value and its count in value order.
+fn pick_rank<V>(rank: u64, entries: impl Iterator<Item = (V, u64)>) -> V {
     let mut reached = 0;
-    for entry in counts.iter() {
-        reached += entry.count;
+    for (value, count) in entries {
+        reached += count;
         if reached >= rank {
-            return Value::Int(entry.value.into());
+            return value;
         }
     }
     unreachable!("the rank is at most the count of the entries")
@@ -383,7 +383,7 @@ mod tests {
         if total == 0 {
             return Value::Null;
         }
-        let rank = fraction.rank(total);
+        let rank = rank_of(fraction.to_f64(), total);
         let mut reached = 0;
         for entry in sorted {
             reached += entry.count;

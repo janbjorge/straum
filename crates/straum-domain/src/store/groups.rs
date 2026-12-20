@@ -7,6 +7,8 @@
 //! before it counts as none. Each group keeps its key numbers, from which
 //! the answer reads its key values, in their order.
 
+use std::ops::{BitAnd, BitOr, Shl};
+
 use crate::hash::{FastMap, FastSet};
 use crate::rollup::{Cells, Rollup};
 use crate::value::{ColumnType, Datum};
@@ -296,7 +298,7 @@ impl Groups {
             }
         }
         if new_time_key {
-            self.before = u32::try_from(self.made).expect("fewer groups than cells");
+            self.before = group_number(self.made);
             match &mut self.index {
                 GroupIndex::Dense(_) => {}
                 GroupIndex::Sparse1(map) => map.clear(),
@@ -373,7 +375,7 @@ impl Groups {
 
     /// The group `numbers` names, made if new.
     pub(super) fn insert(&mut self) -> u32 {
-        let next = u32::try_from(self.len()).expect("fewer groups than cells");
+        let next = group_number(self.len());
         let group = match &mut self.index {
             GroupIndex::Dense(table) => {
                 let mut at = 0;
@@ -440,7 +442,7 @@ impl Groups {
     // 509,200 groups, answers in 80 ms where sorting its rows by their key
     // values took 118.
     pub(super) fn in_key_order(&self, by: &[Grouping<'_>], rollup: &Rollup) -> Vec<u32> {
-        let made = u32::try_from(self.made).expect("fewer groups than cells");
+        let made = group_number(self.made);
         if self.made <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
             // Zero, one, or time-only groups already sit in key order.
             return (1..=made).collect();
@@ -457,7 +459,7 @@ impl Groups {
         rollup: &Rollup,
         subset: &[u32],
     ) -> Vec<u32> {
-        let count = u32::try_from(subset.len()).expect("fewer groups than cells");
+        let count = group_number(subset.len());
         if subset.len() <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
             return (1..=count).collect();
         }
@@ -546,10 +548,10 @@ fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
         bits = bits.saturating_add(width);
     }
     if bits <= u64::BITS {
-        return packed_order_u64(made_numbers, ranks, &widths, made);
+        return packed_order::<u64>(made_numbers, ranks, &widths, made);
     }
     if bits <= u128::BITS {
-        return packed_order_u128(made_numbers, ranks, &widths, made);
+        return packed_order::<u128>(made_numbers, ranks, &widths, made);
     }
     // Stores the places of each group in order, with `ranks.len()` places per group.
     let mut places = Vec::with_capacity(made_numbers.len());
@@ -561,44 +563,37 @@ fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
     in_place_order(&places, ranks.len(), made)
 }
 
-/// Returns groups 1 to `made` in the order of their key ranks, packed into `u64`.
-fn packed_order_u64(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made: u32) -> Vec<u32> {
+/// Returns groups 1 to `made` in the order of their key ranks, packed into `K`.
+fn packed_order<K>(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made: u32) -> Vec<u32>
+where
+    K: From<u32> + Copy + Ord + Shl<u32, Output = K> + BitOr<Output = K> + BitAnd<Output = K>,
+    u32: TryFrom<K>,
+{
     let mut packed = Vec::with_capacity(made as usize);
     for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
-        let mut key: u64 = 0;
+        let mut key = K::from(0);
         for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
             let place = key_ranks.place(number);
-            key = (key << width) | u64::from(place);
+            key = (key << width) | K::from(place);
         }
-        let group = u32::try_from(index + 1).expect("fewer groups than cells");
-        packed.push((key << GROUP_BITS) | u64::from(group));
+        let group = group_number(index + 1);
+        packed.push((key << GROUP_BITS) | K::from(group));
     }
     packed.sort_unstable();
     let mut order = Vec::with_capacity(packed.len());
     for key in packed {
-        order.push(u32::try_from(key & u64::from(u32::MAX)).expect("masked to u32"));
+        order.push(
+            u32::try_from(key & K::from(u32::MAX))
+                .ok()
+                .expect("masked to u32"),
+        );
     }
     order
 }
 
-/// Returns groups 1 to `made` in the order of their key ranks, packed into `u128`.
-fn packed_order_u128(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made: u32) -> Vec<u32> {
-    let mut packed = Vec::with_capacity(made as usize);
-    for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
-        let mut key: u128 = 0;
-        for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
-            let place = key_ranks.place(number);
-            key = (key << width) | u128::from(place);
-        }
-        let group = u32::try_from(index + 1).expect("fewer groups than cells");
-        packed.push((key << GROUP_BITS) | u128::from(group));
-    }
-    packed.sort_unstable();
-    let mut order = Vec::with_capacity(packed.len());
-    for key in packed {
-        order.push(u32::try_from(key & u128::from(u32::MAX)).expect("masked to u32"));
-    }
-    order
+/// The group number of the 1-based position `index`.
+pub(super) fn group_number(index: usize) -> u32 {
+    u32::try_from(index).expect("fewer groups than cells")
 }
 
 /// Groups 1 to `made` ordered by their key places, `key_count` a group,
@@ -669,7 +664,7 @@ fn assign_known(
 mod tests {
     use super::{
         DENSE, DENSE_FLOOR, GroupIndex, Grouping, Groups, Lookup, RankIndex, Ranks, Width,
-        bits_for, in_place_order, met_in, order_groups, packed_order_u64, packed_order_u128,
+        bits_for, in_place_order, met_in, order_groups, packed_order,
     };
     use crate::test_rng::Rng;
 
@@ -829,7 +824,7 @@ mod tests {
             let wanted = reference(&made_numbers, &ranks, made);
             assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
             assert_eq!(
-                packed_order_u64(&made_numbers, &ranks, &widths, made),
+                packed_order::<u64>(&made_numbers, &ranks, &widths, made),
                 wanted
             );
         }
@@ -844,7 +839,7 @@ mod tests {
             let wanted = reference(&made_numbers, &ranks, made);
             assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
             assert_eq!(
-                packed_order_u128(&made_numbers, &ranks, &widths, made),
+                packed_order::<u128>(&made_numbers, &ranks, &widths, made),
                 wanted
             );
         }

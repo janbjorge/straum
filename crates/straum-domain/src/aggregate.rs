@@ -81,15 +81,6 @@ impl Fraction {
         Some(Fraction { units, places })
     }
 
-    /// The 1-based position of the value `percentile_disc` gives among
-    /// `total`. PostgreSQL takes `ceil(fraction * total)` in float8, which
-    /// differs from exact math where the product falls near a whole number:
-    /// 0.07 of 100 is rank 8 there, not 7.
-    #[cfg(test)]
-    pub(crate) fn rank(self, total: u64) -> u64 {
-        rank_of(self.to_f64(), total)
-    }
-
     /// The f64 nearest the fraction, as PostgreSQL reads its text.
     #[expect(
         clippy::cast_precision_loss,
@@ -108,7 +99,10 @@ impl Fraction {
     }
 }
 
-/// The 1-based position of a preconverted `fraction` among `total`.
+/// The 1-based position of the value `percentile_disc` gives among
+/// `total` for a preconverted `fraction`. PostgreSQL takes
+/// `ceil(fraction * total)` in float8, which differs from exact math where
+/// the product falls near a whole number: 0.07 of 100 is rank 8 there, not 7.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -121,7 +115,7 @@ pub(crate) fn rank_of(fraction: f64, total: u64) -> u64 {
 
 #[cfg(test)]
 mod fraction_tests {
-    use super::{Fraction, rank_of};
+    use super::Fraction;
     use crate::test_rng::Rng;
 
     fn parsed(units: u64, places: u32) -> f64 {
@@ -156,7 +150,6 @@ mod fraction_tests {
         let fraction = Fraction::new(UNITS, 17).unwrap();
         let text = parsed(UNITS, 17);
         assert_eq!(fraction.to_f64().to_bits(), text.to_bits());
-        assert_eq!(fraction.rank(100), rank_of(fraction.to_f64(), 100));
         #[expect(clippy::cast_precision_loss, reason = "the loss is the point")]
         let divided = UNITS as f64 / 1e17;
         assert_ne!(divided.to_bits(), text.to_bits());

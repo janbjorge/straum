@@ -16,7 +16,7 @@ use crate::value::{Datum, Value};
 
 use super::ask::{HavingCheck, buckets, meets};
 use super::bound::{JoinRow, keep};
-use super::groups::{Grouping, Groups};
+use super::groups::{Grouping, Groups, group_number};
 use super::lookup::{ConditionCheck, JoinCheck, all_hold, all_hold_cell, has_impossible};
 use super::{AnswerRow, Cut, Window};
 
@@ -523,7 +523,7 @@ impl<'s> CellLoop<'s> {
                 finish_where(&mut measures, &checked, Which::Checked, place, &mut values);
             }
             if meets(&measures, place, &values, having) {
-                meeting.push(u32::try_from(place).expect("fewer groups than cells"));
+                meeting.push(group_number(place));
                 for &position in &checked_positions {
                     kept_values.push(mem::replace(&mut values[position], Value::Null));
                 }
