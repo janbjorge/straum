@@ -282,6 +282,7 @@ version:      0.18.1-dirty
 | `lag`, `WAL retained` | Against `--max-lag` and `--max-retained-wal`. The lag counts to the position Straum has caught up to: every commit up to there is applied, WAL that holds nothing for Straum included. On a quiet server it runs ahead of `applied`, which only a commit to the spec's tables moves. The reload mode has no slot, so no WAL is held for Straum there. |
 | `applying` | Commits and changes applied each second between the last two readings of PostgreSQL's WAL, about a second apart. With `lag`, it tells a Straum catching up from one falling further behind. Unknown in the stream's first second. |
 | `memory` | Resident memory at the last reading, about a second old, against `--max-memory` when it is set. Where neither `/proc/self/status` nor `ps` gives it, the line says it is unknown. |
+| `last save`, `save error` | Only with `--save-dir`, after a save. `last save` is the time of the last good save. `save error` says why the last save failed, and when. A good save clears it. A failed save does not change `ready`. |
 | `version` | The version of the Straum serving, as [`straum version`](#straum-version) prints it; builds from `just build` and `just taxi` name their commit as `git describe` does, and any other build outside a release says `0.0.0`. |
 
 A failure ends the process (architecture decision record ADR-0009), so

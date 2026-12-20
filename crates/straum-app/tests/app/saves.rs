@@ -391,15 +391,30 @@ fn a_failed_reload_save_keeps_serving_and_the_next_swap_saves() {
     let mut writer = reloading_saved(&database, &disk, Duration::ZERO);
     let first = database.borrow_mut().commit(vec![zone(1, "Bronx")]);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
+    let status = writer.app().status();
+    let saved = status.last_save.expect("a good save sets the time");
+    assert_eq!((status.save_error, status.save_error_at), (None, None));
     disk.0.lock().unwrap().full = true;
     let second = database.borrow_mut().commit(vec![zone(2, "Bronx")]);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(second));
     assert_eq!(disk.save().unwrap().lsn, first);
     answers_as_loaded(writer.app(), &database.borrow(), second);
+    // A failed save shows in the status, which stays ready.
+    let status = writer.app().status();
+    assert!(status.ready);
+    assert_eq!(status.last_save, Some(saved), "the last good save stays");
+    let error = status.save_error.expect("a failed save shows");
+    assert!(error.contains("the disk is full"), "{error}");
+    assert!(error.contains(&second.to_string()), "{error}");
+    assert!(status.save_error_at.is_some());
     disk.0.lock().unwrap().full = false;
     let third = database.borrow_mut().commit(vec![zone(3, "Bronx")]);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(third));
     assert_eq!(disk.save().unwrap().lsn, third);
+    // A good save clears the error and sets the time again.
+    let status = writer.app().status();
+    assert_eq!((status.save_error, status.save_error_at), (None, None));
+    assert!(status.last_save.unwrap() >= saved);
 }
 
 #[test]

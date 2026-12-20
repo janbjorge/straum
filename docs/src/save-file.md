@@ -506,7 +506,11 @@ The checks have these limits:
 In the reload mode, the writer saves after each swap, the first load
 included, and not at an interval. A save writes the store, the LSN of
 the store and its snapshot time. A save that fails keeps the old file,
-and Straum goes on. The log says each outcome, and a failed save says
+and Straum goes on. A failed save does not change `ready`, but
+`GET /status` shows it in `save_error` and `save_error_at` until a
+good save clears them. `last_save` gives the time of the last good
+save ([endpoints](asks.md#endpoints)). The log says each outcome, and a
+failed save says
 `the save at LSN failed:` and the error:
 
 ```text

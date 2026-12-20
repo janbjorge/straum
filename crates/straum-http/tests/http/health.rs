@@ -232,6 +232,22 @@ fn status_says_what_the_stream_applied() {
     server.stop();
 }
 
+/// A Straum with saves off has no save time and no save error: the
+/// JSON has the fields, null.
+#[test]
+fn status_has_the_save_fields_null_when_saves_are_off() {
+    let (mut writer, server) = started(writer());
+    writer.step().unwrap();
+    let reply = request(server.address, "GET", "/status", Some(JSON), "");
+    let json: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    for field in ["last_save", "save_error", "save_error_at"] {
+        assert!(json[field].is_null(), "{field}: {json}");
+    }
+    let text = call(server.address, "GET", "/status", "");
+    assert!(!text.body.contains("save"), "{}", text.body);
+    server.stop();
+}
+
 /// The `straum-ready` header of `GET /status` as text and as JSON.
 fn ready_headers(address: SocketAddr) -> [Option<String>; 2] {
     let as_text = call(address, "GET", "/status", "");

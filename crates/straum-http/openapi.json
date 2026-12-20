@@ -498,6 +498,9 @@
           "max_retained_wal_bytes",
           "resident_bytes",
           "max_memory_bytes",
+          "last_save",
+          "save_error",
+          "save_error_at",
           "version"
         ],
         "additionalProperties": false,
@@ -545,6 +548,20 @@
             "type": ["integer", "null"],
             "minimum": 0,
             "description": "The --max-memory limit, past which Straum stops; null without it."
+          },
+          "last_save": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When the last save of the store worked; null when saves are off or none worked yet."
+          },
+          "save_error": {
+            "type": ["string", "null"],
+            "description": "Why the last save failed; null when saves are off or the last save worked. A failed save leaves Straum ready."
+          },
+          "save_error_at": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When the last save failed; null when save_error is null."
           },
           "version": {
             "type": "string",

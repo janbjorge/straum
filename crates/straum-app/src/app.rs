@@ -221,6 +221,11 @@ pub(crate) struct Progress {
     /// The table loading now. `None` before the first and once every
     /// table is loaded or the load failed.
     pub(crate) loading: Option<Loading>,
+    /// When the last save of the store worked. `None` when saves are off
+    /// or none worked yet.
+    pub(crate) last_save: Option<SystemTime>,
+    /// Why the last save failed, and when. A good save clears it.
+    pub(crate) save_error: Option<(String, SystemTime)>,
 }
 
 /// Where a stream with every table loaded stands.
@@ -300,6 +305,14 @@ pub struct Status {
     /// The last reading of resident memory; `None` when nothing watches
     /// it.
     pub memory: Option<Memory>,
+    /// When the last save of the store worked. `None` when saves are
+    /// off or none worked yet.
+    pub last_save: Option<SystemTime>,
+    /// Why the last save failed. `None` when saves are off, or when the
+    /// last save worked. A failed save leaves Straum ready.
+    pub save_error: Option<String>,
+    /// When the last save failed. `None` when `save_error` is `None`.
+    pub save_error_at: Option<SystemTime>,
     pub limits: Limits,
 }
 
@@ -317,6 +330,8 @@ impl App {
                 last_advanced: None,
             })),
             progress: Arc::new(Mutex::new(Progress {
+                last_save: None,
+                save_error: None,
                 following: None,
                 loading: None,
             })),
@@ -460,6 +475,9 @@ impl App {
                 wal: None,
                 applying: None,
                 loading: self.loading(progress.loading.as_ref()),
+                last_save: progress.last_save,
+                save_error: progress.save_error.as_ref().map(|(text, _)| text.clone()),
+                save_error_at: progress.save_error.as_ref().map(|(_, at)| *at),
                 memory: self.memory.last(),
                 limits: self.limits,
             };
@@ -473,6 +491,9 @@ impl App {
             lag: Some(lag),
             wal: Some(following.wal),
             applying: following.applying.rate,
+            last_save: progress.last_save,
+            save_error: progress.save_error.as_ref().map(|(text, _)| text.clone()),
+            save_error_at: progress.save_error.as_ref().map(|(_, at)| *at),
             loading: None,
             memory: self.memory.last(),
             limits: self.limits,

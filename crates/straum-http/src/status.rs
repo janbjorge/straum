@@ -13,13 +13,17 @@
 //!  "wal_written": "16/C0000000", "wal_retained_bytes": 268435456,
 //!  "max_retained_wal_bytes": 4294967296,
 //!  "resident_bytes": 536870912, "max_memory_bytes": 2147483648,
+//!  "last_save": null, "save_error": null, "save_error_at": null,
 //!  "version": "0.12.0"}
 //! ```
 //!
 //! What is unknown until every table is loaded is null, as is a time past
 //! the year 9999, which only a broken clock gives. Memory is null where
 //! the system gives no figure; the limit is null when
-//! `--max-memory` is not set.
+//! `--max-memory` is not set. `last_save`, `save_error` and
+//! `save_error_at` are null when saves are off, and until a save worked
+//! or failed; a good save clears the error. A failed save leaves Straum
+//! ready.
 
 use std::fmt::Write as _;
 use std::time::SystemTime;
@@ -59,6 +63,17 @@ pub(crate) fn write(status: &Status) -> String {
     write_line(&mut out, "applying", &applying(status));
     write_line(&mut out, "WAL retained", &wal(status));
     write_line(&mut out, "memory", &memory(status.memory));
+    // Only when a save worked or failed: with saves off, no line.
+    if let Some(time) = status.last_save {
+        write_line(&mut out, "last save", &timestamp(time));
+    }
+    if let (Some(error), Some(at)) = (&status.save_error, status.save_error_at) {
+        write_line(
+            &mut out,
+            "save error",
+            &format!("{error}, at {}", timestamp(at)),
+        );
+    }
     write_line(&mut out, "version", VERSION);
     out
 }
@@ -116,6 +131,15 @@ pub(crate) fn json(status: &Status) -> Vec<u8> {
     };
     fields.push(format!("\"resident_bytes\":{resident}"));
     fields.push(format!("\"max_memory_bytes\":{max_memory}"));
+    fields.push(format!("\"last_save\":{}", time_or_null(status.last_save)));
+    fields.push(format!(
+        "\"save_error\":{}",
+        quoted_or_null(status.save_error.as_deref())
+    ));
+    fields.push(format!(
+        "\"save_error_at\":{}",
+        time_or_null(status.save_error_at)
+    ));
     fields.push(format!("\"version\":{}", quoted(VERSION)));
     format!("{{{}}}\n", fields.join(",")).into_bytes()
 }
@@ -260,6 +284,9 @@ mod tests {
                 resident_bytes: 512 << 20,
                 limit_bytes: Some(2 << 30),
             }),
+            last_save: None,
+            save_error: None,
+            save_error_at: None,
             limits: Limits {
                 max_lag: Duration::from_secs(30),
                 max_retained_wal: FOUR_GIBIBYTES,
@@ -328,9 +355,48 @@ memory:       512.0 MiB resident, at most 2048.0 MiB
             r#""commits_per_second":12,"changes_per_second":480,"wal_written":"16/C0000000","#,
             r#""wal_retained_bytes":268435456,"max_retained_wal_bytes":4294967296,"#,
             r#""resident_bytes":536870912,"max_memory_bytes":2147483648,"#,
+            r#""last_save":null,"save_error":null,"save_error_at":null,"#,
         );
         let expected = format!("{expected}\"version\":\"{VERSION}\"}}\n");
         assert_eq!(String::from_utf8(json(&status())).unwrap(), expected);
+    }
+
+    #[test]
+    fn says_when_the_last_save_worked_and_when_one_failed() {
+        let saved = UNIX_EPOCH + Duration::from_secs(JAN_2);
+        let good = Status {
+            last_save: Some(saved),
+            ..status()
+        };
+        assert!(write(&good).contains("last save:    2024-01-02T00:00:00Z\n"));
+        let json = json_of(&good);
+        assert_eq!(json["last_save"], "2024-01-02T00:00:00Z");
+        assert!(json["save_error"].is_null());
+        assert!(json["save_error_at"].is_null());
+        // A failed save is visible, and Straum stays ready.
+        let failed = Status {
+            save_error: Some("the save at 17/0 failed: the disk is full".to_owned()),
+            save_error_at: Some(saved + Duration::from_secs(60)),
+            ..good
+        };
+        let text = write(&failed);
+        assert!(text.starts_with("ready:        yes\n"), "{text}");
+        assert!(
+            text.contains(
+                "save error:   the save at 17/0 failed: the disk is full, at 2024-01-02T00:01:00Z\n"
+            ),
+            "{text}"
+        );
+        let json = json_of(&failed);
+        assert_eq!(json["ready"], true);
+        assert_eq!(json["last_save"], "2024-01-02T00:00:00Z");
+        assert_eq!(
+            json["save_error"],
+            "the save at 17/0 failed: the disk is full"
+        );
+        assert_eq!(json["save_error_at"], "2024-01-02T00:01:00Z");
+        // Saves off: no line.
+        assert!(!write(&status()).contains("save"));
     }
 
     #[test]

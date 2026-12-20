@@ -754,14 +754,25 @@ impl<S: Source> Writer<S> {
             origin: *origin,
             taken: *taken,
         };
-        let line = match saved.write(&save, &state.store) {
-            Ok(()) => format!(
-                "saved the store at {lsn} in {:.1} s",
-                clock.elapsed().as_secs_f64()
-            ),
-            Err(error) => format!("the save at {lsn} failed: {error}"),
-        };
+        let result = saved.write(&save, &state.store);
         drop(state);
+        let mut progress = self.app.progress();
+        let line = match result {
+            Ok(()) => {
+                progress.last_save = Some(SystemTime::now());
+                progress.save_error = None;
+                format!(
+                    "saved the store at {lsn} in {:.1} s",
+                    clock.elapsed().as_secs_f64()
+                )
+            }
+            Err(error) => {
+                let line = format!("the save at {lsn} failed: {error}");
+                progress.save_error = Some((line.clone(), SystemTime::now()));
+                line
+            }
+        };
+        drop(progress);
         (self.report)(&line);
     }
 

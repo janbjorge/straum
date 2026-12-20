@@ -377,6 +377,9 @@ fn status(applied: Option<u64>) -> Status {
         applying: None,
         loading: None,
         memory: None,
+        last_save: None,
+        save_error: None,
+        save_error_at: None,
         limits: straum_app::Limits {
             max_lag: Duration::from_secs(30),
             max_retained_wal: 1 << 30,

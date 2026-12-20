@@ -136,6 +136,9 @@ fn status_before_the_first_step(app: &App) {
             applying: None,
             loading: None,
             memory: None,
+            last_save: None,
+            save_error: None,
+            save_error_at: None,
             limits: LIMITS,
         }
     );
@@ -147,6 +150,9 @@ fn status_after_a_start(database: &RefCell<Database>, writer: &mut Writer<Fake>)
     let status = writer.app().status();
     assert!(status.ready);
     assert_eq!((status.applied, status.committed), (Some(start), None));
+    // Saves are off: nothing to report.
+    assert_eq!(status.last_save, None);
+    assert_eq!((status.save_error, status.save_error_at), (None, None));
     // Answers say the same.
     let answered = writer.app().ask(&ask("trips", &["trips"], &[])).unwrap();
     let apart = match answered.as_of.duration_since(status.as_of.unwrap()) {
