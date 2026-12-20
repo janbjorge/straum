@@ -19,14 +19,19 @@ K8S = pathlib.Path(__file__).resolve().parent
 TRIPS_SQL = K8S / "trips.sql"
 
 
+def load(name: str):
+    """The script `docs/k8s/<name>.py` as a module."""
+    spec = importlib.util.spec_from_file_location(f"k8s_{name}", K8S / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class LocalK8sValues(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("k8s_values", K8S / "values.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cls.values = module
+        cls.values = load("values")
 
     def test_defaults_to_official_image_and_logical_stream(self):
         out = self.values.render([], {})
@@ -95,11 +100,7 @@ class LocalK8sValues(unittest.TestCase):
 class LocalK8sRunner(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("k8s_runner", K8S / "k8s.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cls.runner = module
+        cls.runner = load("k8s")
 
     def test_accepts_known_local_contexts_and_refuses_remote_by_default(self):
         for name in ["docker-desktop", "kind-straum-test", "minikube", "k3d-dev"]:
@@ -145,11 +146,7 @@ class LocalK8sRunner(unittest.TestCase):
 class LocalK8sLoader(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("k8s_runner", K8S / "k8s.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cls.runner = module
+        cls.runner = load("k8s")
 
     def test_the_manifest_fetches_no_code_from_the_network(self):
         manifest = (K8S / "postgres.yaml").read_text()
