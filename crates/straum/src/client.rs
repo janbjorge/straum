@@ -117,7 +117,7 @@ impl Display for ClientError {
             ClientError::NotAnHttpUrl(url) => {
                 write!(
                     formatter,
-                    "--url or STRAUM_URL takes http://HOST:PORT, not {url:?}"
+                    "--url or STRAUM_URL takes http://HOST:PORT with a port, not {url:?}"
                 )
             }
             ClientError::Unreachable { url, wanted, error } => {
@@ -466,14 +466,17 @@ fn json_string(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }
 
-/// The `HOST:PORT` of an `http://HOST:PORT` URL, which may end in `/`.
+/// The `HOST:PORT` of an `http://HOST:PORT` URL, which may end in `/`. A
+/// URL with no port, no host or a sign-in part has none.
 fn address_of(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("http://")?;
     let address = rest.trim_end_matches('/');
-    if address.is_empty() || address.contains('/') {
+    // A sign-in part is not for the socket, and a port is needed.
+    if address.contains(['/', '@']) {
         return None;
     }
-    Some(address)
+    let (host, port) = address.rsplit_once(':')?;
+    (!host.is_empty() && all_digits(port)).then_some(address)
 }
 
 /// The body of the reply to one request.

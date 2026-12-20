@@ -612,6 +612,17 @@ fn a_parameter_says_its_type() {
 }
 
 #[test]
+fn the_address_of_a_url_with_a_port_is_taken() {
+    for (url, address) in [
+        ("http://127.0.0.1:8080", "127.0.0.1:8080"),
+        ("http://localhost:8080/", "localhost:8080"),
+        ("http://[::1]:8080", "[::1]:8080"),
+    ] {
+        assert_eq!(address_of(url), Some(address), "{url}");
+    }
+}
+
+#[test]
 fn status_errors() {
     let url = answering(
         GET_STATUS,
@@ -639,8 +650,17 @@ fn status_errors() {
         "http://",
         "http:///",
         "http://x:1/status",
+        // A URL with no port, or a sign-in part, or no host.
+        "http://localhost",
+        "http://localhost/",
+        "http://x:",
+        "http://:1",
+        "http://x:port",
+        "http://[::1]",
+        "http://user@x:1",
+        "http://user:pw@x:1/",
     ] {
-        let error = format!("--url or STRAUM_URL takes http://HOST:PORT, not {bad:?}");
+        let error = format!("--url or STRAUM_URL takes http://HOST:PORT with a port, not {bad:?}");
         assert_eq!(
             said_status(status(&server(bad), Output::Text)),
             Said::Error(error),
