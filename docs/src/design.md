@@ -319,7 +319,9 @@ reading is due. With one in hand, it takes the write lock and applies
 it whole (`State::apply`): each change to its rollup or projection,
 tables the spec doesn't name skipped. Before its changes, the store
 advances to the commit's time, which moves each horizon on and drops
-the buckets before it. `Following` moves to the commit's LSN and time.
+the buckets before it. A commit more than one day ahead of the clock of
+Straum moves no horizon, and the writer logs a line. `Following` moves
+to the commit's LSN and time.
 
 Under the same lock, the writer asks `Source::next_commit` with a zero
 wait, and applies each commit that is already queued. Thus a long ask

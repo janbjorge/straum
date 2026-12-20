@@ -6,8 +6,8 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -290,4 +290,64 @@ fn the_rows_are_not_refused_while_the_horizon_moves() {
         .flat_map(|asker| asker.join().unwrap())
         .collect();
     assert_eq!(refused.len(), 0, "{:?}", refused.first());
+}
+
+/// The lines the writer reported, for the test of the future commit.
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn keep_line(line: &str) {
+    LINES.lock().unwrap().push(line.to_owned());
+}
+
+/// Where the horizon of the hours is, or `None` before the first advance.
+fn hour_horizon(app: &App) -> Option<i64> {
+    app.held().unwrap().views[0].kept[0].kept_from
+}
+
+/// A commit stamped far past the clock of Straum must not move the
+/// horizon: it never moves back, so one such commit would drop every
+/// bucket kept for a time until a restart. A later commit of a normal
+/// time moves it on, and the writer says that it ignored the time.
+#[test]
+fn a_commit_far_in_the_future_does_not_move_the_horizon() {
+    let database = database();
+    database.borrow_mut().clock = days(10);
+    let mut writer = writer_of(Fake::new(&database)).reporting(keep_line);
+    assert!(matches!(writer.step(), Ok(Step::Started(_))));
+    let app = writer.app().clone();
+    assert_eq!(hour_horizon(&app), Some(9 * DAY));
+    database.borrow_mut().clock = days(11);
+    database
+        .borrow_mut()
+        .commit(vec![trip_at(1, 10 * DAY + HOUR)]);
+    assert!(matches!(writer.step(), Ok(Step::Applied(_))));
+    assert_eq!(hour_horizon(&app), Some(10 * DAY));
+    // About 274 years on.
+    database.borrow_mut().clock = days(100_000);
+    database
+        .borrow_mut()
+        .commit(vec![trip_at(2, 10 * DAY + 2 * HOUR)]);
+    assert!(matches!(writer.step(), Ok(Step::Applied(_))));
+    assert_eq!(hour_horizon(&app), Some(10 * DAY));
+    assert!(app.ask(&by_hour(10 * DAY, 11 * DAY)).is_ok());
+    assert_eq!(
+        rows(&app, &by_hour(10 * DAY, 11 * DAY)),
+        [
+            row(int(10 * DAY + HOUR), 1),
+            row(int(10 * DAY + 2 * HOUR), 1)
+        ]
+    );
+    let said = LINES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("ahead of the clock"))
+        .count();
+    assert_eq!(said, 1);
+    database.borrow_mut().clock = days(12);
+    database
+        .borrow_mut()
+        .commit(vec![trip_at(3, 11 * DAY + HOUR)]);
+    assert!(matches!(writer.step(), Ok(Step::Applied(_))));
+    assert_eq!(hour_horizon(&app), Some(11 * DAY));
 }

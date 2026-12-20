@@ -35,6 +35,10 @@ const FAILED: &str = "a writer that failed takes no more steps: start a new one"
 /// again. The lag can look up to this much longer than it is.
 const WAL_EVERY: Duration = Duration::from_secs(1);
 
+/// How far past the clock of Straum a commit's time can be and still move
+/// the horizons: one day, so a skew between clocks does no harm.
+const CLOCK_SLACK: i64 = 86_400;
+
 /// Maximum time one exclusive write-lock batch runs before yielding.
 const APPLY_BUDGET: Duration = Duration::from_millis(10);
 
@@ -154,9 +158,10 @@ fn apply_commit(
     commit: &Commit,
 ) -> Result<(), Error> {
     // Before the changes, so a row older than the horizon makes no
-    // narrow cell that the next advance would drop.
+    // narrow cell that the next advance would drop. A time far past the
+    // clock moves no horizon, because a horizon never moves back.
     let second = unix_seconds(commit.committed);
-    if !last_advanced.is_some_and(|previous| second <= previous) {
+    if !ahead_of_clock(second) && !last_advanced.is_some_and(|previous| second <= previous) {
         store.advance(second);
         *last_advanced = Some(second);
     }
@@ -175,6 +180,12 @@ fn apply_commit(
         }
     }
     Ok(())
+}
+
+/// Whether a commit's second is more than [`CLOCK_SLACK`] seconds past the
+/// clock of Straum.
+fn ahead_of_clock(second: i64) -> bool {
+    second > unix_seconds(SystemTime::now()).saturating_add(CLOCK_SLACK)
 }
 
 /// `at` in Unix seconds, rounded down, so a time before 1970 falls in the
@@ -620,9 +631,13 @@ impl<S: Source> Writer<S> {
         let mut commit = first;
         let mut commits: u64 = 0;
         let mut changes: u64 = 0;
+        let mut ahead: u64 = 0;
         let mut last_lsn;
         let mut last_committed;
         loop {
+            if ahead_of_clock(unix_seconds(commit.committed)) {
+                ahead = ahead.saturating_add(1);
+            }
             if let Some(oldest) = state.apply(&commit)? {
                 evicted.push(oldest);
             }
@@ -651,6 +666,12 @@ impl<S: Source> Writer<S> {
         drop(progress);
         drop(state);
         drop(evicted);
+        if ahead > 0 {
+            (self.report)(&format!(
+                "{ahead} commits are more than a day ahead of the clock of Straum: \
+                 they moved no horizon"
+            ));
+        }
         Ok(last_lsn)
     }
 
