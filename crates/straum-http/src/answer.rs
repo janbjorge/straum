@@ -107,6 +107,44 @@ pub(crate) fn range_errors(ask: &Ask) -> Vec<RangeError> {
     errors
 }
 
+/// A time key that RFC 3339 can't write: PostgreSQL keeps times past the
+/// year 9999, and an open end of an ask reads them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnwritableTime {
+    pub(crate) seconds: i64,
+}
+
+impl fmt::Display for UnwritableTime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the answer has the time key {}, which is not between the years -9999 and 9999; \
+             give a range inside those years",
+            self.seconds
+        )
+    }
+}
+
+/// Refuses an answer that has a time key that jiff can't write, so that
+/// no writer makes up a text for it.
+pub(crate) fn writable_times(answered: &Answered) -> Result<(), UnwritableTime> {
+    let answer = &answered.answer;
+    let writable = Timestamp::MIN.as_second()..=Timestamp::MAX.as_second();
+    for (index, column) in answer.columns.iter().enumerate() {
+        if !column.is_time {
+            continue;
+        }
+        for row in &answer.rows {
+            if let Datum::Int(seconds) = row.keys[index]
+                && !writable.contains(&seconds)
+            {
+                return Err(UnwritableTime { seconds });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The most bytes the JSON writer reserves ahead of the rows: past it the
 /// body grows by doubling.
 const MAX_RESERVE: usize = 64 << 20;
@@ -1122,6 +1160,32 @@ bucket               | shared | fare
         }
         assert_eq!(escaped("Å æ ø"), "Å æ ø");
         assert_eq!(escaped("\u{2065}\u{206a}"), "\u{2065}\u{206a}");
+    }
+
+    /// A time key that RFC 3339 can't write refuses the answer, so no body
+    /// holds a made-up text for it. A big number in another column is no
+    /// time.
+    #[test]
+    fn a_time_key_past_the_year_9999_is_refused() {
+        let last = Timestamp::MAX.as_second();
+        let with_time = |seconds: i64| {
+            let mut answered = answered(vec![row(Datum::Null, Value::Int(1))]);
+            answered.answer.rows[0].keys[0] = Datum::Int(seconds);
+            answered
+        };
+        assert_eq!(writable_times(&with_time(last)), Ok(()));
+        let past = writable_times(&with_time(last + 1)).unwrap_err();
+        assert_eq!(
+            past.to_string(),
+            format!(
+                "the answer has the time key {}, which is not between the years \
+                 -9999 and 9999; give a range inside those years",
+                last + 1
+            )
+        );
+        assert!(writable_times(&with_time(i64::MIN)).is_err());
+        let other = answered(vec![row(Datum::Int(i64::MAX), Value::Int(1))]);
+        assert_eq!(writable_times(&other), Ok(()));
     }
 
     /// A null prints as `null`, and the text `null` otherwise, so the two

@@ -539,16 +539,20 @@ fn run(
     let read = read?;
     match read {
         Since::Same(applied) => Ok(send_same(applied, subscribers)),
-        Since::Part { part, spans } => send_part(
-            &part,
-            &spans,
-            subscribers,
-            &budget,
-            shares.max_bytes,
-            max_rows,
-        ),
+        Since::Part { part, spans } => {
+            answer::writable_times(&part)?;
+            send_part(
+                &part,
+                &spans,
+                subscribers,
+                &budget,
+                shares.max_bytes,
+                max_rows,
+            )
+        }
         Since::Whole(answered) => {
             within_answer_rows(answered.cut, max_rows)?;
+            answer::writable_times(&answered)?;
             send_patches(&answered, subscribers, &budget, shares.max_bytes)
         }
     }

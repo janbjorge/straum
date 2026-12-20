@@ -537,3 +537,15 @@ fn stack_headers_format_lsn_and_server_timing() {
     assert_eq!(small.as_bytes(), b"abcd");
     assert!(write!(small, "e").is_err());
 }
+
+/// An answer with a time key that RFC 3339 can't write gets 400: a retry
+/// cannot change the key.
+#[test]
+fn an_answer_with_an_unwritable_time_key_is_refused_with_400() {
+    let key = answer::UnwritableTime {
+        seconds: 253_402_300_800,
+    };
+    let describe: DescribeAskError = |_| String::new();
+    let reply = answer_error(&Unwritten::from(key), describe, Format::Json);
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+}

@@ -815,6 +815,8 @@ enum Unwritten {
     },
     /// The answer passes the bytes one answer may hold.
     TooBig(answer::TooBig),
+    /// The answer has a time key that RFC 3339 can't write.
+    TimeKey(answer::UnwritableTime),
     /// The answers that clients have not read, and the answers being
     /// built, leave too few bytes for this one: `needs` at least.
     NoBytes {
@@ -828,6 +830,12 @@ impl From<answer::Stopped> for Unwritten {
             answer::Stopped::TooBig(error) => Unwritten::TooBig(error),
             answer::Stopped::NoBytes { needs } => Unwritten::NoBytes { needs },
         }
+    }
+}
+
+impl From<answer::UnwritableTime> for Unwritten {
+    fn from(error: answer::UnwritableTime) -> Unwritten {
+        Unwritten::TimeKey(error)
     }
 }
 
@@ -847,6 +855,7 @@ impl Display for Unwritten {
                  narrow the ask: a shorter range, fewer keys or a filter"
             ),
             Unwritten::TooBig(error) => error.fmt(formatter),
+            Unwritten::TimeKey(error) => error.fmt(formatter),
             Unwritten::NoBytes { needs } => write!(
                 formatter,
                 "busy: unread answers hold the memory that this answer of at least {needs} \
@@ -900,6 +909,7 @@ fn every_row(
     let answered = (app.ask_window_within(asked, window, &mut hold))
         .map_err(|error| past_partials(error, max_bytes))?;
     within_answer_rows(answered.cut, max_rows)?;
+    answer::writable_times(&answered)?;
     Ok(answered)
 }
 
@@ -1063,7 +1073,9 @@ fn refusal(error: &Unwritten, describe: DescribeAskError) -> Refusal {
         Unwritten::App(AnswerError::NotReady) | Unwritten::NoBytes { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
-        Unwritten::TooManyRows { .. } | Unwritten::TooBig(_) => StatusCode::BAD_REQUEST,
+        Unwritten::TooManyRows { .. } | Unwritten::TooBig(_) | Unwritten::TimeKey(_) => {
+            StatusCode::BAD_REQUEST
+        }
     };
     Refusal {
         status,

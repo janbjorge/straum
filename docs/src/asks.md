@@ -234,8 +234,9 @@ when nothing matches: counts are 0, the rest null.
 
 `timestamptz` buckets are their start in UTC; `timestamp` buckets are
 wall clock readings formatted with `Z`. PostgreSQL keeps times past
-the year 9999, which RFC 3339 can't write; an open end reads them, and
-such a bucket prints as `Unix second` and its number. A `date` or
+the year 9999, which RFC 3339 can't write. An ask whose answer has
+such a time key gets 400 ([Errors](#errors)). Give the ask a range
+that ends before the year 9999. A `date` or
 `uuid` key is a string as PostgreSQL prints it: `"2024-01-15"`,
 `"0044-03-15 BC"`, `"infinity"`,
 `"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"`. Under `LEFT OUTER JOIN`, a
@@ -308,7 +309,7 @@ rounds, so one Straum can be behind another.
 | Status | When |
 | --- | --- |
 | 200 | The answer. |
-| 400 | The ask is wrong; `errors` lists the problems, the first 50 and then how many more. An error quotes at most the first 60 characters of a name, a value or a key of the ask, then `...`. An answer of more rows than [`--max-answer-rows`](cli.md#straum-run) allows, 100,000 by default, is refused too, since it is written whole in memory: narrow the ask. So is an answer larger than all the bytes that unread answers may hold, or of 4 GiB or more: `the answer has at least N bytes, past the M that one answer may hold` ([Connections](deploy.md#connections)). The first answer of a [subscription](#subscriptions) may hold only half of these bytes. So is an ask whose body and parse need more bytes than all the bytes that one ask may use: `this ask needs N bytes, more than the M bytes that one ask may use`. A retry never fits it: send fewer parameters. |
+| 400 | The ask is wrong; `errors` lists the problems, the first 50 and then how many more. An error quotes at most the first 60 characters of a name, a value or a key of the ask, then `...`. An answer of more rows than [`--max-answer-rows`](cli.md#straum-run) allows, 100,000 by default, is refused too, since it is written whole in memory: narrow the ask. So is an answer with a time key that RFC 3339 can't write, one past the year 9999 or before the year -9999: give a range inside those years. So is an answer larger than all the bytes that unread answers may hold, or of 4 GiB or more: `the answer has at least N bytes, past the M that one answer may hold` ([Connections](deploy.md#connections)). The first answer of a [subscription](#subscriptions) may hold only half of these bytes. So is an ask whose body and parse need more bytes than all the bytes that one ask may use: `this ask needs N bytes, more than the M bytes that one ask may use`. A retry never fits it: send fewer parameters. |
 | 405 | Not a `POST`. |
 | 408 | The ask's body did not come whole within 10 s of its head. |
 | 413 | The ask is over 1 MiB. |

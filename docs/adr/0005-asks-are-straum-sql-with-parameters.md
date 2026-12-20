@@ -1,6 +1,6 @@
 # ADR-0005: Asks are Straum SQL with parameters
 
-Status: Accepted 2026-11-10; revised 2026-12-01
+Status: Accepted 2026-11-10; revised 2026-12-20
 
 ## Context
 
@@ -81,8 +81,10 @@ it lands.
   cheaper, since the store reads only the buckets it holds. No `WHERE`
   is the one spelling; `WHERE true` stays refused.
 - A time past the year 9999, which PostgreSQL keeps and RFC 3339 can't
-  write, is reachable only through an open end. The answer writes it as
-  `Unix second` and its number rather than fail.
+  write, is reachable only through an open end. An ask whose answer
+  has such a time key gets 400, with the key in the error text. The
+  writer never makes up a text for it. Until 2026-12-20 the answer
+  wrote it as `Unix second` and its number.
 - Straum refuses a bound with an offset on a view whose time is a
   `timestamp` (`AskError::OffsetOnWallClock`). PostgreSQL does not use
   the offset when it reads such text, so the bound gives a wall clock
