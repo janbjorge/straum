@@ -19,6 +19,14 @@ fn stopped(error: &SourceError) -> bool {
     matches!(error.downcast_ref::<Error>(), Some(Error::Stopped))
 }
 
+/// A role `name` that logs in, may use the schema and may `SELECT` from `tables`.
+fn select_role(db: &mut Db, name: &str, tables: &str) {
+    db.run(&format!(
+        "CREATE ROLE {name} LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO {name};
+         GRANT SELECT ON {tables} TO {name}"
+    ));
+}
+
 /// An insert of login `id`.
 fn login(rng: &mut Rng, id: u64) -> String {
     format!(
@@ -112,39 +120,52 @@ fn reload_needs_only_select() {
     let pg = postgres();
     let mut db = Db::new(&pg, "reloadselect", &unpublished_tables());
     fill(&mut db, 42);
-    db.run(
-        "CREATE ROLE reloadselect LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO reloadselect;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadselect",
-    );
+    select_role(&mut db, "reloadselect", "ALL TABLES IN SCHEMA $S");
     let dsn = pg.dsn_as("reloadselect", "r");
     let mut writer = reload_writer(&db, dsn.clone());
     reloaded(&mut writer);
     compare(&mut db, writer.app(), &taxi_oracles(2)).expect("ready after the reload");
 }
 
-/// When the server refuses the insert position, the setup check names
-/// the fix. With the setup whole, the error of the server stays.
+/// When the server refuses a call, the setup check of a reload comes
+/// first: a table the role may not read names its own fix. With the
+/// setup whole, the error of the server stays. Rows: the insert position
+/// at `open`, and the identity at `origin`.
 #[test]
-fn a_refused_position_gives_the_setup_problem() {
+fn a_refused_call_gives_the_setup_problem_first() {
+    type Call = fn(&mut Postgres, &Spec) -> String;
+    let rows: [(&str, &str, &str, Call); 2] = [
+        (
+            "reloadrefused",
+            "pg_current_wal_insert_lsn()",
+            "permission denied for function pg_current_wal_insert_lsn",
+            |source, spec| source.open(spec).unwrap_err().to_string(),
+        ),
+        (
+            "reloadidcheck",
+            "pg_control_system()",
+            "GRANT EXECUTE ON FUNCTION pg_control_system()",
+            |source, spec| source.origin(spec).unwrap_err().to_string(),
+        ),
+    ];
     let pg = postgres();
-    let mut db = Db::new(&pg, "reloadrefused", &unpublished_tables());
-    db.run(
-        "REVOKE EXECUTE ON FUNCTION pg_current_wal_insert_lsn() FROM PUBLIC;
-         CREATE ROLE reloadpart LOGIN PASSWORD 'r'; CREATE ROLE reloadall LOGIN PASSWORD 'r';
-         GRANT USAGE ON SCHEMA $S TO reloadpart, reloadall;
-         GRANT SELECT ON $S.zones, $S.trips TO reloadpart;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadall",
-    );
-    let spec = db.spec(SPEC);
-    let mut part = reload_source(&db, pg.dsn_as("reloadpart", "r"));
-    let error = part.open(&spec).unwrap_err().to_string();
-    let fix = "GRANT SELECT ON reloadrefused.logins";
-    assert!(error.contains(fix), "{error}");
-    assert!(!error.contains("permission denied for function"), "{error}");
-    let mut whole = reload_source(&db, pg.dsn_as("reloadall", "r"));
-    let error = whole.open(&spec).unwrap_err().to_string();
-    let refused = "permission denied for function pg_current_wal_insert_lsn";
-    assert!(error.contains(refused), "{error}");
+    for (name, function, server, call) in rows {
+        let mut db = Db::new(&pg, name, &unpublished_tables());
+        db.run(&format!(
+            "REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC"
+        ));
+        select_role(&mut db, &format!("{name}part"), "$S.zones, $S.trips");
+        select_role(&mut db, &format!("{name}all"), "ALL TABLES IN SCHEMA $S");
+        let spec = db.spec(SPEC);
+        let mut part = reload_source(&db, pg.dsn_as(&format!("{name}part"), "r"));
+        let error = call(&mut part, &spec);
+        let fix = format!("GRANT SELECT ON {name}.logins");
+        assert!(error.contains(&fix), "{name}: {error}");
+        assert!(!error.contains(server), "{name}: {error}");
+        let mut whole = reload_source(&db, pg.dsn_as(&format!("{name}all"), "r"));
+        let error = call(&mut whole, &spec);
+        assert!(error.contains(server), "{name}: {error}");
+    }
 }
 
 /// A reload has no stream: once the loads end, `next_commit` is
@@ -382,10 +403,7 @@ fn a_reload_counts_its_rows() {
 fn the_origin_of_a_reload_is_the_identity_of_the_server() {
     let pg = postgres();
     let mut db = Db::new(&pg, "reloadorigin", &unpublished_tables());
-    db.run(
-        "CREATE ROLE reloadorigin LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO reloadorigin;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadorigin",
-    );
+    select_role(&mut db, "reloadorigin", "ALL TABLES IN SCHEMA $S");
     let spec = db.spec(SPEC);
     let mut source = reload_source(&db, pg.dsn_as("reloadorigin", "r"));
     let origin = source.origin(&spec).unwrap();
@@ -434,12 +452,8 @@ fn the_clock_of_a_reload_is_the_clock_of_the_server() {
 fn a_refused_identity_gives_the_setup_problem() {
     let pg = postgres();
     let mut db = Db::new(&pg, "reloadrevoked", &unpublished_tables());
-    db.run(
-        "REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC;
-         CREATE ROLE reloadrevoked LOGIN PASSWORD 'r';
-         GRANT USAGE ON SCHEMA $S TO reloadrevoked;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadrevoked",
-    );
+    db.run("REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC");
+    select_role(&mut db, "reloadrevoked", "ALL TABLES IN SCHEMA $S");
     let spec = db.spec(SPEC);
     let mut source = reload_source(&db, pg.dsn_as("reloadrevoked", "r"));
     let error = source.origin(&spec).unwrap_err().to_string();
@@ -449,34 +463,6 @@ fn a_refused_identity_gives_the_setup_problem() {
     assert_eq!(error, fix);
     db.run("GRANT EXECUTE ON FUNCTION pg_control_system() TO reloadrevoked");
     assert!(source.origin(&spec).is_ok());
-}
-
-/// When the server refuses the identity, the setup check of a reload
-/// comes first: a table the role may not read names its own fix. With
-/// the setup whole, the identity grant is the fix.
-#[test]
-fn a_refused_identity_gives_the_setup_problem_first() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadidcheck", &unpublished_tables());
-    db.run(
-        "REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC;
-         CREATE ROLE reloadidpart LOGIN PASSWORD 'r'; CREATE ROLE reloadidall LOGIN PASSWORD 'r';
-         GRANT USAGE ON SCHEMA $S TO reloadidpart, reloadidall;
-         GRANT SELECT ON $S.zones, $S.trips TO reloadidpart;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO reloadidall",
-    );
-    let spec = db.spec(SPEC);
-    let identity = "GRANT EXECUTE ON FUNCTION pg_control_system()";
-    let mut part = reload_source(&db, pg.dsn_as("reloadidpart", "r"));
-    let error = part.origin(&spec).unwrap_err().to_string();
-    assert!(
-        error.contains("GRANT SELECT ON reloadidcheck.logins"),
-        "{error}"
-    );
-    assert!(!error.contains(identity), "{error}");
-    let mut whole = reload_source(&db, pg.dsn_as("reloadidall", "r"));
-    let error = whole.origin(&spec).unwrap_err().to_string();
-    assert!(error.contains(identity), "{error}");
 }
 
 /// The SQL that reads the system identifier and the timeline of the

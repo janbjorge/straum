@@ -988,6 +988,14 @@ fn chain_problems(pg: &PostgresContainer) {
     expect_problems(pg, cases);
 }
 
+/// A role `name` that logs in, may use the schema and may `SELECT` from `tables`.
+fn select_role(db: &mut Db, name: &str, tables: &str) {
+    db.run(&format!(
+        "CREATE ROLE {name} LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO {name};
+         GRANT SELECT ON {tables} TO {name}"
+    ));
+}
+
 /// A role that may not read the tables can't open, and the error names
 /// each table.
 #[test]
@@ -1023,10 +1031,7 @@ fn reload_check_passes_without_a_publication_or_identity() {
 fn reload_check_needs_no_replication_attribute() {
     let pg = postgres();
     let mut db = Db::new(&pg, "selectonly", TABLES);
-    db.run(
-        "CREATE ROLE selectonly LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO selectonly;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO selectonly",
-    );
+    select_role(&mut db, "selectonly", "ALL TABLES IN SCHEMA $S");
     let spec = db.spec(SPEC);
     let dsn = pg.dsn_as("selectonly", "r");
     let checked = crate::check(dsn.clone(), &spec, &db.name, RELOAD);
@@ -1042,10 +1047,7 @@ fn reload_check_needs_no_replication_attribute() {
 fn reload_check_still_refuses_a_table_without_select() {
     let pg = postgres();
     let mut db = Db::new(&pg, "noselect", &unpublished_tables());
-    db.run(
-        "CREATE ROLE noselect LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO noselect;
-         GRANT SELECT ON $S.zones, $S.trips TO noselect",
-    );
+    select_role(&mut db, "noselect", "$S.zones, $S.trips");
     let spec = db.spec(SPEC);
     let error = crate::check(pg.dsn_as("noselect", "r"), &spec, &db.name, RELOAD)
         .unwrap_err()
@@ -1151,10 +1153,9 @@ fn sql_ascii_is_the_problem_when_a_column_name_is_not_utf8() {
 fn reload_check_still_refuses_row_security() {
     let pg = postgres();
     let mut db = Db::new(&pg, "policedreload", &unpublished_tables());
+    select_role(&mut db, "policedreload", "ALL TABLES IN SCHEMA $S");
     db.run(
-        "CREATE ROLE policedreload LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO policedreload;
-         GRANT SELECT ON ALL TABLES IN SCHEMA $S TO policedreload;
-         ALTER TABLE $S.trips ENABLE ROW LEVEL SECURITY;
+        "ALTER TABLE $S.trips ENABLE ROW LEVEL SECURITY;
          CREATE POLICY every ON $S.trips USING (true);",
     );
     let spec = db.spec(SPEC);
