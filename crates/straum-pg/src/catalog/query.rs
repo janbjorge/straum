@@ -23,8 +23,10 @@ pub(crate) fn query(
     let tables = table_list(spec);
     let mut catalog = settings(connection, &publication)?;
     // Older servers lack columns the queries below read; the check says
-    // the server is too old, and no more.
-    if catalog.major().is_too_old() {
+    // the server is too old, and no more. In a SQL_ASCII database a name
+    // can hold bytes that are not UTF-8, which fail the queries below;
+    // the check says the encoding is the problem, and no more.
+    if catalog.tables_unread() {
         return Ok(catalog);
     }
     catalog.classes = classes(connection, &publication, &tables)?;

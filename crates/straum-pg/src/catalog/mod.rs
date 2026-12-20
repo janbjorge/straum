@@ -314,7 +314,7 @@ pub(crate) fn check(
         }));
     }
     // Its tables weren't read: the server's problems are all there is.
-    if catalog.major().is_too_old() {
+    if catalog.tables_unread() {
         return Err(problems);
     }
     let mut tables = Tables {
@@ -420,7 +420,7 @@ fn check_server(
     }
     // A connection is sent text in the database's encoding. SQL_ASCII
     // keeps any byte, so Straum refuses it.
-    if catalog.server_encoding == "SQL_ASCII" {
+    if catalog.is_sql_ascii() {
         problems.push(Problem::Server(ServerProblem::Encoding {
             encoding: catalog.server_encoding.clone(),
         }));
@@ -848,6 +848,17 @@ impl Catalog {
     /// The server's major.
     pub(crate) fn major(&self) -> Major {
         Major::of_version_num(self.server_version)
+    }
+
+    /// Whether the database keeps any byte, also bytes that are not UTF-8.
+    fn is_sql_ascii(&self) -> bool {
+        self.server_encoding == "SQL_ASCII"
+    }
+
+    /// Whether the catalog query leaves the spec's tables unread: the
+    /// server is too old, or the database is `SQL_ASCII`.
+    pub(crate) fn tables_unread(&self) -> bool {
+        self.major().is_too_old() || self.is_sql_ascii()
     }
 
     /// An enum column's type name and labels; `None` for any other column.

@@ -1121,6 +1121,41 @@ fn reload_check_refuses_sql_ascii() {
     );
 }
 
+/// A `SQL_ASCII` database may name a column with a byte that is not
+/// UTF-8. The check still says that the encoding is the problem.
+#[test]
+fn sql_ascii_is_the_problem_when_a_column_name_is_not_utf8() {
+    let pg = postgres();
+    let mut admin = Connection::connect(&pg.dsn, ConnectionKind::Sql).unwrap();
+    admin
+        .execute("CREATE DATABASE asciicolumn TEMPLATE template0 ENCODING 'SQL_ASCII' LOCALE 'C'")
+        .unwrap();
+    let text = format!(
+        "host=127.0.0.1 port={} user=postgres password={PASSWORD} dbname=asciicolumn \
+         sslmode=disable",
+        pg.container.port
+    );
+    let dsn = crate::Dsn::parse(&text).unwrap();
+    let mut db = Db {
+        connection: Connection::connect(&dsn, ConnectionKind::Sql).unwrap(),
+        name: "asciicolumn".to_owned(),
+        dsn,
+    };
+    db.run(&format!("CREATE SCHEMA $S; {}", unpublished_tables()));
+    db.run(
+        "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.trips ADD COLUMN %I int', '$S', 'x' || chr(255));
+         END $$",
+    );
+    let spec = db.spec(SPEC);
+    let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
+    assert_eq!(
+        check_lines(&spec, &catalog, &db.name, RELOAD),
+        Some(vec![
+            "the database's encoding is SQL_ASCII; Straum reads UTF8 text".to_owned()
+        ])
+    );
+}
+
 /// A policy would filter what a reload reads with no error, so the reload
 /// check refuses it until the role bypasses it.
 #[test]

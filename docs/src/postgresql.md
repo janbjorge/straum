@@ -133,7 +133,8 @@ Straum's slot is temporary, so a failover of the server drops it.
 Straum then stops. Whatever runs it starts it again, with a new slot.
 
 A `SQL_ASCII` database keeps any byte, also bytes that are not UTF-8.
-Straum refuses it.
+Straum refuses it. The check then reads no table, so it names this
+problem alone.
 
 ## 2. Connect
 
