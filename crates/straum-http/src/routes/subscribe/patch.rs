@@ -116,13 +116,35 @@ pub(super) fn hash_of(json: &str) -> [u64; 2] {
     [first.hash_one(json), second.hash_one(json)]
 }
 
+/// The kind of an event. Its name is the `event:` line on the wire.
+#[derive(Clone, Copy)]
+pub(super) enum Event {
+    AsOf,
+    End,
+    Error,
+    Patch,
+    Rows,
+}
+
+impl Event {
+    fn name(self) -> &'static str {
+        match self {
+            Self::AsOf => "as_of",
+            Self::End => "end",
+            Self::Error => "error",
+            Self::Patch => "patch",
+            Self::Rows => "rows",
+        }
+    }
+}
+
 /// The start of an event, up to its data: its id and its name.
-fn head(name: &str, id: Lsn) -> String {
-    format!("id: {id}\nevent: {name}\ndata: ")
+fn head(name: Event, id: Lsn) -> String {
+    format!("id: {id}\nevent: {}\ndata: ", name.name())
 }
 
 /// An event whose data is one line of JSON.
-pub(super) fn event(name: &str, id: Lsn, data: &str) -> Bytes {
+pub(super) fn event(name: Event, id: Lsn, data: &str) -> Bytes {
     let mut text = head(name, id);
     text.push_str(data);
     text.push_str("\n\n");
@@ -270,7 +292,7 @@ pub(super) fn first(
     max_bytes: usize,
 ) -> Result<First, Unwritten> {
     let mut event = budget.empty();
-    let mut out = head("rows", answered.applied);
+    let mut out = head(Event::Rows, answered.applied);
     let mut rows = Vec::with_capacity(answered.answer.rows.len());
     let mut bytes = 0;
     let mut keep = |row: &AnswerRow, json: &str| {
@@ -316,7 +338,7 @@ pub(super) fn patch(
     mut event: Budget,
 ) -> Result<Bytes, Unwritten> {
     let mut writer = RowWriter::new(&answered.answer.columns);
-    let mut out = head("patch", new.id);
+    let mut out = head(Event::Patch, new.id);
     out.push_str(UPSERT_OPEN);
     let mut gone = Vec::new();
     let mut upserts = 0;
@@ -499,7 +521,7 @@ pub(super) fn part_patch(
     has: &[Held],
     mut event: Budget,
 ) -> Result<Bytes, Unwritten> {
-    let mut out = head("patch", part.id);
+    let mut out = head(Event::Patch, part.id);
     let prefix = out.len() + UPSERT_OPEN.len() + part.upserts.len() + DELETE_OPEN.len();
     // Check before reserving or copying `upserts`, so `out` does not grow
     // past the byte limit or budget before deletes start.

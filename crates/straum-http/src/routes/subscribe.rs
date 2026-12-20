@@ -63,7 +63,7 @@ use crate::{Ends, Served, is_true};
 mod patch;
 
 use patch::{
-    Budget, BuiltRows, First, Held, PartPatch, State, event, first, fits, part_patch, patch,
+    Budget, BuiltRows, Event, First, Held, PartPatch, State, event, first, fits, part_patch, patch,
     spliced,
 };
 
@@ -78,7 +78,12 @@ const GAP: Duration = Duration::from_millis(250);
 const STALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// The data of the `error` event of a client that stalled, as JSON.
-const STALLED_ERROR: &str = "\"the client did not read an event for 30 s\"";
+fn stalled_error() -> String {
+    format!(
+        "\"the client did not read an event for {} s\"",
+        STALL_LIMIT.as_secs()
+    )
+}
 
 /// How often the task sends an `as_of` event.
 const AS_OF_EVERY: Duration = Duration::from_secs(15);
@@ -329,7 +334,7 @@ impl Subscriber {
     /// Sends the last event, `end` or `error`, from a task of its own,
     /// which waits for room in the channel. So a client that does not
     /// read holds up no other client.
-    fn finish(self, name: &str, data: &str) {
+    fn finish(self, name: Event, data: &str) {
         let last = event(name, self.has.id, data);
         let sender = self.sender;
         tokio::spawn(async move {
@@ -470,7 +475,7 @@ fn send(
     // their bytes. So it receives the too-big error, and not `busy`.
     for subscriber in mem::take(subscribers) {
         match sent_from(sent, &subscriber.has) {
-            Some(Err(data)) => subscriber.finish("error", data),
+            Some(Err(data)) => subscriber.finish(Event::Error, data),
             _ => subscribers.push(subscriber),
         }
     }
@@ -501,7 +506,7 @@ fn send(
 /// and their byte reservation without taking new bytes.
 fn send_same(applied: Lsn, subscribers: &mut [Subscriber]) -> Arc<State> {
     let new = Arc::new(oldest(subscribers).at(applied));
-    let patch = event("patch", applied, r#"{"upsert":[],"delete":[]}"#);
+    let patch = event(Event::Patch, applied, r#"{"upsert":[],"delete":[]}"#);
     for subscriber in subscribers {
         if subscriber.has.id == applied || subscriber.sender.try_send(patch.clone()).is_ok() {
             subscriber.has = Arc::clone(&new);
@@ -594,7 +599,7 @@ fn send_as_of(status: &Status, subscribers: &[Subscriber]) {
         return;
     };
     let data = quoted(&answer::as_of_text(as_of));
-    let as_of = event("as_of", applied, &data);
+    let as_of = event(Event::AsOf, applied, &data);
     for subscriber in subscribers {
         if subscriber.has.id == applied {
             subscriber.sender.try_send(as_of.clone()).ok();
@@ -612,10 +617,10 @@ fn prune(subscribers: &mut Vec<Subscriber>, now: Instant) {
     while index < subscribers.len() {
         if now >= subscribers[index].deadline {
             let expired = subscribers.swap_remove(index);
-            expired.finish("end", "{}");
+            expired.finish(Event::End, "{}");
         } else if subscribers[index].stalled(now) {
             let stalled = subscribers.swap_remove(index);
-            stalled.finish("error", STALLED_ERROR);
+            stalled.finish(Event::Error, &stalled_error());
         } else {
             index += 1;
         }
@@ -716,7 +721,7 @@ async fn follow(
         if let Woke::Stop = wait(&mut stopping).await {
             subscribers.append(&mut listed.close());
             for subscriber in subscribers {
-                subscriber.finish("end", "{}");
+                subscriber.finish(Event::End, "{}");
             }
             return;
         }
@@ -762,7 +767,7 @@ async fn follow(
         let data = quoted(&lines.join("\n"));
         subscribers.append(&mut listed.close());
         for subscriber in subscribers {
-            subscriber.finish("error", &data);
+            subscriber.finish(Event::Error, &data);
         }
         return;
     }

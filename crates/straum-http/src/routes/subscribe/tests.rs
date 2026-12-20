@@ -1467,6 +1467,38 @@ fn prune_ends_a_client_that_had_no_room_for_the_limit() {
     );
 }
 
+/// The error text of a stalled client names `STALL_LIMIT`.
+#[test]
+fn the_stall_error_names_the_limit() {
+    assert_eq!(
+        stalled_error(),
+        format!(
+            "\"the client did not read an event for {} s\"",
+            STALL_LIMIT.as_secs()
+        )
+    );
+    assert!(stalled_error().contains("30 s"));
+}
+
+/// Each event kind has its name on the wire.
+#[test]
+fn each_event_kind_has_its_wire_name() {
+    let names = [
+        (Event::AsOf, "as_of"),
+        (Event::End, "end"),
+        (Event::Error, "error"),
+        (Event::Patch, "patch"),
+        (Event::Rows, "rows"),
+    ];
+    for (kind, name) in names {
+        let text = event(kind, Lsn(1), "{}");
+        assert_eq!(
+            std::str::from_utf8(&text).unwrap(),
+            format!("id: 0/1\nevent: {name}\ndata: {{}}\n\n")
+        );
+    }
+}
+
 /// A client that reads one long event slowly takes a part of it now and
 /// then. Each part resets the time, though the next event waits in the
 /// channel. A client that then stops reading is ended.
@@ -1481,7 +1513,9 @@ fn prune_keeps_a_client_that_reads_a_long_event_slowly() {
     let long = Bytes::from(vec![b'x'; 3 * events::SLICE]);
     slow.sender.try_send(long).unwrap();
     assert_eq!(next_part(&mut slow_events).unwrap().len(), events::SLICE);
-    slow.sender.try_send(event("patch", Lsn(1), "{}")).unwrap();
+    slow.sender
+        .try_send(event(Event::Patch, Lsn(1), "{}"))
+        .unwrap();
 
     let first = Instant::now() - Duration::from_secs(1);
     let mut subscribers = vec![slow];
@@ -1512,7 +1546,7 @@ fn prune_keeps_a_client_that_has_room_again() {
     prune(&mut subscribers, almost);
     subscribers[0]
         .sender
-        .try_send(event("patch", Lsn(1), "{}"))
+        .try_send(event(Event::Patch, Lsn(1), "{}"))
         .unwrap();
     prune(&mut subscribers, almost + Duration::from_secs(1));
     prune(&mut subscribers, almost + STALLED);
