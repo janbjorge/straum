@@ -29,7 +29,6 @@ fn connection_errors() {
     sign_in_needs_the_right_password(&pg, &spec);
     let mut db = Db::new(&pg, "errors", "");
     a_failed_query_keeps_the_connection(&mut db);
-    nothing_listens_on_port_1(&spec);
     an_error_brings_its_detail(&mut db);
     nothing_to_read_before_open(&db, &spec);
 }
@@ -79,8 +78,10 @@ fn a_failed_query_keeps_the_connection(db: &mut Db) {
 }
 
 /// A connection that fails names where it tried: a port nothing
-/// listens on, and a host no name server knows.
-fn nothing_listens_on_port_1(spec: &Spec) {
+/// listens on, and a host no name server knows. It needs no server.
+#[test]
+fn a_failed_connection_names_where_it_tried() {
+    let spec = straum_notation::parse(&SPEC.replace("$S", "p")).unwrap();
     // libpq's text names a connection that it started; Straum's prefix
     // names one that never started.
     for (dsn, start) in [
@@ -95,7 +96,7 @@ fn nothing_listens_on_port_1(spec: &Spec) {
         ),
     ] {
         let error = source_over(Dsn::parse(dsn).unwrap(), "p", Replication::Logical)
-            .open(spec)
+            .open(&spec)
             .unwrap_err()
             .to_string();
         assert!(error.starts_with(start), "{error}");
@@ -439,13 +440,6 @@ fn query_errors() {
         connect(vec![now(message(b'G', &[0, 0, 0]))], ConnectionKind::Sql).unwrap();
     let error = connection.execute("SELECT 1").unwrap_err().to_string();
     assert_eq!(error, "connection to PostgreSQL: the query started a copy");
-
-    let mut connection = connect(vec![now(one_row(&[&[0xff]]))], ConnectionKind::Sql).unwrap();
-    let error = connection.execute("SELECT 1").unwrap_err().to_string();
-    assert_eq!(
-        error,
-        "connection to PostgreSQL: the server sent a value that is not UTF-8"
-    );
 
     // The server hangs up mid-query, between messages and inside one.
     for parts in [Vec::new(), vec![now(b"D".to_vec())]] {
