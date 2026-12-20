@@ -111,13 +111,13 @@ impl Directory {
     /// name of the lock file or of a temp file is an error: the first
     /// breaks the lock, and the next lock holder deletes the second.
     pub fn publish(&self, temp: TempFile, name: &str) -> io::Result<()> {
-        self.publish_with(&mut Disk, temp, name)
+        self.publish_with(&mut disk, temp, name)
     }
 
-    /// `publish` with its file calls in `steps`, so a test sees their order.
+    /// `publish` with its file calls made by `call`, so a test sees their order.
     fn publish_with(
         &self,
-        steps: &mut dyn Steps,
+        call: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
         mut temp: TempFile,
         name: &str,
     ) -> io::Result<()> {
@@ -125,43 +125,31 @@ impl Directory {
             let message = format!("{name} is a name of the saver");
             return Err(io::Error::new(ErrorKind::InvalidInput, message));
         }
-        steps.write(&mut temp.file)?;
-        steps.sync_file(temp.file.get_ref())?;
+        call(Step::Write(&mut temp.file))?;
+        call(Step::SyncFile(temp.file.get_ref()))?;
         // Open the directory before the rename, so that only the sync can
         // fail after the new file is in place.
         let directory = File::open(&self.path)?;
-        steps.rename(&temp.path, &self.path.join(name))?;
+        call(Step::Rename(&temp.path, &self.path.join(name)))?;
         temp.published = true;
-        steps.sync_directory(&directory)
+        call(Step::SyncDirectory(&directory))
     }
 }
 
-/// The file calls of `Directory::publish`, in the order that it makes them.
-trait Steps {
-    fn write(&mut self, file: &mut BufWriter<File>) -> io::Result<()>;
-    fn sync_file(&mut self, file: &File) -> io::Result<()>;
-    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
-    fn sync_directory(&mut self, directory: &File) -> io::Result<()>;
+/// A file call of `Directory::publish`, in the order that it makes them.
+enum Step<'a> {
+    Write(&'a mut BufWriter<File>),
+    SyncFile(&'a File),
+    Rename(&'a Path, &'a Path),
+    SyncDirectory(&'a File),
 }
 
 /// The calls on the disk.
-struct Disk;
-
-impl Steps for Disk {
-    fn write(&mut self, file: &mut BufWriter<File>) -> io::Result<()> {
-        file.flush()
-    }
-
-    fn sync_file(&mut self, file: &File) -> io::Result<()> {
-        file.sync_all()
-    }
-
-    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::rename(from, to)
-    }
-
-    fn sync_directory(&mut self, directory: &File) -> io::Result<()> {
-        directory.sync_all()
+fn disk(step: Step<'_>) -> io::Result<()> {
+    match step {
+        Step::Write(file) => file.flush(),
+        Step::SyncFile(file) | Step::SyncDirectory(file) => file.sync_all(),
+        Step::Rename(from, to) => fs::rename(from, to),
     }
 }
 
@@ -223,10 +211,9 @@ impl Drop for TempFile {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Directory, Disk, Steps};
-    use std::fs::{self, File};
-    use std::io::{self, BufWriter, Write};
-    use std::path::Path;
+    use super::{Directory, Step, disk};
+    use std::fs;
+    use std::io::{self, Write};
 
     /// The real calls, with the name of each one noted before it runs.
     /// The call named in `fail` fails.
@@ -245,25 +232,16 @@ mod tests {
         }
     }
 
-    impl Steps for Noting {
-        fn write(&mut self, file: &mut BufWriter<File>) -> io::Result<()> {
-            self.note("write")?;
-            Disk.write(file)
-        }
-
-        fn sync_file(&mut self, file: &File) -> io::Result<()> {
-            self.note("sync_file")?;
-            Disk.sync_file(file)
-        }
-
-        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-            self.note("rename")?;
-            Disk.rename(from, to)
-        }
-
-        fn sync_directory(&mut self, directory: &File) -> io::Result<()> {
-            self.note("sync_directory")?;
-            Disk.sync_directory(directory)
+    impl Noting {
+        fn call(&mut self, step: Step<'_>) -> io::Result<()> {
+            let name = match step {
+                Step::Write(_) => "write",
+                Step::SyncFile(_) => "sync_file",
+                Step::Rename(..) => "rename",
+                Step::SyncDirectory(_) => "sync_directory",
+            };
+            self.note(name)?;
+            disk(step)
         }
     }
 
@@ -280,7 +258,7 @@ mod tests {
         let mut temp = directory.create_temp().expect("a temp file");
         temp.write_all(b"new").expect("writes");
         let mut steps = Noting { seen: vec![], fail };
-        let result = directory.publish_with(&mut steps, temp, "state");
+        let result = directory.publish_with(&mut |step| steps.call(step), temp, "state");
         let text = fs::read_to_string(path.join("state")).ok();
         drop(directory);
         let _ = fs::remove_dir_all(&path);
