@@ -110,18 +110,57 @@ impl Directory {
     /// Makes `temp` durable as `name`, in place of the old file. The
     /// name of the lock file or of a temp file is an error: the first
     /// breaks the lock, and the next lock holder deletes the second.
-    pub fn publish(&self, mut temp: TempFile, name: &str) -> io::Result<()> {
+    pub fn publish(&self, temp: TempFile, name: &str) -> io::Result<()> {
+        self.publish_with(&mut Disk, temp, name)
+    }
+
+    /// `publish` with its file calls in `steps`, so a test sees their order.
+    fn publish_with(
+        &self,
+        steps: &mut dyn Steps,
+        mut temp: TempFile,
+        name: &str,
+    ) -> io::Result<()> {
         if name == LOCK_NAME || is_temp(name.as_ref()) {
             let message = format!("{name} is a name of the saver");
             return Err(io::Error::new(ErrorKind::InvalidInput, message));
         }
-        temp.file.flush()?;
-        temp.file.get_ref().sync_all()?;
+        steps.write(&mut temp.file)?;
+        steps.sync_file(temp.file.get_ref())?;
         // Open the directory before the rename, so that only the sync can
         // fail after the new file is in place.
         let directory = File::open(&self.path)?;
-        fs::rename(&temp.path, self.path.join(name))?;
+        steps.rename(&temp.path, &self.path.join(name))?;
         temp.published = true;
+        steps.sync_directory(&directory)
+    }
+}
+
+/// The file calls of `Directory::publish`, in the order that it makes them.
+trait Steps {
+    fn write(&mut self, file: &mut BufWriter<File>) -> io::Result<()>;
+    fn sync_file(&mut self, file: &File) -> io::Result<()>;
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    fn sync_directory(&mut self, directory: &File) -> io::Result<()>;
+}
+
+/// The calls on the disk.
+struct Disk;
+
+impl Steps for Disk {
+    fn write(&mut self, file: &mut BufWriter<File>) -> io::Result<()> {
+        file.flush()
+    }
+
+    fn sync_file(&mut self, file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn sync_directory(&mut self, directory: &File) -> io::Result<()> {
         directory.sync_all()
     }
 }
@@ -179,6 +218,100 @@ impl Drop for TempFile {
         if !self.published {
             // A temp file that stays is deleted by the next lock holder.
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{Directory, Disk, Steps};
+    use std::fs::{self, File};
+    use std::io::{self, BufWriter, Write};
+    use std::path::Path;
+
+    /// The real calls, with the name of each one noted before it runs.
+    /// The call named in `fail` fails.
+    struct Noting {
+        seen: Vec<&'static str>,
+        fail: Option<&'static str>,
+    }
+
+    impl Noting {
+        fn note(&mut self, name: &'static str) -> io::Result<()> {
+            self.seen.push(name);
+            match self.fail {
+                Some(failing) if failing == name => Err(io::Error::other(name)),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Steps for Noting {
+        fn write(&mut self, file: &mut BufWriter<File>) -> io::Result<()> {
+            self.note("write")?;
+            Disk.write(file)
+        }
+
+        fn sync_file(&mut self, file: &File) -> io::Result<()> {
+            self.note("sync_file")?;
+            Disk.sync_file(file)
+        }
+
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            self.note("rename")?;
+            Disk.rename(from, to)
+        }
+
+        fn sync_directory(&mut self, directory: &File) -> io::Result<()> {
+            self.note("sync_directory")?;
+            Disk.sync_directory(directory)
+        }
+    }
+
+    /// Publishes a small file with `fail` failing, and tells the calls in
+    /// order, the result, and the text of the file `state` after.
+    fn publish(
+        name: &str,
+        fail: Option<&'static str>,
+    ) -> (Vec<&'static str>, bool, Option<String>) {
+        let path = std::env::temp_dir().join(format!("straum-disk-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("a temp directory");
+        let directory = Directory::lock(&path).expect("locks");
+        let mut temp = directory.create_temp().expect("a temp file");
+        temp.write_all(b"new").expect("writes");
+        let mut steps = Noting { seen: vec![], fail };
+        let result = directory.publish_with(&mut steps, temp, "state");
+        let text = fs::read_to_string(path.join("state")).ok();
+        drop(directory);
+        let _ = fs::remove_dir_all(&path);
+        (steps.seen, result.is_ok(), text)
+    }
+
+    /// A publish writes, syncs the file, renames, then syncs the
+    /// directory. Another order, or a missing call, loses data on a crash.
+    #[test]
+    fn a_publish_makes_its_calls_in_the_order_that_keeps_the_save() {
+        let (seen, ok, text) = publish("steps-order", None);
+        assert_eq!(seen, ["write", "sync_file", "rename", "sync_directory"]);
+        assert!(ok);
+        assert_eq!(text.as_deref(), Some("new"));
+    }
+
+    /// A call that fails stops the calls after it. A failure before the
+    /// rename leaves no new file.
+    #[test]
+    fn a_failed_call_stops_the_calls_after_it() {
+        let calls = ["write", "sync_file", "rename", "sync_directory"];
+        for (index, failing) in calls.into_iter().enumerate() {
+            let (seen, ok, text) = publish(&format!("steps-fail-{failing}"), Some(failing));
+            assert_eq!(seen, calls[..=index], "failing {failing}");
+            assert!(!ok);
+            // After the rename, the new file is in place.
+            assert_eq!(
+                text.is_some(),
+                failing == "sync_directory",
+                "failing {failing}"
+            );
         }
     }
 }
