@@ -466,6 +466,23 @@ fn query_errors() {
     assert_eq!(error, "PostgreSQL: terminating connection (57P01)");
 }
 
+/// A value that is not UTF-8 fails its query only: the results after it
+/// are read, so the next query runs on the same connection.
+#[test]
+fn a_value_that_is_not_utf8_keeps_the_connection() {
+    // The reply to the second query comes after the client sends it.
+    let second = later(Duration::from_millis(500), one_row(&[b"ok"]));
+    let parts = vec![now(one_row(&[&[0xff]])), second];
+    let mut connection = connect(parts, ConnectionKind::Sql).unwrap();
+    let error = connection.execute("SELECT 1").unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "connection to PostgreSQL: the server sent a value that is not UTF-8"
+    );
+    let rows = connection.rows("SELECT 2").unwrap();
+    assert_eq!(rows, [[Some("ok".to_owned())]]);
+}
+
 #[test]
 fn copy_both_errors() {
     let cases = [

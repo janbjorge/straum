@@ -386,7 +386,8 @@ impl Connection {
     /// Runs one simple query and returns every row of its results, so it
     /// suits a small result. After an error the rest of the results are
     /// read, so the connection stays usable; the first error is the one
-    /// returned.
+    /// returned. A query that starts a copy is the exception: the
+    /// connection is in the copy still, so drop it.
     pub fn rows(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
         self.send_query(sql)?;
         let mut rows = Vec::new();
@@ -641,7 +642,11 @@ impl Connection {
                 Err(error) => return Err(first_error.unwrap_or(error)),
             };
             match result.status() {
-                ExecStatusType::PGRES_TUPLES_OK => result.push_rows(rows)?,
+                ExecStatusType::PGRES_TUPLES_OK => {
+                    if let Err(error) = result.push_rows(rows) {
+                        first_error.get_or_insert(error);
+                    }
+                }
                 ExecStatusType::PGRES_COMMAND_OK | ExecStatusType::PGRES_EMPTY_QUERY => {}
                 // libpq gives the result of a copy again at each call.
                 ExecStatusType::PGRES_COPY_OUT
