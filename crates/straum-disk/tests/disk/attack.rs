@@ -193,15 +193,14 @@ fn the_words_of_damage_pass_on_a_formatter_failure() {
         section: Some(1),
         frame: Some(2),
     });
-    let mut failures = 0;
-    for budget in 0..32 {
-        if write!(Failing { budget }, "{error}").is_err() {
-            failures += 1;
-        } else {
-            break;
-        }
+    let mut counted = Failing { budget: usize::MAX };
+    write!(counted, "{error}").expect("fits");
+    let writes = usize::MAX - counted.budget;
+    assert!(writes > 3, "{writes}");
+    for budget in 0..writes {
+        assert!(write!(Failing { budget }, "{error}").is_err(), "{budget}");
     }
-    assert!(failures > 3 && failures < 32, "{failures}");
+    assert!(write!(Failing { budget: writes }, "{error}").is_ok());
 }
 
 /// An output whose flush fails, after each write works.
