@@ -264,13 +264,14 @@ impl Conninfo {
 
 /// Whether a connection can fall back to plain text, with no warning from
 /// libpq: `sslmode` is `prefer` or `allow`, and a host is a TCP host that is
-/// not a loopback address. A Unix socket directory starts with `/`.
+/// not a loopback address. A Unix socket directory starts with `/`, and
+/// an abstract Unix socket with `@`.
 #[must_use]
 pub fn can_fall_back_to_plain_text(sslmode: &str, hosts: &str) -> bool {
     matches!(sslmode, "prefer" | "allow")
         && hosts.split(',').map(str::trim).any(|host| {
             !host.is_empty()
-                && !host.starts_with('/')
+                && !host.starts_with(['/', '@'])
                 && host != "localhost"
                 && !host
                     .parse::<std::net::IpAddr>()

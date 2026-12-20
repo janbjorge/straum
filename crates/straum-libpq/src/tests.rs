@@ -370,18 +370,25 @@ fn plain_text_fallback_for_a_remote_host() {
     assert!(can_fall_back_to_plain_text("allow", "10.0.0.5"));
     assert!(can_fall_back_to_plain_text(
         "prefer",
-        "/run/postgresql,db.example"
+        "/run/postgresql,@straum,db.example"
     ));
 }
 
-/// A stricter or explicit mode, a loopback host and a Unix socket get no
-/// warning.
+/// A stricter or explicit mode, a loopback host and a Unix socket, also an
+/// abstract one, get no warning.
 #[test]
 fn no_plain_text_fallback_otherwise() {
     for mode in ["disable", "require", "verify-ca", "verify-full"] {
         assert!(!can_fall_back_to_plain_text(mode, "db.example"));
     }
-    for host in ["localhost", "127.0.0.1", "::1", "/var/run/postgresql", ""] {
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "/var/run/postgresql",
+        "@straum",
+        "",
+    ] {
         assert!(!can_fall_back_to_plain_text("prefer", host));
     }
 }
