@@ -119,16 +119,29 @@ impl Store {
         match table {
             Table::Fact(fact) => {
                 self.touch_row(fact, row);
-                self.rollups[fact.0].shift(row, direction)?;
-                self.bind(fact, row, direction)
+                self.shift_fact(fact, row, direction)
             }
             Table::Dim(dim) => self.change_dim(dim, DimRowChange { row, direction }, None),
         }
     }
 
-    /// An update: the old row out and the new one in. A dim row that
-    /// reads the same holds no column the views read, so it changes
-    /// nothing; one that keeps its key moves the bound cells once.
+    /// Adds a fact row to the keyed and the bound cells, or removes it,
+    /// and touches no bucket.
+    fn shift_fact(
+        &mut self,
+        fact: FactIndex,
+        row: &[Datum],
+        direction: Direction,
+    ) -> Result<(), RowError> {
+        self.rollups[fact.0].shift(row, direction)?;
+        self.bind(fact, row, direction)
+    }
+
+    /// An update: the old row out and the new one in. A row that reads
+    /// the same holds no column the views read, so it changes nothing and
+    /// touches no bucket. A fact row that reads the same still goes out and
+    /// in, so that the update fails when the store does not hold it. A dim
+    /// row that keeps its key moves the bound cells once.
     pub fn update_row(
         &mut self,
         table: &str,
@@ -156,7 +169,13 @@ impl Store {
         // Add checks the new row too, but a failure after the remove
         // would drop `old` and return before the bound cells move.
         match table {
-            Table::Fact(fact) => self.rollups[fact.0].check(new)?,
+            Table::Fact(fact) => {
+                self.rollups[fact.0].check(new)?;
+                if old == new {
+                    self.shift_fact(fact, old, Direction::Remove)?;
+                    return self.shift_fact(fact, new, Direction::Add);
+                }
+            }
             Table::Dim(dim) => {
                 self.projections[dim.0].check(new)?;
                 let key_columns = self.projections[dim.0].key_column_count();

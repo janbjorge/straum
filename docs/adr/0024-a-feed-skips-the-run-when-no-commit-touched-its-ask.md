@@ -1,6 +1,6 @@
 # ADR-0024: A feed skips the run when no commit touched its ask
 
-Status: Accepted 2026-12-01; revised 2026-12-18
+Status: Accepted 2026-12-01; revised 2026-12-20
 
 ## Context
 
@@ -28,8 +28,8 @@ The store records what changes touched of each view (`Touched`). Each
   A row with a null time marks nothing, because no ask reads its bucket.
 - The whole view is touched by a dim change that it joins, a truncate, a
   load, the types of a load, a horizon that moves, a change that fails, or
-  more than 256 buckets in one commit. A dim update that gives the same
-  rows marks nothing.
+  more than 256 buckets in one commit. A dim or a fact update that gives
+  the same row marks nothing.
 
 After each commit, the writer takes the marks (`State::remember`). Under
 the lock of the store, beside the applied LSN, a ring keeps them for the

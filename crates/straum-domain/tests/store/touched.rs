@@ -280,6 +280,29 @@ fn a_commit_of_many_buckets_touches_the_whole_view() {
     assert_eq!(taken[1], vec![Touched::All]);
 }
 
+/// An update of a trip to the same row changes no answer, so it touches
+/// no bucket. An update of a trip that the store does not hold still
+/// fails, and an update to another row touches its buckets.
+#[test]
+fn an_update_to_the_same_row_touches_no_bucket() {
+    let mut store = typed(&spec());
+    let row = trip(&mut Rng(3));
+    store.add_row("trips", &row).unwrap();
+    let ask = trips_ask(&["trips"], Vec::new());
+    let before = store.ask(&ask);
+    let untouched = vec![Touched::Buckets(BTreeSet::new())];
+    store.take_touched();
+    store.update_row("trips", &row, &row).unwrap();
+    assert_eq!(store.take_touched(), untouched);
+    assert_eq!(store.ask(&ask), before);
+    let mut missing = row.clone();
+    missing[AT] = Datum::Int(START + 1_000 * i64::from(WIDTH));
+    assert!(store.update_row("trips", &missing, &missing).is_err());
+    assert_eq!(store.take_touched(), vec![Touched::All]);
+    store.update_row("trips", &row, &trip(&mut Rng(4))).unwrap();
+    assert_ne!(store.take_touched(), untouched);
+}
+
 /// The trips by the bucket at `width` seconds and by `pay`, over `range`.
 fn by_bucket(width: u32, range: Range<i64>) -> Ask {
     let bucket = if width == WIDTH {

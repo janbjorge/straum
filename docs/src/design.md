@@ -253,8 +253,8 @@ change moves the bound cells whose join columns name the changed key
 (`Store::retarget`), level by level from each level's own keyed cells,
 since a level kept for a time no longer holds every row's time; a dim
 truncate or load makes them again from the keyed cells
-(`Store::rebuild_dim`); a dim update that reads the same changes nothing
-(`Store::update_row`).
+(`Store::rebuild_dim`); a dim or a fact update that reads the same
+changes nothing and touches nothing (`Store::update_row`).
 
 Each `&mut` method of the store marks what it changed of each view
 (`Touched`): the `date_bin` bucket of each fact row that came or went,
