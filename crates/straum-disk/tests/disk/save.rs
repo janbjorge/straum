@@ -34,17 +34,24 @@ fn sections() -> Vec<Section> {
     }]
 }
 
-/// Writes a file with `file_id` through `temp`, then publishes it.
-fn save(directory: &Directory, file_id: FileId) {
+/// Writes a file with `file_id` through `temp`, then publishes it. A
+/// seekable writer gives each section its length when the section ends.
+fn save(directory: &Directory, file_id: FileId, seekable: bool) {
     let temp = directory.create_temp().expect("a temp file");
     let mut writer = FileWriter::new(temp, file_id, &header()).expect("writes");
     for section in sections() {
         let length = section.frames.concat().len() as u64;
-        writer
-            .begin_section(section.tag, section.criticality, length)
-            .expect("begins");
+        if seekable {
+            writer.begin_section_seekable(section.tag, section.criticality)
+        } else {
+            writer.begin_section(section.tag, section.criticality, length)
+        }
+        .expect("begins");
         for frame in &section.frames {
             writer.write_frame(frame).expect("writes");
+        }
+        if seekable {
+            writer.end_section_seekable().expect("ends");
         }
     }
     let temp = writer.finish().expect("finishes");
@@ -67,47 +74,31 @@ fn names(path: &Path) -> Vec<String> {
     names
 }
 
-/// A saved file reads back whole, and holds the bytes of the writer.
-/// Only the lock file and the save stay in the directory.
+/// A saved file reads back whole, and holds the bytes of the fixed-length
+/// writer, also when a seekable writer wrote it. Only the lock file and
+/// the save stay in the directory.
 #[test]
 fn a_saved_file_reads_back() {
-    let path = directory("reads-back");
-    let directory = Directory::lock(&path).expect("locks");
-    assert_eq!(directory.path(), path);
-    save(&directory, ID);
-    let bytes = fs::read(path.join("state")).expect("the save");
-    assert_eq!(bytes, write(ID, &header(), &sections()));
-    assert_eq!(read(&bytes, &[2]).expect("reads").file_id, ID);
-    assert_eq!(
-        names(&path),
-        vec!["state".to_string(), LOCK_NAME.to_string()]
-    );
-    fs::remove_dir_all(&path).expect("cleans up");
-}
-
-/// A file written through `TempFile` with seekable sections matches the
-/// fixed-length writer byte for byte and reads back whole.
-#[test]
-fn a_seekable_saved_file_matches_and_reads_back() {
-    let path = directory("seekable");
-    let directory = Directory::lock(&path).expect("locks");
-    let temp = directory.create_temp().expect("a temp file");
-    let mut writer = FileWriter::new(temp, ID, &header()).expect("writes");
-    for section in sections() {
-        writer
-            .begin_section_seekable(section.tag, section.criticality)
-            .expect("begins");
-        for frame in &section.frames {
-            writer.write_frame(frame).expect("writes");
-        }
-        writer.end_section_seekable().expect("ends");
+    for seekable in [false, true] {
+        let path = directory(&format!("reads-back-{seekable}"));
+        let directory = Directory::lock(&path).expect("locks");
+        assert_eq!(directory.path(), path);
+        save(&directory, ID, seekable);
+        let bytes = fs::read(path.join("state")).expect("the save");
+        assert_eq!(
+            bytes,
+            write(ID, &header(), &sections()),
+            "seekable {seekable}"
+        );
+        let file = read(&bytes, &[2]).expect("reads");
+        assert_eq!(file.file_id, ID, "seekable {seekable}");
+        assert_eq!(
+            names(&path),
+            vec!["state".to_string(), LOCK_NAME.to_string()],
+            "seekable {seekable}"
+        );
+        fs::remove_dir_all(&path).expect("cleans up");
     }
-    let temp = writer.finish().expect("finishes");
-    directory.publish(temp, "state").expect("publishes");
-    let bytes = fs::read(path.join("state")).expect("the save");
-    assert_eq!(bytes, write(ID, &header(), &sections()));
-    assert_eq!(read(&bytes, &[2]).expect("reads").file_id, ID);
-    fs::remove_dir_all(&path).expect("cleans up");
 }
 
 /// A second saver cannot take the lock while the first holds it. Once
@@ -157,7 +148,7 @@ fn only_the_lock_holder_deletes_stale_temp_files() {
 fn a_failure_at_each_byte_keeps_the_old_save() {
     let path = directory("each-byte");
     let directory = Directory::lock(&path).expect("locks");
-    save(&directory, ID);
+    save(&directory, ID, false);
     let old = fs::read(path.join("state")).expect("the save");
     for budget in 0..old.len() {
         let temp = directory.create_temp().expect("a temp file");
@@ -184,7 +175,7 @@ fn a_failure_at_each_byte_keeps_the_old_save() {
         assert_eq!(names(&path).len(), 2, "budget {budget}: a temp file stayed");
     }
     assert!(read(&old, &[2]).is_ok());
-    save(&directory, OTHER_ID);
+    save(&directory, OTHER_ID, false);
     let new = fs::read(path.join("state")).expect("the new save");
     assert_eq!(read(&new, &[2]).expect("reads").file_id, OTHER_ID);
     fs::remove_dir_all(&path).expect("cleans up");
@@ -196,7 +187,7 @@ fn a_failure_at_each_byte_keeps_the_old_save() {
 fn a_failed_rename_keeps_the_old_save() {
     let path = directory("rename");
     let directory = Directory::lock(&path).expect("locks");
-    save(&directory, ID);
+    save(&directory, ID, false);
     fs::create_dir(path.join("blocked")).expect("a directory");
     fs::write(path.join("blocked").join("inside"), b"x").expect("writes");
     let mut temp = directory.create_temp().expect("a temp file");
@@ -279,7 +270,7 @@ fn set_mode(path: &Path, mode: u32) {
 fn a_directory_that_cannot_open_keeps_the_old_save() {
     let path = directory("no-open");
     let directory = Directory::lock(&path).expect("locks");
-    save(&directory, ID);
+    save(&directory, ID, false);
     let old = fs::read(path.join("state")).expect("the save");
     let mut temp = directory.create_temp().expect("a temp file");
     temp.write_all(b"new").expect("writes");
@@ -348,7 +339,7 @@ fn a_stale_temp_directory_stops_the_lock() {
 fn a_temp_file_deleted_under_the_writer_keeps_the_old_save() {
     let path = directory("deleted-temp");
     let directory = Directory::lock(&path).expect("locks");
-    save(&directory, ID);
+    save(&directory, ID, false);
     let old = fs::read(path.join("state")).expect("the save");
     let mut temp = directory.create_temp().expect("a temp file");
     fs::remove_file(temp.path()).expect("deletes");
@@ -452,7 +443,7 @@ fn another_process_cannot_take_a_held_lock() {
 fn a_reader_during_publish_gets_one_file_whole() {
     let path = directory("swap");
     let directory = Directory::lock(&path).expect("locks");
-    save(&directory, ID);
+    save(&directory, ID, false);
     let done = AtomicBool::new(false);
     let reads = thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -466,7 +457,11 @@ fn a_reader_during_publish_gets_one_file_whole() {
             reads
         });
         for round in 0..200 {
-            save(&directory, if round % 2 == 0 { OTHER_ID } else { ID });
+            save(
+                &directory,
+                if round % 2 == 0 { OTHER_ID } else { ID },
+                false,
+            );
         }
         done.store(true, Ordering::Relaxed);
         reader.join().expect("the reader")
