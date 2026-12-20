@@ -209,8 +209,30 @@ fn each_problem_has_its_own_text() {
         Problem::CheckFails,
         Problem::AfterEnd,
     ];
+    // The match has no wildcard: a new variant stops the build until it is
+    // in the list above, at its own position.
+    let position = |problem: &Problem| match problem {
+        Problem::EndsEarly => 0,
+        Problem::EmptyPiece => 1,
+        Problem::RecordCrossesPiece => 2,
+        Problem::UnknownTag => 3,
+        Problem::NotUtf8 => 4,
+        Problem::NotAscending => 5,
+        Problem::TwoTimes => 6,
+        Problem::Empty => 7,
+        Problem::BadState => 8,
+        Problem::UnknownCode => 9,
+        Problem::NotInWidest => 10,
+        Problem::BadBucket => 11,
+        Problem::BadHorizon => 12,
+        Problem::BadNull => 13,
+        Problem::OtherSpec => 14,
+        Problem::CheckFails => 15,
+        Problem::AfterEnd => 16,
+    };
     let mut texts = BTreeSet::new();
-    for problem in problems {
+    for (index, problem) in problems.iter().enumerate() {
+        assert_eq!(position(problem), index);
         texts.insert(problem.to_string());
     }
     assert_eq!(texts.len(), problems.len());
