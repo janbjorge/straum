@@ -77,6 +77,7 @@ scripts:
     scripts/check-domain-syntax.py
     scripts/check-test-filters.py
     scripts/check-openapi.py
+    scripts/check-rust-pin.py
     scripts/test-checks.py
     bench/test-stack.py
     docs/k8s/test-k8s.py

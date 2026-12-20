@@ -1,6 +1,9 @@
 # Weekly pull requests for the pinned actions and the Cargo dependencies,
 # one per ecosystem. The tools ci.yml downloads by URL (mdBook,
 # helm-unittest, kubeconform) and the Rust pin are bumped by hand.
+# The docker group can bump the Dockerfile Rust version alone. Then
+# scripts/check-rust-pin.py fails until ci.yml and rust-toolchain.toml
+# follow.
 version: 2
 updates:
   - package-ecosystem: github-actions

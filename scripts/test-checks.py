@@ -61,6 +61,7 @@ chart = load("check-chart")
 changed = load("changed-crates")
 filters = load("check-test-filters")
 openapi = load("check-openapi")
+rust_pin = load("check-rust-pin")
 doctor = load("doctor")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
@@ -932,6 +933,33 @@ class DependabotImages(unittest.TestCase):
             folder = "/" + str(pathlib.PurePosixPath(path).parent).removeprefix(".")
             with self.subTest(path=path):
                 self.assertIn(f"      - {folder}\n", text)
+
+
+class RustPin(unittest.TestCase):
+    def texts(self) -> dict[str, str]:
+        return {path: (rust_pin.ROOT / path).read_text() for path in rust_pin.PINS}
+
+    def test_the_three_files_agree(self):
+        self.assertEqual(rust_pin.errors(self.texts()), [])
+
+    def test_a_file_at_another_version_fails(self):
+        for path in rust_pin.PINS:
+            texts = self.texts()
+            texts[path] = re.sub(r"1\.100\.0", "1.99.9", texts[path])
+            with self.subTest(path=path):
+                [line] = rust_pin.errors(texts)
+                self.assertIn("differ", line)
+                self.assertIn(f"{path} 1.99.9", line)
+
+    def test_a_file_with_no_readable_pin_fails(self):
+        for path in rust_pin.PINS:
+            texts = self.texts()
+            texts[path] = "nothing\n"
+            with self.subTest(path=path):
+                self.assertEqual(
+                    rust_pin.errors(texts),
+                    [f"{path} pins no Rust version that this check reads"],
+                )
 
 
 class Doctor(unittest.TestCase):
