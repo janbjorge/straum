@@ -78,9 +78,9 @@ stopped answering.
 
 `status` exits with 3 while `/status` says not ready, as `/readyz`
 does with a 503: Straum is loading, or further behind PostgreSQL than
-`--max-lag`. `views` and `ask` exit
-with 3 only while it loads, or while it is busy: every core answers
-another ask, or unread answers hold the memory that the ask needs
+`--max-lag`. `views` and `ask` exit with 3 only while it loads, or while
+it is busy: every core answers an ask, every turn to read the views
+is taken, or unread answers hold the memory that the ask needs
 ([Errors](asks.md#errors)). A Straum that lags still answers. A script
 waits on 3 and tries again; the other failures need a change first.
 

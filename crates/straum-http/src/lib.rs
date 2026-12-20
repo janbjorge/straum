@@ -222,6 +222,11 @@ pub struct AskSyntax {
     pub describe: DescribeAskError,
 }
 
+/// How many reads of the views are in flight at most: `GET /views`, and the
+/// text of `GET /llms.txt` and `GET /`. They take turns of their own, so
+/// that they neither wait for the asks nor keep them waiting.
+const METADATA_TURNS: usize = 2;
+
 /// What every request is answered from: the app, the syntax its asks are
 /// read in, each view's definition, the hosts it answers to, the most
 /// rows an ask may get, and the turns to read the store.
@@ -236,6 +241,9 @@ struct Served {
     /// done, so asks without end can't keep the writer from the store's
     /// lock, which a waiting writer would hold every new reader behind.
     turns: Arc<Semaphore>,
+    /// `METADATA_TURNS`: the turns of the reads of the views, `GET /views`
+    /// and the text of `GET /llms.txt` and `GET /`. Asks do not use them.
+    metadata_turns: Arc<Semaphore>,
     /// One per byte of [`ServeLimits::max_answer_bytes`]: an answer takes
     /// one per byte of its body as the writer builds it, and holds them
     /// until hyper sends the last byte, and an ask one per byte of its
@@ -262,6 +270,7 @@ impl Served {
             hosts,
             max_answer_rows: self.max_answer_rows,
             turns: Arc::clone(&self.turns),
+            metadata_turns: Arc::clone(&self.metadata_turns),
             answer_bytes: Arc::clone(&self.answer_bytes),
             max_answer_bytes: self.max_answer_bytes,
             health_only: true,
@@ -301,6 +310,7 @@ pub async fn serve(
         hosts,
         max_answer_rows: limits.max_answer_rows,
         turns: Arc::new(Semaphore::new(cores)),
+        metadata_turns: Arc::new(Semaphore::new(METADATA_TURNS)),
         answer_bytes: Arc::new(Semaphore::new(max_answer_bytes)),
         max_answer_bytes: routes::one_answer_bytes(max_answer_bytes),
         health_only: false,

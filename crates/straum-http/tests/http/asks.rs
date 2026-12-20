@@ -737,6 +737,33 @@ fn an_ask_past_one_per_core_is_refused_until_a_turn_is_free() {
     server.stop();
 }
 
+/// The views are read on turns of their own: with every turn to read an
+/// ask taken, `GET /views` and `GET /llms.txt` are answered, and an ask is
+/// refused.
+#[test]
+fn the_views_are_read_while_every_ask_turn_is_taken() {
+    let writer = loaded();
+    let server = serve_with(writer.app().clone(), read_slowly);
+    let address = server.address;
+    let cores = thread::available_parallelism().map_or(1, NonZero::get);
+    let mut asks = Vec::new();
+    for _ in 0..cores {
+        asks.push(thread::spawn(move || {
+            call(address, "POST", "/ask", ANY_QUERY)
+        }));
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(call(address, "POST", "/ask", ANY_QUERY).status, 503);
+    for path in ["/views", "/llms.txt"] {
+        let reply = call(address, "GET", path, "");
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+    }
+    for ask in asks {
+        assert_eq!(ask.join().unwrap().status, 200);
+    }
+    server.stop();
+}
+
 fn query_error(line: Option<u64>, message: &str) -> QueryError {
     QueryError {
         line,

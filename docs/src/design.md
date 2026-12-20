@@ -403,9 +403,12 @@ An ask comes in through the HTTP handler in `straum-http` (`routes.rs`).
 It reads at most 1 MiB of body, then takes a turn, of which there is one
 per core, or is 503 busy when none is free. It holds the turn until its
 answer is written, so asks can't queue on the read lock without end and
-keep the writer from it. Subscriptions (`routes/subscribe.rs`) may hold
-at most half of the turns, at least one ([A
-subscription](#a-subscription)). On a blocking thread, it parses the
+keep the writer from it. `GET /views`, `GET /llms.txt` and the markdown
+of `GET /` take one of 2 other turns, the view turns, so that they
+never wait for asks and never keep them waiting. Subscriptions
+(`routes/subscribe.rs`) may hold at most half of the turns, at least
+one ([A subscription](#a-subscription)). On a blocking thread, it
+parses the
 query with the parameters bound to `$n`. Then it refuses a range jiff
 can't print, and `App::ask_window` takes the read lock and checks the
 ask against the spec, refusing any ask it can't answer exactly; an

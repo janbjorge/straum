@@ -140,7 +140,7 @@ pub(crate) async fn handle(
         definitions,
         hosts,
         max_answer_rows,
-        turns,
+        metadata_turns,
         health_only,
         ..
     } = &*served;
@@ -173,11 +173,11 @@ pub(crate) async fn handle(
             let writing = Writing::for_ask(accept, *max_answer_rows);
             subscribe::post(body, sent_as, &served, writing, ends).await
         }
-        (_, "/") => llms::root(method, accept, app, turns).await,
+        (_, "/") => llms::root(method, accept, app, metadata_turns).await,
         (&Method::GET, "/livez") => {
             respond_bytes(StatusCode::OK, TEXT, Bytes::from_static(b"live\n"))
         }
-        (&Method::GET, "/llms.txt") => llms::get(app, turns).await,
+        (&Method::GET, "/llms.txt") => llms::get(app, metadata_turns).await,
         (&Method::GET, "/openapi.json") => {
             respond_bytes(StatusCode::OK, JSON, Bytes::from_static(OPENAPI.as_bytes()))
         }
@@ -185,7 +185,7 @@ pub(crate) async fn handle(
         (&Method::GET, "/status") => get_status(app, Format::of(accept, Format::Text)),
         (&Method::GET, "/views") => {
             let format = Format::of(accept, Format::Text);
-            read_off_async(app, turns, format, get_views).await
+            read_off_async(app, metadata_turns, format, get_views).await
         }
         (_, "/ask" | "/subscribe") => not_allowed("POST"),
         (_, "/livez" | "/llms.txt" | "/openapi.json" | "/readyz" | "/status" | "/views") => {
@@ -213,6 +213,12 @@ fn take_turn(turns: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
 /// The reply when every turn to read the store is taken.
 fn busy(format: Format) -> Reply {
     let error = "busy: every core is answering an ask; ask again shortly";
+    format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
+}
+
+/// The reply when every turn to read the views is taken.
+fn busy_reading_views(format: Format) -> Reply {
+    let error = "busy: every turn to read the views is taken; read again shortly";
     format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
 }
 
@@ -353,15 +359,16 @@ fn no_ask_bytes(format: Format, count: usize, max_bytes: usize) -> Reply {
 }
 
 /// A route that reads the views, `GET /views` or the text of `llms.rs`, on a
-/// blocking thread, holding a turn till it is done.
+/// blocking thread, holding one of `metadata_turns` till it is done. These
+/// turns are not those of the asks, so neither starves the other.
 pub(crate) async fn read_off_async(
     app: &App,
-    turns: &Arc<Semaphore>,
+    metadata_turns: &Arc<Semaphore>,
     format: Format,
     read: fn(&App, Format) -> Reply,
 ) -> Reply {
-    let Some(turn) = take_turn(turns) else {
-        return busy(format);
+    let Some(turn) = take_turn(metadata_turns) else {
+        return busy_reading_views(format);
     };
     let app = app.clone();
     // The views are read under the store's lock, which a long ask or a

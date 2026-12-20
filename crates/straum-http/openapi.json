@@ -268,7 +268,7 @@
     "/llms.txt": {
       "get": {
         "summary": "How to ask this Straum, for an agent",
-        "description": "Markdown in a text/plain body, built from the views that Straum holds: the rules of an ask in short, the endpoints, and each view with an example ask. 503 until every table is loaded, or while every core answers another ask.",
+        "description": "Markdown in a text/plain body, built from the views that Straum holds: the rules of an ask in short, the endpoints, and each view with an example ask. 503 until every table is loaded, or while every view turn is taken.",
         "responses": {
           "200": { "$ref": "#/components/responses/Text" },
           "405": { "$ref": "#/components/responses/NotAllowed" },

@@ -195,11 +195,14 @@ open.
   an answer are unique and sorted by it
   ([Subscriptions](asks.md#subscriptions)).
 - **Ask turn** (`turns`): a permit to read the store, one for each core.
-  An ask, `GET /views`, a view's rows, `GET /llms.txt`, the markdown of
-  `GET /` and each run of a feed take one. When none is free, an ask gets
-  503 busy and a feed skips a run ([Answering an
+  An ask, a view's rows and each run of a feed take one. When none is
+  free, an ask gets 503 busy and a feed skips a run ([Answering an
   ask](design.md#answering-an-ask)). Subscriptions may hold at most half
   of them, at least one. Also "turn".
+- **View turn** (`metadata_turns`): a permit to read the views, 2 in all.
+  `GET /views`, `GET /llms.txt` and the markdown of `GET /` take one.
+  Asks do not use them, so neither waits for the other. When none is
+  free, the read gets 503 busy.
 - **Subscription**: an ask that stays open at `POST /subscribe`. It
   pushes each change of its answer as events
   ([Subscriptions](asks.md#subscriptions)).

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fake::{Fake, LIMITS, SPEC, fake, int, trip, writer, writer_with};
-use crate::{Reply, call, request, serve, started};
+use crate::{Reply, call, first_hour, request, serve, started};
 
 fn views_as_json(address: SocketAddr) -> Reply {
     request(address, "GET", "/views", Some("application/json"), "")
@@ -255,6 +255,42 @@ fn a_view_waits_for_the_store_off_the_async_threads() {
     for request in waiting {
         request.join().unwrap();
     }
+    applying.join().unwrap();
+    server.stop();
+}
+/// How many reads of the views are in flight at most: the turns of
+/// `deploy.md`, which asks do not use.
+const VIEW_TURNS: usize = 2;
+
+/// The views are read on turns of their own: with each of these taken, a
+/// read of the views is refused 503, and an ask is not.
+#[test]
+fn an_ask_is_answered_while_every_turn_to_read_the_views_is_taken() {
+    let fake = Fake {
+        hold: HELD,
+        ..fake()
+    };
+    let (mut writer, server) = started(writer_with(LIMITS, fake));
+    let applying = thread::spawn(move || writer.step().unwrap());
+    thread::sleep(SETTLE);
+    let address = server.address;
+    let mut waiting = Vec::new();
+    for _ in 0..VIEW_TURNS {
+        waiting.push(thread::spawn(move || {
+            call(address, "GET", "/views", "").status
+        }));
+    }
+    thread::sleep(SETTLE);
+    for path in ["/views", "/llms.txt"] {
+        let reply = call(address, "GET", path, "");
+        let busy = "busy: every turn to read the views is taken; read again shortly\n";
+        assert_eq!((reply.status, reply.body.as_str()), (503, busy), "{path}");
+    }
+    let asked = thread::spawn(move || call(address, "POST", "/ask", &first_hour()).status);
+    for request in waiting {
+        assert_eq!(request.join().unwrap(), 200);
+    }
+    assert_eq!(asked.join().unwrap(), 200);
     applying.join().unwrap();
     server.stop();
 }
