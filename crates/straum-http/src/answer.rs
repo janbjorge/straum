@@ -883,21 +883,26 @@ mod tests {
     }
 
     /// One wide cell pads every line of its column, so a table can pass
-    /// the limit while its cells do not: it stops at that line.
+    /// the limit while its cells do not: it stops at that line, one line
+    /// past the limit at most. A table of one row is refused with the bytes
+    /// of the line that it would build, not after the line: the cells fit
+    /// in 5,000 bytes, the header and its rule, each as wide as the cell,
+    /// do not.
     #[test]
     fn a_table_stops_at_the_first_line_past_the_byte_limit() {
         let wide = "x".repeat(3_000);
-        let mut rows = vec![row(Datum::Text(wide.as_str().into()), Value::Int(1))];
-        for _ in 0..1_000 {
-            rows.push(row(Datum::Null, Value::Int(1)));
+        // Each case: the null rows after the wide row, the limit, and how
+        // far past the limit the table may go.
+        for (null_rows, max_bytes, slack) in [(1_000, 50_000, 2 * wide.len()), (0, 5_000, 5_000)] {
+            let mut rows = vec![row(Datum::Text(wide.as_str().into()), Value::Int(1))];
+            rows.extend((0..null_rows).map(|_| row(Datum::Null, Value::Int(1))));
+            let Err(Stopped::TooBig(too_big)) = table(&answered(rows), max_bytes, &mut free) else {
+                panic!("{null_rows} null rows: the table writer passed the limit");
+            };
+            let label = format!("{null_rows} null rows: {too_big}");
+            assert!(too_big.written > max_bytes, "{label}");
+            assert!(too_big.written < max_bytes + slack, "{label}");
         }
-        let max_bytes = 50_000;
-        let Err(Stopped::TooBig(too_big)) = table(&answered(rows), max_bytes, &mut free) else {
-            panic!("the table writer passed the limit");
-        };
-        // The whole table is about 3 MB.
-        assert!(too_big.written > max_bytes, "{too_big}");
-        assert!(too_big.written < max_bytes + 2 * wide.len(), "{too_big}");
     }
 
     /// The bytes of a line are known before the line is built, with the
@@ -929,23 +934,6 @@ mod tests {
         for line in &lines {
             assert_eq!(line_bytes(line, &widths), table_line(line, &widths).len());
         }
-    }
-
-    /// A table with one cell that passes the limit is refused with the
-    /// bytes of the line that it would build, not after the line.
-    #[test]
-    fn a_table_refuses_a_line_that_passes_the_limit_before_it_builds_it() {
-        let wide = "x".repeat(3_000);
-        let rows = vec![row(Datum::Text(wide.as_str().into()), Value::Int(1))];
-        let answered = answered(rows);
-        // The cells fit in 5,000 bytes. The header and its rule, each as
-        // wide as the cell, do not.
-        let max_bytes = 5_000;
-        let Err(Stopped::TooBig(too_big)) = table(&answered, max_bytes, &mut free) else {
-            panic!("the table writer passed the limit");
-        };
-        assert!(too_big.written > max_bytes, "{too_big}");
-        assert!(too_big.written < 2 * max_bytes, "{too_big}");
     }
 
     /// A cell counts its own size and its text: 1,000 short rows are cells
