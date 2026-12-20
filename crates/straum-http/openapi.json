@@ -36,6 +36,7 @@
           "408": { "$ref": "#/components/responses/Errors" },
           "413": { "$ref": "#/components/responses/Errors" },
           "415": { "$ref": "#/components/responses/Errors" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Errors" }
         }
@@ -67,6 +68,7 @@
           "408": { "$ref": "#/components/responses/Errors" },
           "413": { "$ref": "#/components/responses/Errors" },
           "415": { "$ref": "#/components/responses/Errors" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Errors" }
         }
@@ -77,6 +79,7 @@
         "summary": "Whether the process serves",
         "responses": {
           "200": { "$ref": "#/components/responses/Text" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       },
@@ -84,6 +87,7 @@
         "summary": "The head that GET gets, with no body",
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       }
@@ -93,6 +97,7 @@
         "summary": "Whether every table is loaded and Straum is within its lag bound",
         "responses": {
           "200": { "$ref": "#/components/responses/Text" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Text" }
         }
@@ -101,6 +106,7 @@
         "summary": "The head that GET gets, with no body",
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Head" }
         }
@@ -123,6 +129,7 @@
               "text/plain": { "schema": { "type": "string" } }
             }
           },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       },
@@ -130,6 +137,7 @@
         "summary": "The head that GET gets, with no body",
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       }
@@ -148,6 +156,7 @@
               "text/plain": { "schema": { "type": "string" } }
             }
           },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Errors" }
         }
@@ -156,6 +165,7 @@
         "summary": "The head that GET gets, with no body",
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Head" }
         }
@@ -194,6 +204,7 @@
           },
           "400": { "$ref": "#/components/responses/Text" },
           "404": { "$ref": "#/components/responses/Text" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Text" }
         }
@@ -204,6 +215,7 @@
           "200": { "$ref": "#/components/responses/Head" },
           "400": { "$ref": "#/components/responses/Head" },
           "404": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Head" }
         }
@@ -216,6 +228,7 @@
         "responses": {
           "200": { "$ref": "#/components/responses/Text" },
           "404": { "$ref": "#/components/responses/Text" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       },
@@ -224,6 +237,7 @@
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
           "404": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       }
@@ -238,6 +252,7 @@
               "application/json": { "schema": { "type": "object" } }
             }
           },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       },
@@ -245,6 +260,7 @@
         "summary": "The head that GET gets, with no body",
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" }
         }
       }
@@ -255,6 +271,7 @@
         "description": "Markdown in a text/plain body, built from the views that Straum holds: the rules of an ask in short, the endpoints, and each view with an example ask. 503 until every table is loaded, or while every core answers another ask.",
         "responses": {
           "200": { "$ref": "#/components/responses/Text" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Text" }
         }
@@ -263,6 +280,7 @@
         "summary": "The head that GET gets, with no body",
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Head" }
         }
@@ -284,6 +302,7 @@
             }
           },
           "404": { "$ref": "#/components/responses/Text" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Text" }
         }
@@ -293,6 +312,7 @@
         "responses": {
           "200": { "$ref": "#/components/responses/Head" },
           "404": { "$ref": "#/components/responses/Head" },
+          "405": { "$ref": "#/components/responses/NotAllowed" },
           "421": { "$ref": "#/components/responses/Misdirected" },
           "503": { "$ref": "#/components/responses/Head" }
         }
@@ -353,6 +373,16 @@
           },
           "text/plain": { "schema": { "type": "string" } }
         }
+      },
+      "NotAllowed": {
+        "description": "The path does not answer the method of the request. The Allow header names the methods that it answers.",
+        "headers": {
+          "Allow": {
+            "description": "The methods that the path answers, as a list with commas.",
+            "schema": { "type": "string" }
+          }
+        },
+        "content": { "text/plain": { "schema": { "type": "string" } } }
       },
       "Misdirected": {
         "description": "The Host header names none of the names that --allow-hosts lists, or Straum listens on loopback and the Host header names another machine or port.",

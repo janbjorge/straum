@@ -225,3 +225,62 @@ fn a_reply_the_document_does_not_describe_departs() {
         assert!(found[0].starts_with(departure), "{found:?}");
     }
 }
+
+/// The operations of the document that list no 405, as `METHOD path`.
+fn without_405(document: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, item) in document["paths"].as_object().unwrap() {
+        for (method, operation) in operations(item) {
+            let listed = &operation["responses"]["405"]["$ref"];
+            if listed != "#/components/responses/NotAllowed" {
+                found.push(format!("{} {path}", method.to_uppercase()));
+            }
+        }
+    }
+    found
+}
+
+/// The operations of one path item: its keys that are HTTP methods.
+fn operations(item: &Value) -> Vec<(&String, &Value)> {
+    let methods = ["get", "head", "post"];
+    let all = item.as_object().unwrap();
+    all.iter()
+        .filter(|(key, _)| methods.contains(&key.as_str()))
+        .collect()
+}
+
+#[test]
+fn every_operation_lists_405_and_every_path_answers_it() {
+    let document = document();
+    assert_eq!(without_405(&document), Vec::<String>::new());
+    let allow = &document["components"]["responses"]["NotAllowed"]["headers"]["Allow"];
+    assert!(!allow.is_null(), "the 405 response has no Allow header");
+    let (_writer, server) = started(writer());
+    for (path, item) in document["paths"].as_object().unwrap() {
+        let methods: Vec<String> = operations(item)
+            .iter()
+            .map(|(method, _)| method.to_uppercase())
+            .collect();
+        let unlisted = if methods[0] == "GET" { "DELETE" } else { "GET" };
+        let reply = call(
+            server.address,
+            unlisted,
+            &path.replace("{name}", "trips"),
+            "",
+        );
+        assert_eq!(reply.status, 405, "{unlisted} {path}");
+        let allowed = format!("allow: {}", methods.join(", "));
+        assert!(reply.head.contains(&allowed), "{path}: {}", reply.head);
+    }
+    server.stop();
+}
+
+#[test]
+fn an_operation_without_405_departs() {
+    let mut broken = document();
+    broken["paths"]["/ask"]["post"]["responses"]
+        .as_object_mut()
+        .unwrap()
+        .remove("405");
+    assert_eq!(without_405(&broken), ["POST /ask"]);
+}
