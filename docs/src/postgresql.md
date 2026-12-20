@@ -345,10 +345,12 @@ until the transactions end.
 The load holds every spec table in `ACCESS SHARE` mode until the last
 one is loaded, so a rewrite waits for it. A rewrite that ended just
 before would read empty in the load's snapshot, so Straum stops and
-the next start loads the table whole. Straum waits at most 5 seconds
-for each lock, so a session holding or queued for `ACCESS EXCLUSIVE`,
-as an `ALTER TABLE` behind a long transaction is, stops the start
-rather than stalls it. The read of the publication also waits for each
+the next start loads the table whole. A table that was dropped and
+made again under its name is a rewrite for this check. Straum waits
+at most 5 seconds for each lock, so a session holding or queued for
+`ACCESS EXCLUSIVE`, as an `ALTER TABLE` behind a long transaction
+is, stops the start rather than stalls it. The read of the
+publication also waits for each
 table of the publication that the spec does not read, and the error
 names that table:
 

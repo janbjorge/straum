@@ -523,9 +523,13 @@ pub(crate) fn hold_tables(connection: &mut Connection, tables: &Tables) -> Resul
     ))?;
     // The snapshot reads `pg_class` as it was; the function reads the
     // file the table has now, the lock having taken in what changed.
+    // It gives null for a table that was dropped, and made again under
+    // its name, so the lock took the new table.
     let rewritten = connection.rows(&format!(
         "SELECT c.oid FROM pg_class c
-          WHERE c.oid IN ({}) AND c.relfilenode <> pg_relation_filenode(c.oid)",
+          WHERE c.oid IN ({})
+            AND (c.relfilenode <> pg_relation_filenode(c.oid)
+                 OR pg_relation_filenode(c.oid) IS NULL)",
         oids.join(", ")
     ))?;
     let mut problems = Vec::new();

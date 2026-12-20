@@ -310,6 +310,30 @@ fn a_rewrite_before_the_tables_are_held_fails_the_start() {
     }
 }
 
+/// A table dropped and made again under its name, after the snapshot and
+/// before the start held its tables, is a rewrite too: the lock takes the
+/// new table, and the snapshot sees the old one.
+#[test]
+fn a_table_made_again_before_the_tables_are_held_fails_the_start() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "remade_before", TABLES);
+    let spec = db.spec(SPEC);
+    let mut connection = Connection::connect(&db.dsn, ConnectionKind::Sql).unwrap();
+    connection
+        .execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    let tables = catalog::read(&mut connection, &spec, &db.name, Replication::Logical).unwrap();
+    db.run(
+        "CREATE TABLE $S.trips_new (LIKE $S.trips INCLUDING ALL);
+         DROP TABLE $S.trips; ALTER TABLE $S.trips_new RENAME TO trips",
+    );
+    let held = hold_tables(&mut connection, &tables);
+    assert_eq!(
+        held.unwrap_err().to_string(),
+        db.sql("trips: $S.trips was rewritten as Straum started")
+    );
+}
+
 /// A table another session locks, or waits to lock, against a read fails
 /// the start at the lock timeout, naming the table, rather than hanging
 /// it; once let go, the tables are read and held, and what follows waits
