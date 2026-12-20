@@ -569,7 +569,8 @@ fn stray_at(dsn: &str) -> Option<Failure> {
             if hosts.split(',').any(bad_port) {
                 return Some(Failure::BadPort);
             }
-            rest
+            // An `@` after the host is part of the path, not the password.
+            hosts
         }
     };
     let (before_query, _) = after_sign_in.split_once('?').unwrap_or((after_sign_in, ""));
@@ -1197,6 +1198,8 @@ mod tests {
             "postgres://h1:5432,h2:5433/db",
             "postgres://u@[::1]:5432/db",
             "postgres://h/db",
+            "postgres://host/db@x",
+            "postgres://host:5432/db@x@y",
             "host=h password='p@ss/x@y'",
             "",
         ] {
