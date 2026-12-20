@@ -18,8 +18,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use straum_domain::{
-    Aggregate, Ask, AskKey, Attribute, ByKey, ColumnType, Condition, Datum, Fact, Literal, Measure,
-    Ref, RefKind, Retention, Spec, Start, Store, Time, Via, Width, Window,
+    Aggregate, Ask, AskError, AskKey, Attribute, ByKey, ColumnType, Comparison, Condition, Datum,
+    Fact, Literal, Measure, MeasureCondition, Ref, RefKind, Retention, Spec, Start, Store, Time,
+    Via, Width, Window,
 };
 
 #[path = "../common/mod.rs"]
@@ -857,6 +858,41 @@ fn a_dim_key_back_to_one_row_counts_each_cell_once_again() {
     eprintln!("{before} allocations, {repeating} with a zone twice, {after} after");
     assert!(repeating > before, "{repeating} against {before}");
     assert_eq!(after, before);
+}
+
+/// A HAVING ask past its bytes stops at the bucket where `hold` says no:
+/// it makes no more groups, however many cells its range holds. With a
+/// zone held twice, its joins repeat the cells, and it stops as well.
+#[test]
+fn a_having_ask_past_its_bytes_reads_no_more_buckets() {
+    let refused = |cells: i64, twice: bool| {
+        let mut store = store(cells);
+        if twice {
+            store
+                .add_row("zones", &[Datum::Int(3), borough(3)])
+                .unwrap();
+        }
+        let mut by_every_key = ask(&["bucket", "pay", "pu"], 0, 1000);
+        by_every_key.having = vec![MeasureCondition {
+            measure: id("trips"),
+            comparison: Comparison::Greater,
+            value: Literal::Int(0),
+        }];
+        allocations_of(|| {
+            let refused = store.ask_window_within(&by_every_key, None, &mut |_| false);
+            let Err(errors) = refused else {
+                panic!("no byte holds a group");
+            };
+            assert!(matches!(errors[..], [AskError::GroupsPastBytes { .. }]));
+        })
+    };
+    for twice in [false, true] {
+        let (small, big) = (refused(1_000, twice), refused(8_000, twice));
+        assert_eq!(
+            small, big,
+            "zone twice {twice}: {small} then {big} allocations"
+        );
+    }
 }
 
 /// As [`store_of`] with 40 tips a cell and the distinct tips measured,

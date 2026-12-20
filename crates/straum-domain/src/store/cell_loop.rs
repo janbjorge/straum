@@ -81,6 +81,17 @@ impl<'h> Merging<'h> {
         Merging::Shown { places, rows }
     }
 
+    /// Whether `hold` said no: the loop then reads no more buckets.
+    fn refused(&self) -> bool {
+        matches!(
+            self,
+            Merging::Held {
+                refused: Some(_),
+                ..
+            }
+        )
+    }
+
     /// The groups the partials hold, group 0 counted, once each of
     /// `groups` is its place among them; `None` past the most to merge.
     fn held(&mut self, made: usize, groups: &mut [u32]) -> Option<usize> {
@@ -276,6 +287,9 @@ impl<'s> CellLoop<'s> {
         let mut cell_groups = Vec::new();
         let mut measure_groups = Vec::new();
         for covered in buckets(rollup, ask, self.cover) {
+            if self.merging.refused() {
+                return;
+            }
             let cells = covered.cells;
             if let Some(plan) = &plan
                 && plan.product * POINT_LOOKUP_RATIO <= cells.len()
@@ -432,6 +446,9 @@ impl<'s> CellLoop<'s> {
         }
         let rollup = self.rollup;
         for covered in buckets(rollup, ask, self.cover) {
+            if self.merging.refused() {
+                return;
+            }
             let cells = covered.cells;
             self.groups.enter(&mut self.by, covered.id.start);
             for cell in 0..cells.len() {
