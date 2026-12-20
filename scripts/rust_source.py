@@ -204,6 +204,33 @@ def closing(code: str, opening: int) -> int:
     return index
 
 
+INLINE_MODULE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*\{")
+
+
+@dataclasses.dataclass
+class Module:
+    """A module written inline, `mod name { ... }`."""
+
+    name: str
+    # The offset of its `mod`.
+    start: int
+    # The offsets of its body, between its braces.
+    body: range
+
+
+def inline_modules(code: str) -> list[Module]:
+    """Each inline module in lexed `code`, nested ones too, in the
+    order of their `mod`."""
+    return [
+        Module(
+            match.group(1),
+            match.start(),
+            range(match.end(), closing(code, match.end() - 1) - 1),
+        )
+        for match in INLINE_MODULE.finditer(code)
+    ]
+
+
 class ReadError(Exception):
     """A file that no check can read: its message names the file."""
 

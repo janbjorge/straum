@@ -33,7 +33,6 @@ FUNCTION = re.compile(
     r"((?:#\s*\[[^\]]*\]\s*)*)"
     r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)"
 )
-INLINE_MODULE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*\{")
 TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*test\s*\]")
 IGNORE_ATTRIBUTE = re.compile(r"#\s*\[\s*ignore\b")
 # Cargo's options whose next argument is their value, not a filter.
@@ -56,15 +55,12 @@ def test_names(crate: pathlib.Path, root: pathlib.Path) -> list[tuple[str, bool]
     for file in sorted(source_root.rglob("*.rs")):
         code = rust_source.read(file, file.relative_to(root)).code
         modules = module_path(file, source_root)
-        inline_spans = []
-        for module in INLINE_MODULE.finditer(code):
-            end = rust_source.closing(code, module.end() - 1)
-            inline_spans.append((module.group(1), range(module.end(), end)))
+        inline_spans = rust_source.inline_modules(code)
         for function in FUNCTION.finditer(code):
             attributes, name = function.groups()
             if TEST_ATTRIBUTE.search(attributes):
                 ignored = bool(IGNORE_ATTRIBUTE.search(attributes))
-                inline = [m for m, span in inline_spans if function.start() in span]
+                inline = [m.name for m in inline_spans if function.start() in m.body]
                 names.append(("::".join([*modules, *inline, name]), ignored))
     return names
 

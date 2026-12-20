@@ -42,6 +42,8 @@ import unittest.mock
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
+import rust_source  # noqa: E402
+
 
 def load(name: str):
     """The script `scripts/<name>.py` as a module."""
@@ -493,6 +495,26 @@ def domain_errors(files: collections.abc.Mapping[str, str | bytes]) -> list[str]
             else:
                 path.write_text(text)
         return syntax.check(root, root)
+
+
+class InlineModules(unittest.TestCase):
+    def modules(self, text: str):
+        code = rust_source.lex(text).code
+        return [(m.name, text[m.body.start : m.body.stop]) for m in
+                rust_source.inline_modules(code)]
+
+    def test_finds_nested_modules_and_their_bodies(self):
+        found = self.modules("mod a { mod r#b { fn f() {} } }\nmod c { }")
+        self.assertEqual(
+            found, [("a", " mod r#b { fn f() {} } "), ("b", " fn f() {} "), ("c", " ")]
+        )
+
+    def test_a_brace_in_a_string_or_comment_ends_nothing(self):
+        found = self.modules('mod a { const S: &str = "}"; /* } */ }\nconst T: u8 = 1;')
+        self.assertEqual(found[0][1], ' const S: &str = "}"; /* } */ ')
+
+    def test_a_module_in_a_comment_or_a_file_module_is_no_inline_module(self):
+        self.assertEqual(self.modules("// mod a {\nmod b;\n/* mod c { */"), [])
 
 
 class DomainSyntaxCheck(unittest.TestCase):

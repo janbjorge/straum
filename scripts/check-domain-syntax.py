@@ -74,9 +74,8 @@ OPERATOR = re.compile(r"\s*(?:=|<|>|<=|>=|<>|!=|\|\||::)\s*")
 # Char literals of Straum SQL's operators.
 OPERATOR_CHARS = set("=<>!|$")
 
-TEST_BLOCK_MODULE = re.compile(
-    r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub\s+)?mod\s+\w+\s*\{"
-)
+# The attribute of a test module, to just before its `mod`.
+TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub\s+)?")
 TEST_FILE_MODULE = re.compile(
     r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub\s+)?mod\s+(\w+)\s*;"
 )
@@ -99,10 +98,8 @@ def test_files(sources: dict[pathlib.Path, rust_source.Source]) -> set[pathlib.P
 def test_blocks(code: str) -> list[range]:
     """The offsets of each inline test module, braces counted on the
     lexed code so a brace in a string or comment counts for nothing."""
-    blocks = []
-    for match in TEST_BLOCK_MODULE.finditer(code):
-        blocks.append(range(match.start(), rust_source.closing(code, match.end() - 1)))
-    return blocks
+    marked = {match.end() for match in TEST_ATTRIBUTE.finditer(code)}
+    return [m.body for m in rust_source.inline_modules(code) if m.start in marked]
 
 
 def texts(source: rust_source.Source, blocks: list[range]) -> list[tuple[int, str]]:

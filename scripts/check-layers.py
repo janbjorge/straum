@@ -82,7 +82,6 @@ ATTRIBUTE = re.compile(r"#\s*!?\s*\[")
 PATH_VALUE = re.compile(r"\bpath\s*=\s*(\S)")
 INCLUDE = re.compile(r"\binclude(_str|_bytes)?\s*!\s*[\(\[\{]\s*(\S)")
 TRAIT = re.compile(r"\btrait\s+(?:r#)?(\w+)")
-INLINE_MODULE = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*\{")
 # A use group runs to its ";", so a nested group cannot hide a module.
 # A glob or a new name for std hides the module that a later path names.
 # A raw name, as `r#fs`, names the same module.
@@ -298,10 +297,7 @@ def check_includes(packages: list[dict], root: pathlib.Path) -> list[str]:
 def path_base(file, offset: int, code: str) -> pathlib.Path:
     """The folder a `#[path]` at `offset` is relative to: the file's own,
     or inside inline modules, theirs."""
-    names = []
-    for match in INLINE_MODULE.finditer(code):
-        if match.end() <= offset < rust_source.closing(code, match.end() - 1):
-            names.append(match.group(1))
+    names = [m.name for m in rust_source.inline_modules(code) if offset in m.body]
     if not names:
         return file.parent
     return rust_source.module_folder(file).joinpath(*names)
