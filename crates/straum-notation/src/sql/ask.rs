@@ -824,24 +824,23 @@ mod tests {
     /// An error quotes the start of a long parameter, not all of it.
     #[test]
     fn an_instant_error_cuts_a_long_text() {
-        let text = "x".repeat(1_000);
-        let shown = InstantError::NotItsForm { text }.to_string();
-        assert!(shown.len() < 200, "{shown}");
-    }
-
-    #[test]
-    fn an_rfc3339_error_cuts_a_long_text() {
-        let text = "x".repeat(1_000);
+        let text = || "x".repeat(1_000);
         let error = "x".parse::<Timestamp>().unwrap_err();
-        let shown = InstantError::NotRfc3339 { text, error }.to_string();
-        assert!(shown.len() < 200, "{shown}");
-    }
-
-    #[test]
-    fn a_zero_offset_error_cuts_a_long_text() {
-        let text = "x".repeat(1_000);
-        let shown = InstantError::ZeroOffset { text }.to_string();
-        assert!(shown.len() < 200, "{shown}");
+        let cases = [
+            ("not its form", InstantError::NotItsForm { text: text() }),
+            (
+                "not RFC 3339",
+                InstantError::NotRfc3339 {
+                    text: text(),
+                    error,
+                },
+            ),
+            ("zero offset", InstantError::ZeroOffset { text: text() }),
+        ];
+        for (label, error) in cases {
+            let shown = error.to_string();
+            assert!(shown.len() < 200, "{label}: {shown}");
+        }
     }
 
     #[test]
