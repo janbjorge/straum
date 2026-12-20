@@ -4,11 +4,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
 use super::*;
+use crate::testing::Scratch;
 
 /// The lines of a `/proc/self/status` around `VmRSS`, as Linux 6 writes
 /// them.
@@ -28,11 +29,6 @@ Threads:\t4
 ";
 
 const MEBIBYTE: u64 = 1 << 20;
-
-/// A file of this test's own in the temporary directory.
-fn scratch(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("straum-memory-{}-{name}", std::process::id()))
-}
 
 /// The status file at `path`, as a place to read resident memory.
 fn status_file(path: &Path) -> Resident {
@@ -86,7 +82,7 @@ fn refuses_a_status_text_without_a_size() {
 
 #[test]
 fn reads_resident_memory_from_a_file() {
-    let path = scratch("read");
+    let path = Scratch::new("memory-read");
     write_status(&path, 2_048);
     let text = path.to_str().unwrap();
     let resident = status_file(&path);
@@ -99,7 +95,12 @@ fn reads_resident_memory_from_a_file() {
             "--max-memory needs {text} to read Straum's resident memory: it gives no resident size"
         )
     );
+    // An open of the status at each read failed once the connections held
+    // every file descriptor. The status opens once, so a read reads it
+    // again after its path is gone.
+    write_status(&path, 1_024);
     fs::remove_file(&path).unwrap();
+    assert_eq!(resident.read().unwrap(), MEBIBYTE);
     let directory = std::env::temp_dir();
     let error = status_file(&directory).read().unwrap_err();
     let MemoryError::Unreadable {
@@ -131,7 +132,7 @@ fn stops_only_past_the_limit() {
 /// records each reading, and ends once it passes it or can't be read.
 #[test]
 fn the_watch_ends_once_memory_passes_the_limit() {
-    let path = scratch("watch");
+    let path = Scratch::new("memory-watch");
     write_status(&path, 1_024);
     let resident = status_file(&path);
     let readings = MemoryReadings::default();
@@ -158,14 +159,13 @@ fn the_watch_ends_once_memory_passes_the_limit() {
     fs::write(&path, "Name:\tstraum\n").unwrap();
     let gone = watch(&status_file(&path), Some(2 * MEBIBYTE), &readings);
     assert!(matches!(gone, MemoryError::Unreadable { .. }), "{gone:?}");
-    fs::remove_file(&path).unwrap();
 }
 
 /// Without a limit the watch records every reading, however large, and
 /// ends only once the file can't be read.
 #[test]
 fn without_a_limit_the_watch_only_records() {
-    let path = scratch("unlimited");
+    let path = Scratch::new("memory-unlimited");
     write_status(&path, 1 << 30);
     let readings = MemoryReadings::default();
     let recorded = readings.clone();
@@ -181,21 +181,6 @@ fn without_a_limit_the_watch_only_records() {
     fs::write(&path, "Name:\tstraum\n").unwrap();
     let gone = watching.join().unwrap();
     assert!(matches!(gone, MemoryError::Unreadable { .. }), "{gone:?}");
-    fs::remove_file(&path).unwrap();
-}
-
-/// An open of the status at each read failed once the connections held
-/// every file descriptor, and ended Straum. The status opens once, so a
-/// read reads it again after its path is gone.
-#[test]
-fn reads_the_status_again_without_an_open() {
-    let path = scratch("open-once");
-    write_status(&path, 1_024);
-    let resident = status_file(&path);
-    assert_eq!(resident.read().unwrap(), MEBIBYTE);
-    write_status(&path, 2_048);
-    fs::remove_file(&path).unwrap();
-    assert_eq!(resident.read().unwrap(), 2 * MEBIBYTE);
 }
 
 /// This process's own resident memory reads on any system the tests run

@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
 use straum_app::{HeaderError, Lsn, Origin, Save, SaveError, Saved};
@@ -8,13 +7,7 @@ use straum_domain::{ColumnType, Datum, Spec, Store};
 
 use super::{NAME, SERVING, STORE, SaveDirectory, TAKEN, header_of};
 use crate::inspect::KNOWN_TAGS;
-
-/// An empty directory of the test's own.
-fn directory(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("straum-saved-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&path);
-    path
-}
+use crate::testing::Scratch;
 
 fn spec(width: &str) -> Spec {
     straum_notation::parse(&format!(
@@ -75,7 +68,7 @@ fn read_save(saved: &mut SaveDirectory, spec: &Spec) -> Result<Option<(Save, Sto
 /// the file whole.
 #[test]
 fn a_written_file_reads_back() {
-    let path = directory("round-trip");
+    let path = Scratch::new("saved-round-trip");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     let expected = bytes(&store(&spec));
@@ -96,14 +89,13 @@ fn a_written_file_reads_back() {
         .find(|section| section.tag == STORE)
         .expect("a STORE section");
     assert_eq!(store_section.length, expected.len() as u64);
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A file without the snapshot time is refused at the header read, so
 /// the start loads in full.
 #[test]
 fn a_file_without_the_snapshot_time_is_refused() {
-    let path = directory("no-taken");
+    let path = Scratch::new("saved-no-taken");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     write_by_hand(&path, &spec, &[Section::Store]);
@@ -112,13 +104,12 @@ fn a_file_without_the_snapshot_time_is_refused() {
         error.ends_with("the file holds no snapshot time"),
         "{error}"
     );
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// Each write holds the section of the snapshot time, then the store.
 #[test]
 fn a_written_save_always_holds_the_snapshot_time() {
-    let path = directory("always-taken");
+    let path = Scratch::new("saved-always-taken");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -127,14 +118,13 @@ fn a_written_save_always_holds_the_snapshot_time() {
     let report = straum_disk::inspect(file, length, KNOWN_TAGS);
     let tags: Vec<u32> = report.sections.iter().map(|section| section.tag).collect();
     assert!(tags.ends_with(&[TAKEN, STORE]), "{tags:?}");
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A build that knows only the store section refuses a reload save:
 /// the section of the snapshot time is critical.
 #[test]
 fn an_older_build_refuses_a_reload_save() {
-    let path = directory("older");
+    let path = Scratch::new("saved-older");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -142,14 +132,13 @@ fn an_older_build_refuses_a_reload_save() {
     let length = file.metadata().unwrap().len();
     let report = straum_disk::inspect(file, length, &[STORE]);
     assert!(report.problem.is_some());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A damaged file, a file of another spec and a file with no store each
 /// give an error that names the file.
 #[test]
 fn a_file_that_cannot_be_used_says_why() {
-    let path = directory("unusable");
+    let path = Scratch::new("saved-unusable");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -176,14 +165,13 @@ fn a_file_that_cannot_be_used_says_why() {
     assert!(!path.join(SERVING).exists());
     fs::write(&file, b"").unwrap();
     assert!(read_save(&mut saved, &spec).is_err());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A header read of a file of other views gives the save and moves the
 /// file aside. Only the store read fails, and it deletes the file.
 #[test]
 fn a_header_read_decodes_no_store() {
-    let path = directory("header");
+    let path = Scratch::new("saved-header");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -193,28 +181,13 @@ fn a_header_read_decodes_no_store() {
     let other = saved.store(&self::spec("1 day")).unwrap_err().to_string();
     assert!(other.contains("other views than the spec"), "{other}");
     assert!(!path.join(SERVING).exists());
-    fs::remove_dir_all(path).unwrap();
-}
-
-/// A header that the start does not serve leaves no open file.
-#[test]
-fn a_forgotten_header_holds_no_open_file() {
-    let path = directory("forget");
-    let mut saved = SaveDirectory::lock(&path).unwrap();
-    let spec = spec("1 hour");
-    saved.write(&save(), &store(&spec)).unwrap();
-    saved.header().unwrap();
-    saved.forget();
-    let error = saved.store(&spec).unwrap_err().to_string();
-    assert!(error.contains("no save file is open"), "{error}");
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A keep puts the file that the header moved aside back in its place,
 /// and the next start reads it again.
 #[test]
 fn a_kept_file_is_read_again() {
-    let path = directory("keep");
+    let path = Scratch::new("saved-keep");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -226,14 +199,13 @@ fn a_kept_file_is_read_again() {
     assert!(!path.join(SERVING).exists());
     let (again, _) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(again, read);
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A stop in a decode leaves the file aside and no save file, so the
 /// next start loads in full. The lock deletes the file that is left.
 #[test]
 fn a_stop_in_a_decode_leaves_no_save_file() {
-    let path = directory("aside");
+    let path = Scratch::new("saved-aside");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -244,13 +216,13 @@ fn a_stop_in_a_decode_leaves_no_save_file() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     assert!(!path.join(SERVING).exists());
     assert!(saved.header().unwrap().is_none());
-    fs::remove_dir_all(path).unwrap();
 }
 
-/// A forget deletes the file that the header moved aside.
+/// A forget deletes the file that the header moved aside, and leaves no
+/// open file for a store read.
 #[test]
 fn a_forget_deletes_the_file_aside() {
-    let path = directory("forget-aside");
+    let path = Scratch::new("saved-forget-aside");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -258,14 +230,15 @@ fn a_forget_deletes_the_file_aside() {
     saved.forget();
     assert!(!path.join(NAME).exists());
     assert!(!path.join(SERVING).exists());
-    fs::remove_dir_all(path).unwrap();
+    let error = saved.store(&spec).unwrap_err().to_string();
+    assert!(error.contains("no save file is open"), "{error}");
 }
 
 /// A write puts a new file in place, so a file aside is of no use and
 /// goes.
 #[test]
 fn a_write_deletes_the_file_aside() {
-    let path = directory("write-aside");
+    let path = Scratch::new("saved-write-aside");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -274,14 +247,13 @@ fn a_write_deletes_the_file_aside() {
     saved.write(&save(), &store(&spec)).unwrap();
     assert!(path.join(NAME).exists());
     assert!(!path.join(SERVING).exists());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A file that cannot be moved aside stops the start, and the file
 /// stays.
 #[test]
 fn a_file_that_cannot_be_moved_aside_stays() {
-    let path = directory("stuck");
+    let path = Scratch::new("saved-stuck");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -295,7 +267,6 @@ fn a_file_that_cannot_be_moved_aside_stays() {
         "{error}"
     );
     assert!(path.join(NAME).exists());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A move aside that cannot be made durable stops the start, and the
@@ -304,7 +275,7 @@ fn a_file_that_cannot_be_moved_aside_stays() {
 #[test]
 fn a_file_aside_that_cannot_be_synced_goes_back() {
     use std::os::unix::fs::PermissionsExt;
-    let path = directory("sync-fails");
+    let path = Scratch::new("saved-sync-fails");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -320,18 +291,16 @@ fn a_file_aside_that_cannot_be_synced_goes_back() {
     );
     assert!(path.join(NAME).exists());
     assert!(!path.join(SERVING).exists());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// One process at a time holds the save directory.
 #[test]
 fn a_second_process_cannot_hold_the_directory() {
-    let path = directory("held");
+    let path = Scratch::new("saved-held");
     let held = SaveDirectory::lock(&path).unwrap();
     assert!(matches!(SaveDirectory::lock(&path), Err(LockError::Held)));
     drop(held);
     assert!(SaveDirectory::lock(&path).is_ok());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A section of a save file that a test writes by hand.
@@ -380,7 +349,7 @@ fn write_by_hand(path: &std::path::Path, spec: &Spec, sections: &[Section]) {
 /// a store is unusable too.
 #[test]
 fn a_section_of_another_tag_is_skipped_only_if_optional() {
-    let path = directory("tags");
+    let path = Scratch::new("saved-tags");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     let optional = Section::Other(Criticality::Optional);
@@ -427,7 +396,6 @@ fn a_section_of_another_tag_is_skipped_only_if_optional() {
         assert!(error.ends_with(said), "{error}");
         assert!(error.starts_with(&path.join(NAME).display().to_string()));
     }
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A file that is there but cannot be opened is an error, not a missing
@@ -435,7 +403,7 @@ fn a_section_of_another_tag_is_skipped_only_if_optional() {
 #[cfg(unix)]
 #[test]
 fn a_file_that_cannot_be_opened_is_not_a_missing_file() {
-    let path = directory("unopened");
+    let path = Scratch::new("saved-unopened");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     assert!(read_save(&mut saved, &spec).unwrap().is_none());
@@ -446,14 +414,13 @@ fn a_file_that_cannot_be_opened_is_not_a_missing_file() {
         error.starts_with(&path.join(NAME).display().to_string()),
         "{error}"
     );
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A write that cannot put the file in place fails and names the file.
 /// When the place is free again, the next write succeeds.
 #[test]
 fn a_write_that_cannot_put_the_file_in_place_fails() {
-    let path = directory("unplaced");
+    let path = Scratch::new("saved-unplaced");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     // A directory in the place of the file cannot be replaced by a file.
@@ -468,32 +435,29 @@ fn a_write_that_cannot_put_the_file_in_place_fails() {
     fs::remove_dir_all(path.join(NAME)).unwrap();
     saved.write(&save(), &store(&spec)).unwrap();
     assert_eq!(read_save(&mut saved, &spec).unwrap().unwrap().0, save());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A read moves the file aside, so a start never reads it twice.
 #[test]
 fn a_read_moves_the_file_aside() {
-    let path = directory("read-aside");
+    let path = Scratch::new("saved-read-aside");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
     assert!(read_save(&mut saved, &spec).unwrap().is_some());
     assert!(!path.join(NAME).exists());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A read that fails leaves no file, aside or not, so a crash in the
 /// decode does not repeat at each start.
 #[test]
 fn a_read_that_fails_leaves_no_file() {
-    let path = directory("read-fails");
+    let path = Scratch::new("saved-read-fails");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     fs::write(path.join(NAME), b"damaged").unwrap();
     assert!(read_save(&mut saved, &spec("1 hour")).is_err());
     assert!(!path.join(SERVING).exists());
     assert!(!path.join(NAME).exists());
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// Only the owner reads the save directory, the lock file and the save
@@ -503,14 +467,13 @@ fn a_read_that_fails_leaves_no_file() {
 fn a_new_save_directory_is_private() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    let path = directory("private");
+    let path = Scratch::new("saved-private");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
     assert_eq!(mode(&path), 0o700);
     assert_eq!(mode(&path.join(straum_disk::LOCK_NAME)), 0o600);
     assert_eq!(mode(&path.join(NAME)), 0o600);
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A directory that is there keeps its mode.
@@ -518,14 +481,13 @@ fn a_new_save_directory_is_private() {
 #[test]
 fn an_existing_save_directory_keeps_its_mode() {
     use std::os::unix::fs::PermissionsExt;
-    let path = directory("kept");
+    let path = Scratch::new("saved-kept");
     fs::create_dir(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     let saved = SaveDirectory::lock(&path).unwrap();
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o755);
     drop(saved);
-    fs::remove_dir_all(path).unwrap();
 }
 
 /// A file of version 1, which had a redo point in HEADER, is of another
@@ -533,7 +495,7 @@ fn an_existing_save_directory_keeps_its_mode() {
 /// loads in full.
 #[test]
 fn a_file_of_version_1_cannot_be_used() {
-    let path = directory("version-1");
+    let path = Scratch::new("saved-version-1");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
@@ -546,5 +508,4 @@ fn a_file_of_version_1_cannot_be_used() {
                 and this build reads 2";
     assert!(error.ends_with(said), "{error}");
     assert!(!file.exists());
-    fs::remove_dir_all(path).unwrap();
 }

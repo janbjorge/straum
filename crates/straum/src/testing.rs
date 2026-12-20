@@ -6,11 +6,52 @@
 //! no Straum would. The request constants are the exact bytes the client
 //! sends, with `ADDRESS` where the socket's goes.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
 use crate::client::{Server, TIMEOUT};
+
+/// A path of the test's own in the temporary directory, free at the start.
+/// The drop deletes the file or directory there, also when the test fails.
+pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(crate) fn new(name: &str) -> Scratch {
+        let path = std::env::temp_dir().join(format!("straum-test-{}-{name}", std::process::id()));
+        let scratch = Scratch(path);
+        scratch.delete();
+        scratch
+    }
+
+    fn delete(&self) {
+        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
 
 /// A command line split at its spaces, as the shell would.
 pub(crate) fn args(line: &str) -> Vec<String> {
