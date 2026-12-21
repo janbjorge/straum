@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-19
+Status: Accepted 2026-11-10; revised 2026-12-21
 
 ## Context
 
@@ -140,3 +140,44 @@ parser for the physical stream (ADR-0008).
   Straum.
 - A benchmark of Straum alone loads the trips into PostgreSQL first,
   about a minute.
+- Start details that the design page once held. After the DSN, Straum
+  adds the `host` and `port` of the first connection, and
+  `load_balance_hosts=disable`. It adds the address as `hostaddr` too,
+  unless that address is IPv6 link-local. With `--save-dir` the first
+  connection is that of `Source::origin`, else that of `Source::open`.
+- When PostgreSQL makes no slot within the wait of the start,
+  `slot_wait` names the open transactions and ends the session of the
+  slot. `hold_tables` waits at most 5 s for each lock and names the
+  tables that hold one longer. A table rewritten after the snapshot fails
+  the start, since its new file reads empty in the snapshot.
+- `Source::open` returns the snapshot's time, its `now()`. The writer
+  advances the new store to it before any table loads. A time more than
+  one day ahead of the clock of Straum moves no horizon.
+- Before the first copy the writer reads `pg_class.reltuples` (-1 for a
+  table never analysed) and `pg_relation_size` in the snapshot. A dim
+  load stops before the batch that takes its count past
+  `--max-dim-rows`. A load hands rows over in batches of 8,192 rows or a
+  quarter of `--max-stream-memory` bytes, and each width adds a batch on a
+  thread of its own.
+- The stream thread counts the bytes and changes of a commit before it
+  queues it, and the writer subtracts them with no new scan. While the
+  tables load, only `--max-stream-memory` bounds the queue. From the first
+  `Stream::next` it holds at most 64 commits, 200,000 changes or
+  `--max-stream-memory` bytes, and an empty queue takes one commit of any
+  size. The thread confirms what it read every second, so the server does
+  not end the stream at `wal_sender_timeout`.
+- A DSN may list hosts, give a host name with several addresses or set
+  `load_balance_hosts=random`. Straum keeps all connections of a start
+  on the server that the first one reaches. After the DSN, each later
+  connection gets the `host` and `port` of that server, its IP address
+  as `hostaddr`, and `load_balance_hosts=disable`. `host` keeps the name
+  that the DSN gives, so `verify-full` and the password file check that
+  name. The other keys of the DSN stay, `target_session_attrs` among
+  them, and Straum's four keys come last.
+- A Unix socket has no `hostaddr`, and an IPv6 link-local address gets
+  none, because libpq gives it without its zone. Such a connection stays
+  on its host and takes the first of its addresses that answers. Straum
+  cannot clear a list of `hostaddr` values in the DSN.
+- libpq writes the warning about a password file that others can read
+  to stderr. Straum reads the keys through libpq before each connection,
+  so the warning comes twice for each connection.

@@ -1,6 +1,6 @@
 # ADR-0009: A change that can't apply stops Straum
 
-Status: Accepted 2026-11-10; revised 2026-12-19
+Status: Accepted 2026-11-10; revised 2026-12-21
 
 ## Context
 
@@ -71,3 +71,26 @@ Rejected:
   commit is ebb19183: `git show ebb19183:bench/tcp_cut.py`.
 - No reply comes between a failure and the next start. The last log
   lines say why Straum stopped.
+- Apply details that the design page once held. Each turn of the writer
+  reads the WAL position when a second has passed since the last reading
+  ended. The reading runs under a 200 ms `lock_timeout`, because
+  `pg_publication_tables` locks each published table. At that timeout it
+  skips only the check of the publication's tables. A setup problem stops
+  Straum at once. On any other failure the reading tries once on a new
+  connection, then gives the error of the stream thread, or else the
+  verdict of the watchdog.
+- The writer applies the queued commits of a batch under one lock. The
+  batch ends when the queue is empty or a reading is due. The wait for the
+  lock does not count against the time of that reading. The reading never
+  runs under the lock.
+- The watchdog reads what the slot holds every second on its own
+  connection. Past `--max-retained-wal` it shuts the sockets of the
+  stream and the load, and has PostgreSQL end the session of the slot each
+  second the slot is still there. Its clock shuts the same sockets after
+  10 seconds without a reading.
+- The memory watch reads the resident memory of the process every second,
+  from `/proc/self/status`, or from `ps` where that file is missing. It
+  keeps the file open, so it reads on when the connections hold every file
+  descriptor. It reads once before its thread starts. A limit it cannot
+  read fails the start. Without a limit, a system with no readable figure
+  runs with no watch.

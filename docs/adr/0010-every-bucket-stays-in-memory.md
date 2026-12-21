@@ -1,6 +1,6 @@
 # ADR-0010: Every bucket stays in memory
 
-Status: Accepted 2026-11-11; revised 2026-12-20
+Status: Accepted 2026-11-11; revised 2026-12-21
 
 ## Context
 
@@ -90,3 +90,21 @@ stays on. The operator must raise `--max-memory` and the memory limit.
   that file (ADR-0027).
 - Bringing spill back starts from `git log -p` on this record and on
   `crates/straum-domain/src/sealed.rs`.
+- Answer memory details that the design page once held. An ask with no
+  `HAVING` merges the cells of at most `--max-answer-rows` groups, only
+  counts the groups past them, and then merges only the cells of the
+  groups of the rows it builds. An ask with `HAVING` merges every group,
+  and `Store::ask_window_within` calls `hold` with the bytes of all the
+  partials (`Partials::group_bytes`). The HTTP layer backs `hold` with
+  permits of the answer semaphore. A refusal for bytes that other asks
+  hold is 503 busy. Partials of more bytes than one answer may hold are
+  400.
+- The semaphore holds a quarter of `--max-memory`, or
+  `--max-stream-memory` without it. `answer.rs` takes permits as the body
+  grows, and the body may take twice its bytes for a moment while the
+  system copies it. The handler gives back the permits that a complete body
+  does not need. The permits go in the `Bytes` of the body, because hyper
+  drops the body once it queues the last frame. A client that does not
+  read thus holds its answer's bytes. The body of an ask takes permits too:
+  `ask::parse_bytes` counts the values it can hold, and the ask gives them
+  back once it is parsed.

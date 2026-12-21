@@ -1,28 +1,25 @@
 # Design
 
-[How Straum works](how-it-works.md) says what Straum does. This page
-follows the code that does it, from the process starting to an answer
-leaving. The [glossary](glossary.md) gives each term its name in the
-code; [Reading the code](reading-the-code.md) gives the order to read
-the crates in.
+A commit lands in PostgreSQL. How does it reach an answer in Straum? This
+page follows the code on that path. [How Straum works](how-it-works.md)
+says what happens. The [glossary](glossary.md) names each term as the code
+does. [Reading the code](reading-the-code.md) gives the order to read the
+crates in.
 
-Four parties meet in it. PostgreSQL is the source of truth and stays
-passive: it serves the snapshot loads and publishes the stream, and
-nothing of Straum runs inside it. Straum, `straum run`, acts toward
-PostgreSQL and reacts toward its clients: one writer thread loads the
-tables and applies every commit while tokio threads answer asks. The
-clients are apps that `POST /ask` or `POST /subscribe`, and they see
-only the names a view gives its keys and measures, never a table, a
-join or a row. People are the fourth party. A table owner runs, once,
-the setup SQL that `straum plan` prints; an operator, or in Kubernetes
-the chart, runs the binary and reads `/readyz`, `/status`, `/views` and
-the log.
+Four parties meet. PostgreSQL is the source of truth and stays passive:
+it serves the snapshot loads and publishes the stream. `straum run` acts
+toward PostgreSQL and reacts toward its clients. One writer thread loads
+the tables and applies each commit. Tokio threads answer asks.
+
+Clients `POST /ask` or `POST /subscribe` and see only the names of a view,
+never a table or a row. A table owner runs the setup SQL of `straum plan`
+once. An operator, or the chart, runs the binary and reads `/readyz`,
+`/status`, `/views` and the log.
 
 ## Architecture
 
-The code is eight crates, and every dependency points inward
-(architecture decision record ADR-0002). `scripts/check-layers.py`
-fails the build when one points out.
+The code is eight crates. Each dependency points inward (ADR-0002), and
+`scripts/check-layers.py` fails the build when one points out.
 
 ![The eight crates and their dependencies, inward only](diagrams/crates.svg)
 
@@ -33,169 +30,73 @@ reaches PostgreSQL through `straum-libpq`, which needs no crate of
 Straum's. `straum-disk` writes and reads the save file, and also needs
 no crate of Straum's.*
 
-At the centre, `straum-domain` says what a view is and how its cells
-add up, in plain structs, enums and functions with no dependency and no
-I/O. It holds what a spec and an ask mean, never how Straum SQL writes
-them. Its errors are data, and `straum-notation` words them
-(`describe_ask_error`); `scripts/check-domain-syntax.py` refuses a
-Straum SQL word in a domain string.
+| Crate | Role |
+| --- | --- |
+| `straum-domain` | What a view is and how its cells add up. Plain types, no dependency, no I/O. Errors are data. |
+| `straum-app` | The use cases: `App` answers asks, `Writer` keeps the store in step. It declares the ports `Source` (PostgreSQL) and `Saved` (the save file). It does no I/O except to read the clock. |
+| `straum-notation` | Reads and words Straum SQL: `describe_ask_error` words the errors of the domain. `scripts/check-domain-syntax.py` keeps its words out of the domain. |
+| `straum-pg` | Implements `Source` on libpq through `straum-libpq`. |
+| `straum-libpq` | The driver. It holds every `unsafe` block of the client and no rule of Straum's. |
+| `straum-http` | Serves the endpoints. It is the only crate that runs tokio. The binary hands it `AskSyntax`: a reader and the words for `AskError`. |
+| `straum-disk` | Writes the save file in checked sections and makes each save durable (ADR-0026). The binary implements `Saved` on it. |
 
-`straum-app` turns the domain into use cases: `App` answers asks, and
-`Writer` keeps the store in step with PostgreSQL. It declares the two
-ports: `Source`, the trait PostgreSQL sits behind, and `Saved`, the
-trait the save file sits behind. So the tests run the same writer over
-in-memory fakes. Like the domain, it takes no
-outside crate and does no I/O; it reads only the clock.
+At run time data flows against the arrows. PostgreSQL feeds `straum-pg`,
+which hands commits to the writer, which applies them to the store. Apps
+post asks to `straum-http`, which reads the store through the app.
 
-No adapter depends on another. `straum-pg` implements `Source` on
-libpq, PostgreSQL's own client, through `straum-libpq`. That crate is a
-driver with no rule of Straum's and no port. It holds every `unsafe`
-block of the client. `straum-http` serves the endpoints and is the only
-crate that runs tokio. HTTP still has to read an ask and word its
-errors, which takes Straum SQL. So the binary hands it both as
-`AskSyntax`: a reader, and the words for `AskError` from
-`straum-notation`. Only the tests of `straum-http` depend on the
-notation.
+## Start and run
 
-`straum-disk` is the second driver, under the binary. It writes the
-save file in checked sections, reads it back and makes each save
-durable (ADR-0026). The binary implements `Saved` on it (`saved.rs`).
+`run` reads the spec and the data source name (DSN), binds the listener
+and sets a panic hook that aborts the process. After a panic the store
+can be half written. The hook spares a panic on an HTTP thread, which
+only reads (ADR-0002). `run` then starts the memory watch and builds a
+`Writer` over a `Postgres` source. It spawns the writer thread and serves
+HTTP until SIGTERM, SIGINT or SIGHUP. The watch reads the resident memory
+every second and exits 1 past `--max-memory`
+([Deploying Straum](deploy.md)).
 
-At run time data flows against the arrows. PostgreSQL feeds
-`straum-pg`, which hands commits to the writer, which applies them to
-the store. Apps post asks to `straum-http`, which reads the store
-through the app.
+`Writer::start` fills a store that is exactly current at one point in the
+log, and hands over to the stream at that point. The first connection of
+a start picks the server from the DSN, and each later connection of that
+that start goes to the same server. So a list of hosts cannot split a start
+between two servers (ADR-0007).
 
-## Running
+`Source::open` creates a temporary logical slot with `pgoutput` and an
+exported snapshot. The slot starts at the log sequence number (LSN) L.
+The snapshot sees every commit up to L, and the slot sends every commit
+after it.
 
-`run` in the binary reads the spec and the data source name (DSN),
-binds the listener and sets a panic hook that aborts the process, since
-after a panic the store may be half written. The hook spares a panic on
-an HTTP thread, which only reads the store and loses one connection
-(ADR-0002). `run` then builds an `App` around an empty `Store` and the
-`Limits`.
+A plain connection takes the snapshot up in a read-only
+repeatable-read transaction. In it Straum reads the catalog and [checks
+it](postgresql.md#what-straum-checks-at-start) against the spec. Then it
+holds each spec table in `ACCESS SHARE` mode, so no rewrite can follow.
+Only then does the slot's connection send `START_REPLICATION` from L. The
+stream thread starts there and reads beside the loads.
 
-Next, `run` starts the memory watch (`memory.rs`), a thread that reads
-the resident memory of the process every second. On Linux it reads
-`/proc/self/status`, and where that file is missing, as on macOS, it
-reads `ps`. The watch records each reading in the app's
-`MemoryReadings` for `/status`. It exits 1 past `--max-memory` when
-that flag is set, or when that flag is set and a figure can no longer
-be read. With no limit, an unread figure only ends the watch. The watch
-keeps the status file open, so it reads on when the connections hold
-every file descriptor. It reads once before the thread starts: a limit
-it can't read fails the start, and without a limit a system with
-neither runs without the watch.
+`Source::load` reads each dim, then each fact table once for all the views
+that read it. It runs one binary `COPY` of the columns the views name and
+hands each view its columns in batches (`Store::add_rows`). While a table
+loads, `/readyz` shows its place and its share of estimated rows.
 
-Then `run` builds a `Writer` over a `Postgres` source, spawns the writer
-thread and serves HTTP until SIGTERM, SIGINT or SIGHUP. An accept that
-fails for a reason of Straum ends `serve` with the error, and `run`
-exits 1; an
-accept that fails for one client's connection is passed by.
+The load fills a new store outside any lock, so asks answer 503 meanwhile.
+At the end the writer takes the write lock, swaps the loaded store in and
+sets `Following` at L. Straum is ready.
 
-`run_writer` logs a failed step's error and exits 1, and PostgreSQL
-drops the temporary slot as the connection closes. Except in a reload
-round ([A reload round](#a-reload-round)), Straum never retries inside
-the process: whatever runs it starts it again, and the new process
-loads afresh or serves the save file ([States](deploy.md#states)).
+The stream thread has run since
+`open`. It queues commits for the writer, answers keepalives and confirms
+what it read, so the server can recycle write-ahead log (WAL). Its queue
+has a bound in commits, changes and bytes (`--max-stream-memory`). While
+the queue is full, the thread still confirms every second, so the server
+does not end the stream.
 
-`straum plan --copy` writes the psql scripts that copy the spec's
-tables into another database (ADR-0015) and reads no database itself,
-so `copy_scripts.rs` sits beside `plan.rs` in `straum-pg`, outside the
-`Source` port, which only loads and streams.
+Any error on the way is a `Failure`, and Straum
+exits. Whatever runs Straum starts it again, and the new process loads
+afresh or serves the save file ([States](deploy.md#states)). Only a
+[reload round](#a-reload-round) retries inside the process.
 
-## Start
-
-`Writer::start` fills a store that is exactly current at one point in
-the log, and hands over to the stream at that point.
-
-The first connection of a start picks the server from the DSN. With
-`--save-dir`, that is the connection of `Source::origin`, else the
-first connection of `Source::open`. Each later connection of the start
-goes to that server
-(`Connection::same_server`). After the DSN, Straum adds its `host` and
-`port`, and `load_balance_hosts=disable`. It adds the address as
-`hostaddr` too, unless that address is IPv6 link-local. Thus a list of
-hosts or `load_balance_hosts=random` can't split a start between two
-servers.
-The next start picks again.
-
-Without `--reload-every`, `Source::open` connects in replication mode and
-creates a temporary logical slot with `pgoutput` and `SNAPSHOT
-'export'`. When PostgreSQL makes no slot within the start's wait,
-`slot_wait` names the open transactions and ends the slot's session.
-The slot's start is the log sequence number (LSN) L, and it
-names a snapshot that sees every commit up to L; the slot sends every
-commit after it. A plain connection begins a read-only repeatable-read
-transaction and takes that snapshot up (`SET TRANSACTION SNAPSHOT`).
-In that snapshot Straum reads the catalog and [checks
-it](postgresql.md#what-straum-checks-at-start) against the spec. It
-then holds the spec tables in `ACCESS SHARE` mode (`hold_tables`),
-waiting at most 5 s for each lock and naming the tables that hold one
-longer. A table rewritten after the snapshot fails the start here,
-since its new file reads empty in the snapshot. Only then does the
-slot's connection send `START_REPLICATION` from L: PostgreSQL keeps an
-exported snapshot only until the next command on the slot's
-connection, so the plain connection must take it up first. The stream
-thread starts there and reads beside the loads.
-
-`Source::open` returns the start and the snapshot's time, its `now()`
-(`Opened`). The writer advances the new store to that time
-(`Store::advance`) before any table loads, so a row before a horizon
-never makes a bucket of a width kept for a time
-([Keeping a width for a time](spec.md#keeping-a-width-for-a-time)).
-A snapshot time more than one day ahead of the clock of Straum moves
-no horizon.
-
-Before the first copy the writer asks `Source::estimate` for each
-table's rows and bytes, which PostgreSQL reads in the snapshot's
-transaction from `pg_class.reltuples` (-1, unknown, for a table never
-analysed) and `pg_relation_size`, and logs them in one line with the
-columns read. While a table loads, `/readyz` says which, its place,
-the share of its estimated rows read and the bytes of commits the
-stream holds: the load counts both after each batch into the
-`LoadCounts` the writer passes, which the status reads without a lock.
-A dim load stops before the batch that takes its count past
-`--max-dim-rows` (`LoadCounts::max_rows`), so a dim with no estimate
-never fills memory.
-
-`Source::load` reads each dim, then each fact table once for all the
-views that read it (`Spec::facts_by_table`). It sets the column types
-from the catalog and runs one binary `COPY` of every column those views
-name, each once, handing each view its own columns of the rows in
-batches of 8,192 rows or a quarter of `--max-stream-memory` bytes (`Store::add_rows`); each width's level adds a batch
-on a thread of its own. The snapshot transaction commits with the last
-load. The writer reads the server's
-write-ahead log (WAL) position once and starts the `Lag` from when the
-slot was opened.
-
-All of this fills a new store outside any lock, so asks never wait on
-PostgreSQL; they answer 503 meanwhile. Only at the end does the writer
-take the write lock, swap the loaded store in for the empty one and set
-`Following` at L, and Straum is ready. The stream thread runs from
-`open` on: it reads the stream, queues commits for the writer, answers
-the server's keepalives and confirms what it has read, so the server
-can recycle WAL: the commits queued wait in memory, and no slot is
-streamed twice, so nothing confirmed is asked for again
-(`next_report`). Apart from that it keeps what is applied for the lag:
-the last commit the writer has applied, or, while no commit it has
-queued waits and no transaction is open, the WAL it has read. During a
-load that is the start. While the tables
-load its queue has no bound in commits, only `--max-stream-memory` in
-bytes; the writer's first `Stream::next` ends that, and from then 64
-commits, 200,000 changes or `--max-stream-memory` bytes bound it, so
-the thread reads nothing more until the writer has taken a backlog
-below them. An empty queue takes one commit of any size. While the
-queue is full, the thread still confirms every second, so the server
-does not end the stream at its `wal_sender_timeout`. Each load checks
-after every batch that the stream has not failed. Any error on the way
-is a `Failure`, and Straum exits. A writer starts once; a failed one
-takes no more steps.
-
-The stream thread calculates each commit's queue size before it sends
-the commit. The queue keeps the byte and change counts beside the
-commit. The writer subtracts these counts without another scan of the
-rows, also when a failed load drops the commits before its error.
+`straum plan --copy` writes psql scripts and reads no database
+(ADR-0015). So `copy_scripts.rs` sits beside `plan.rs`, outside the
+`Source` port.
 
 ## The store
 
@@ -207,435 +108,214 @@ The load puts rows into the store: one per process, mutable, owned by
 *One rollup per fact, a bound rollup for a fact whose joins all read
 fact columns, one projection per dim.*
 
-A `Rollup` is every cell of one fact. It keeps one `Level` per width,
-the narrowest first, and one `Codes` per rollup-key column. A level
-maps each bucket start to that bucket's `Cells`, every bucket in memory
-(ADR-0010), with the rows that have no time under `None`
-(`Level::bucket`). A level whose width is kept for a time holds only
-the buckets from its horizon on: `Store::advance` drops the ones
-before it, and a row before it adds to no cell of that level.
+A `Rollup` is every cell of one fact. It keeps one `Level` per width and
+one `Codes` per key column. A level maps each bucket start to that
+bucket's `Cells`, every bucket in memory (ADR-0010). A row with no time
+goes under `None`. A level that keeps its buckets for a limited time holds
+only the buckets from its horizon on, and `Store::advance` drops the older
+ones.
 
-`Cells` are columnar. The key codes, the row counts and one `State` per
-input sit in columns side by side, so an ask reads a column of cells in
-one pass ([rows vs
-columns](https://spiraldb.com/blog/rows-vs-columns)). A column of
-counts is as wide as its widest entry needs and takes no memory while
-every entry is zero (`Counts`); a column of sums widens from 32 to 64
-to 128 bits as its values need (`Sums`, ADR-0003). An `Index` finds a
-cell by its key codes. It is a table of positions only, and the keys
-stay in their column. A cell goes with its last row (`Rollup::remove`).
-Once a bucket's cells fall to an eighth of its index, it indexes them
-anew and gives back the room of the cells gone (`Cells::swap_remove`),
-so a bucket holds about what its cells need, not its peak.
+`Cells` are columnar: key codes, row counts and one `State` per input sit
+side by side, so an ask reads a column in one pass. Counts and sums widen
+only as their values need (ADR-0003). An `Index` finds a cell by its key
+codes. A cell goes away with its last row, and a bucket gives back the room
+of the cells that went. Measures that read one column share a `State`. A
+count distinct moves to a hash map per cell at its first value that is
+not a number (ADR-0003).
 
-`Aggregate::state_kind` picks the `State` a measure reads, so measures
-over one column share it. A count distinct keeps per-value counts, as a
-min or max does, while its column holds only numbers. At its first
-value of another type it moves to a hash map per cell
-(`DistinctCells`), because the load sets the column types only after
-the states exist. A map gives back its room once it holds under a
-quarter of it. Beside a min, max, mode or percentile on the same
-column it keeps nothing and reads their counts.
-
-A `Projection` maps a dim's key values to the codes of the dim columns
-of every row under them. `Null` is code 0 in every dim column, so a
-missing row and a null read alike. As the map of a count distinct does,
-the map gives back its room once it holds under a quarter of it.
+A `Projection` maps a dim's key values to the codes of the dim columns of
+every row under them. `Null` is code 0 in every dim column.
 
 `Bound` cells are the one place a cell keeps a dim value instead of the
-join column ([Dims](how-it-works.md#dims)). For a fact whose joins all
-read fact columns, one of them a column no key reads, the store keeps a
-second rollup keyed by the keys and the dim columns' values. Its cells
-are fewer than the fact's, and an ask reads no projection (ADR-0006).
-The cost falls on writes: a fact row goes into both rollups, and into
-the bound one once per way its joins resolve now (`Bound::rows`). A dim
-change moves the bound cells whose join columns name the changed key
-(`Store::retarget`), level by level from each level's own keyed cells,
-since a level kept for a time no longer holds every row's time; a dim
-truncate or load makes them again from the keyed cells
-(`Store::rebuild_dim`); a dim or a fact update that reads the same
-changes nothing and touches nothing (`Store::update_row`).
+join column ([Dims](how-it-works.md#dims)). Some facts have joins that all
+read fact columns. If one join reads a column that no key reads, the fact
+gets a second rollup. This rollup is keyed by the keys and the dim values.
+Its cells are fewer, and an ask
+reads no projection (ADR-0006). The cost falls on writes: a fact row goes
+into both rollups, and a dim change moves the bound cells that name its
+key (`Store::retarget`).
 
 Each `&mut` method of the store marks what it changed of each view
-(`Touched`): the `date_bin` bucket of each fact row that came or went,
-or the whole view. After each commit the writer takes the marks into a
-ring of the last 1024 commits, beside the applied LSN under the store's
-lock (`State::remember`). A feed reads the ring to skip a run that no
-commit touched, or to read only the spans of the touched buckets
-(`Store::spans`, [A subscription](#a-subscription), ADR-0024).
-
-`Rollup::add` puts one row in its cells. Here is the row from
-[Cells](how-it-works.md#cells):
+(`Touched`). After each commit the writer keeps the marks in a ring of the
+last 1024 commits, beside the applied LSN. A feed reads the ring to skip a
+run that no commit touched, or to read only the touched buckets (ADR-0024).
 
 ![How a row finds its cell](diagrams/cells.svg)
 
 *The key values become codes, the time picks a bucket per level, and
 the bucket's index finds the cell, which adds the row.*
 
-Each key value becomes its column's code for it (`Codes::code`), so a
-cell key is a few integers however long the values are. Then, at every
-level, the time is floored to the level's width (`Level::bucket`) and
-the level finds that bucket in its `BTreeMap`, making it if it is new.
-The bucket's `Index` hashes the codes to a home slot and walks on until
-it meets the cell with those keys, or appends a new one
-(`Cells::entry`). The cell counts one more row, and each `State` takes
-its input.
+`Rollup::add` puts one row in its cells, as [Cells](how-it-works.md#cells)
+shows. Each key value becomes its column's code (`Codes::code`), so a cell
+key is a few integers. At every level, `Level::bucket` floors the time to
+the width of the level. The `Index` of that bucket then finds the cell or
+appends one (`Cells::entry`). A column that holds more than 4,096
+codes, most of them dead, numbers its codes again (`Store::reclaim_codes`).
 
-A value keeps its code after its last cell or dim row goes. Once a
-column holds more than 4,096 codes and its dead codes outnumber its
-live ones, the end of a store change drops the dead ones and numbers
-the rest again (`Store::reclaim_codes`), so a value's code can change.
-A rollup allocates the code maps only when a column meets the threshold
-for this pass.
-
-`Store::encode` gives the store as bytes for a save, and
-`Store::decode` makes it again from the bytes and the spec
-(`store/save.rs`). The encoding holds the types, the codes and the
-keyed cells of each fact, and the types, the codes and the rows of each
-dim. It holds no bound cells: a decode pours the keyed cells into them
-(`Store::rebuild_fact`). It holds no `Touched` marks, so a decoded
-store is touched whole, as after a load. Each rollup writes and reads
-its own part (`rollup/save.rs`), and so does each projection.
-[The encoding of the store](save-file.md#the-encoding-of-the-store)
-gives the layout, the checks of a decode and the steps to change it.
+`Store::encode` gives the store as bytes for a save, and `Store::decode`
+makes it again from the bytes and the spec. The bytes hold no bound cells
+and no `Touched` marks, so Straum treats a decoded store as touched whole.
+[The encoding of the store](save-file.md#the-encoding-of-the-store) gives
+the layout.
 
 ## Applying a commit
 
-Once ready, the writer loops on `Writer::apply_next`. Each turn first
-asks whether a second has passed since the last reading of the WAL
-ended, not since it started, so a slow reading leaves time to apply a
-batch. If a second has passed, it reads the server's position on the
-plain connection, feeds the `Lag`, fails past `--max-retained-wal` and
-checks that each spec table is still the one it follows and that
-`synchronous_standby_names` does not name Straum
-(`catalog::still_followed`). A setup problem stops Straum at once; on
-any other failure, the reading tries once more on a new connection
-before it gives up. If that try also fails and the stream thread
-failed, the reading gives the stream's error. Otherwise it gives the
-watchdog's verdict if the watchdog stopped the stream. PostgreSQL
-dropped the slot when the stream's connection closed, and the stream's
-error gives the cause. The check runs under a 200 ms
-`lock_timeout`, because `pg_publication_tables` locks each published
-table. The checks that read no table run first, and a problem they
-find still stops Straum. At that timeout, the reading skips only the
-check of the publication's tables and keeps the position. Then it asks
-`Source::next_commit` for a commit, waiting no longer than the next
-reading is due. With one in hand, it takes the write lock and applies
-it whole (`State::apply`): each change to its rollup or projection,
-tables the spec doesn't name skipped. Before its changes, the store
-advances to the commit's time, which moves each horizon on and drops
-the buckets before it. A commit more than one day ahead of the clock of
-Straum moves no horizon, and the writer logs a line. `Following` moves
-to the commit's LSN and time.
+Once ready, the writer loops on `Writer::apply_next`. Each second it reads
+the server's WAL position on the plain connection and feeds the `Lag`. It
+fails past `--max-retained-wal`. It also checks that each spec table is
+still the one it follows (`catalog::still_followed`). A setup problem
+stops Straum at once. On any other failure the reading tries once more on
+a new connection (ADR-0009).
 
-Under the same lock, the writer asks `Source::next_commit` with a zero
-wait, and applies each commit that is already queued. Thus a long ask
-delays a batch, and not each commit. The batch stops when the queue is
-empty, or when a reading of the WAL is due. The time that the writer
-waits for the lock does not count, so a long ask moves the reading
-later. The reading never runs under the lock. The stream thread can
-queue more commits during a batch, so the time to the next reading
-bounds a long batch. Then the lock is let go.
+Then `Source::next_commit` gives a commit. The writer takes the write lock
+and applies it whole (`State::apply`) and skips tables that the spec does
+not name. First the store advances to the time of the commit, which moves each
+horizon on. `Following` then moves to the LSN and time of the commit. Under
+the same lock the writer applies each commit already queued. So a long ask
+delays a batch, and not each commit.
 
-The stream thread (`StreamThread`) reads ahead of the writer, as
-[Following](how-it-works.md#following) says. The decoder ends the
-stream on a transaction past `--max-transaction-rows`, or one whose
-rows hold more than `--max-stream-memory` bytes. The stream also ends
-past `--max-stream-memory` while the tables load.
-
-A writer can get stuck, under its lock or on a socket, and a stuck
-writer must not keep a slot that holds WAL back. So from when the slot
-is made until it ends, the watchdog (`watchdog.rs`) runs two threads.
-Its reader reads what the slot holds every second, on a connection of
-its own. Past `--max-retained-wal` it
-shuts the stream's sockets and the load's, then has PostgreSQL end the
-slot's session each second the slot is still there. Its clock touches
-no network at all: after 10 seconds without a reading, whatever the
-reader is stuck on, it shuts the same sockets.
+A stuck writer must not keep a slot that holds WAL back. So the watchdog
+(`watchdog.rs`) runs two threads from the start of the slot until its end. Its
+reader reads what the slot holds every second, on a connection of its own.
+Past `--max-retained-wal` it shuts the sockets of the stream and the load,
+and has PostgreSQL end the slot's session. Its clock shuts the same sockets
+after 10 seconds without a reading.
 
 ## A reload round
 
-A writer of `Writer::reloading` follows no stream. Each step waits
-until the next round falls due, and reads the stop flag each 100 ms
-meanwhile. A round loads every table into a new store beside the
-served store, as `Writer::start` does, then swaps it in
-(`Writer::round`). Asks answer the served store until the swap. The
-writer drops the old store after it releases the locks.
+A writer in the reload mode (`straum run --reload-every`) follows no stream
+(ADR-0028). Each round loads every table into a new store beside the
+served store, as `Writer::start` does, then swaps it in (`Writer::round`).
+Asks answer the served store until the swap.
 
-The next round falls due one interval after the last round started.
-A round that takes longer than the interval logs a line. The next round
-then falls due one interval after that round ends. The position
-of a swap is the larger of the position that `Source::open` gives and
-the last position plus 1. Thus a subscriber gets a whole answer after
-each swap. Between rounds the writer reads no WAL, so the lag grows
-until the next swap.
+`Source::open` makes no slot. On one plain connection it reads
+`pg_current_wal_insert_lsn()`. Then it begins a read-only repeatable-read
+transaction, reads and checks the catalog, and locks each spec table
+against a rewrite. The position of a swap is the larger of that LSN and
+the last position plus 1. It is a label of the store: a commit below it
+can be absent until the next round. So a client must not use it to read
+its own write.
 
-A failed round keeps the served store, and the next round tries again
-(ADR-0009). This applies to each failure of a round: its open, its
-loads and its reading of the WAL. The memory watch of `--max-memory`
-still ends Straum during a round. A failed first load and a failed
-stream still end Straum. `straum run --reload-every` makes a reloading
-writer.
-
-Until one round succeeds, `Writer::round` skips a round when twice the
-last reading of resident memory is more than `--max-memory`. A skipped
-round gives `Step::Kept`, and the next check comes one interval later.
-ADR-0010 tells why the check stops after the first round that fits.
-
-In a reload round, `Source::open` of PostgreSQL makes no slot and
-opens no replication connection. On one plain connection, it reads
-`pg_current_wal_insert_lsn()` first, before the snapshot. Then it
-begins a read-only, repeatable-read transaction. In that transaction
-it reads and checks the catalog, as a logical start does. Then it
-locks each spec table against a rewrite until the transaction ends.
-
-In reload mode the position is a label of the store. The store holds
-the rows that the snapshot saw, and a commit below the position can
-be absent until the next round. Thus a client must not use the
-position to read its own write.
-
-Every table loads in that one snapshot, and the transaction commits
-with the last load. A reading of the WAL then gives the insert
-position on the same connection, and no retained WAL. The next open
-closes that connection and connects again. A read on that connection
-fails when the server sends nothing for 60 s
-(`RELOAD_READ_TIMEOUT`), so a server that does not answer fails the
-round.
+The next round falls due one interval after the last round started, or
+after it ended when a round ran longer. Between rounds the lag grows. A
+failed round keeps the served store, and the next round tries again
+(ADR-0009). A failed first load still ends Straum. Until one round
+succeeds, Straum skips a round when twice the last resident memory is more
+than `--max-memory` (ADR-0010).
 
 ## Answering an ask
 
-An ask comes in through the HTTP handler in `straum-http` (`routes.rs`).
-It reads at most 1 MiB of body, then takes a turn, of which there is one
-per core, or is 503 busy when none is free. It holds the turn until its
-answer is written, so asks can't queue on the read lock without end and
-keep the writer from it. `GET /views`, `GET /llms.txt` and the markdown
-of `GET /` take one of 2 other turns, the view turns, so that they
-never wait for asks and never keep them waiting. Subscriptions
-(`routes/subscribe.rs`) may hold at most half of the turns, at least
-one ([A subscription](#a-subscription)). On a blocking thread, it
-parses the
-query with the parameters bound to `$n`. Then it refuses a range jiff
-can't print, and `App::ask_window_within` takes the read lock and checks the
-ask against the spec, refusing any ask it can't answer exactly; an
-invalid ask is 400 even while loading. Until a load is in, with no
-applied LSN in the `State`, the answer is 503 not ready.
+An ask enters through `routes.rs` in `straum-http`. It reads at most 1 MiB
+of body, then takes a turn, one per core, or is 503 busy when none is
+free. It holds the turn until it writes its answer. So asks cannot queue
+on the read lock without end and keep the writer from it. `GET /views`,
+`GET /llms.txt` and `GET /` take one of 2 other turns. Subscriptions hold
+at most half of the turns ([A subscription](#a-subscription)).
 
-`Store::ask_window` does the rest. With the types the load set, it
-refuses a filter value of another type than its column. It reads the
-cells of the buckets in the range (`Rollup::cover`). A dim column comes
-from the bound cells' key when the fact keeps them; otherwise it is
-read from the dim's projection, through the join column in the cell
-key, once per value met (`Joined`). That lookup is a list of every
-value when the ask reads as many cells as there are values, and a map
-of those met when it reads fewer. A cell whose join finds no row is
-passed over. A view whose join finds several rows per key, or that
-joins through another dim, walks each cell once per row its joins
-find. The cells are then added up, filtered and sorted as [Answering an
-ask](how-it-works.md#answering-an-ask) says.
+On a blocking thread the handler parses the query with its parameters.
+`App::ask_window_within` takes the read lock and checks the ask against
+the spec. An invalid ask is 400, also while loading. With no applied LSN
+yet, the answer is 503 not ready.
 
-`Groups::in_key_order` sorts the groups by their key values. It stores
-the sort positions in a dense table or a map, according to the number
-and range of codes met. The pass that finds distinct codes also bounds
-its dense table by the number of groups. Thus a large code cannot force
-a large sort table for a small answer. Zero or one group needs no sort.
+`Store::ask_window` does the rest. It refuses a filter value of another
+type than its column. It reads the cells of the buckets in the range
+(`Rollup::cover`). A dim column comes from the bound cells when the fact
+keeps them, and else from the projection through the join column
+(`Joined`). The cells are then added up, filtered and sorted as
+[Answering an ask](how-it-works.md#answering-an-ask) says.
 
-An ask builds at most `--max-answer-rows` rows, 100,000 by default, and
-an answer with more is 400: it is written whole in memory, so an ask over
-every key of a large view could take more than the process may hold.
-An ask without `HAVING` merges the cells of at most that many groups.
-Past them it only counts the groups. Then it reads the cells again and
-merges only the cells of the groups of the rows it builds.
+Straum builds an answer whole in memory, so two limits keep it inside the
+process. An answer of more than `--max-answer-rows` rows, 100,000 by
+default, is 400. An ask with `HAVING` must merge every group first, and
+`hold` charges the bytes of those groups to the reservation of the ask.
 
-An ask with `HAVING` merges every group. `Partials::group_bytes` gives
-the bytes of one group. Each time the groups grow,
-`Store::ask_window_within` calls a `hold` function with the bytes of
-all the partials. It stops with `GroupsPastBytes` when `hold` says no.
-The HTTP layer backs `hold` with the reservation of the ask. The
-partials take permits of the second semaphore, and keep them until
-the answer is built. A refusal for bytes that other asks hold is 503
-busy. Partials of more bytes than one answer may hold are 400.
+The reservation is a semaphore of one permit for each byte. It holds a
+quarter of `--max-memory`, or `--max-stream-memory` without it. The
+functions of `answer.rs` take permits as the body grows. The answer is
+503 busy at the first row for which too few permits are free. It is 400
+when it needs more than all of the permits.
 
-The answer takes one permit for each of its bytes from a second
-semaphore. That semaphore holds a quarter of `--max-memory`, or
-`--max-stream-memory` without it. The functions of `answer.rs` write
-the body and take the permits as it grows, so asks that run at once
-never build more than the semaphore holds. The answer is 503 busy at
-the first row for which too few permits are free. The functions stop at
-the first row past all the permits, or past a `u32`, which one take of
-permits counts: that answer is 400. A body that grows may take twice
-its bytes for a moment, while the system copies it. When the body is
-complete, the handler gives back the permits that the body does not
-need. The turn ends when the answer
-is written, before hyper sends it. The permits go in the body's
-`Bytes`, because hyper drops the body once it queues the last frame.
-They come back when hyper sends the last byte or drops the connection,
-so a client that does not read holds its answer's bytes. An ask's body
-takes its permits from the same semaphore as its bytes come. When the
-body is whole, `ask::parse_bytes` counts the values that it can hold,
-and the ask takes permits for the parse of each. The ask gives all
-of them back once it is parsed.
+The permits go in the body's `Bytes`. So a client that does not read holds
+the bytes of its answer until hyper sends the last byte or drops the
+connection. The body of an ask takes its permits from the same semaphore
+(ADR-0010).
 
 The answer carries `as_of` from the `Lag`, the applied LSN in the
 `Straum-LSN` header, `Cache-Control: no-store` and
-`X-Content-Type-Options: nosniff`. It is JSON, or a
-table in plain text for an ask sent with `Accept: text/plain`.
+`X-Content-Type-Options: nosniff`. It is JSON, or plain text for an ask
+sent with `Accept: text/plain`.
 
-The other endpoints reuse these paths. `GET /views` takes the read lock
-once and reports what the store holds (`App::held`): per view its
-widths, cells, range of buckets at any width, each width kept for a
-time with its horizon (`Store::horizons`), keys with the types the load
-set, and measures; per dim its rows. `GET /llms.txt` reads the same
-`App::held` and writes it as markdown for an agent (`llms.rs`).
-`GET /views/NAME` answers an ask
-of its own, every measure by the bucket and every key
-over all the buckets the view holds, from the horizon of its width when
-the spec keeps that width for a time. It takes a turn first. Then, on a
-blocking thread, `App::rows` takes the read lock once, reads the
-horizon, builds the ask and answers it. Thus no commit moves the horizon
-past the start of the ask. The store builds only the rows of the window
-asked for, at most 1000, and merges only the cells of their groups.
-`GET /views/NAME/spec` replies with the view's `CREATE VIEW` statement,
-which `straum run` cut from the spec's text at start
-(`straum_notation::definitions`); the store never sees it.
+The other endpoints reuse these paths. `GET /views` and `GET /llms.txt`
+read what the store holds (`App::held`). `GET /views/NAME` answers an ask
+of its own for at most 1000 rows of the window the view holds.
+`GET /views/NAME/spec` replies with the `CREATE VIEW` statement that
+`straum run` cut from the spec's text at start.
 
-On the other side of these endpoints, `main.rs` reads the command line
-(`command_line.rs`) and wires the crates together. `straum views`,
-`ask`, `status` and `shell` talk to a running Straum through
-`client.rs`, one request on a plain socket, which also times an ask and
-a view's rows. `straum shell` knows no Straum SQL. It reads the views
-as JSON to complete names (`complete.rs`, plain functions over a line
-and the views) and prints an answer's `Server-Timing` beside the time
-it measured itself. `shell.rs` is the prompt around both, and the only
-code that touches the terminal.
+On the other side, `main.rs` reads the command line and wires the crates
+together. `straum views`, `ask`, `status` and `shell` talk to a running
+Straum through `client.rs`. `shell.rs` is the prompt and the only code that
+touches the terminal. It knows no Straum SQL. `complete.rs` completes
+names from the views as JSON.
 
 ## A subscription
 
 `POST /subscribe` (`routes/subscribe.rs`) reads its body as `POST /ask`
-does, with the same limits, and answers the ask before it sends the 200
-(ADR-0022). An error of that first ask gets the status and body of
-`POST /ask`. The body of the 200 is `Events` (`events.rs`), which a
-task fills through a tokio channel that holds one chunk. So `Reply` is
-`Response<Either<Full<Bytes>, Events>>`.
+does, runs the ask, and only then sends the 200 (ADR-0022). The body of
+the 200 is `Events` (`events.rs`), which a task fills through a channel of
+one chunk.
 
-The route refuses a range that jiff cannot write before it takes a turn
-of the subscriptions, as `POST /ask` does. `App::ask_window_within` checks the
-ask against the spec only as it runs the ask, with that turn. So while
-no such turn is free, an ask that the spec refuses gets 503, not 400.
+One feed (`Feed`) serves all subscriptions with an equal ask. `Shares` holds
+the feeds. A client that joins takes a turn of the subscriptions only when
+no feed runs its ask. The feed keeps a state for each client: the row key
+and a 128-bit hash of the JSON of each row the client has. Clients at one
+LSN share one state, so the bytes of equal asks count once.
 
-A feed (`Feed`) is one task for all subscriptions with an equal ask:
-the same `Ask`, which the syntax reads from the query and its
-parameters. `Shares` holds the list of feeds. A new subscription runs
-its first ask with the ask turn of its body. It takes a turn of the
-subscriptions only when no feed runs its ask (`Shares::runs`). Then
-`Shares::join` adds it to the feed of its ask, or starts a new feed.
-Each feed keeps a hash of its ask. A lookup compares the hash first
-and the full ask only when the hashes are equal.
+Each gap of 250 ms the task reads `App::applied`, which takes no store lock.
+When a client lacks the rows at that LSN, the task takes a turn of the
+subscriptions and an ask turn with `try_acquire`. It gives up for this
+gap if either turn is busy. On a blocking thread it calls
+`App::ask_since_within` with the LSN of the oldest state.
 
-The feed keeps a subscription state (`State`) for each client: the row
-key and a 128-bit hash of the JSON of each row that the client has.
-The hash is two lanes of std `RandomState`, each with its own random
-keys, which the process makes once. Only the writer changes the store,
-so equal asks at one applied LSN give equal rows. Thus clients at one
-LSN share one state through an `Arc`, and the bytes of equal asks count
-once. A new client whose first ask has the LSN of the last run shares
-the state of that run.
+That call answers the whole ask, or the
+touched buckets only (`Since::Part`), or nothing when no commit touched the
+ask (`Since::Same`; ADR-0024). The task compares the rows with each state
+and sends each client a `patch`. The rows are unique and sorted by row key,
+so one pass over two lists finds each change.
 
-The task repeats these steps:
+A client that did not read the last event keeps its state, and its next
+patch starts from there. A client may have no room for 30 s in a row
+(`STALL_LIMIT`) and read no part of an event in that time. Then it gets an
+`error` event and leaves. The body gives hyper each event in parts of
+64 KiB, so a
+slow reader of a long event stays. Every 15 s with no new commit the task
+sends an `as_of` event. An error of a later run ends each client with an
+`error` event.
 
-1. Wait for the gap of 250 ms or the stop. Drop each client that hung
-   up, and send `end` to each client past the deadline of its
-   connection. Take the clients that joined.
-2. Read `App::applied`, which takes no lock of the store. Go to step 1
-   if each client with room in its channel has the rows at that LSN.
-3. Take one of the turns that subscriptions may hold, and an ask turn,
-   with `try_acquire`. Go to step 1 if either is not free.
-4. On a blocking thread, call `App::ask_since_within` with the LSN of the
-   oldest state. It answers the ask as `POST /ask` does, unless no
-   commit after that LSN touched what the ask reads (`Since::Same`).
-   For an ask by the time with both ends, it answers only the spans of
-   the touched buckets (`Since::Part`, `Store::ask_spans`). Compare the
-   rows of a whole answer with each state that a client with room has.
-   With no answer, no row changed.
-5. Send each client the `patch` from its state, with no rows if none
-   changed. A part upserts each of its rows, one text for all states,
-   and deletes each row of the state in the spans that the part lacks.
-   Clients with one state receive clones of the same `Bytes`. Then
-   change the state of each client that received a patch. With no
-   answer, the new state shares the rows of the oldest state. After a
-   part, it holds the rows of the oldest state outside the spans, and
-   the rows of the part. Rows share their keys (`Arc<[Datum]>`), so a
-   new state copies no key.
+Subscriptions may hold half of the turns, rounded down and at least one,
+and half of the bytes that answers may hold. Each state holds its bytes in
+that half (`Budget`). A first answer that passes the half is 400, since no
+retry fits it. A later run that lacks the bytes ends the feed with an
+`error` event with the busy text. If the task skipped the run, no client
+would receive an event.
 
-The rows of an answer are unique and sorted by row key, so one pass over the
-two lists finds each change. If a client did not read the last event, its
-channel is full. It receives no patch and keeps its state, so its next patch
-starts from that state. A client that has had no room for 30 s in a row
-(`STALL_LIMIT`), and read no part of an event in that time
-(`Sender::read_at`), gets an `error` event and leaves (`prune`). The body
-gives hyper each event in parts of 64 KiB (`SLICE`), so a client that reads a
-long event slowly still reads. A client that stops reading does not hold the
-feed at its old state. Every 15 s with no new commit, the task sends an
-`as_of` event. An error of a later run ends the body of each client with an
-`error` event, and ends the feed.
-
-Subscriptions may hold at most half of the turns, rounded down and at least
-one, and half of the bytes that answers may hold (`Shares`). Each state holds
-its bytes in that half and in all the bytes while a client has it (`Budget`).
-One event may hold at most that half. A first answer gets 400 when its event
-and its state, or two of its states, pass that half (`first`): no retry fits
-it. A run holds the old states and the new state at the same time. A run that
-has too few bytes for these and its events ends the feed with an `error` event
-with the busy text. If the task skipped that run, each later run could find
-the bytes full again, and no client would receive an event.
-
-The feed ends when its last client leaves. It leaves the list of feeds
-under the lock of that list (`Listed`), so no client joins a feed that
-ended. The service function gives the feed the stop signal and the
-deadline of each connection. At the stop, and at the first gap after a
-deadline, the task sends `end` and finishes the body. If the channel
-closes with no `end` or `error` event, the body fails, and hyper closes
-the connection. So a panic in the task never looks like a normal end
-(ADR-0002).
-
-A task of its own waits for room in the channel to send `end` or
-`error`, so a client that does not read holds up no other client.
-hyper takes a chunk only when it can buffer it (`proto/h1/dispatch.rs`),
-so a body that fails does not free a connection sooner. Thus a client
-that does not read can hold its connection at a stop, as an unread
-answer can, for at most the 10 s of the drain.
+The feed ends when its last client leaves, under the lock of the list of
+feeds (`Listed`), so no client joins a feed that ended. At a stop, and at
+the first gap after the deadline of a connection, the task sends `end`. If
+the channel closes with no `end` or `error`, the body fails and hyper
+closes the connection. So a panic in the task never looks like a normal
+end (ADR-0002).
 
 ## The save file
 
-A start without a save file loads each table again. With `--save-dir`,
-the binary gives the `Writer` a `Saved` port. In the reload mode, the
-writer saves the store and serves it at a start (ADR-0027).
-[The save file](save-file.md) tells why Straum has its own format,
-gives the layout to the byte and gives each step of a start.
-
-`straum-disk` writes the save file in checked sections, reads it back
-with a check of each part, and makes each save durable (ADR-0026).
-`saved.rs` in the binary implements `Saved` on it. It puts the snapshot
-time in one section and the store in a second.
-
-In a start and in each round, `Source::origin` (`origin.rs` in
-`straum-pg`) gives the
-origin, and `serve` in `straum-app` (`serve.rs`) chooses a serve or a
-full load, with the clock of the server from `Source::clock`. Each
-step, each failure and each log line is in
-[A start from the save file](save-file.md#a-start-from-the-save-file),
-[A start in the reload mode](save-file.md#a-start-in-the-reload-mode)
-and [Saves while Straum runs](save-file.md#saves-while-straum-runs).
-
+With `--save-dir`, the binary gives the `Writer` a `Saved` port. In the
+reload mode the writer saves the store and serves it at a start
+(ADR-0027). `saved.rs` implements `Saved` on `straum-disk`. In a start and
+in each round, `Source::origin` and `serve` in `straum-app` choose a serve or
+a full load. [The save file](save-file.md) gives the layout and each step.
 
 ## Model
 
-A few types pass between these steps. In the diagrams below, an arrow
-points at what a thing holds.
-
-### The spec: what Straum keeps
-
-A spec never changes once `Spec::new` has checked it, and every part of
-it is a value compared by value.
+A few types pass between these steps.
 
 ![What a spec declares](diagrams/spec.svg)
 
@@ -643,117 +323,81 @@ it is a value compared by value.
 by keys, refs in join order, measures and the view's WHERE. A ref
 joins through one `Via` per dim key column and reads dim columns.*
 
-`Spec` holds dims and facts in one namespace, and `Spec::tables` lists
-each table once, dims first. There is one `Dim` per table however many
-views join it; its `attributes` are the union of the dim columns they
-read. A `Fact` keeps its refs in join order, so a ref joined through
-another dim comes after it (`Via::Attribute::through` is a `RefIndex`,
-a position in `Fact::refs` before it). A `Ref` points at a dim by name,
-with as many `Via` columns as the dim's key has (`JoinError::KeyLength`).
-A left or inner ref reads at least one dim column, an `Attribute`; a
-semi or anti ref reads none (`JoinError::ReadsNothing`,
-`JoinError::ReadsColumns`).
+A spec never changes once `Spec::new` checks it. It holds dims and
+facts in one namespace. There is one `Dim` per table however many views
+join it. A `Fact` keeps its refs in join order, so a ref joined through
+another dim comes after it.
 
-Within a view, the time, keys, dim columns and measures share one
-namespace (`SpecError::Duplicate`), so an ask reaches any of them by
-name alone: the time by `Time::name`, the rest through `Fact::resolve`.
-The narrowest width divides a day, and each wider one is a whole
-multiple of the one before, whether or not it divides a day
-(`SpecError::BadWidth`, `SpecError::BadBucket`). An `Aggregate` is one
-of count, count of a column, sum, min, max, avg, count distinct, sum
-distinct, avg distinct, bool_and, bool_or, percentile_disc, mode,
-var_samp, var_pop, stddev_samp and stddev_pop. All but count name one
-input column (`Aggregate::input`).
+Within a view the time, keys, dim columns and
+measures share one namespace (`SpecError::Duplicate`), so an ask reaches
+each by name alone. The narrowest width divides a day, and each wider one
+is a whole multiple of the one before (`SpecError::BadWidth`,
+`SpecError::BadBucket`). A few shapes derive from a fact:
 
-A few shapes are derived from a fact rather than stored:
+| Derived | What | Where |
+| --- | --- | --- |
+| Rollup key | by parts, each join column once, bucket | `Fact::rollup_key` |
+| Row layout | time, by columns, join columns, inputs, each once | `Fact::columns` |
+| Dim row layout | dim key columns, then dim columns | `Dim::columns` |
+| Direct | every `Via` is a join column, no chain | `Fact::is_direct` |
 
-| Derived        | What                                              | Where              |
-| -------------- | ------------------------------------------------- | ------------------ |
-| Rollup key     | by parts, each join column once, bucket           | `Fact::rollup_key` |
-| Row layout     | time, by columns, join columns, inputs, each once | `Fact::columns`    |
-| Dim row layout | dim key columns, then dim columns                 | `Dim::columns`     |
-| Direct         | every `Via` is a join column, no chain            | `Fact::is_direct`  |
-
-### The ask and the answer
-
-An `Ask` names one fact and, by name, its measures, keys, conditions
-and `HAVING`. Its range has two ends on bucket edges, either of which
-may be open, with `from < to` when both are set. `Spec::check_ask`
-resolves the names and finds the time by its name (`Fact::time_width`).
-It refuses two time keys, a `buckets` row width the view doesn't keep,
-`buckets` or range bounds on a name that is not the time
-(`AskError::NotTime`), the time in `WHERE`, a name asked twice, an
-empty range and a bound off an edge of the row width. The store adds
-the type checks when a load has set the types: a filter value of
-another type (`AskError::WrongType`), and a bound with an offset on a
-wall clock time (`AskError::OffsetOnWallClock`).
-
-An `Answer` is one column per key and measure and one row per group.
-`Answered` wraps it with the applied LSN and `as_of`; the domain knows
-no time or LSN beyond the bucket.
-
-### The running system
+An `Ask` names one fact and, by name, its measures, keys, conditions and
+`HAVING`. `Spec::check_ask` resolves the names and refuses what the view
+cannot answer exactly. The store adds the type checks once a load sets
+the types (`AskError::WrongType`, `AskError::OffsetOnWallClock`). An
+`Answer` is one column per key and measure and one row per group.
 
 ![The running system](diagrams/runtime.svg)
 
 *A writer owns the source port and an app. The app holds the limits,
 a state behind a read-write lock, the store, and a progress behind a
-mutex: a following while every table is loaded.*
+mutex. The progress holds a following while every table is loaded.*
 
-`App` is cheap to clone, and clones share everything. It holds the
-store and the LSN it is applied up to in an `Arc<RwLock<State>>`, the
-`Following` in an `Arc<Mutex<Progress>>`, and the spec and limits,
-which never change. Asks take the read lock. The writer takes the write
-lock only to apply a commit it has already read or to swap the loaded
-store in (`State::apply`, `Writer::start`). The status and the writer's
-WAL readings take only the progress's lock, so they never wait on an
-ask, and a writer waiting for the write lock holds back no reading.
-Where both are taken, the store's lock comes first.
+`App` is cheap to clone, and clones share everything. The store and the
+applied LSN sit in an `Arc<RwLock<State>>`, and `Following` sits in an
+`Arc<Mutex<Progress>>`. Asks take the read lock. The writer takes the write
+lock only to apply a commit it has already read or to swap a loaded store
+in. The status and the WAL readings take only the lock of the progress,
+so they never wait on an ask. When a thread takes both locks, it takes the
+lock of the store first.
 
-`Following` exists only while every table is loaded; a failure removes
-it (`Writer::step`), and its absence is what "not ready" means. A
-writer whose step failed is done: another step panics, and Straum exits
-instead (ADR-0009). The `Lag` keeps the WAL readings Straum hasn't
-applied, at most an hour of them, and the last reading Straum had
-applied in full; `as_of` and readiness derive from it. A `Commit` is
-one transaction, whole, with the end of its commit record as its LSN.
-The stream delivers nothing before the commit, and the store sees it as
-one.
+`Following` exists only while every table is loaded, and its absence means
+"not ready". A writer whose step failed is done. If it takes another step,
+it panics, and Straum exits instead (ADR-0009). The `Lag` keeps the WAL
+readings that Straum did not apply yet, at most an hour of them. `as_of`
+and readiness derive from it.
 
 ## Invariants
 
-The code holds these true, and a bug planted against any of them fails
-a property test.
+The code holds these true, and a bug planted against any of them fails a
+property test.
 
 | Invariant | Held by |
 | --- | --- |
-| A commit applies whole. | The decoder holds a transaction until its Commit message (`Decoder`), and the store takes it under one write lock (`State::apply`). An answer never sees half of one. |
-| No commit is missed or applied twice. | The snapshot is at the slot's consistent point L, and the stream starts at L (`Source::open`). `the_snapshot_and_the_stream_split_exactly` races commits against it, until a commit comes after the load. |
+| A commit applies whole. | The decoder holds a transaction until its Commit message, and the store takes it under one write lock (`State::apply`). |
+| No commit is missed or applied twice. | The snapshot is at the consistent point L of the slot, and the stream starts at L (`Source::open`). |
 | Only the writer writes. | Asks reach the store through `App::read`, the writer alone through `App::write`. |
-| A row removed was added. | `RowError::Missing` from a cell, a value count or a projection entry ends the step (`Rollup::remove`, `Projection::remove`), and Straum exits. |
-| A row turned away changes nothing. | Each row is checked before a cell or a projection entry changes (`Rollup::check`, `Projection::check`). An update checks its new row before its old row leaves (`Store::update_row`). |
-| Types come from the catalog only. | The load sets them (`Store::set_types`), a filter value must fit its column (`ColumnType::fits`), and a Relation message that changes them is `Unfit` (`Decoder`). |
-| Null joins nothing. | A dim row with a null key is never held, and a lookup with a null finds nothing (`Projection::add`, `Projection::matches`). |
+| A row removed was added. | `RowError::Missing` ends the step, and Straum exits (`Rollup::remove`). |
+| A row turned away changes nothing. | Each row is checked before a cell changes (`Rollup::check`, `Store::update_row`). |
+| Types come from the catalog only. | The load sets them (`Store::set_types`), and a Relation message that changes them is `Unfit`. |
+| Null joins nothing. | A dim row with a null key is never held (`Projection::add`). |
 | A row with no time is kept, never answered. | `Level::bucket` puts it under `None`, which no ask reads. |
-| An ask never reads part of a bucket. | The narrowest width divides a day and every width nests in the next (`SpecError::BadWidth`, `SpecError::BadBucket`); every bound is on an edge of a row width the view keeps (`AskError::RangeUnaligned`, `AskError::WidthNotKept`). |
-| Levels agree. | Every row goes into one cell per width in the same add (`Rollup::add`), but a level kept for a time skips a row before its horizon, and `Rollup::cover` reads each instant of a range from exactly one level. |
-| A dropped bucket is never read. | A horizon never moves back (`Store::advance`), and an ask that would read a level before its horizon is refused (`AskError::PastRetention`). |
-| Bound cells are the keyed cells, bound as the dims are now. | They exist only for a fact whose joins all read fact columns, one of them no key; any other fact's would be as many as its keyed cells (`Bound::new`). A dim change moves the ones that name its key (`Store::retarget`): one walk for an update that keeps the key, none for a key the join columns never coded. A dim truncate or load makes them again (`Store::rebuild_dim`). An ask reads them whenever the fact keeps them (`Store::reading`). |
-| Lag never understates. | Readings merge only toward older (`Lag::read`); `matches_every_reading_kept` checks it against a reference that keeps every reading. |
-| A process loads once. | The writer loads one new store and swaps it in for the empty one, and a step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. A start after a failure is a new process. |
-| A skipped or partial run misses no change. | Each `&mut` method of `Store` marks the views and `date_bin` buckets that it changed (`Touched`), and a failed change marks every view. `App::ask_since_within` skips an ask only when no commit after its LSN touched the view or a bucket of its range. For an ask by the time with both ends, it reads only the spans of the touched buckets. The ring of the last 1024 commits holds each such commit (ADR-0024). Property tests hold this rule against the answers in the domain, the app, the feed and PostgreSQL (`an_ask_answers_as_before_outside_the_touched_spans`, `follows_the_database`, `events_give_the_rows_of_a_new_ask_at_each_id`, `parts_merged_into_the_last_answer_follow_a_random_workload`). |
-| The events of a subscription give its answer. | The `rows` event and each `patch` after it, up to an LSN, give the rows of a new ask at that LSN. A property test holds this rule for the clients of one feed, which join at random steps, one of them slow, after runs of the whole ask and of parts (`events_give_the_rows_of_a_new_ask_at_each_id`, ADR-0022). |
-| One name, one thing, per view. | The time, keys, dim columns and measures share a namespace, and an answer's columns are its names (`Spec::new`, `Spec::check_ask`). |
+| An ask never reads part of a bucket. | Widths nest (`SpecError::BadWidth`), and every bound is on an edge of a kept width (`AskError::RangeUnaligned`). |
+| Levels agree. | Every row goes into one cell per width (`Rollup::add`), and `Rollup::cover` reads each instant from one level. |
+| A dropped bucket is never read. | A horizon never moves back, and an ask before it is refused (`AskError::PastRetention`). |
+| Bound cells are the keyed cells, bound as the dims are now. | `Bound::new`, `Store::retarget`, `Store::rebuild_dim`. |
+| Lag never understates. | Readings merge only toward older (`Lag::read`), checked by `matches_every_reading_kept`. |
+| A process loads once. | A step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. |
+| A skipped or partial run misses no change. | `Touched` marks and the ring of 1024 commits (ADR-0024). Property tests such as `follows_the_database` hold it. |
+| The events of a subscription give its answer. | The `rows` event and each `patch` give the rows of a new ask at that LSN (ADR-0022). |
+| One name, one thing, per view. | `Spec::new`, `Spec::check_ask`. |
 
 ## State machines
 
-The running states, Loading, Ready, Lagging, Exited and Stopping, are
-drawn under [States](deploy.md#states), and they have no enum of their
-own. The writer's `Phase` (Loading, Following, Failed) says only what
-its next step does. `Following` is `None` while loading, Exited is the
-process gone, and lag against `--max-lag` tells Ready from Lagging
-(`App::status`, `why_not` in `straum-http`). The one machine with a
-state of its own is the source connection:
+The running states are drawn under [States](deploy.md#states), and they
+have no enum of their own. The writer's `Phase` (Loading, Following,
+Failed) says only what its next step does. The one machine with a state of
+its own is the source connection:
 
 ![The source's state machine](diagrams/machines.svg)
 
@@ -762,23 +406,15 @@ Loading to Streaming on the first `next_commit`. A failed `load` or
 `next_commit` goes back to Closed, and so does the next `open`, which
 closes the stream first.*
 
-A `load` outside Loading, and a `next_commit` or `wal` while Closed,
-are `Error::Stopped`.
+A `load` outside Loading, and a `next_commit` or `wal` while Closed, are
+`Error::Stopped`.
 
-## Which decision shaped what
+## Records
 
-The reasoning and tradeoffs are in the
-[ADRs](https://github.com/janbjorge/straum/tree/main/docs/adr), one per
-subject (ADR-0001); their index says which record covers which part of
-the model.
-
-The PostgreSQL mechanics behind the load, the apply and the slot, with
-their citations, are in
-[research/POSTGRESQL.md](https://github.com/janbjorge/straum/blob/main/research/POSTGRESQL.md);
-what joins replaced and the sources behind them in
+The [ADRs](https://github.com/janbjorge/straum/tree/main/docs/adr) hold
+the reasons, one per subject (ADR-0001). The PostgreSQL mechanics behind
+the load, the apply and the slot are in
+[research/POSTGRESQL.md](https://github.com/janbjorge/straum/blob/main/research/POSTGRESQL.md).
+What joins replaced is in
 [research/JOINS.md](https://github.com/janbjorge/straum/blob/main/research/JOINS.md).
-
-## Where the code and the records differ
-
-The open names are in the glossary's [Clashes](glossary.md#clashes)
-table.
+The open names are in the glossary's [Clashes](glossary.md#clashes) table.
