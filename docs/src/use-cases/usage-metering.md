@@ -2,35 +2,23 @@
 
 How do you bill each account for its usage? A billing service, for
 example Stripe Meters, Lago or OpenMeter, charges for the numbers that
-you send to it. Your app writes a row for each use. Straum keeps the
-sums of these rows, and an ask gives the number for each account.
+you send to it. Your app writes a row for each use. An ask gives the
+sum of these rows for each account.
 
 ## The data
 
 The examples use the usage events from the Azure Functions trace of
-2019. Each event is one call of a function. `account_id` is the owner
-of the function, `kind` is its trigger and `amount` is the duration of
-the call in milliseconds. The events start on 2026-11-02 and cover 14
-days.
-
-The trace has about 900 million calls each day, so the script keeps
-one call in 1000. Each sum on this page is thus near 1/1000 of the
-usage in the trace. The docstring of `bench/load_usage_events.py` tells
-which columns come from the trace.
+2019. Each event is one call of a function. `account_id` is the owner,
+`kind` is the trigger and `amount` is the duration in milliseconds.
+The events start on 2026-11-02 and cover 14 days. The script keeps one
+call in 1000, so each sum is near 1/1000 of the usage in the trace.
 
 Run this command in the repository to make the events and open Straum
-on them:
+on them. `--port 8080` gives the port of the examples below.
 
 ```sh
 just usage-events --port 8080
 ```
-
-The recipe loads the events into Docker with the `usage` view of
-`bench/usage.sql`, then opens `straum shell`. With `--port 8080`,
-Straum answers on the port of the examples below; without it, the
-recipe picks a free port and prints it. Add `--days 1` to make only
-the first day. The recipe gives each other flag to `just try`, as
-`--image`.
 
 ## The bill for a month
 
@@ -54,9 +42,8 @@ curl --json '{
 }
 ```
 
-Straum answers from its buckets. It does not read the events again.
-Your backend puts the account of the user that signed in into the ask
-([Who can ask](../deploy.md#who-can-ask)).
+Straum answers from its buckets. Your backend puts the account of the
+signed-in user into the ask ([Who can ask](../deploy.md#who-can-ask)).
 
 To show the usage of each day, group by the day buckets of the view
 ([Rows a day or a week apart](../asks.md#rows-a-day-or-a-week-apart)):
@@ -102,18 +89,15 @@ curl --json '{
 }
 ```
 
-The answer has a row for each account with usage in that hour: 1072
-rows here. Only the first three are shown. An account whose events
-have no `amount` has `null` there. Send its `events` alone.
+The answer has a row for each account with usage in that hour (1072
+here; the example shows three). An account whose events have no
+`amount` has `null` there. Send its `events` alone.
 
-Give each row that you send a key made of the account and the hour. If
-the billing service drops a second row with the same key, a send that
-runs again does not charge twice.
+Give each row a key from the account and the hour. Then a send that runs again
+does not charge twice.
 
-The answer holds each commit made before `as_of`. Your app can write an
-event later, with an `at` in an hour that you sent. Your sum for that
-hour does not have it. Wait some minutes after the end of the hour
-before you ask.
+An event can arrive later with an `at` in an hour that you sent. Wait
+some minutes after the hour ends before you ask.
 
 ## The same numbers in SQL
 
