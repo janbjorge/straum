@@ -72,7 +72,7 @@ schedule refreshes, or a rollup table that triggers keep.
 ## What you gain
 
 Say the `usage` view above is the `GROUP BY` behind your dashboard. One
-command copies the columns that the spec reads into Docker, and you
+command starts Straum on your database, and you
 compare the ask with your own SQL ([Try it on your
 data](your-data.md)). On six months of taxi trips, trips by borough took
 PostgreSQL a second and Straum under a millisecond

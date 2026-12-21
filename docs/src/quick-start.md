@@ -145,4 +145,4 @@ Leave the shell with `\q`, then remove everything:
 docker compose -p straum down --volumes
 ```
 
-Next: [Try it on your data](your-data.md), on a copy of your tables.
+Next: [Try it on your data](your-data.md), on your own tables.

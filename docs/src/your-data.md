@@ -1,11 +1,11 @@
 # Try it on your data
 
-Does Straum answer the queries your app runs, on your tables? One
-command finds out: Straum's shell opens on a copy of your tables in
-Docker. Straum only reads your database.
+Does Straum answer the queries your app runs, on your tables, and how
+fast? One command starts Straum on your database and opens its shell.
+Straum only reads your database.
 
 You need Docker with Compose and a role that can `SELECT` the spec's
-tables.
+tables. The server needs no setup ([Reload mode](postgresql.md#reload-mode)).
 
 ## 1. Write a spec
 
@@ -33,7 +33,7 @@ GROUP BY 1, 2, 3, 4, 5;
 
 Change the tables, keys and measures to the `GROUP BY` your app runs most
 ([Spec](spec.md) has every rule). Keep the file name `usage.sql`, also when
-the views have other names.
+the view has another name.
 
 ## 2. Run
 
@@ -45,95 +45,79 @@ export DATABASE_URL='postgres://reader:secret@db.example.com:5432/app?sslmode=re
 docker compose -f try.yaml run --rm shell
 ```
 
-`DATABASE_URL` is any connection string that `psql` takes. Your `PG*`
-variables do not reach the containers. For a database on your own machine,
-write `host.docker.internal`, not `localhost`.
+`DATABASE_URL` is a connection string. Your `PG*` variables do not reach
+the container. For a database on your own machine, write
+`host.docker.internal`, not `localhost`.
 
-The command copies the rows of the columns the spec reads. Then it
-starts Straum on the copy and opens the shell:
+Straum reads the columns that the spec reads into memory. Then it opens the
+shell:
 
 ```text
 Straum at http://straum:8080. Tab completes; \? lists the commands, \q leaves.
 straum>
 ```
 
-`\d` lists the views and `\rows usage` prints a view's rows.
+Straum reads the tables again every 10 seconds ([The reload
+mode](how-it-works.md#the-reload-mode)). `\d` lists the views and
+`\rows usage` prints a view's rows.
 
 ## 3. Ask and compare
 
-Ask in the shell or with `curl`:
+Ask in the shell. It prints the time of each ask:
 
-```sh
-curl --json '{
-  "query": "SELECT region, events, amount FROM usage WHERE bucket >= $1 AND bucket < $2 GROUP BY region",
-  "parameters": ["2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z"]
-}' http://127.0.0.1:8080/ask
+```text
+straum> SELECT region, events, amount FROM usage
+        WHERE bucket >= $1 AND bucket < $2 GROUP BY region;
+        '2026-11-01T00:00:00Z' '2026-12-01T00:00:00Z'
 ```
 
-Then ask the copy in SQL and compare:
+Then ask your database the same question in SQL, and compare the rows and
+the time:
 
 ```sh
-docker compose -p straum-try exec postgres psql -U postgres -c "
+psql "$DATABASE_URL" -c "
   SELECT a.region, count(*) AS events, sum(e.amount) AS amount
     FROM events e LEFT JOIN accounts a ON a.id = e.account_id
    WHERE e.at >= '2026-11-01T00:00:00Z' AND e.at < '2026-12-01T00:00:00Z'
    GROUP BY a.region"
 ```
 
-Write to the copy through that `psql` and ask again: the answer
-follows the write. [Asks](asks.md) explains the answer.
+A write to your database shows in the answer after the next read of the
+tables. [Asks](asks.md) explains the answer.
 
 ## 4. Stop
 
 `\q` leaves the shell, and Straum keeps running. To reopen the shell,
 run `docker compose -p straum-try exec straum /straum shell`.
-To try a changed spec, remove everything, then run step 2:
+To try a changed spec, stop Straum, then run step 2:
 
 ```sh
-docker compose -p straum-try down --volumes
+docker compose -p straum-try down
 ```
 
 ## When it fails
 
-The command stops at the first step that fails. The log of the export names
-each column that it cannot copy, and why
-([`straum plan --copy`](cli.md#straum-plan) lists the reasons):
+The command stops at the first step that fails. The log of Straum says why:
 
 ```sh
-docker compose -p straum-try logs export
+docker compose -p straum-try logs straum
 ```
-
-## Copy once, from a clone
-
-Step 2 reads your database each time. To copy once, work from a clone
-of the repository. You need the [`straum` binary](deploy.md#get-straum),
-`psql`, `just`, [uv](https://docs.astral.sh/uv/) and Docker with
-Compose:
-
-```sh
-straum plan usage.sql --copy copy
-psql "$DATABASE_URL" -f copy/export.sql
-just try usage.sql --data copy
-```
-
-`just try` loads `copy/` into a new PostgreSQL, starts Straum and opens
-the shell. It prints a free port, unless `--port` names one
-([Who can ask](deploy.md#who-can-ask)). `just try --help` lists the
-other flags.
 
 ## On the database itself
 
-Once the answers hold, `straum plan usage.sql` prints the setup SQL.
-A table owner runs it once ([Setting up PostgreSQL](postgresql.md)).
-Then start `straum run usage.sql` with a DSN in `STRAUM_DSN`, or with
-libpq's variables, and ask.
+Each read of a table scans every row. For a large table, edit
+`--reload-every` in `try.yaml`, and read [Reload
+mode](deploy.md#reload-mode) for the lag and the memory.
 
-For a dev stack beside your app, copy the `plan`, `apply` and `straum`
-services of
+To follow the changes as they commit, with no reload, `straum plan
+usage.sql` prints the setup SQL. A table owner runs it once ([Setting up
+PostgreSQL](postgresql.md)). Then start `straum run usage.sql` with a DSN
+in `STRAUM_DSN`, or with libpq's variables, and ask.
+
+For a dev stack beside your app, copy the `straum` service of
 [`try.yaml`](https://github.com/janbjorge/straum/blob/main/docs/compose/try.yaml).
-Start `plan` after your migrations. Start PostgreSQL with
-`-c wal_level=logical`. Start with few keys: memory grows with each distinct
-key and bucket ([Cells](how-it-works.md#cells)).
+Start with few keys: memory grows with each distinct key and bucket
+([Cells](how-it-works.md#cells)).
 
 Next: [How Straum works](how-it-works.md), what Straum keeps and how it
 stays current.

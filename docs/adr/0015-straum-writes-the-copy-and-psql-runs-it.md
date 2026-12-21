@@ -43,8 +43,8 @@ CSVs in one transaction. Both stop at the first error, fix `DateStyle`,
 
 Several specs merge by table: a table comes once, with every column any
 of them reads. The setup SQL still takes one spec, since one
-`straum run` serves one. `bench/try_your_data.py` and
-`docs/compose/try.yaml` load such a directory.
+`straum run` serves one. `bench/try_your_data.py`
+loads such a directory.
 
 Rejected: a copy through Straum's client, a second task for it; and
 `pg_dump`, which fails for a read-only role. DuckDB and `pgcopydb` were

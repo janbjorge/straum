@@ -2,11 +2,9 @@
 # DATABASE_URL set to a role that can SELECT the spec's tables:
 # curl -fsSLO https://raw.githubusercontent.com/janbjorge/straum/main/docs/compose/try.yaml
 # docker compose -f try.yaml run --rm shell
-# PostgreSQL 18 starts with logical decoding on. straum plan --copy
-# writes the copy scripts, psql runs export.sql on DATABASE_URL and
-# load.sql on that PostgreSQL, straum plan writes the setup SQL and psql
-# runs it, then Straum starts. The shell waits until Straum is healthy.
-# The project name is straum-try.
+# Straum runs in the reload mode: it reads the tables of the spec from
+# DATABASE_URL every 10 seconds, and needs no setup on that server. The
+# shell waits until Straum is healthy. The project name is straum-try.
 #
 # ${PWD} is the directory you ran from, so usage.sql is found there
 # wherever this file is. host.docker.internal reaches the host,
@@ -14,125 +12,24 @@
 name: straum-try
 
 services:
-  postgres:
-    image: postgres:18
-    # wal_level is logical from the start, so the setup SQL's ALTER SYSTEM
-    # comment needs no action.
-    command: postgres -c wal_level=logical
-    environment:
-      POSTGRES_PASSWORD: postgres
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
-      interval: 1s
-      timeout: 5s
-      retries: 30
-      start_period: 20s
-
-  # Writes export.sql and load.sql into the copy volume. The image runs
-  # as a user who cannot create a file on a new volume, so this runs as
-  # root.
-  scripts:
-    image: ghcr.io/janbjorge/straum
-    user: "0"
-    restart: "no"
-    volumes:
-      - type: bind
-        source: ${PWD}/usage.sql
-        target: /usage.sql
-        read_only: true
-        bind:
-          create_host_path: false
-      - copy:/copy
-    command: ["plan", "/usage.sql", "--copy", "/copy"]
-
-  # Reads one snapshot of the columns the spec reads from DATABASE_URL,
-  # and writes nothing there. host.docker.internal is the machine Docker
-  # runs on.
-  export:
-    image: postgres:18
-    depends_on:
-      scripts:
-        condition: service_completed_successfully
-    restart: "no"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - copy:/copy
-    # The DSN goes through the environment, so it is not in docker compose ps
-    # or docker inspect. $$ keeps the shell, not Compose, reading the name.
-    environment:
-      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
-    command: ["sh", "-c", 'psql "$$DATABASE_URL" -f /copy/export.sql']
-
-  load:
-    image: postgres:18
-    depends_on:
-      postgres:
-        condition: service_healthy
-      export:
-        condition: service_completed_successfully
-    restart: "no"
-    environment:
-      PGHOST: postgres
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: postgres
-      PGSSLMODE: disable
-    volumes:
-      - copy:/copy:ro
-    command: ["psql", "-f", "/copy/load.sql"]
-
-  # As root, as scripts does, to write the setup SQL on a new volume.
-  plan:
-    image: ghcr.io/janbjorge/straum
-    user: "0"
-    depends_on:
-      load:
-        condition: service_completed_successfully
-    restart: "no"
-    environment:
-      STRAUM_DSN: postgres://straum:straum@postgres:5432/postgres?sslmode=disable
-    volumes:
-      - type: bind
-        source: ${PWD}/usage.sql
-        target: /usage.sql
-        read_only: true
-        bind:
-          create_host_path: false
-      - setup:/setup
-    command: ["plan", "/usage.sql", "--out", "/setup/setup.sql"]
-
-  apply:
-    image: postgres:18
-    depends_on:
-      plan:
-        condition: service_completed_successfully
-    restart: "no"
-    environment:
-      PGHOST: postgres
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: postgres
-      PGSSLMODE: disable
-    volumes:
-      - setup:/setup:ro
-    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/setup/setup.sql"]
-
   straum:
     image: ghcr.io/janbjorge/straum
-    depends_on:
-      apply:
-        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # Only these Host names, so a page rebound to 127.0.0.1 can't ask.
     command:
       - run
       - /usage.sql
+      - --reload-every
+      - "10"
       - --listen
       - 0.0.0.0:8080
       - --allow-hosts
       - localhost:8080,127.0.0.1:8080,straum:8080
+    # The DSN goes through the environment, so it is not in docker compose ps
+    # or docker inspect.
     environment:
-      STRAUM_DSN: postgres://straum:straum@postgres:5432/postgres?sslmode=disable
+      STRAUM_DSN: ${DATABASE_URL:?set DATABASE_URL}
     volumes:
       - type: bind
         source: ${PWD}/usage.sql
@@ -143,7 +40,7 @@ services:
     ports:
       - 127.0.0.1:8080:8080
     # The image has no shell. status exits 0 once /status says ready.
-    # A large copy can take a while to load, so the wait is an hour.
+    # A large table can take a while to load, so the wait is an hour.
     healthcheck:
       test: ["CMD", "/straum", "status"]
       interval: 1s
@@ -162,7 +59,3 @@ services:
     stdin_open: true
     tty: true
     command: ["shell", "--url", "http://straum:8080"]
-
-volumes:
-  copy:
-  setup:

@@ -29,11 +29,10 @@ before leaves:
    fact: what pg_ivm and TimescaleDB continuous aggregates do instead,
    as their documentation says.
 2. `quick-start.md`, does it work: the one tutorial, on the taxi trips.
-3. `your-data.md`, does it answer my queries: the spec's tables
-   copied into Docker by `docs/compose/try.yaml`, or a copy from
-   `straum plan --copy` loaded by `bench/try_your_data.py` for a large
-   one;
-   comparing an ask with SQL, and the steps on the database itself.
+3. `your-data.md`, does it answer my queries, and how fast: Straum in
+   the reload mode on the user's database, started by
+   `docs/compose/try.yaml`; comparing an ask with SQL, and the steps
+   on the database itself.
 4. `how-it-works.md`, how it works: load, follow, cells, dims, the
    reload mode, `as_of` and its consistency.
 5. `aggregates.md`, what a measure costs: merging, deletes, what a
