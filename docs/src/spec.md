@@ -3,14 +3,11 @@
 A spec is a file of `CREATE VIEW` statements, one per table you
 aggregate, in a small subset of PostgreSQL's syntax. The one item of
 Straum's own is `buckets(...)`, the view's time ([Time](#time)).
-Written as `date_bin` instead, each view gives the same rows in
-PostgreSQL. Nothing in the spec runs in PostgreSQL:
-Straum never creates the view, and loads it by copying only the
-columns it reads.
+Straum never creates the view in PostgreSQL. It loads the table and
+copies only the columns the view reads.
 
 Straum SQL has one spelling per meaning and infers nothing
-([architecture decision record
-ADR-0004](https://github.com/janbjorge/straum/blob/main/docs/adr/0004-specs-are-a-strict-postgresql-create-view-subset.md)).
+([ADR-0004](https://github.com/janbjorge/straum/blob/main/docs/adr/0004-specs-are-a-strict-postgresql-create-view-subset.md)).
 Anything the synopsis does not show is an error that names the
 construct and says what to write.
 
@@ -69,14 +66,10 @@ What the synopsis can't show:
 | A spec | One or more views, `;` between them, never empty. `CREATE OR REPLACE VIEW` and view options such as `WITH (...)` are refused. |
 | A view | One time, at least one measure, any number of keys, in any order. |
 | Columns | The time, a measure and a null-ness key read the fact table; a key or a condition may read a dim too. |
-| `::text` | Only on an enum column, wherever the view reads it: a key, a null-ness key, a `FILTER` and `WHERE` ([Enum columns](#enum-columns)). |
-| `keep` | Only in a view's `buckets`, on the narrowest widths and never the widest; its rules are under [Keeping a width for a time](#keeping-a-width-for-a-time). |
 | `IN` | Two values or more; for one, write `=`. |
 | `EXISTS` | In the view's `WHERE` only, not in a `FILTER`. |
-| Parentheses | Only where the synopsis has them: around a null-ness key, never around a condition or a column. |
-| Operators | `=` for equal: PostgreSQL has no `==`. `IS NOT NULL`, never `NOTNULL`, PostgreSQL's second spelling. |
+| Spelling | `=` for equal, never `==`. `IS NOT NULL`, never `NOTNULL`. `GROUP BY 1`, never `01`. `'1 hour'`, never `'60 minutes'`. |
 | Identifiers | Unquoted and lowercase: a letter or `_`, then letters, digits and `_`, at most 63 bytes. Function names too: `count`, not `COUNT`. Keywords such as `SELECT`, `AS` and `GROUP BY` take any case. |
-| Numbers, widths | One spelling each: `GROUP BY 1`, never `01`; `'1 hour'`, never `'60 minutes'`. |
 | Names | The time, a key or a measure needs a name an ask can say, so not a word SQL reserves, such as `user`, `all` or `from`. |
 
 ```text
@@ -107,15 +100,13 @@ GROUP BY 1, 2, 3, 4, 5;
 ```
 
 Straum keeps one cell per distinct hour, `kind`, `account_id` and
-`has_device`, holding what the measures need. An ask reads `region`
-from the account's row in `accounts`, merges cells and never reads a
-row.
+`has_device`. An ask reads `region` from the account's row in
+`accounts`, merges cells and never reads a row.
 
 ## The tables
 
-`FROM` names the fact table, whose rows the view counts; a table it
-joins is a dim. `straum plan` and the setup check use both words.
-Each layer uses only its own names:
+`FROM` names the fact table, whose rows the view counts. A table it
+joins is a dim. Each layer uses only its own names:
 
 | Where | Written | Example |
 | --- | --- | --- |
@@ -123,16 +114,12 @@ Each layer uses only its own names:
 | The rest of the view | `alias.column` | `e.amount`, `a.region` |
 | Asks | the `AS name` of a key or measure | `region`, `amount` |
 
-Neither the schema nor the alias is ever left out, not even for
-`public`: Straum has no search path, and `FROM events` is refused with
-`table events must be schema.table`. Setup SQL prints tables as
-`"public"."events"`, and start checks as `public.events`, as
-PostgreSQL resolves them.
+Never leave out the schema or the alias, not even for `public`. Straum refuses
+`FROM events` with `table events must be schema.table`.
 
-The fact table needs no primary key. On the logical stream the old
-row of an update or delete comes from `REPLICA IDENTITY FULL`, which
-the [setup SQL](postgresql.md#1-run-the-setup-sql) sets on every spec
-table.
+The fact table needs no primary key. The [setup
+SQL](postgresql.md#1-run-the-setup-sql) sets `REPLICA IDENTITY FULL`
+on every spec table.
 
 ## Keys
 
@@ -146,7 +133,7 @@ part of the cell: an ask reads it through the join
 
 An ask reaches an item only by its `AS name`: `region`, never
 `a.region`. Names are unique within a view. `GROUP BY` lists the keys
-by their positions in `SELECT`, in order.
+by their positions in `SELECT`.
 
 A key column is an integer type, `numeric(p, s)`, `boolean`, `text`,
 `varchar`, `date` or `uuid`, or an [enum written
@@ -158,9 +145,6 @@ A key column is an integer type, `numeric(p, s)`, `boolean`, `text`,
 | `real`, `double precision` | Refused: a float's sums can't equal PostgreSQL's exactly ([Aggregates 101](aggregates.md)). |
 | `character(n)` | Refused as a key, a join column or the column of `count(DISTINCT ...)`: PostgreSQL compares it without its trailing spaces, so `'ab'` finds `'ab   '`, and Straum compares text whole. |
 
-Fewer keys, or keys with fewer values, mean fewer cells, and memory
-follows cells ([Cells](how-it-works.md#cells)).
-
 ## Time
 
 Every view has exactly one time, a `buckets` item:
@@ -171,13 +155,13 @@ buckets(e.at, '1 hour', '1 day', '7 days') AS bucket
 
 | Part | Rule |
 | --- | --- |
-| Column | A `timestamptz` or `timestamp` of the fact table. A `timestamp` has no zone and Straum never gives it one: its buckets and ask bounds are wall clock, and answers print them with a `Z` that means nothing. |
-| Widths | Every bucket width Straum keeps, narrowest first, each its own string. Each row goes in a bucket of the first, which is at most `1 day` and divides a day: `15 minutes` does, `7 minutes` doesn't. Each wider width is a whole multiple of the one before. |
+| Column | A `timestamptz` or `timestamp` of the fact table. A `timestamp` has no zone: its buckets and ask bounds are wall clock, and answers print them with a `Z` that means nothing. |
+| Widths | Every bucket width Straum keeps, narrowest first. Each row goes in a bucket of the first, which is at most `1 day` and divides a day: `15 minutes` does, `7 minutes` doesn't. Each wider width is a whole multiple of the one before. |
 | Name | The view's own: `bucket` here, `pickup` or `hour` just as well. Asks group and bound the time by it; no key or measure of the view may share it. |
 
-A row whose time is null, `infinity` or `-infinity` is kept but never
-answered. Any other value Straum can't read, such as a `NaN`, stops
-the load or the stream, naming the table and column.
+Straum keeps a row whose time is null, `infinity` or `-infinity`, but never
+answers it. Any other value Straum can't read, such as a `NaN`, stops the load
+or the stream.
 
 In PostgreSQL the item is `date_bin` at the first width, from the
 epoch of the column's type:
@@ -186,24 +170,19 @@ epoch of the column's type:
 date_bin('1 hour', e.at, timestamptz 'epoch') AS bucket
 ```
 
-`date_bin` in a spec is refused, naming the `buckets` item to write.
-So are PostgreSQL's `date_trunc` and TimescaleDB's `time_bucket`.
+Straum refuses `date_bin`, `date_trunc` and `time_bucket` in a spec. It names
+the `buckets` item to write.
 
-An ask over a long range reads its middle from the widest buckets that
-fit and its ends from narrower ones, so it reads far fewer cells and
-gets the same answer
-([How Straum works](how-it-works.md#answering-an-ask)). A wider width
-also lets an ask answer [a row per day or
-week](asks.md#rows-a-day-or-a-week-apart), one stored bucket a row.
-Each width costs memory.
+Wider widths let an ask read far fewer cells
+([How Straum works](how-it-works.md#answering-an-ask)) and answer [a
+row per day or week](asks.md#rows-a-day-or-a-week-apart). Each width
+costs memory.
 
 Every width is a fixed grid counted from the epoch, 1970-01-01 00:00
-UTC, whatever the data and the ask. A width that divides a day starts
-a bucket on every UTC midnight, so `1 day` is a UTC day. A wider one
-starts wherever the count lands. The epoch was a Thursday, so `7 days`
-buckets run Thursday to Thursday, not as calendar weeks, and `2 days`
-buckets start on 2023-12-31 and 2024-01-02, never on 2024-01-01.
-January 2024 in `7 days` buckets:
+UTC. A width that divides a day starts a bucket on every UTC midnight,
+so `1 day` is a UTC day. A wider one starts wherever the count lands.
+The epoch was a Thursday, so `7 days` buckets run Thursday to
+Thursday, not as calendar weeks. January 2024 in `7 days` buckets:
 
 ```text
 2023-12-28T00:00:00Z to 2024-01-04T00:00:00Z
@@ -214,8 +193,8 @@ January 2024 in `7 days` buckets:
 ```
 
 PostgreSQL's `date_bin('7 days', e.at, timestamptz 'epoch')` gives the
-same buckets. Weeks from Monday would need another origin, and a month
-or a local day is no fixed number of seconds, so neither is a width.
+same buckets. A month or a local day is no fixed number of seconds, so
+neither is a width.
 
 ### Keeping a width for a time
 
@@ -223,17 +202,15 @@ or a local day is no fixed number of seconds, so neither is a width.
 buckets(e.at, keep('1 hour', '14 days'), '1 day', '7 days') AS bucket
 ```
 
-`keep('width', 'duration')` in place of a width keeps that width's
-buckets only for the duration; every width written bare keeps every
-bucket. Here hours are kept for 14 days, days and weeks for good. Both
-strings are spelled as widths are: `14 days`, never `2 weeks` or
-`336 hours`. `keep` goes nowhere else, and an ask never writes it.
+`keep('width', 'duration')` in place of a width keeps the buckets of that
+width only for the duration. A bare width keeps every bucket. Here Straum
+keeps hours for 14 days, and days and weeks for good. Spell both strings as
+widths: `14 days`, never `2 weeks`. Write `keep` only in the `buckets` item of
+a view.
 
-The narrowest width holds most of the cells, and memory follows
-cells. Kept for a recent window, it bounds memory by time rather than
-by the tables' size. Straum keeps nothing on disk. PostgreSQL still
-holds every row: a restart loads them all again, and a row before a
-horizon makes no bucket of the width kept for a time.
+The narrowest width holds most of the cells. If you keep it for a recent
+window, it bounds memory by time, not by the size of the tables. PostgreSQL
+still holds every row, so a restart loads them all again.
 
 | Rule | Error from `straum plan` |
 | --- | --- |
@@ -242,38 +219,29 @@ horizon makes no bucket of the width kept for a time.
 | The widths kept for a time run on from the narrowest. | `view usage: 1 day is kept for a time but a narrower width is not; keep every narrower width for a time too` |
 | A wider width is kept no shorter than a narrower one. | `view usage: 1 day is kept for 7 days, less than the 14 days a narrower width is kept for; keep each width at least as long as the narrower ones` |
 
-Each width kept for a time has a horizon: PostgreSQL's time less the
-duration, floored to the next wider width, so the horizon is always an
-edge of the wider buckets. PostgreSQL's time is the snapshot's `now()`
-when the tables load, then each streamed commit's time, before its
-changes apply. With `now()` at 2024-03-15T05:47:13Z, the hours above
-are kept from 2024-03-01T00:00:00Z. The horizon never moves back, and
-a database that commits nothing moves none. A snapshot or a commit
-that is more than one day ahead of the clock of Straum moves none too.
-Straum logs a line for such a commit. Else one wrong time would drop
-each bucket kept for a time until a restart.
+Each width kept for a time has a horizon: PostgreSQL's time less the duration,
+floored to the next wider width. PostgreSQL's time is the snapshot's `now()`
+at load, then the time of each streamed commit.
 
-The horizon follows the server's clock, not the times in the rows. A
-table of past data, loaded today under `keep('1 hour', '14 days')`,
-holds no hour of it at all: every row is older than 14 days before
-`now()`.
+With `now()` at 2024-03-15T05:47:13Z, Straum keeps the hours above from
+2024-03-01T00:00:00Z. The horizon never moves back. A snapshot or commit more
+than one day ahead of the clock of Straum does not move it. Straum logs a
+line.
 
-A `timestamp` has no zone, so the horizon reads the rows' wall clock as
-UTC. Straum then reads rows written in a zone west of UTC, such as
-`America/New_York`, as older by that zone's offset. A width kept for a
-time can drop their buckets up to that many hours early. To keep the
-whole duration, add the offset and round up to a whole multiple of the
-next wider width. A `timestamptz` is an instant and has no such offset.
+The horizon follows the server's clock, not the times in the rows.
+Past data loaded today under `keep('1 hour', '14 days')` holds no hour
+at all.
 
-Buckets before the horizon are dropped and never made again. A later
-insert, update or delete of an older row changes the wider widths, and
-they stay exact. A row with a null time is never dropped. An ask that
-would read a width's buckets before its horizon is refused, naming the
-width and the time its buckets are kept from ([Widths kept for a
-time](asks.md#widths-kept-for-a-time)).
+A `timestamp` has no zone, so the horizon reads its wall clock as UTC.
+Rows written west of UTC, such as `America/New_York`, look older by the
+offset, and their buckets can drop that many hours early. Add the
+offset to the duration and round up to a whole multiple of the next
+wider width. A `timestamptz` has no such offset.
 
-In PostgreSQL the item is still `date_bin` at the first width, the
-width alone when `keep` wraps it.
+Straum drops the buckets before the horizon and never makes them again. Wider
+widths stay exact when an older row changes. Straum never drops a row with a
+null time. Straum refuses an ask that would read the buckets of a width before
+its horizon ([Widths kept for a time](asks.md#widths-kept-for-a-time)).
 
 ## Joining a dim
 
@@ -282,44 +250,42 @@ INNER JOIN public.accounts AS a ON a.id = e.account_id
 LEFT OUTER JOIN public.accounts AS referrer ON referrer.id = e.referrer_id
 ```
 
-A join points from a column of the fact, or of a dim already joined,
-to the key of a dim. The dim columns the view selects, here
-`a.region AS region`, are keys read as the dim is now: an account
-moved from `eu` to `us` moves all its events to `us` in the next
-answer, as PostgreSQL's view would, and Straum keeps running
-([Dims](how-it-works.md#dims)). The join itself has no value: asks
-group and filter by `region` or `account_id`, never by `a`.
+A join points from a column of the fact, or of a dim already joined, to the
+key of a dim. The dim columns that the view selects, here `a.region AS
+region`, are keys. Straum reads them as the dim is now. If an account moves
+from `eu` to `us`, all its events move to `us` in the next answer
+([Dims](how-it-works.md#dims)). The join itself has no value: asks group and
+filter by `region` or `account_id`, never by `a`.
 
-A `RIGHT` or `FULL` join is refused. It would add dim rows no fact
-row points at, whose bucket is null and which no ask reads, so it
-answers as `INNER` or `LEFT OUTER`; write that.
+Straum refuses a `RIGHT` or `FULL` join, because it adds dim rows that no fact
+row points at. Write `INNER` or `LEFT OUTER`.
 
-An `ON` equality has the joined table's column on the left, of the
-same type as the column it joins, column for column. Its right side
-names the fact's alias or that of a dim joined before it, a chain:
+In an `ON` equality, the column of the joined table goes on the left. Both
+columns have the same type, column for column. The right side names the alias
+of the fact or of a dim joined before it. This is a chain:
 
 ```sql
 INNER JOIN public.accounts AS a ON a.id = e.account_id
 LEFT OUTER JOIN public.regions AS r ON r.name = a.region
 ```
 
-Straum then holds `region` in its projection of `accounts` and reads
-`regions` through it. A chain through a semi or anti join is refused:
-those keep no row to read through.
+Straum then holds `region` in its projection of `accounts` and reads `regions`
+through it. Straum refuses a chain through a semi or anti join, because those
+keep no row to read through.
 
-Under `INNER JOIN` a dim key column, `a.id`, reads the fact column
-joined to it, `e.account_id`, wherever it is written; in a chain,
-`r.name` reads `a.region`. Under `LEFT OUTER JOIN` it is null where no
-dim row matches and the column joined to it is not, so Straum refuses
-it as a key, a measure's column, a filter or the near side of a chain:
-write the column joined to it, or join with `INNER JOIN`.
+Under `INNER JOIN`, a dim key column such as `a.id` reads the fact column
+joined to it, `e.account_id`, wherever you write it. In a chain, `r.name`
+reads `a.region`.
 
-A join selects at least one dim column besides its key columns. A
-column may be selected under two names, each a key. The fact column
-joined on, `e.account_id`, may be selected or not; either way it keys
-the cells, so a view with a join has one cell per distinct join
-column, bucket and other keys, and a dim with many rows means many
-cells.
+Under `LEFT OUTER JOIN`, the dim key column is null where no dim row matches,
+but the column joined to it is not. So Straum refuses it as a key, a measure's
+column, a filter or the near side of a chain. Write the column joined to it,
+or join with `INNER JOIN`.
+
+A join selects at least one dim column besides its key columns. You can select
+a column under two names. Each name is a key. The fact column joined on,
+`e.account_id`, keys the cells if you select it or not, so a dim with many
+rows gives many cells.
 
 A dim needs no index on its key, and any number of dim rows may match
 one. A dim key the dim holds twice counts the fact row twice, as
@@ -331,12 +297,11 @@ PostgreSQL's join does:
 | `min`, `max`, `count(DISTINCT ...)`, `sum(DISTINCT ...)`, `avg(DISTINCT ...)`, `bool_and`, `bool_or` | stay |
 | `avg`, `percentile_disc`, `mode`, the variances, the standard deviations | count the row's value twice |
 
-Two joins can point at one dim table, each reading its own columns, as
-`a` and `referrer` do above. A dim table is one dim however many views
-join it, and all must join it on the same key columns. A dim goes by
-its table's name without the schema, in one namespace with the views:
-`crm.accounts` and `billing.accounts` can't both be dims, and no view
-can be named `accounts` beside them.
+Two joins can point at one dim table, each reading its own columns.
+A dim table is one dim however many views join it, and all must join
+it on the same key columns. A dim goes by its table's name without the
+schema, in one namespace with the views: `crm.accounts` and
+`billing.accounts` can't both be dims.
 
 ## Semi and anti joins
 
@@ -344,9 +309,9 @@ can be named `accounts` beside them.
 WHERE EXISTS (SELECT 1 FROM public.accounts AS known WHERE known.id = e.account_id)
 ```
 
-`EXISTS` and `NOT EXISTS` take the equalities of `ON` and follow the
-dim as it is now. No column of the subquery's table can be selected,
-filtered on or joined through.
+`EXISTS` and `NOT EXISTS` take the equalities of `ON` and follow the dim as it
+is now. You cannot select, filter on or join through a column of the
+subquery's table.
 
 ## The view's WHERE
 
@@ -354,12 +319,10 @@ filtered on or joined through.
 WHERE e.kind IN ('purchase', 'refund') AND a.region = 'eu'
 ```
 
-The view's conditions are those of a `FILTER`, below, on columns
-the view selects as keys, so a condition on a dim column follows the
-dim. A `FILTER` on every measure does not do the work of `WHERE`. The
-`FILTER` keeps a group that has no matching row, with a count of 0 and
-a null sum. `WHERE` removes the row before it groups, so that group is
-not in the answer.
+The view's conditions are those of a `FILTER`, below, on columns the
+view selects as keys. `WHERE` removes the row before it groups. A
+`FILTER` on every measure keeps a group that has no matching row, with
+a count of 0 and a null sum.
 
 ## Null-ness keys
 
@@ -367,12 +330,12 @@ not in the answer.
 (e.device_id IS NOT NULL) AS has_device
 ```
 
-A null-ness key is a boolean, grouped and filtered under its name like
-a column. Its column may be of any type Straum reads, a time included,
-but not the view's time column: a row with no time is never answered,
-so the key could never be true. In the view's `WHERE` or a `FILTER`,
-write `e.device_id IS NOT NULL`, not `has_device`: PostgreSQL has no
-column by the key's name.
+A null-ness key is a boolean. Asks group and filter it under its name, as a
+column. Its column can have any type that Straum reads, a time included. The
+column cannot be the time column of the view: a row with no time is never
+answered, so the key could never be true. In the view's `WHERE` or a `FILTER`,
+write `e.device_id IS NOT NULL`, not `has_device`. PostgreSQL has no column by
+the key's name.
 
 ## Enum columns
 
@@ -380,24 +343,20 @@ column by the key's name.
 e.kind::text AS kind
 ```
 
-Had `kind` been an enum, the view would read it so, as its label: a
-text key that asks filter with a string and answers sort as text, not
-in the type's order
+If `kind` is an enum, the view reads it as its label. The key is then a text
+key. Asks filter it with a string, and answers sort it as text, not in the
+type's order
 ([ADR-0004](https://github.com/janbjorge/straum/blob/main/docs/adr/0004-specs-are-a-strict-postgresql-create-view-subset.md)).
 
-`::text` goes wherever the view reads the column: on a key, in a
-null-ness key, `(e.kind::text IS NULL)`, in a `FILTER` and in `WHERE`,
-spelled alike in every place and every view that reads the column. It
-is the one cast and goes nowhere else: not in `ON`, `EXISTS`,
-`buckets` or a measure. Straum refuses an enum column without it, and
-the cast on any other type, so a spec says what it reads. Today only
-enums take it.
+Write `::text` wherever the view reads the column. Spell it the same in every
+place and every view: on a key, in a null-ness key `(e.kind::text IS NULL)`,
+in a `FILTER` and in `WHERE`. Write it nowhere else, and only on enums. Straum
+refuses an enum column without it.
 
-A literal in a `FILTER` or the view's `WHERE` must be one of the
-type's labels, which Straum reads at start; a label added later is
-read as it comes. A renamed label stops Straum, since the rows it
-loaded hold the old text. Each reading of the server's write-ahead log
-(WAL), once a second, compares the labels.
+Straum reads the labels of the type at start. A literal in a `FILTER` or the
+view's `WHERE` must be one of them. Straum reads a label that you add later as
+it comes. If you rename a label, Straum stops, because the loaded rows hold
+the old text.
 
 ## Measures
 
@@ -418,22 +377,21 @@ loaded hold the old text. Each reading of the server's write-ahead log
 A measure's column is one of the fact table. Sums are exact: Straum
 adds integers, numeric values scaled by their column's scale
 ([ADR-0003](https://github.com/janbjorge/straum/blob/main/docs/adr/0003-straum-holds-cells-and-nothing-else.md)).
-A variance is in `c`'s units squared, so its scale is twice `c`'s: of
-a `numeric(10, 2)` it prints eight places
-([Variance and standard deviation](aggregates.md#variance-and-standard-deviation)).
+A variance is in `c`'s units squared, so its scale is twice `c`'s
+([Variance and standard
+deviation](aggregates.md#variance-and-standard-deviation)).
 
 `percentile_disc(f)` is the value at rank `ceil(f * n)` of the `n`
 non-null values, at least the first, and null when there are none
 ([Median and percentiles](aggregates.md#median-and-percentiles)).
-`mode()` is the value the most rows hold, the least of those tied, as
-PostgreSQL takes the first in order; null when no `c` is. Both take
-`ORDER BY alias.column` alone, ascending its one order: no `ASC`,
-`DESC`, array, `USING`, `NULLS` or expression. `percentile_disc` takes
-one fraction as the synopsis writes it, `mode()` none.
+`mode()` is the value that the most rows hold. If values tie, it is the least
+of them, as PostgreSQL takes the first in order. It is null when `c` has no
+non-null value. Both take `ORDER BY alias.column` alone, in ascending order:
+no `ASC`, `DESC`, array, `USING`, `NULLS` or expression. `percentile_disc`
+takes one fraction as the synopsis writes it, `mode()` none.
 
-Refused: `percentile_cont`, the hypothetical-set aggregates, and
-`variance` and `stddev`, PostgreSQL's other names for `var_samp` and
-`stddev_samp`: write those.
+Refused: `percentile_cont`, the hypothetical-set aggregates, `variance`
+and `stddev`. Write `var_samp` and `stddev_samp`.
 
 A measure may take a `FILTER`:
 
@@ -442,34 +400,31 @@ count(*) FILTER (WHERE e.kind = 'purchase') AS purchases
 count(*) FILTER (WHERE e.device_id IS NOT NULL) AS from_devices
 ```
 
-`=` and `IN` take a column the view selects as a key, `IS NULL` and
-`IS NOT NULL` a column with a null-ness key: the second filter is why
-the view has `has_device`, since Straum keeps nothing else about
-`device_id`. A condition comes once in a `FILTER` or the view's
-`WHERE`; written twice, it is refused by name, as is a literal written
-twice in one `IN`. A literal must fit its
-column. A `date` or `uuid` literal is a string spelled only as
-PostgreSQL prints the value: `'2024-01-15'`, `'0044-03-15 BC'` or
-`'infinity'` for a date, lowercase hex in groups of 8-4-4-4-12 for a
-uuid, such as `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'`. A date or a
-uuid is a key, never a `sum`, `min` or `max`.
+`=` and `IN` take a column that the view selects as a key. `IS NULL` and `IS
+NOT NULL` take a column with a null-ness key. The second filter is why the
+view has `has_device`. A condition comes once in a `FILTER` or the view's
+`WHERE`, and a literal once in an `IN`.
+
+A literal must fit its column. A `date` or `uuid` literal is a string. Spell
+it as PostgreSQL prints the value: `'2024-01-15'`, `'0044-03-15 BC'` or
+`'infinity'` for a date, lowercase hex in groups of 8-4-4-4-12 for a uuid. A
+date or a uuid is a key, never a `sum`, `min` or `max`.
 
 ## Checking a spec
 
-`straum plan FILE` prints the setup SQL, or what is
-wrong, each line naming the file, and exits with status 1. Straum
-reads the spec in two passes and reports every problem from the first
-pass that finds any. The first reads each statement and names the
-line of each problem, such as syntax outside the subset or an unknown
-alias, listing the first 50, then how many more:
+`straum plan FILE` prints the setup SQL. If the spec has an error, it prints
+what is wrong, with the file name on each line, and exits with status 1.
+Straum reads the spec in two passes and reports every problem from the first
+pass that finds any. The first pass names the line of each problem. It lists
+the first 50, then says how many more there are:
 
 ```text
 straum: usage.sql: line 6: JOIN, write INNER JOIN, `JOIN public.accounts AS a ON a.id = e.account_id` is not in Straum SQL, the PostgreSQL subset made only for Straum
 straum: usage.sql: line 3: unknown table alias a
 ```
 
-The second checks the views against each other and their own rules,
-such as names declared twice and widths:
+The second pass checks the views against each other and against their own
+rules, such as names declared twice and widths:
 
 ```text
 straum: usage.sql: usage declared twice: views and dims share one namespace, and a dim goes by its table's name without the schema
