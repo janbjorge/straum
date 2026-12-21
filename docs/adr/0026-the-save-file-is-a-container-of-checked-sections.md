@@ -1,6 +1,6 @@
 # ADR-0026: The save file is a container of checked sections
 
-Status: Accepted 2026-12-07; revised 2026-12-19
+Status: Accepted 2026-12-07; revised 2026-12-21
 
 ## Context
 
@@ -146,6 +146,146 @@ Straum does not take these alternatives:
   full load only.
 - A CRC crate with `unsafe` code, such as `crc32c`: it gives no speed
   that a save can use. `mmap` also uses `unsafe` code.
+
+### The encoding of the store
+
+The binary puts the store in the section with tag 2. `Store::encode` in
+`store/save.rs` writes it, and `Store::decode` makes it again from the
+bytes and the spec. The encoding holds the column types, the codes and
+the keyed cells of each fact, then the column types, the codes and the
+rows of each dim. It does not hold the bound cells. `Store::decode`
+pours the keyed cells into them, as a dim truncate does. It does not
+hold the `Touched` marks, so a decoded store is touched whole, as after
+a load.
+
+`Store::encode` gives the bytes in pieces of at most `piece_max` bytes.
+Each piece ends where a record ends, so the caller can give each piece
+to `FileWriter::write_frame` with `piece_max` set to `FRAME_MAX`. A long
+text or a long list continues in the next records. `Store::decode` takes
+the pieces in the same order. A record that continues past the end of
+its piece is an error.
+
+Each integer is little-endian and has a fixed width. The encoding sorts
+each hash map, so one state gives one byte string. This is the layout,
+in order:
+
+```text
+store   header, each fact, each dim, check
+header  facts u64, dims u64
+fact    types, shape, the codes of each key part, each level
+types   count u64, then for each column a tag u8, and a scale u32
+        or a zone flag u8
+shape   columns u64, key parts u64, inputs u64, a kind u8 for each
+        input, levels u64, then for each level the width u32 and a
+        horizon flag u8, and the horizon i64 when it is set
+codes   count u64, then each value in its own record
+level   buckets u64, then each bucket in time order
+bucket  a time flag u8 and the start i64, cells u64, a flag u8 for
+        each count of distinct values, then each cell in its own record
+cell    a code u32 for each key part, rows u64, an entry for each state
+dim     types, key columns u64, attributes u64, the codes of each
+        attribute, keys u64, then for each key in ascending order: the
+        key values, rows u64, a code u32 for each attribute of each row
+value   a tag u8, then nothing (null), a u8 (bool), an i64 (int),
+        length u64 and UTF-8 (text), an i32 (date) or 16 bytes (uuid)
+check   u64
+```
+
+| State | Entry of a cell |
+| --- | --- |
+| `Count` | Nulls u64 |
+| `Sum` | Sum i128, nulls u64, and for a variance the sum of squares as two u128 |
+| `Extent`, `Distinct` of numbers | Count u64, then each value i64 and its count u64, ascending |
+| `Distinct` of values | Count u64, then each value and its count u64, sorted |
+| `Bools` | Trues u64, falses u64 |
+
+The check is the last 8 bytes. It reads the bytes before it in blocks of
+64 bytes, and pads the last block with zeros. Word `i` of 8 bytes in
+each block goes to lane `i` of 8 lanes. Each lane mixes its words as
+splitmix64 mixes its state. Then one state mixes each lane in order, and
+then the length in bytes. Each step is a bijection, so a change in one
+word always changes the check. The lanes do not wait for each other, so
+one thread computes the check fast.
+
+`Store::decode` checks each value before it uses it. It never allocates
+from a length or a count before the bytes are there. A code must be one
+that its column gave. A code that a narrow level holds must be a code
+of the widest level too. A count of values or nulls must not be more
+than the rows of its cell. Keys, values and bucket starts must be in
+ascending order, and a bucket must be on an edge of its width. A shape
+of other views is an error too. Each error is a `DecodeError::Invalid`
+with the byte and the `Problem`. Then the caller loads in full.
+
+`Store::decode` does not check that the levels of a fact agree. A file
+with a daily cell that is not the sum of its hourly cells decodes, and
+its asks disagree. Damage on disk cannot make such a file, because the
+CRCs and the check value find each changed bit. Only a person who can
+write the volume can make it. A check would cost a rebuild of each
+wider level, and decode stays fast without it.
+
+`Store::FORMAT_FINGERPRINT` is the check of the encoding of the golden
+store in `crates/straum-domain/src/store/save/tests.rs`. The binary
+writes it in the format fingerprint of HEADER. A change of the encoding
+changes the check of the golden store, so the test
+`the_fingerprint_is_the_check_of_the_golden_store` fails.
+
+To change the encoding, do these steps in one commit:
+
+1. Change the encode and the decode of the part together:
+   `encoding.rs`, `codes.rs`, `projection.rs`, `rollup/save.rs` or
+   `store/save.rs`.
+2. Add a test for each new check of the decode, with a broken value
+   that the decode refuses.
+3. Run `just test straum-domain`. The fingerprint test fails and gives
+   the new value.
+4. Set `FORMAT_FINGERPRINT` to that value.
+5. Change this layout.
+
+To change the layout of the container, do these steps in one commit:
+
+1. Increase `VERSION` in `format.rs`.
+2. Write the new golden files by hand from the bytes of the new writer.
+   No command writes them.
+3. Check each new golden file against the reference encoder in
+   `tests/disk/reference.rs`.
+4. Change the layout in this record.
+
+The golden files in `crates/straum-disk/tests/golden` freeze the bytes
+of version 2. `tests/disk/golden.rs` writes `header-only-v2.straum` and
+`sample-v2.straum` again and compares each byte. A test in
+`tests/disk/unsupported.rs` checks that the reader finds a file of
+version 1 unsupported.
+
+In the file `header-only-v2.straum`, HEADER starts at byte 28 and has
+the offsets below. END starts at byte 148 and the file has 180 bytes:
+
+```text
+offset  size  part
+     0     8  magic "STRAUM\0\0"
+     8     4  version, 2
+    12    16  file id
+    28     4  section head: tag, 1 (HEADER)
+    32     4  section head: flags, 0x1 (critical)
+    36     8  section head: length, 92
+    44     4  section head: head CRC
+    48     4  save frame 0: length, 92
+    52     8    log sequence number (LSN), u64
+    60     4    timeline, u32
+    64     8    system identifier, u64
+    72    32    spec hash
+   104    32    schema hash
+   136     8    format fingerprint, u64
+   144     4  save frame 0: frame CRC
+   148     4  END: tag, 0
+   152     4  END: count of sections, 1
+   156     4  END entry 0: tag, 1
+   160     4  END entry 0: flags, 0x1
+   164     8  END entry 0: length, 92
+   172     4  END entry 0: section CRC
+   176     4  END CRC
+   180        the end of the file
+```
+
 
 ## Consequences
 

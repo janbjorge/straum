@@ -1,6 +1,6 @@
 # ADR-0014: The guide is one path of fixed pages
 
-Status: Accepted 2026-11-16; revised 2026-12-19
+Status: Accepted 2026-11-16; revised 2026-12-21
 
 ## Context
 
@@ -63,13 +63,14 @@ Off the path, looked up rather than read:
 - Contributing: `design.md` (crates, store, invariants, machines, which
   record shaped what), `save-file.md` and `reading-the-code.md`. Design
   names the code; the mechanism it links to How Straum works.
-  `save-file.md` is the save file: why Straum has its own format, the
-  layout from the file to the byte, the CRCs, the reader's outcomes,
-  the durable save, how a later version extends it. It also owns the
+  `save-file.md` is the save file: why Straum has its own format, an
+  overview of its sections, the CRCs, the reader's outcomes, the
+  durable save, how a later version extends it. It also owns the
   file of `straum run`: the origin, the steps of a start that serves
-  the file, and when Straum saves. It owns the byte maps and the
-  example of
-  `straum inspect`. ADR-0026 and ADR-0027 own the decisions and the
+  the file, and when Straum saves. It owns the example of
+  `straum inspect`. ADR-0026 holds the byte maps, the encoding of
+  the store and its decode checks. ADR-0026 and ADR-0027 own the
+  decisions and the
   reasons; `cli.md` owns the command, its flags and its exit codes.
 
 Rules for every page:
@@ -89,6 +90,11 @@ Rules for every page:
   these rows.
 - A how-to page gives steps and at most a sentence of why, linking the
   rest. A reference page is tables and short examples.
+- A page holds what a user needs to run Straum correctly and
+  safely. Rationale, history, internals and measurements beyond
+  sizing live in the ADRs, and the page links to them. Each flag
+  has one line in `straum <command> --help` and one table row in
+  `cli.md`; its detail lives on the page that owns the behaviour.
 
 `docs/src/llms.txt` lists these pages for an agent. The introduction
 links it, so mdBook copies it onto the site. It is not a guide page.
