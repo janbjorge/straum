@@ -1,9 +1,8 @@
 # Try it on your data
 
-To see whether Straum answers the queries you run, write a spec and
-run one command: Straum's shell opens on a copy of your tables in
-Docker.
-Straum only reads your database.
+Does Straum answer the queries your app runs, on your tables? One
+command finds out: Straum's shell opens on a copy of your tables in
+Docker. Straum only reads your database.
 
 You need Docker with Compose and a role that can `SELECT` the spec's
 tables.
@@ -32,9 +31,9 @@ LEFT OUTER JOIN public.accounts AS a ON a.id = e.account_id
 GROUP BY 1, 2, 3, 4, 5;
 ```
 
-Change the tables, keys and measures to the `GROUP BY` your app runs
-most ([Spec](spec.md) has every rule). Keep the file name `usage.sql`,
-whatever its views are called.
+Change the tables, keys and measures to the `GROUP BY` your app runs most
+([Spec](spec.md) has every rule). Keep the file name `usage.sql`, also when
+the views have other names.
 
 ## 2. Run
 
@@ -46,13 +45,12 @@ export DATABASE_URL='postgres://reader:secret@db.example.com:5432/app?sslmode=re
 docker compose -f try.yaml run --rm shell
 ```
 
-`DATABASE_URL` is any connection string `psql` takes. Your `PG*`
-variables don't reach the containers. For a database on your own
-machine, write `host.docker.internal`, not `localhost`.
+`DATABASE_URL` is any connection string that `psql` takes. Your `PG*`
+variables do not reach the containers. For a database on your own machine,
+write `host.docker.internal`, not `localhost`.
 
-The command copies the rows of the columns the spec reads, without
-indexes, keys or defaults. Then it starts Straum on the copy and opens
-the shell once Straum has loaded:
+The command copies the rows of the columns the spec reads. Then it
+starts Straum on the copy and opens the shell:
 
 ```text
 Straum at http://straum:8080. Tab completes; \? lists the commands, \q leaves.
@@ -83,24 +81,22 @@ docker compose -p straum-try exec postgres psql -U postgres -c "
 ```
 
 Write to the copy through that `psql` and ask again: the answer
-follows the write. [Asks](asks.md) explains the query and the answer.
+follows the write. [Asks](asks.md) explains the answer.
 
 ## 4. Stop
 
-`\q` leaves the shell; Straum keeps running on `127.0.0.1:8080`, and
-`docker compose -p straum-try exec straum /straum shell` reopens it.
-This removes everything:
+`\q` leaves the shell, and Straum keeps running. To reopen the shell,
+run `docker compose -p straum-try exec straum /straum shell`.
+To try a changed spec, remove everything, then run step 2:
 
 ```sh
 docker compose -p straum-try down --volumes
 ```
 
-To try a changed spec, run that, then step 2.
-
 ## When it fails
 
-The command stops at the first step that fails. The export's log names
-every column it can't copy and why
+The command stops at the first step that fails. The log of the export names
+each column that it cannot copy, and why
 ([`straum plan --copy`](cli.md#straum-plan) lists the reasons):
 
 ```sh
@@ -109,10 +105,10 @@ docker compose -p straum-try logs export
 
 ## Copy once, from a clone
 
-Step 2 reads your database each time. From a clone of the repository,
-make the copy once and load it as often as you like. You need the
-[`straum` binary](deploy.md#get-straum), `psql`, `just`,
-[uv](https://docs.astral.sh/uv/) and Docker with Compose:
+Step 2 reads your database each time. To copy once, work from a clone
+of the repository. You need the [`straum` binary](deploy.md#get-straum),
+`psql`, `just`, [uv](https://docs.astral.sh/uv/) and Docker with
+Compose:
 
 ```sh
 straum plan usage.sql --copy copy
@@ -120,30 +116,24 @@ psql "$DATABASE_URL" -f copy/export.sql
 just try usage.sql --data copy
 ```
 
-[`straum plan --copy`](cli.md#straum-plan) writes the scripts into
-`copy/`. `just try` loads `copy/` into a new PostgreSQL, starts Straum,
-opens the shell and prints Straum's port: a free one, unless `--port`
-names it. Straum answers only `localhost` and `127.0.0.1` at that port
-([Who can ask](deploy.md#who-can-ask)). Leaving the shell removes both
-containers.
-
-`just try --help` lists the other flags.
+`just try` loads `copy/` into a new PostgreSQL, starts Straum and opens
+the shell. It prints a free port, unless `--port` names one
+([Who can ask](deploy.md#who-can-ask)). `just try --help` lists the
+other flags.
 
 ## On the database itself
 
-Once the answers hold, `straum plan usage.sql` prints the setup SQL,
-which a table owner runs once ([Setting up PostgreSQL](postgresql.md)).
+Once the answers hold, `straum plan usage.sql` prints the setup SQL.
+A table owner runs it once ([Setting up PostgreSQL](postgresql.md)).
 Then start `straum run usage.sql` with a DSN in `STRAUM_DSN`, or with
-libpq's variables, as psql takes them, and ask.
+libpq's variables, and ask.
 
 For a dev stack beside your app, copy the `plan`, `apply` and `straum`
 services of
 [`try.yaml`](https://github.com/janbjorge/straum/blob/main/docs/compose/try.yaml).
-Start `plan` after your migrations, and PostgreSQL with
-`-c wal_level=logical`.
-
-Start with few keys: memory grows with each distinct combination of
-keys and bucket ([Cells](how-it-works.md#cells)).
+Start `plan` after your migrations. Start PostgreSQL with
+`-c wal_level=logical`. Start with few keys: memory grows with each distinct
+key and bucket ([Cells](how-it-works.md#cells)).
 
 Next: [How Straum works](how-it-works.md), what Straum keeps and how it
 stays current.
