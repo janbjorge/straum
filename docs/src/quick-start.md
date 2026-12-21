@@ -1,13 +1,11 @@
 # Quick start
 
-One command runs Straum and PostgreSQL 18 in Docker on
-one month of New York taxi trips: the Taxi and Limousine Commission
-(TLC) yellow trips for January 2024, 2,964,624 of them, and the 265
-taxi zones. It ends in Straum's shell, where you ask, change the data
-and ask again. The command line and performance pages use these tables
-too.
-
-You need Docker, `curl`, and bash or zsh. The download is 50 MB.
+How does Straum answer an ask, and stay current as PostgreSQL changes?
+One command runs Straum and PostgreSQL 18 in Docker on one month of New
+York taxi trips. The data is the 2,964,624 yellow trips of January 2024
+from the Taxi and Limousine Commission (TLC), and the 265 taxi zones.
+The command ends in Straum's shell. You need Docker, `curl`, and bash or
+zsh. The download is 50 MB.
 
 ## 1. Start
 
@@ -16,35 +14,19 @@ docker compose -f <(curl -fsSL https://raw.githubusercontent.com/janbjorge/strau
   run --rm shell
 ```
 
-The file, `docs/compose/quick-start.yaml` in the repository, names
-the project `straum` and starts PostgreSQL. A load service fetches the
-month, loads it, runs the setup and exits; Compose shows it as Waiting
-while it fetches. Straum starts once it has exited, and the shell
-opens once Straum can answer:
+The file, `docs/compose/quick-start.yaml` in the repository, starts
+PostgreSQL. A load service loads the month and the setup, then exits.
+Straum starts after it, and the shell opens once Straum can answer:
 
 ```text
 Straum at http://straum:8080. Tab completes; \? lists the commands, \q leaves.
 straum>
 ```
 
-An interrupt during the wait leaves the containers running. The log,
-`docker compose -p straum logs`, ends like this:
-
-```text
-load-1  | loading taxi trips
-load-1  | setup applied
-straum-1  | straum: listening on 0.0.0.0:8080
-straum-1  | straum: loaded every table; streaming from 0/19337960
-```
-
 [`load_taxi_trips.py`](https://github.com/janbjorge/straum/blob/main/bench/load_taxi_trips.py)
-downloads the trips and loads `taxi_zones` and `yellow_trips`. It
-reads the TLC's times, New York wall clock, in that time zone, and
-makes money and distance `numeric`, so sums are exact. Straum's own
-load takes about a second.
+downloads the trips and loads `taxi_zones` and `yellow_trips`.
 
-`\q` leaves the shell; Straum keeps running. This reopens the shell
-inside the Straum container, at `http://127.0.0.1:8080`:
+`\q` leaves the shell; Straum keeps running. This reopens the shell:
 
 ```sh
 docker compose -p straum exec straum /straum shell
@@ -52,13 +34,11 @@ docker compose -p straum exec straum /straum shell
 
 ## 2. The spec
 
-The compose file holds this spec, one view, so there is nothing to
-save; Straum never creates the view in PostgreSQL. `buckets(...)` is
-the view's time: the column, then each bucket width Straum keeps, the
-hour each trip goes in first, then days and weeks for long ranges.
-Straum keeps one cell per hour, payment type and pickup zone, the same
-per day and per week, and reads each cell's borough from `taxi_zones`
-through its pickup zone. [Spec](spec.md) explains each line.
+The compose file holds one view, so there is nothing to save. Straum
+never creates the view in PostgreSQL. `buckets(...)` names the time
+column and the bucket widths. Straum keeps one cell per hour, payment type
+and pickup zone, and the same per day and per week. It reads the borough
+of each cell from `taxi_zones`. [Spec](spec.md) explains each line.
 
 ```sql
 CREATE VIEW trips AS
@@ -76,9 +56,8 @@ GROUP BY 1, 2, 3, 4;
 
 ## 3. Ask
 
-At the prompt, ask for trips and fares by pickup borough on Wednesday
-17 January, New York time. The semicolon ends the ask; the parameters
-follow it:
+At the prompt, ask for trips and fares by pickup borough on 17 January,
+New York time. The semicolon ends the ask; the parameters follow it:
 
 ```text
 straum> SELECT borough, trips, fare, avg_fare
@@ -118,9 +97,8 @@ parameters and the answer.
 
 ## 4. Change the data
 
-In another terminal, add a card trip from Newark Airport at noon,
-move JFK and LaGuardia, zones 132 and 138, out of Queens into a
-borough of their own, and ask for the day again:
+In another terminal, add a card trip from Newark Airport at noon, and
+move JFK and LaGuardia, zones 132 and 138, out of Queens. Then ask again:
 
 ```sh
 docker compose -p straum exec postgres psql -U postgres -c "
@@ -151,18 +129,15 @@ curl --json '{
 }
 ```
 
-The new trip added one to EWR, and the airports' trips of the day
-left Queens for Airports, as PostgreSQL's view would show them
-([Dims](how-it-works.md#dims)). Straum follows commits asynchronously:
-if `as_of` predates the write, ask again.
+The new trip added one to EWR, and the airports' trips left Queens, as
+PostgreSQL's view would show them ([Dims](how-it-works.md#dims)). Straum
+follows commits asynchronously: if `as_of` predates the write, ask again.
 
 ## 5. Look around, then clean up
 
-At the `straum>` prompt, `\d` lists the views with the names and types
-an ask may use, `\d trips` prints the view's `CREATE VIEW`, and
-`\rows trips` prints the rows PostgreSQL's view would give.
-[Command line](cli.md#straum-shell) has the shell and the
-`straum status`, `straum views` and `straum ask` commands beside it.
+At the `straum>` prompt, `\d` lists the views, `\d trips` prints the
+`CREATE VIEW`, and `\rows trips` prints the rows of PostgreSQL's view.
+[Command line](cli.md#straum-shell) has the other commands.
 
 Leave the shell with `\q`, then remove everything:
 
