@@ -1,17 +1,17 @@
 # Deploying Straum
 
-Straum runs as one static binary, its image, or the Helm chart, next to
-the apps that ask it: on
+How do you run Straum next to the apps that ask it? It runs as one
+static binary, as an image, or from the Helm chart: on
 [Kubernetes](#kubernetes), with [Docker Compose](#docker-compose) or on
-[Amazon ECS](#amazon-ecs). Set up [PostgreSQL](postgresql.md) first;
-every flag is under [Command line](cli.md).
+[Amazon ECS](#amazon-ecs). Set up [PostgreSQL](postgresql.md) first.
+Every flag is under [Command line](cli.md).
 
 ## Get straum
 
 Each [release](https://github.com/janbjorge/straum/releases) is an
-image, `ghcr.io/janbjorge/straum:X.Y.Z`, and the same statically linked
-binary for Linux, `straum-x86_64-unknown-linux-musl` and
-`straum-aarch64-unknown-linux-musl`. The image is also tagged `X.Y`,
+image, `ghcr.io/janbjorge/straum:X.Y.Z`, and a statically linked
+binary for Linux, `straum-x86_64-unknown-linux-musl` or
+`straum-aarch64-unknown-linux-musl`. The image also has the tag `X.Y`,
 the newest release of that line, and `latest`, the newest stable
 release. To install the newest binary on x86-64:
 
@@ -23,24 +23,23 @@ sudo install -m 755 straum-x86_64-unknown-linux-musl /usr/local/bin/straum
 ```
 
 `gh attestation verify straum-x86_64-unknown-linux-musl --repo
-janbjorge/straum` checks it was built by this repository's CI;
+janbjorge/straum` checks that the CI of this repository built the binary.
 `gh attestation verify oci://ghcr.io/janbjorge/straum:X.Y.Z --repo
 janbjorge/straum` does the same for an image. Outside the image, set
 `SSL_CERT_FILE` to the CA bundle of the host for
 `sslrootcert=system` ([TLS](postgresql.md#tls)).
 
-Straum is before 1.0, so a release can change the spec, the asks or the
-flags. The notes of each release list each such change under
-`## Breaking changes`, or say `None`. Read them before an upgrade.
+Straum is before 1.0, so read the `## Breaking changes` of the notes of
+each release before an upgrade.
 
 A release has no binary for macOS or another system. Build one with
-Rust 1.100 or newer, a C compiler, perl and make, which libpq and
-OpenSSL need: `STRAUM_VERSION=X.Y.Z cargo install --locked straum
---git https://github.com/janbjorge/straum --tag vX.Y.Z`. The variable
-sets the version that it prints.
+Rust 1.100 or newer, a C compiler, perl and make:
+`STRAUM_VERSION=X.Y.Z cargo install --locked straum --git
+https://github.com/janbjorge/straum --tag vX.Y.Z`. The variable sets
+the version that it prints.
 
 The image is the binary at `/straum`, its entrypoint, on a distroless
-base with no shell and no package manager. It runs as user 65532.
+base with no shell. It runs as user 65532.
 
 ## Run it
 
@@ -54,89 +53,66 @@ The DSN has the password ([Connect](postgresql.md#2-connect)). A file
 keeps it out of the shell history and the environment of each child
 process.
 
-Straum loads every table, then follows the stream. `GET /readyz` says
-whether it is loaded and within `--max-lag` of PostgreSQL, `GET /livez`
-whether the process serves ([endpoints](asks.md#endpoints)). A Straum
-that lags still answers asks, each with its `as_of` ([States](#states)).
+Straum loads every table, then follows the stream. `GET /readyz` says whether
+Straum has loaded every table and is within `--max-lag` of PostgreSQL.
+`GET /livez` says whether the process serves ([endpoints](asks.md#endpoints)).
+A Straum that lags still answers asks, each with its `as_of`
+([States](#states)).
 
-An orchestrator can set each flag of `straum run` as a variable
-instead, as `STRAUM_MAX_MEMORY` for `--max-memory`
-([Flags](cli.md#flags)). A Kubernetes ConfigMap with `envFrom`, a
-Compose `environment` and an ECS `environment` can each hold them. The
-spec stays an argument.
-
-`straum plan usage.sql --tables` checks a spec and reads no database,
-so CI can check a spec before a deploy ([straum plan](cli.md#straum-plan)).
-`straum check usage.sql` also checks it against the
-database, as a start does, and loads nothing
+An orchestrator can set each flag of `straum run` as a variable, as
+`STRAUM_MAX_MEMORY` for `--max-memory` ([Flags](cli.md#flags)). The spec
+stays an argument. `straum plan usage.sql --tables` checks a spec and
+reads no database, so CI can run it before a deploy
+([straum plan](cli.md#straum-plan)). `straum check usage.sql` also
+checks it against the database and loads nothing
 ([straum check](cli.md#straum-check)).
 
 ## Who can ask
 
-Straum has no authentication and no TLS: anyone who reaches its port
-can ask, read its status and read every view's rows. So `straum run`
-listens on `127.0.0.1:8080` unless told otherwise. In a container,
-give `--listen 0.0.0.0:8080`, as the [quick start](quick-start.md) and
-the chart do. Then decide in front of Straum who reaches it: a
-Kubernetes NetworkPolicy that admits only the apps that ask, a proxy
-that authenticates and ends TLS ([example](#a-proxy-in-front)), or a
-service mesh.
+Straum has no authentication and no TLS: anyone who reaches its port can ask,
+read its status and read every row of every view. So `straum run` listens on
+`127.0.0.1:8080` unless you set another address. In a container, give
+`--listen 0.0.0.0:8080`, as the [quick start](quick-start.md) and the chart
+do. Then limit access in front of Straum with a Kubernetes NetworkPolicy, a
+[proxy](#a-proxy-in-front) that authenticates and ends TLS, or a service mesh.
 
 `POST /ask` and `POST /subscribe` refuse a request without
-`Content-Type: application/json` ([errors](asks.md#errors)), so a page
-on another site can't make a visitor's browser run asks.
+`Content-Type: application/json` ([errors](asks.md#errors)), so a page on
+another site cannot make a visitor's browser run asks. A page can still reach
+a Straum on a laptop by DNS rebinding. So Straum checks the `Host` header. A
+request with a `Host` that Straum does not answer gets 421 Misdirected Request
+on every endpoint.
 
-A page can still reach a Straum on a laptop by DNS rebinding: its own
-name, rebound to 127.0.0.1, makes the visitor's browser read and ask
-as if the page were Straum's own. The `Host` the browser sends then
-names the page's site, so Straum checks it. A request whose `Host` it
-doesn't answer gets 421 Misdirected Request on every endpoint.
+| Setting | Names that Straum answers |
+| --- | --- |
+| `--allow-hosts` | Only the names it lists, each with the port the client writes: `localhost:8080,127.0.0.1:8080` |
+| None, on loopback | `localhost`, `127.0.0.1`, `[::1]` or the address it listens on, with its port |
+| None, on any other address, `0.0.0.0` too | Every `Host`, since whoever reaches the port can ask by any name that points at it |
 
-- With `--allow-hosts`, Straum answers only the names it lists, each
-  with the port the client writes: `localhost:8080,127.0.0.1:8080`.
-- Without it, on loopback, Straum answers `localhost`, `127.0.0.1`,
-  `[::1]` or the address it listens on, with its port.
-- Without it, on any other address, `0.0.0.0` too, every `Host` is
-  answered, since whoever reaches the port can ask by any name that
-  points at it.
-
-A port published or forwarded to the host's loopback is reached as
-loopback is, but Straum listens on `0.0.0.0` behind it and can't tell.
-So give `--allow-hosts` there, as the Compose files do for their
-`127.0.0.1:8080:8080`. The chart gives none unless you set the value
-`allowHosts`. Set it when you run a `kubectl port-forward` to
-Straum: while it runs, a rebound page in a browser on that machine
-can read Straum. Pods reach Straum by whatever name the Service has,
-so list that name too if you set `allowHosts`.
+If you publish or forward a port to the host's loopback, it looks like
+loopback. But Straum listens on `0.0.0.0` behind it and cannot tell. So give
+`--allow-hosts` there, as the Compose files do. The chart gives none unless
+you set `allowHosts`. Set `allowHosts` for a `kubectl port-forward`. Pods
+reach Straum by the name of the Service, so list that name too.
 
 ### A proxy in front
 
 Straum does not end TLS on its HTTP port, and it will not. A proxy gives
-sign-in, TLS and a limit on slow clients, which Straum does not give.
-Straum cuts a connection that sends no request head. It also
-cuts an ask body that does not come whole in 10 s. A proxy that buffers
-each request body sends Straum only whole asks. A proxy that buffers
-each answer reads it at once, so a client that does not read keeps its
-answer in the proxy and not in Straum.
+sign-in, TLS and a limit on slow clients. Straum cuts a connection that sends
+no request head, and an ask body that does not come whole in 10 s. A proxy
+that buffers each request body sends Straum only whole asks. A proxy that
+buffers each answer reads it at once. Then a client that does not read keeps
+its answer in the proxy and not in Straum.
 
 A proxy must not buffer the reply of a subscription, because that reply
-does not end ([Subscriptions](asks.md#subscriptions)). Straum sends the
-header `X-Accel-Buffering: no` with it, so nginx sends each event when
-it comes. Turn off the response buffer of another proxy for
-`/subscribe`.
-
-A proxy can cut a reply that sends no bytes for its read timeout, as
-nginx does with `proxy_read_timeout`. While Straum applies commits, a
-subscription receives a `patch` after each run, also a `patch` with no
-rows. While no commit comes, it receives an `as_of` event every 15 s.
-So keep the read timeout of the proxy above 15 s. A subscription is
-silent for longer only while Straum skips its runs
-([Connections](#connections)).
+does not end ([Subscriptions](asks.md#subscriptions)). Straum sends
+`X-Accel-Buffering: no` with it, so nginx sends each event when it
+comes. Turn off the response buffer of another proxy for `/subscribe`.
+Keep the read timeout of the proxy above 15 s, because Straum sends an
+`as_of` event every 15 s while no commit comes.
 
 This nginx server block signs in each client, ends TLS, cuts slow
-clients and refuses a body of more than 1 MiB. nginx buffers requests
-and answers by default, but not a subscription, because of its
-`X-Accel-Buffering: no` header.
+clients and refuses a body of more than 1 MiB.
 
 ```nginx
 server {
@@ -163,112 +139,54 @@ pod, where the probes reach it.
 
 ## Connections
 
-Straum serves at most 981 connections at once. Straum lives inside 1024
-open files, the soft limit that a container gets by default, and does
-not raise it. The health listener takes 16 of the 1024, and Straum
-holds 27 for itself: its PostgreSQL connections, listeners and files.
-Straum does not accept a connection past that limit. The connection
-waits in the listen backlog until another connection closes. Straum
-cuts a connection that sends no request head for 5 s, from when it
-opens or from its last reply. An accept that fails for a reason of
-Straum stops it ([States](#states)).
-
-Straum writes each answer in memory. It keeps the answer until it sends
-the last byte, so a client that does not read keeps its answer in
-Straum. The answers that Straum builds or has not sent yet may hold a
-quarter of `--max-memory`, or `--max-stream-memory` without
-`--max-memory` ([straum run](cli.md#straum-run)). Straum takes these
-bytes as it builds an answer. An answer gets 503 busy at the first row
-for which too few of these bytes are free. An answer larger than all of
-them, or of 4 GiB or more, gets 400 ([Errors](asks.md#errors)). Straum
-stops the write at the first row past that size, so it does not build
-the rest. The bytes come back when the client reads its answer, or when
-its connection closes.
-
-An ask with `HAVING` keeps a partial result for each group before it
-checks the group. It takes the bytes of these results from the budget
-as the groups grow, and keeps them until the answer is built. It
-stops at the group for which too few bytes are free, and does not
-build the rest. That is 503 busy. Results of more bytes than one
-answer may hold are 400 ([Errors](asks.md#errors)).
-
-An ask body of up to 1 MiB holds one byte of the same budget for each
-byte that has come, while Straum reads it. A body holds nothing for the
-length that its `Content-Length` declares and that has not come. An ask
-gets 503 busy at the byte for which too few bytes are free, so slow
-bodies cannot fill the memory and cannot lock out other asks. When
-the body is whole, the ask also holds bytes for its parse, about 80
-for each JSON value that the body can hold. Many small parameters
-hold more than the length of the body. The ask gets 503 busy when
-too few bytes are free, and gives these bytes back once it is parsed.
-An ask that needs more bytes than the whole budget gets 400, because
-a retry never fits it.
-
-Straum serves a few subscriptions. Open them from a service that signs
-in its own clients and sends the events to them. Do not open a
-subscription for each user. Subscriptions with an equal ask share one
-run of the ask at each gap while commits that touch the ask come. Each
-other ask runs on its own. A run of an ask by the time with both ends
-reads only the touched buckets ([What a run
-reads](asks.md#what-a-run-reads)).
-[Subscriptions](performance.md#subscriptions) gives the CPU time that a
-bench measured.
-
-Subscriptions may run at most half as many asks at once as Straum has
-cores, at least one. They may also hold at most half of the bytes
-above. The open subscriptions hold some of these bytes for the row key
-and a 128-bit hash of each row of their answers, once for each ask. One
-event may hold at most half of the bytes, so a first answer larger than
-that gets 400 ([Subscriptions](asks.md#subscriptions)).
-
-A new subscription past either limit gets 503 busy. A run of an open
-subscription waits for the next gap while no turn is free. A run holds
-the row key and hash of the old rows and of the new rows at the same
-time. A run that has too few bytes for these and its event ends each
-subscription to its ask with an `error` event with the busy text.
-
-On a host with one core, the one turn of the subscriptions is also the
-only ask turn. While a run holds it, `POST /ask` gets 503 busy. With
-many subscriptions, this can occur often. Give Straum at least two
-cores when it serves many subscriptions.
-
-A client that opens more than about 197 idle connections each second
-still holds the limit. Then a health check on that port gets no
-answer, and Kubernetes restarts the pod. `--health-listen ADDRESS`
-serves `/livez`, `/readyz` and `/status` on a second port, with 16
-connections of its own and the same 5 s cut. That port gives 404 to
-every other path.
-A client that opens 3.2 connections each second holds all 16 of them
-(16 connections, 5 s each). Keep clients away from this port. The
-chart value `networkPolicy.enabled` admits no pod to it
-([Kubernetes](#kubernetes)).
-Its own address decides the `Host` names that it answers, as in
-[Who can ask](#who-can-ask); `--allow-hosts` does not apply to it.
-
-`--health-listen` is off by default, so `straum run` opens one port
-unless told. The chart, the Compose file and the ECS task give it, and
-point their health checks at that port. The main port serves `/livez`,
-`/readyz` and `/status` too, so a check that reads them there keeps
-its answer.
+Straum serves at most 981 connections at once, the room that 1024 open files
+leave. A connection past the limit waits in the listen backlog. Straum cuts a
+connection that sends no request head for 5 s.
 
 5 minutes after a connection opens, Straum takes no more requests on it.
-The request in flight gets its whole reply, and then Straum closes the
-connection. A client that keeps a connection open for many asks must
-then open a new connection. If the connection is still open 1 minute
-later, Straum cuts it. Thus a client that does not read its answer can
-hold that answer in memory for 6 minutes at most.
+Straum finishes the request in flight and closes the connection. A client that
+keeps a connection for many asks must then open a new one. Straum cuts a
+connection that is still open 1 minute later.
 
-A subscription receives its `end` event at that deadline, and when
-Straum stops. Then open a new subscription. A client that does not read
-its events can hold its connection at a stop, as a client that does not
-read its answer can. Straum waits for it for at most 10 s, as for the
-other requests in flight ([States](#states)).
+A client that opens more than about 197 idle connections each second still
+holds the limit. Then a health check on that port gets no answer. So give
+`--health-listen ADDRESS`. It serves `/livez`, `/readyz` and `/status` on a
+second port, with 16 connections of its own. It gives 404 to every other path.
 
-Each open subscription holds
-a connection. A browser opens at most six HTTP/1 connections to one
-origin, and Straum serves only HTTP/1. So a page with six open
-subscriptions makes its next request to Straum wait. A proxy that
-speaks HTTP/2 to the browser removes this limit.
+`--health-listen` is off by default. The chart, the Compose file and the ECS
+task give it and point their health checks at it. Keep clients away from the
+health port. The chart value `networkPolicy.enabled` admits no pod to it. Its
+own address decides the `Host` names that it answers. `--allow-hosts` does not
+apply to it.
+
+Straum keeps each answer in memory until it sends the last byte, so a client
+that does not read keeps its answer in Straum. The answers, the ask bodies
+that Straum reads and the subscriptions share one budget. The budget is a
+quarter of `--max-memory`, or `--max-stream-memory` without `--max-memory`
+([straum run](cli.md#straum-run)). An ask gets 503 busy when too few bytes of
+the budget are free. It gets 400 when it needs more than the whole budget, or
+when its answer reaches 4 GiB ([Errors](asks.md#errors)). The bytes come back
+when the client reads its answer or its connection closes.
+
+Straum serves a few subscriptions. Open them from a service that signs in its
+own clients and sends the events to them. Do not open one for each user.
+Subscriptions with an equal ask share one run
+([Subscriptions](performance.md#subscriptions) gives the CPU time).
+
+Subscription runs share two limits. At most half as many runs as Straum has
+cores, and at least one, run at once. Together they hold at most half of the
+budget. A new subscription past a limit gets 503 busy. A run without enough
+bytes ends its subscriptions with an `error` event. A first answer larger than
+half of the budget gets 400 ([Subscriptions](asks.md#subscriptions)).
+
+With one core, the turn of the subscriptions is the only ask turn. So give
+Straum two cores for many subscriptions.
+
+A subscription gets its `end` event when its connection reaches the deadline,
+and when Straum stops. A client must then open a new one. A browser opens at
+most six HTTP/1 connections to one origin. So a page with six open
+subscriptions makes its next request wait. A proxy that speaks HTTP/2 to the
+browser removes this limit.
 
 ## States
 
@@ -276,9 +194,7 @@ speaks HTTP/2 to the browser removes this limit.
 
 *Loading turns Ready once every table is in. Ready turns Lagging past
 `--max-lag` and back when it catches up. Any failure, except a failed
-round of the [reload mode](#reload-mode), ends the process
-with exit 1, and the new process whatever runs Straum starts loads
-from a new slot. In the reload mode, it loads with no slot.
+round of the [reload mode](#reload-mode), ends the process with exit 1.
 SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 
 | State | `/readyz` | Asks |
@@ -291,251 +207,191 @@ SIGTERM, SIGINT or SIGHUP leads to Stopping.*
 
 Stopping ends with exit 0 ([straum run](cli.md#straum-run)).
 
-While loading, `/readyz` names the table being read, its place among
-the tables, how much of PostgreSQL's estimate of its rows is read, and
-the commits the stream holds against `--max-stream-memory`. The percent
-is left out for a table never analysed, which has no estimate. Before
-the first table it says only `not ready: loading`.
+While Straum loads, `/readyz` names the table that Straum reads and the share
+of its estimated rows that Straum has read. It also shows the commits that the
+stream holds against `--max-stream-memory`.
 
-On a stream, Straum reads the server's write-ahead log (WAL) position
-every second.
-Lag is the time since Straum last caught up with a position the server
-had reached, so it can overstate the true delay by up to one second but
-never understate it. For the lag of the reload mode, see [Reload
-mode](#reload-mode).
+On a stream, Straum reads the server's write-ahead log (WAL) position every
+second. Lag is the time since Straum last caught up with a position that the
+server had reached. Lag can be up to one second more than the true delay. It
+is never less.
 
-A lost connection, a missing setup, a change Straum can't apply, a
-table altered under it, too much WAL retained for its slot, or more
-commits held while the tables load than `--max-stream-memory` allows ends
-the process with exit 1, and the last lines of its log say why. So does
-an accept that fails for a reason of Straum, such as no free file
-descriptor. An accept that fails for one client's connection does not
-stop Straum. The connections close with it, and PostgreSQL drops the
-temporary slot.
-Apart from a [save file](save-file.md), Straum keeps no state across a
-failure. It retries inside the process only a failed round of the
-[reload mode](#reload-mode). Whatever runs it starts it again, with a
-wait of its own.
+Straum ends the process with exit 1 in these cases. It loses a connection, or
+a setup is missing. It cannot apply a change, or someone alters a table under
+it. PostgreSQL retains too much WAL for its slot, or Straum holds too many
+commits while the tables load. An accept fails for a reason of Straum.
+
+The last lines of the log say why. Whatever runs Straum starts it again, and
+it loads from a new slot. Apart from a [save file](save-file.md), Straum keeps
+no state across a failure.
 
 ```text
 straum: PostgreSQL held 5120.0 MiB of WAL for Straum's slot, past the --max-retained-wal limit of 4096.0 MiB; the watchdog ended the slot's session
 ```
 
-With `--max-memory` set, resident memory past it stops Straum the same
-way, loads included, so the log says why instead of the kernel killing
-the process without a word. A spec too big for the limit fails each
-start. `straum status` shows resident memory against the limit, so
-a rise shows before the limit stops Straum. With `--max-memory` set,
-a figure that Straum can no longer read while it runs stops it too.
-Without `--max-memory`, Straum stops only the memory watch and runs
-on. `/status` then shows the last figure.
+With `--max-memory` set, Straum also stops when resident memory goes past the
+limit, and loads count too. The log says why, and the kernel does not kill the
+process. A spec too big for the limit fails each start. Straum also stops when
+it can no longer read the figure. Without `--max-memory`, Straum stops only
+the memory watch and runs on.
 
 ```text
 straum: Straum holds 1843.2 MiB of resident memory, past the --max-memory limit of 1800.0 MiB
 ```
 
-`straum status` says which state it is in and why
-([Command line](cli.md#straum-status)).
-
-Straum serves no metrics. To watch it, read the JSON of `GET /status`,
-which gives the lag, WAL retained and memory with their limits
-([endpoints](asks.md#endpoints)).
+`straum status` says which state Straum is in and why. It shows resident
+memory against the limit, so you see a rise before the limit stops Straum
+([Command line](cli.md#straum-status)). Straum serves no metrics. To watch it,
+read the JSON of `GET /status`. It gives the lag, the WAL retained and the
+memory with their limits ([endpoints](asks.md#endpoints)).
 
 ### Large transactions
 
-A transaction that changes more rows of the spec's tables than
-`--max-transaction-rows`, or whose rows hold more bytes than
-`--max-stream-memory` ([straum run](cli.md#straum-run)), stops Straum.
-The next start loads those rows through the bulk `COPY`. A transaction
-of wide text rows can pass the bytes limit far under the rows limit.
-The commits queued and the transaction the stream reads can each hold
-`--max-stream-memory`, so Straum can hold up to twice that ahead of the
-writer.
-Every replica reads the same transaction, so every one stops and loads
-again at once. Batch a backfill or bulk update into transactions under
-the limit, or raise the limit and pay what
+A large transaction stops Straum. It changes more rows of the spec's tables
+than `--max-transaction-rows`, or its rows hold more bytes than
+`--max-stream-memory` ([straum run](cli.md#straum-run)). The next start loads
+those rows through the bulk `COPY`. Straum can hold up to twice
+`--max-stream-memory` ahead of the writer. Every replica reads the same
+transaction, so every one stops and loads again at once. Batch a backfill or
+bulk update into transactions under the limit, or raise the limit and pay what
 [Transactions](performance.md#transactions) measures.
 
 ### Reload mode
 
-With `--reload-every` ([Reload mode](postgresql.md#reload-mode)),
-Straum reads no WAL between rounds. The lag is the time since the
-start of the round that made the served store. Just after a swap, the
-lag is about the time of a round. Just before the next swap, it is
-about the interval plus the time of a round. The log gives the time
-of each table of a round ([straum run](cli.md#straum-run)).
-
-Set `--max-lag` above the interval plus the time of a round, or
-`/readyz` turns off before each swap. Straum refuses only a
-`--max-lag` at or below the interval. Choose the interval by the age
-of an answer that your clients accept. An answer can be as old as the
-interval plus the time of a round. Each round reads every table
-again, so a shorter interval puts more load on the server ([What
-Straum costs the server](postgresql.md#what-straum-costs-the-server)).
-A round that takes longer than the interval makes Straum log a line.
-The next round then waits one interval after that round ends. So the
-lag can reach the interval plus two times the time of a round.
+With `--reload-every` ([Reload mode](postgresql.md#reload-mode)), Straum reads
+no WAL between rounds. The lag is the time since the start of the round that
+made the served store. It runs from about one round to about the interval plus
+one round. Set `--max-lag` above the interval plus the time of a round, or
+`/readyz` turns off before each swap. A round that takes longer than the
+interval makes the lag reach the interval plus two rounds. A shorter interval
+puts more load on the server ([What Straum costs the
+server](postgresql.md#what-straum-costs-the-server)).
 
 Asks answer the served store during a round. A failed round logs the
-error and keeps the served store, and the next round runs at the next
-interval. A failed first load ends the process, as on a stream.
+error, keeps the served store and runs again at the next interval. A
+failed first load ends the process.
 
-Two stores are in memory during a round
-([Memory](performance.md#memory)). Until one round succeeds, Straum
-skips a round when twice the last reading of resident memory is more
-than `--max-memory`. Then it tries again one interval later. After the
-first round that succeeds, a round that goes past `--max-memory` stops
-Straum, as at any time.
-
-If the store needs more than half of `--max-memory`, Straum skips
-each round. It logs the `skipped a reload` line at each interval and
-serves the store of the first load. `/readyz` turns off past
-`--max-lag`, and `/livez` stays on. To correct this, raise
-`--max-memory` and the memory limit of the container.
+Two stores are in memory during a round ([Memory](performance.md#memory)).
+Until one round succeeds, Straum skips a round when twice the last reading of
+resident memory is more than `--max-memory`. After that, a round that goes
+past it stops Straum. If the store needs more than half of `--max-memory`,
+Straum logs `skipped a reload` at each interval. It serves the first load, so
+`/readyz` turns off past `--max-lag`. Raise `--max-memory` and the memory
+limit of the container.
 
 With `--save-dir`, a restart inside the interval serves the saved
 store and is ready at once
 ([A start in the reload mode](save-file.md#a-start-in-the-reload-mode)).
-Else each start loads in full.
-The chart takes the reload mode through the value `reloadEvery`
-(its
+Without `--save-dir`, each start loads in full. The chart takes the reload
+mode through the value `reloadEvery` (its
 [README](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/README.md)).
 
 ## Kubernetes
 
-The chart is
-[`deploy/helm/straum`](https://github.com/janbjorge/straum/tree/main/deploy/helm/straum),
+The chart is [`deploy/helm/straum`](https://github.com/janbjorge/straum/tree/main/deploy/helm/straum)
 and needs Kubernetes 1.30 or newer. Each release publishes it at
-`oci://ghcr.io/janbjorge/charts/straum`, at that release's version,
-pulling that release's image. The chart in the repository names no
-release: its `appVersion` is 0.0.0, so an install from a checkout needs
-`image.tag`. Its
+`oci://ghcr.io/janbjorge/charts/straum`, with that release's image. A
+checkout names no release, so an install from it needs `image.tag`. The
 [README](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/README.md)
-says what it requires, and
+says what the chart requires, and
 [`values.yaml`](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/values.yaml)
-documents every value. To try the chart on a local cluster with the
-taxi trips, use the files in
-[`docs/k8s/`](https://github.com/janbjorge/straum/tree/main/docs/k8s).
+documents every value. [`docs/k8s/`](https://github.com/janbjorge/straum/tree/main/docs/k8s) tries it
+on a local cluster with the taxi trips.
 
-It runs one pod. The spec is a ConfigMap; the data source name (DSN)
-comes from a Secret the chart never holds. Readiness is `/readyz` and
-liveness `/livez`, so a load or a lag takes the pod out of the Service
-and never restarts it. The probes read port 8081 (`healthPort`), which
-`--health-listen` serves ([Connections](#connections)). The Service
-does not expose that port. Each replica holds its own slot and loads every
-table. In the reload mode, a replica holds no slot, and each replica
-reads every table on each interval.
+It runs one pod. The spec is a ConfigMap. The data source name (DSN) comes
+from a Secret that the chart never holds. The probes read `/readyz` and
+`/livez` on port 8081 (`healthPort`, [Connections](#connections)). A load or a
+lag takes the pod out of the Service, but does not restart it.
 
-A new spec rolls the pod. Unless `save.persistent` is set, the new
-pod loads every table before the old one stops, so asks keep answering, and PostgreSQL holds two slots until
-the old pod is gone. In the reload mode, no pod holds a slot, and both
-pods read every table on each interval. Kubernetes gives that load an
-hour before it calls
-the rollout failed. A stopping pod leaves the Service, pauses 5
-seconds, then takes SIGTERM and finishes the asks in flight. With a save
-file, it then saves once. All of this fits in its 30 second grace
-period.
+Each replica holds its own slot and loads every table. In the reload mode, no
+replica holds a slot.
 
-The chart passes `--listen 0.0.0.0:8080`, or `[::]:8080` on an
-IPv6-only cluster, so any pod that reaches the Service can ask
-([Who can ask](#who-can-ask)); for a release named `straum`, that is
-`http://straum:8080/ask`. The pod pins no user, so the image's user,
-65532, applies. OpenShift's `restricted-v2` assigns one from the
-project's range, and refuses one pinned outside it. The pod mounts no
-ServiceAccount token, since Straum never calls the Kubernetes API.
+A new spec rolls the pod. Without `save.persistent`, the new pod loads every
+table before the old one stops. So asks keep answering, and PostgreSQL holds
+two slots until the old pod is gone. In the reload mode, Kubernetes gives that
+load an hour before it marks the rollout as failed.
 
-Size `resources` by the cells the spec keeps
-([Memory](performance.md#memory)), request equal to limit. A spec that
-[keeps its narrow widths for a
-time](spec.md#keeping-a-width-for-a-time) holds cells for a recent
-window, not the whole range.
+A stopping pod leaves the Service and pauses 5 seconds. Then it takes SIGTERM,
+finishes the asks in flight and saves once if it has a save file. All of this
+fits in its 30 second grace period.
 
-`maxMemory` (`--max-memory`, unset by default) bounds the whole
-process. Set it a little under the memory limit, so Straum stops with
-a line naming it before the kernel kills the pod, or, on a shared
-host, something else. The ask bodies that Straum reads, the
-answers that it has not sent yet and the subscriptions may hold a
-quarter of `maxMemory` ([Connections](#connections)).
-Without `maxMemory`, they may hold `maxStreamMemory`, on top of the
-cells.
+The chart passes `--listen 0.0.0.0:8080`, or `[::]:8080` on an IPv6-only
+cluster. So any pod that reaches the Service can ask ([Who can
+ask](#who-can-ask)). For a release named `straum`, the address is
+`http://straum:8080/ask`. The pod pins no user, so the user of the image,
+65532, applies. OpenShift's `restricted-v2` assigns a user from the range of
+the project. It refuses a user that the pod pins outside the range.
 
-A certificate authority (CA) that is not in the image's CA bundle, such
-as Amazon RDS's or Cloud SQL's ([TLS](postgresql.md#tls)), is a
-Secret named by `rootCert.existingSecret`, mounted at
+Size `resources` by the cells that the spec keeps
+([Memory](performance.md#memory)). Set the request equal to the limit. Set
+`maxMemory` (`--max-memory`, unset by default) a little under the memory
+limit. Then Straum stops with a line that names the limit before the kernel
+kills the pod. Without `maxMemory`, the answers, bodies and subscriptions may
+hold `maxStreamMemory` on top of the cells ([Connections](#connections)).
+
+A certificate authority (CA) can be outside the CA bundle of the image, as the
+CAs of Amazon RDS and Cloud SQL are ([TLS](postgresql.md#tls)). For such a CA,
+use a Secret. Name it in `rootCert.existingSecret`. The chart mounts it at
 `/etc/straum-tls/ca.pem`. The DSN names that path:
 
 ```text
 postgres://straum:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem
 ```
 
-For a CA in the image's bundle, the DSN gives `sslrootcert=system`.
+For a CA in the CA bundle of the image, give `sslrootcert=system` in the DSN.
 
-With `--reload-every`, `--save-dir` lets a restart start from a save
-file instead of a full load ([straum run](cli.md#straum-run)). With
-`reloadEvery`, the chart passes `--save-dir /var/lib/straum` on an
-`emptyDir`. An `emptyDir` survives a restart of the container, but it
-goes with the pod, so a deploy still loads in full. With
-`save.enabled: false`, the chart saves nothing.
+With `--reload-every`, `--save-dir` lets a restart start from a
+[save file](save-file.md). With `reloadEvery`, the chart saves to an
+`emptyDir`. It survives a restart of the container but goes with the
+pod, so a deploy still loads in full. `save.enabled: false` turns the
+save off.
 
-Set `save.persistent` to put the save file on a PersistentVolumeClaim,
-so that a deploy serves the save too. The claim is ReadWriteOnce and
-attaches to one node only. Thus the chart uses the `Recreate` strategy: the
-old pod stops before the new one starts, and asks get no answer until
-the new pod is ready. With `save.persistent`, `replicaCount` is 1 at
-most.
-
-PostgreSQL stays the source of truth. Each start checks the file
-against the server and loads in full when a check fails, so a lost
-claim costs only a full load. With `save.persistent`, a new spec gives a
-gap in answers: the spec hash changes, so the new pod loads in full
-after the old pod stops.
+Set `save.persistent` for a PersistentVolumeClaim, so that a deploy serves the
+save too. The claim is ReadWriteOnce, so the chart uses the `Recreate`
+strategy. The old pod stops first, and asks get no answer until the new pod is
+ready. `replicaCount` is 1 at most. A lost claim or a new spec costs one full
+load. Each start checks the file against the server.
 
 To examine a save file in the pod, run
-`kubectl exec POD -- /straum inspect PATH`. The command only reads the
-file, so the pod can keep it open
-([straum inspect](cli.md#straum-inspect)).
+`kubectl exec POD -- /straum inspect PATH` ([straum
+inspect](cli.md#straum-inspect)).
 
 ## Docker Compose
 
 [`deploy/compose/compose.yaml`](https://github.com/janbjorge/straum/blob/main/deploy/compose/compose.yaml)
-runs a release's image, named by `STRAUM_VERSION`. The spec is
-`spec.sql` beside the file. The DSN is the file `dsn`, passed as a
-secret so it never sits in the environment. User 65532, the image's
-user, must be able to read both. The file gives `--max-stream-memory
-256Mi`, so the memory on top of the cells stays under its 1 GiB
-`mem_limit` ([straum run](cli.md#straum-run)). Straum listens on
-`0.0.0.0:8080` inside the container, and Compose publishes it on the host's
-`127.0.0.1:8080` only, so `--allow-hosts` names `localhost:8080` and
-`127.0.0.1:8080` ([Who can ask](#who-can-ask)). Compose restarts
-it unless it was stopped. The health check is `straum status --url
-http://127.0.0.1:8081`, which reads the `--health-listen` port inside
-the container ([Connections](#connections)). A full port 8080 cannot
-fail it. A failed check does not restart Straum, since a load or a lag
-must not.
+runs a release's image, named by `STRAUM_VERSION`. The spec is `spec.sql`
+beside the file. The DSN is the file `dsn`, which Compose passes as a secret,
+so it never sits in the environment. User 65532 must be able to read both. The
+file gives `--max-stream-memory 256Mi`, so the memory on top of the cells
+stays under its 1 GiB `mem_limit` ([straum run](cli.md#straum-run)).
+
+Compose publishes port 8080 on the `127.0.0.1` of the host only, so
+`--allow-hosts` names `localhost:8080` and `127.0.0.1:8080` ([Who can
+ask](#who-can-ask)). Compose restarts Straum unless you stop it. The health
+check is `straum status --url http://127.0.0.1:8081`. It reads the
+`--health-listen` port ([Connections](#connections)). A failed check does not
+restart Straum, because a load or a lag must not.
 
 ## Amazon ECS
 
-[`deploy/ecs/`](https://github.com/janbjorge/straum/tree/main/deploy/ecs)
-is a Fargate task. A task mounts no file, so the spec and the CA roots
-are built into an image on top of the release's. The build needs
-`spec.sql` and the Amazon RDS
+[`deploy/ecs/`](https://github.com/janbjorge/straum/tree/main/deploy/ecs) is a
+Fargate task. A task mounts no file, so you build the spec and the CA roots
+into an image on top of the image of the release. The build needs `spec.sql`
+and the Amazon RDS
 [`global-bundle.pem`](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem)
-beside the Dockerfile. The DSN names the roots with
-`sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem`. For a server
-that the image's CA bundle checks, remove the last `COPY` line of the
-Dockerfile, and give `sslrootcert=system`. The DSN arrives as
-`STRAUM_DSN`. The task gives `--max-stream-memory 256Mi`,
-so the memory on top of the cells stays well under its 2 GiB. Run one
-task, and let the new one become ready before the old one stops:
-PostgreSQL then holds two slots only while both are up.
+beside the Dockerfile. The DSN arrives as `STRAUM_DSN`, and names the roots
+with `sslmode=verify-full&sslrootcert=/etc/straum-tls/ca.pem`.
 
-ECS has one health check, `straum status --url
-http://127.0.0.1:8081`, and replaces a task that fails it. The check
-reads the `--health-listen` port inside the container, so a full port
-8080 cannot fail it ([Connections](#connections)). A load has about
-15 minutes, and a lag about 10, before that happens, so a spec whose
-tables take longer to load cannot run there.
-The task's security group decides who can ask ([Who can
-ask](#who-can-ask)).
+For a server that the CA bundle of the image checks, remove the last `COPY`
+line of the Dockerfile, and give `sslrootcert=system`. The task gives
+`--max-stream-memory 256Mi`, so the memory on top of the cells stays well
+under its 2 GiB. Run one task, and let the new one become ready before the old
+one stops.
+
+ECS has one health check, `straum status --url http://127.0.0.1:8081`, on the
+`--health-listen` port ([Connections](#connections)). It replaces a task that
+fails it. A load has about 15 minutes, and a lag about 10, before that
+happens. So a spec whose tables take longer to load cannot run there. The
+task's security group decides who can ask ([Who can ask](#who-can-ask)).
 
 Next: [Performance](performance.md), what to expect from a deployment.
