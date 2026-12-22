@@ -497,14 +497,19 @@ fn write_or_print(path: Option<&str>, text: &str) -> Result<(), Failure> {
     };
     // Mode 0600: the setup SQL can hold a SCRAM-SHA-256 verifier. The mode
     // of open applies only to a new file, so set it on an old file too.
+    // Set it before the cut, so that a file that Straum can't chmod keeps
+    // its text. A device or a pipe, such as /dev/null, has no mode to set.
     let written = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
         .open(path)
         .and_then(|mut file| {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            if file.metadata()?.is_file() {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                file.set_len(0)?;
+            }
             file.write_all(text.as_bytes())
         });
     match written {
@@ -1209,6 +1214,7 @@ mod tests {
         let after = mode();
         fs::remove_file(&path).unwrap();
         assert_eq!(after, 0o600);
+        write_or_print(Some("/dev/null"), "x").unwrap();
         assert!(write_or_print(Some("/no/such/dir/out.sql"), "x").is_err());
     }
 
