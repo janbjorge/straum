@@ -622,13 +622,13 @@ fn aggregate_problems(pg: &PostgresContainer) {
         case(
             "boolean",
             published("x int, k boolean"),
-            &fact("", "bool_and(t.k) AS every, bool_or(t.k) AS some").spec,
+            &fact("", "bool_and(t.k) AS every, bool_or(t.k) AS either").spec,
             None,
         ),
         case(
             "notboolean",
             published("x int, k int"),
-            &fact("", "bool_or(t.k) AS some").spec,
+            &fact("", "bool_or(t.k) AS either").spec,
             Some("f: column k of notboolean.f is integer; Straum needs boolean there"),
         ),
     ];

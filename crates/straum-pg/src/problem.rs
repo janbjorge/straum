@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use postgres_protocol::escape::escape_identifier;
+
 use straum_domain::{ColumnType, Identifier};
 
 use crate::catalog::Purpose;
@@ -48,6 +50,14 @@ pub(crate) struct TableNames {
 
 impl TableNames {
     /// `problem` with this table as a whole.
+    /// The table as SQL to run names it.
+    fn sql(&self) -> String {
+        match self.qualified.split_once('.') {
+            Some((schema, table)) => format!("{}.{}", sql_name(schema), sql_name(table)),
+            None => sql_name(&self.qualified),
+        }
+    }
+
     pub(crate) fn table_problem(&self, problem: TableProblem) -> Problem {
         Problem::Table {
             table: self.clone(),
@@ -232,6 +242,31 @@ pub(crate) enum WaitProblem {
     Locked(Vec<String>),
 }
 
+/// The words PostgreSQL reserves: each needs quotes as a name.
+const RESERVED: &str = " all analyse analyze and any array as asc asymmetric authorization \
+    binary both case cast check collate collation column concurrently constraint create cross \
+    current_catalog current_date current_role current_schema current_time current_timestamp \
+    current_user default deferrable desc distinct do else end except false fetch for foreign \
+    freeze from full grant group having ilike in initially inner intersect into is isnull join \
+    lateral leading left like limit localtime localtimestamp natural not notnull null offset on \
+    only or order outer overlaps placing primary references returning right select session_user \
+    similar some symmetric system_user table tablesample then to trailing true union unique user \
+    using variadic verbose when where window with ";
+
+/// `name` as SQL to run writes it: in quotes only where it needs them.
+fn sql_name(name: &str) -> String {
+    let plain = name.starts_with(|first: char| first.is_ascii_lowercase() || first == '_')
+        && name
+            .chars()
+            .all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '_')
+        && !RESERVED.contains(&format!(" {name} "));
+    if plain {
+        name.to_owned()
+    } else {
+        escape_identifier(name)
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -289,7 +324,8 @@ impl fmt::Display for ServerProblem {
                 formatter,
                 "Straum's role can't read the system identifier and the timeline for the \
                  save file: GRANT EXECUTE ON FUNCTION pg_control_system(), \
-                 pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO {role}"
+                 pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO {role}",
+                role = sql_name(role)
             ),
             ServerProblem::Encoding { encoding } => write!(
                 formatter,
@@ -314,12 +350,14 @@ fn write_table(
         ),
         TableProblem::NoSelect => write!(
             formatter,
-            "{name}: Straum's role can't read {qualified}: GRANT SELECT ON {qualified}"
+            "{name}: Straum's role can't read {qualified}: GRANT SELECT ON {}",
+            table.sql()
         ),
         TableProblem::RowSecurity { role } => write!(
             formatter,
             "{name}: row-level security filters what {role} reads of {qualified}; \
-             Straum needs every row: ALTER ROLE {role} BYPASSRLS, as a superuser"
+             Straum needs every row: ALTER ROLE {} BYPASSRLS, as a superuser",
+            sql_name(role)
         ),
         TableProblem::RowFilter { publication } => write!(
             formatter,
@@ -329,7 +367,9 @@ fn write_table(
         TableProblem::NotPublished { publication } => write!(
             formatter,
             "{name}: publication {publication} leaves out {qualified}: \
-             ALTER PUBLICATION {publication} ADD TABLE {qualified}"
+             ALTER PUBLICATION {} ADD TABLE {}",
+            sql_name(publication),
+            table.sql()
         ),
         TableProblem::Replaced => write!(
             formatter,
@@ -350,7 +390,8 @@ fn write_table(
         TableProblem::ReplicaIdentity { kind } => write!(
             formatter,
             "{kind} {name}: Straum needs the whole old row of every update and delete: \
-             ALTER TABLE {qualified} REPLICA IDENTITY FULL"
+             ALTER TABLE {} REPLICA IDENTITY FULL",
+            table.sql()
         ),
     }
 }
@@ -378,8 +419,9 @@ fn write_column(
         ColumnProblem::GeneratedNotPublished { publication, .. } => write!(
             formatter,
             "{name}: publication {publication} leaves out generated column {column} of \
-             {qualified}: ALTER PUBLICATION {publication} SET (publish_generated_columns = \
-             stored), or name it in the publication's column list"
+             {qualified}: ALTER PUBLICATION {} SET (publish_generated_columns = \
+             stored), or name it in the publication's column list",
+            sql_name(publication)
         ),
         ColumnProblem::VirtualGenerated => write!(
             formatter,
@@ -527,4 +569,29 @@ fn xid_list(xids: &[Xid]) -> String {
         texts.push(xid.to_string());
     }
     texts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line of SQL to run must run: a name can be a word SQL reserves,
+    /// or hold a capital or a hyphen. A plain name stays as it is.
+    #[test]
+    fn the_sql_to_run_quotes_each_name_that_needs_it() {
+        let table = |qualified: &str| TableNames {
+            name: Identifier::new("trips").unwrap(),
+            qualified: qualified.to_owned(),
+        };
+        let not_published = table("public.order").table_problem(TableProblem::NotPublished {
+            publication: "my-pub".to_owned(),
+        });
+        let sql = r#"ALTER PUBLICATION "my-pub" ADD TABLE public."order""#;
+        assert!(not_published.to_string().ends_with(sql), "{not_published}");
+        let hidden = table("public.trips").table_problem(TableProblem::RowSecurity {
+            role: "Analyst".to_owned(),
+        });
+        let sql = r#"ALTER ROLE "Analyst" BYPASSRLS"#;
+        assert!(hidden.to_string().contains(sql), "{hidden}");
+    }
 }
