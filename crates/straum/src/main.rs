@@ -27,7 +27,7 @@ mod shell;
 mod testing;
 
 use std::borrow::Cow;
-use std::env;
+use std::env::{self, VarError};
 use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -222,6 +222,15 @@ fn main() -> ExitCode {
                 writeln!(io::stderr(), "straum: argument {argument:?} is not UTF-8").ok();
                 return ExitCode::from(USAGE_FAILURE);
             }
+        }
+    }
+    let read = run_variables().map(|(_, variable)| variable);
+    let read = read.chain([URL_VARIABLE, "STRAUM_DSN"].map(str::to_owned));
+    for variable in read {
+        // A value that Straum can't read must not fall back to a default.
+        if matches!(env::var(&variable), Err(VarError::NotUnicode(_))) {
+            writeln!(io::stderr(), "straum: {variable} is not UTF-8").ok();
+            return ExitCode::from(USAGE_FAILURE);
         }
     }
     let mut variables = Vec::new();

@@ -17,6 +17,18 @@ fn refuses_an_argument_that_is_not_utf8() {
     assert_eq!(stderr, "straum: argument \"bad\u{fffd}\" is not UTF-8\n");
 }
 
+/// A set variable that Straum can't read must not fall back to a default.
+#[test]
+fn refuses_a_variable_that_is_not_utf8() {
+    for name in ["STRAUM_URL", "STRAUM_DSN", "STRAUM_SAVE_DIR"] {
+        let mut command = straum(&["status"]);
+        command.env(name, OsStr::from_bytes(b"x\xff"));
+        let (code, _, stderr) = output(&mut command);
+        assert_eq!(code, Some(2), "{name}");
+        assert_eq!(stderr, format!("straum: {name} is not UTF-8\n"));
+    }
+}
+
 #[test]
 fn prints_help_and_version() {
     let (code, stdout, _) = output(&mut straum(&["help"]));
