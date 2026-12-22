@@ -109,7 +109,9 @@ fn the_example_ask_with_a_sentinel_time_is_answered() {
     let mut source = fake();
     // 9999-12-31T00:00:00Z.
     let sentinel = 253_402_214_400;
-    source.trips.push(trip((sentinel - JAN_1) / HOUR, 1, 1, int(1)));
+    source
+        .trips
+        .push(trip((sentinel - JAN_1) / HOUR, 1, 1, int(1)));
     let (_writer, server) = started(writer_with(LIMITS, source));
     let text = call(server.address, "GET", "/llms.txt", "").body;
     let line = text.lines().find(|line| line.starts_with(r#"{"query": "#));

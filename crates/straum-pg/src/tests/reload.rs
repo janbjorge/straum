@@ -527,11 +527,14 @@ fn a_cloned_database_has_another_origin() {
     admin.execute("CREATE DATABASE clonea").unwrap();
     let first = pg.dsn.with(&[("dbname", "clonea")]);
     let mut seed = sql_connection(&first);
-    seed.execute("CREATE TABLE public.t (at timestamptz)").unwrap();
+    seed.execute("CREATE TABLE public.t (at timestamptz)")
+        .unwrap();
     // A template database must have no session.
     drop(seed);
     std::thread::sleep(Duration::from_secs(1));
-    admin.execute("CREATE DATABASE cloneb TEMPLATE clonea").unwrap();
+    admin
+        .execute("CREATE DATABASE cloneb TEMPLATE clonea")
+        .unwrap();
     let second = pg.dsn.with(&[("dbname", "cloneb")]);
     let spec = straum_notation::parse(
         "CREATE VIEW v AS SELECT buckets(f.at, '1 hour') AS bucket, count(*) AS n \

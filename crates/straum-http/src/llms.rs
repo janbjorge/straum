@@ -212,9 +212,6 @@ mod tests {
 
     #[test]
     fn a_range_past_the_year_9999_gets_an_ask_with_no_bound() {
-        assert_eq!(
-            example(&view(Some(0..i64::MAX))),
-            example(&view(None))
-        );
+        assert_eq!(example(&view(Some(0..i64::MAX))), example(&view(None)));
     }
 }
