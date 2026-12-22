@@ -179,6 +179,89 @@ fn a_swap_with_an_unread_column_and_back_does_not_read_as_loaded() {
     );
 }
 
+/// The same, where the two swap in one reading, and back.
+#[test]
+fn a_full_swap_with_an_earlier_column_and_back_does_not_read_as_loaded() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "fullswap", TABLES);
+    db.run(
+        "ALTER TABLE $S.trips DROP tip; ALTER TABLE $S.trips ADD unused int;
+         ALTER TABLE $S.trips ADD tip int",
+    );
+    let mut source = loaded(&db, SPEC);
+    let swap = "ALTER TABLE $S.trips RENAME unused TO t; \
+                ALTER TABLE $S.trips RENAME tip TO unused; \
+                ALTER TABLE $S.trips RENAME t TO tip";
+    db.run(swap);
+    db.run("INSERT INTO $S.trips (id, at, unused, tip) VALUES (1, now(), 2, 777)");
+    db.run(swap);
+    let commit = source.next_commit(LONG).unwrap().unwrap();
+    assert!(
+        matches!(commit.changes[0], Change::Unfit { .. }),
+        "{:?}",
+        commit.changes
+    );
+}
+
+/// A drop of a column not read, a row, and then a column added change
+/// nothing Straum reads.
+#[test]
+fn an_unread_drop_and_a_later_add_keep_the_stream() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "dropadd", TABLES);
+    db.run(
+        "ALTER TABLE $S.trips DROP tip; ALTER TABLE $S.trips ADD unused int;
+         ALTER TABLE $S.trips ADD tip int",
+    );
+    let mut source = loaded(&db, SPEC);
+    for (id, change) in [
+        (1, "ALTER TABLE $S.trips DROP unused"),
+        (2, "ALTER TABLE $S.trips ADD other int"),
+    ] {
+        db.run(change);
+        db.run(&format!(
+            "INSERT INTO $S.trips (id, at, tip) VALUES ({id}, now(), 2)"
+        ));
+    }
+    for _ in 0..2 {
+        let commit = source.next_commit(LONG).unwrap().unwrap();
+        assert!(
+            matches!(commit.changes[0], Change::Insert { .. }),
+            "{:?}",
+            commit.changes
+        );
+    }
+}
+
+/// A rename back in the transaction that adds a label still shows.
+#[test]
+fn a_label_renamed_back_with_an_add_stops_the_stream() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "renameadd", TASKS);
+    let mut source = loaded(&db, TASKS_SPEC);
+    db.run("ALTER TYPE $S.kind RENAME VALUE 'shelf' TO 'rack'");
+    db.run(
+        "BEGIN; ALTER TYPE $S.kind RENAME VALUE 'rack' TO 'shelf';
+         ALTER TYPE $S.kind ADD VALUE 'zzz'; COMMIT",
+    );
+    assert!(source.wal().is_err());
+}
+
+/// A column that changes to a collation which compares unlike its bytes
+/// stops the stream.
+#[test]
+fn a_changed_collation_stops_the_stream() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "recollate", TABLES);
+    let mut source = loaded(&db, SPEC);
+    db.run(
+        "CREATE COLLATION $S.ci (provider = icu, locale = 'und-u-ks-level2',
+                                 deterministic = false);
+         ALTER TABLE $S.zones ALTER borough TYPE text COLLATE $S.ci",
+    );
+    assert!(source.wal().is_err());
+}
+
 /// A change made and undone before the next reading of the WAL leaves the
 /// catalog as it was loaded. The stream still brings the change under the
 /// names of its time, and that stops Straum.

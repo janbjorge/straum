@@ -214,11 +214,13 @@ fn read_columns(
     let rows = connection.rows(&format!(
         "SELECT n.nspname, c.relname, a.attname, a.atttypid, a.atttypmod,
                 format_type(a.atttypid, a.atttypmod), t.typtype, a.attgenerated,
-                COALESCE(a.attname = ANY (p.attnames), false)
+                COALESCE(a.attname = ANY (p.attnames), false),
+                COALESCE(l.collisdeterministic, true)
            FROM pg_attribute a
            JOIN pg_class c ON c.oid = a.attrelid
            JOIN pg_namespace n ON n.oid = c.relnamespace
            JOIN pg_type t ON t.oid = a.atttypid
+           LEFT JOIN pg_collation l ON l.oid = a.attcollation
            LEFT JOIN pg_publication_tables p
                   ON p.pubname = {publication}
                  AND p.schemaname = n.nspname AND p.tablename = c.relname
@@ -238,7 +240,8 @@ fn read_columns(
             typtype,
             generated,
             published,
-        ] = <[Option<String>; 9]>::try_from(row)
+            deterministic,
+        ] = <[Option<String>; 10]>::try_from(row)
             .map_err(|_| shape("columns"))?
             .map(Option::unwrap_or_default);
         let Some(class) = class_mut(classes, &schema, &table) else {
@@ -256,6 +259,7 @@ fn read_columns(
             type_name,
             typtype,
             generated,
+            deterministic: is_true(&deterministic),
         });
     }
     Ok(())
@@ -276,7 +280,7 @@ fn class_mut<'a>(classes: &'a mut [Class], schema: &str, table: &str) -> Option<
 /// `(schema, table)` pairs, has.
 pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<EnumLabel>, Error> {
     let rows = connection.rows(&format!(
-        "SELECT e.oid, e.enumtypid, e.enumlabel, e.xmin
+        "SELECT e.oid, e.enumtypid, e.enumlabel, e.xmin, e.enumsortorder
            FROM pg_enum e
           WHERE e.enumtypid IN (SELECT a.atttypid
                                   FROM pg_attribute a
@@ -287,7 +291,7 @@ pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<En
     ))?;
     let mut labels = Vec::new();
     for row in rows {
-        let [oid, type_oid, label, xmin] = <[Option<String>; 4]>::try_from(row)
+        let [oid, type_oid, label, xmin, order] = <[Option<String>; 5]>::try_from(row)
             .map_err(|_| shape("labels"))?
             .map(Option::unwrap_or_default);
         labels.push(EnumLabel {
@@ -295,6 +299,7 @@ pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<En
             type_oid: type_oid.parse().map_err(|_| shape("labels"))?,
             label,
             xmin,
+            order,
         });
     }
     Ok(labels)

@@ -203,6 +203,8 @@ pub(crate) enum ColumnFix {
     Padded,
     /// `real` or `double precision`, whatever the use.
     Float,
+    /// A key with a collation that finds texts of unlike bytes equal.
+    Nondeterministic,
 }
 
 /// What is wrong with a view's joins or filters.
@@ -460,6 +462,11 @@ fn write_column(
                     .to_owned(),
                 ColumnFix::Float => "; Straum reads no float type, as its sums can't equal \
                                      PostgreSQL's exactly: make it numeric(p, s) with p at most 18 and s at most 38"
+                    .to_owned(),
+                ColumnFix::Nondeterministic => "; its collation is not deterministic, so \
+                                                PostgreSQL can find two texts equal that \
+                                                Straum keeps apart: give it a deterministic \
+                                                collation"
                     .to_owned(),
             };
             write!(

@@ -208,6 +208,8 @@ pub(crate) struct EnumLabel {
     /// The transaction that last wrote its catalog row: a rename writes
     /// it, so a label renamed and renamed back shows.
     pub(crate) xmin: String,
+    /// `enumsortorder`, its place among the labels.
+    pub(crate) order: String,
 }
 
 /// A spec table as `pg_class` (PostgreSQL's list of tables) has it, with
@@ -258,6 +260,8 @@ pub(crate) struct Column {
     /// `pg_attribute.attgenerated`: `v` for a virtual generated column,
     /// which no row on disk holds.
     pub(crate) generated: String,
+    /// Whether its collation finds only equal bytes equal, or it has none.
+    pub(crate) deterministic: bool,
 }
 
 /// Reads the catalog and checks it against the spec.
@@ -727,6 +731,10 @@ impl ColumnReader<'_> {
         // so 'ab' finds 'ab   '; Straum keeps and compares the text whole.
         if column.type_oid == BPCHAR && purpose == Purpose::Key {
             return Err(self.is(column_name, column, ColumnFix::Padded));
+        }
+        // Straum compares bytes, which such a collation does not.
+        if !column.deterministic && purpose == Purpose::Key {
+            return Err(self.is(column_name, column, ColumnFix::Nondeterministic));
         }
         match column_type {
             Some(column_type) if purpose.allows(column_type) => Ok(column_type),

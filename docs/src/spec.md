@@ -144,6 +144,7 @@ A key column is an integer type, `numeric(p, s)`, `boolean`, `text`,
 | `numeric` | Declared `numeric(p, s)` with `p` at most 18 and `s` at most 38. A bare `numeric` has no fixed scale and is refused. |
 | `real`, `double precision` | Refused: a float's sums can't equal PostgreSQL's exactly ([Aggregates 101](aggregates.md)). |
 | `character(n)` | Refused as a key, a join column or the column of `count(DISTINCT ...)`: PostgreSQL compares it without its trailing spaces, so `'ab'` finds `'ab   '`, and Straum compares text whole. |
+| A nondeterministic collation | Refused as a key, a join column or the column of `count(DISTINCT ...)`: PostgreSQL can find `'a'` equal to `'A'`, and Straum compares bytes. |
 
 ## Time
 

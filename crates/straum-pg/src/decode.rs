@@ -171,6 +171,14 @@ impl Decoder {
                 self.transaction.changes.push(unfit(table, Drift::Altered));
                 table.types = types;
             }
+            // The next change is compared with these names, so a column not
+            // read that went away does not count again.
+            if !moved && !table.layout.is_empty() {
+                table.layout.clear();
+                for column in &relation.columns {
+                    table.layout.push(column.name.clone());
+                }
+            }
             mappings.push(Mapping {
                 table: TableIndex(index),
                 positions,
@@ -200,6 +208,11 @@ fn moved(table: &Checked, relation: &Relation, positions: &[usize]) -> bool {
         }
         for now in &relation.columns[..position] {
             if table.layout[loaded..].contains(&now.name) {
+                return true;
+            }
+        }
+        for now in &relation.columns[position + 1..] {
+            if table.layout[..loaded].contains(&now.name) {
                 return true;
             }
         }

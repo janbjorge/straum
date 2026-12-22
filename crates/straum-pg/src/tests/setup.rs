@@ -253,6 +253,44 @@ fn setup_problems_say_what_to_fix() {
     chain_problems(&pg);
 }
 
+/// A column that compares unlike its bytes is refused as a key or as the
+/// column of `count(DISTINCT ...)`. Another collation passes.
+#[test]
+fn a_nondeterministic_collation_is_refused_as_a_key() {
+    let pg = postgres();
+    let ci = "CREATE COLLATION $S.ci (provider = icu, locale = 'und-u-ks-level2', \
+              deterministic = false);";
+    let cases = vec![
+        case(
+            "collkey",
+            format!("{ci} {}", published("k text COLLATE $S.ci")),
+            &grouped("t.k AS k, count(*) AS n", "GROUP BY 1, 2"),
+            Some(
+                "f: column k of collkey.f is text; its collation is not deterministic, so \
+                 PostgreSQL can find two texts equal that Straum keeps apart: give it a \
+                 deterministic collation",
+            ),
+        ),
+        case(
+            "colldistinct",
+            format!("{ci} {}", published("k text COLLATE $S.ci")),
+            &grouped("count(DISTINCT t.k) AS n", "GROUP BY 1"),
+            Some(
+                "f: column k of colldistinct.f is text; its collation is not deterministic, so \
+                 PostgreSQL can find two texts equal that Straum keeps apart: give it a \
+                 deterministic collation",
+            ),
+        ),
+        case(
+            "collc",
+            published(r#"k text COLLATE "C""#),
+            &grouped("t.k AS k, count(*) AS n", "GROUP BY 1, 2"),
+            None,
+        ),
+    ];
+    expect_problems(&pg, cases);
+}
+
 /// The publication of the fact alone.
 const PUBLISH: &str = "CREATE PUBLICATION $S FOR TABLE $S.f;";
 /// An enum of two labels.

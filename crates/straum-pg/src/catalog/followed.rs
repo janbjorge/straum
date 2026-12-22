@@ -264,29 +264,32 @@ fn relabelled(
         types.push(label.type_oid.to_string());
     }
     let rows = connection.rows(&format!(
-        "SELECT oid, enumlabel, xmin FROM pg_enum WHERE enumtypid IN ({})",
+        "SELECT oid, enumlabel, xmin, enumsortorder FROM pg_enum WHERE enumtypid IN ({})",
         types.join(", ")
     ))?;
     let mut now = HashMap::new();
     for row in rows {
-        let [oid, label, xmin] = <[Option<String>; 3]>::try_from(row)
+        let [oid, label, xmin, order] = <[Option<String>; 4]>::try_from(row)
             .map_err(|_| shape("labels now"))?
             .map(Option::unwrap_or_default);
         let oid: Oid = oid.parse().map_err(|_| shape("labels now"))?;
-        now.insert(oid, (label, xmin));
+        now.insert(oid, (label, xmin, order));
     }
     // `ADD VALUE .. BEFORE` can renumber the other labels, which writes
-    // their rows in the transaction that adds the value.
+    // the rows whose order changes, in the transaction that adds the value.
+    // shortcut: a rename back in a transaction that also renumbers that
+    // label passes. Compare the labels of each row if that must stop.
     let mut added = HashSet::new();
-    for (oid, (_, xmin)) in &now {
+    for (oid, (_, xmin, _)) in &now {
         if followed.labels.iter().all(|label| label.oid != *oid) {
             added.insert(xmin);
         }
     }
     let mut changed = Vec::new();
     for label in &followed.labels {
-        let same = now.get(&label.oid).is_some_and(|(name, xmin)| {
-            *name == label.label && (*xmin == label.xmin || added.contains(xmin))
+        let same = now.get(&label.oid).is_some_and(|(name, xmin, order)| {
+            let renumbered = *order != label.order && added.contains(xmin);
+            *name == label.label && (*xmin == label.xmin || renumbered)
         });
         if !same && !changed.contains(&label.type_oid) {
             changed.push(label.type_oid);
@@ -319,7 +322,8 @@ fn relabelled(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColumnVersions {
     pub(crate) oid: Oid,
-    /// `name:attnum:atttypid:atttypmod` of each column read, in column order.
+    /// `name:attnum:atttypid:atttypmod:attcollation` of each column read,
+    /// in column order.
     pub(crate) types: String,
     /// The `xmin` of each column's catalog row, in column order.
     pub(crate) rows: String,
@@ -358,7 +362,8 @@ pub(crate) fn column_versions(
     let rows = connection.rows(&format!(
         "SELECT c.oid,
                 COALESCE(string_agg(
-                    a.attname || ':' || a.attnum || ':' || a.atttypid || ':' || a.atttypmod,
+                    a.attname || ':' || a.attnum || ':' || a.atttypid || ':' || a.atttypmod
+                        || ':' || a.attcollation,
                     ',' ORDER BY a.attnum
                 ), ''),
                 COALESCE(string_agg(a.xmin::text, ',' ORDER BY a.attnum), ''),
