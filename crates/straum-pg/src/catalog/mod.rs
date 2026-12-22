@@ -558,7 +558,9 @@ fn check_table(
         (None, PublicationState::Missing) => None,
         (
             None,
-            PublicationState::SomeActions | PublicationState::AllActions | PublicationState::ViaRoot,
+            PublicationState::SomeActions
+            | PublicationState::AllActions
+            | PublicationState::ViaRoot,
         ) => {
             // The identity fix comes first: PostgreSQL refuses an update of
             // a published table with no identity.
