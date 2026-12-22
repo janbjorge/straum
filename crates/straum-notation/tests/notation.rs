@@ -92,7 +92,7 @@ fn keys_go_by_their_select_name() {
     )
     .replace(
         "count(*) AS n",
-        "count(*) AS n, count(*) FILTER (WHERE f.a = 1 AND z.name = 'x') AS some",
+        "count(*) AS n, count(*) FILTER (WHERE f.a = 1 AND z.name = 'x') AS few",
     );
     let spec = parse(&text).unwrap();
     let fact = spec.fact("t").unwrap();
@@ -111,7 +111,7 @@ fn keys_go_by_their_select_name() {
     );
     assert_eq!(fact.refs[0].reads, [attribute("label", "name")]);
     assert_eq!(
-        fact.measure("some").unwrap().filter,
+        fact.measure("few").unwrap().filter,
         [
             condition("kind", vec![Literal::Int(1)]),
             condition("label", vec![Literal::Text("x".into())])

@@ -420,6 +420,24 @@ impl Walker {
         Ok(name)
     }
 
+    /// A view's name, which asks must be able to say.
+    fn askable_view_name(
+        &mut self,
+        view: &sql::CreateView,
+        name: Identifier,
+    ) -> Result<Identifier, Reported> {
+        if !ask::askable_view(&name) {
+            self.error(
+                line(&view.name),
+                format!(
+                    "{name} is a word SQL reserves, so no ask could name it; name it otherwise"
+                ),
+            );
+            return Err(Reported);
+        }
+        Ok(name)
+    }
+
     fn bare_name(&mut self, name: &sql::ObjectName, what: &str) -> Result<Identifier, Reported> {
         let sql::ObjectName(parts) = name;
         let [part] = parts.as_slice() else {

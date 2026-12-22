@@ -948,3 +948,28 @@ fn a_name_no_ask_can_say_is_refused() {
         assert!(parse(&view).is_ok(), "{view}: {:?}", parse(&view));
     }
 }
+
+/// A name SQL reads as its own in some places only, or as the view an ask
+/// reads, is refused too.
+#[test]
+fn a_name_an_ask_can_say_only_in_some_places_is_refused() {
+    let message = |word| format!("{word} is a word SQL reserves, so no ask could name it");
+    for word in ["any", "some", "returning"] {
+        let view = base("f.a AS a,", &format!("f.a AS {word},"));
+        let errors = sql_errors(&view);
+        assert!(any_message(&errors, None, &message(word)), "{view}: {errors:?}");
+    }
+    for word in ["limit", "where", "table", "on"] {
+        let view = base("VIEW t AS", &format!("VIEW {word} AS"));
+        let errors = sql_errors(&view);
+        assert!(any_message(&errors, None, &message(word)), "{view}: {errors:?}");
+    }
+    for word in [
+        "year", "month", "day", "hour", "time", "timestamp", "level", "status", "region", "name",
+        "zone", "start", "end", "usage", "events", "action", "source", "number",
+    ] {
+        let view = base("f.a AS a,", &format!("f.a AS {word},"));
+        let parsed = parse(&view);
+        assert!(parsed.is_ok() || word == "name", "{view}: {parsed:?}");
+    }
+}

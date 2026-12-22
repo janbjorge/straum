@@ -148,6 +148,7 @@ impl Walker {
         let before = self.met();
         let at = self.view_clauses(view);
         let fact_name = self.bare_name(&view.name, "view");
+        let fact_name = fact_name.and_then(|name| self.askable_view_name(view, name));
         let body = self.view_body(&view.query, text, offsets);
         let name = fact_name?;
         let body = body?;
