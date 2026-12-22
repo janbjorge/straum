@@ -132,6 +132,53 @@ fn a_publication_changed_and_changed_back_stops_the_stream() {
     assert_eq!(readings, expected);
 }
 
+/// A change made and undone before the next reading of the WAL leaves the
+/// catalog as it was loaded. The stream still brings the change under the
+/// names of its time, and that stops Straum.
+#[test]
+fn columns_swapped_and_back_do_not_read_as_loaded() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "swapped", TABLES);
+    let mut source = loaded(&db, SPEC);
+    let swap = "ALTER TABLE $S.trips RENAME tip TO t; ALTER TABLE $S.trips RENAME zone_id TO tip;
+                ALTER TABLE $S.trips RENAME t TO zone_id;";
+    db.run(swap);
+    db.run("INSERT INTO $S.trips (id, at, zone_id, tip) VALUES (1, now(), 1, 99)");
+    db.run(swap);
+    let commit = source.next_commit(LONG).unwrap().unwrap();
+    assert!(
+        matches!(commit.changes[0], Change::Unfit { .. }),
+        "{:?}",
+        commit.changes
+    );
+}
+
+#[test]
+fn a_label_renamed_and_back_stops_the_stream() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "relabelback", TASKS);
+    let mut source = loaded(&db, TASKS_SPEC);
+    assert!(source.wal().is_ok());
+    db.run("ALTER TYPE $S.kind RENAME VALUE 'shelf' TO 'rack'");
+    db.run("ALTER TYPE $S.kind RENAME VALUE 'rack' TO 'shelf'");
+    assert!(source.wal().is_err());
+}
+
+#[test]
+fn a_publication_via_the_partition_root_is_refused() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "viaroot", TABLES);
+    db.run("ALTER PUBLICATION $S SET (publish_via_partition_root = true)");
+    let error = db.pg().open(&db.spec(SPEC)).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        db.sql(
+            "publication $S has publish_via_partition_root: \
+             ALTER PUBLICATION $S SET (publish_via_partition_root = false)"
+        )
+    );
+}
+
 /// The table renamed away still sends its changes, under its new name:
 /// they no longer read as the spec's. The reading of the WAL finds
 /// another table under the name.

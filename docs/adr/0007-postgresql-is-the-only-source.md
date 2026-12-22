@@ -75,6 +75,9 @@ UNLOGGED` or `SET SCHEMA` takes a table out of it and back with no write
 to its rows, and a change made between does not come. A version of the
 `pg_class` row was rejected: `TRUNCATE` writes that row too.
 
+`publish_via_partition_root` is refused too: a spec table attached to a
+published root sends its changes as the root's.
+
 PostgreSQL is the only source: `straum-pg` is the one adapter behind
 `Source`, and `straum` the one binary. Demos and benchmarks run on a
 throwaway PostgreSQL holding the taxi trips, through `bench/taxi.py`.

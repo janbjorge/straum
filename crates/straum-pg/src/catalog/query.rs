@@ -92,7 +92,10 @@ fn settings(connection: &mut Connection, publication: &str) -> Result<Catalog, E
         "SELECT current_setting('server_version_num'), current_user, current_setting('wal_level'),
                 current_setting('server_encoding'), pg_is_in_recovery(),
                 current_setting('synchronous_standby_names'),
-                (SELECT pubinsert AND pubupdate AND pubdelete AND pubtruncate
+                (SELECT CASE WHEN pubviaroot THEN 'root'
+                             WHEN pubinsert AND pubupdate AND pubdelete AND pubtruncate THEN 't'
+                             ELSE 'f'
+                        END
                    FROM pg_publication WHERE pubname = {publication})"
     ))?;
     let Some(row) = settings.into_iter().next() else {
@@ -126,6 +129,7 @@ fn settings(connection: &mut Connection, publication: &str) -> Result<Catalog, E
 fn publication_state(all_actions: Option<&str>) -> PublicationState {
     match all_actions {
         None => PublicationState::Missing,
+        Some("root") => PublicationState::ViaRoot,
         Some(text) if is_true(text) => PublicationState::AllActions,
         Some(_) => PublicationState::SomeActions,
     }
@@ -272,7 +276,7 @@ fn class_mut<'a>(classes: &'a mut [Class], schema: &str, table: &str) -> Option<
 /// `(schema, table)` pairs, has.
 pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<EnumLabel>, Error> {
     let rows = connection.rows(&format!(
-        "SELECT e.oid, e.enumtypid, e.enumlabel
+        "SELECT e.oid, e.enumtypid, e.enumlabel, e.xmin
            FROM pg_enum e
           WHERE e.enumtypid IN (SELECT a.atttypid
                                   FROM pg_attribute a
@@ -283,13 +287,14 @@ pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<En
     ))?;
     let mut labels = Vec::new();
     for row in rows {
-        let [oid, type_oid, label] = <[Option<String>; 3]>::try_from(row)
+        let [oid, type_oid, label, xmin] = <[Option<String>; 4]>::try_from(row)
             .map_err(|_| shape("labels"))?
             .map(Option::unwrap_or_default);
         labels.push(EnumLabel {
             oid: oid.parse().map_err(|_| shape("labels"))?,
             type_oid: type_oid.parse().map_err(|_| shape("labels"))?,
             label,
+            xmin,
         });
     }
     Ok(labels)

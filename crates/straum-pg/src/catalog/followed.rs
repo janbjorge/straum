@@ -264,20 +264,22 @@ fn relabelled(
         oids.push(label.oid.to_string());
     }
     let rows = connection.rows(&format!(
-        "SELECT oid, enumlabel FROM pg_enum WHERE oid IN ({})",
+        "SELECT oid, enumlabel, xmin FROM pg_enum WHERE oid IN ({})",
         oids.join(", ")
     ))?;
     let mut now = HashMap::new();
     for row in rows {
-        let [oid, label] = <[Option<String>; 2]>::try_from(row)
+        let [oid, label, xmin] = <[Option<String>; 3]>::try_from(row)
             .map_err(|_| shape("labels now"))?
             .map(Option::unwrap_or_default);
         let oid: Oid = oid.parse().map_err(|_| shape("labels now"))?;
-        now.insert(oid, label);
+        now.insert(oid, (label, xmin));
     }
     let mut changed = Vec::new();
     for label in &followed.labels {
-        if now.get(&label.oid) != Some(&label.label) && !changed.contains(&label.type_oid) {
+        let written = now.get(&label.oid);
+        let same = written.is_some_and(|(name, xmin)| *name == label.label && *xmin == label.xmin);
+        if !same && !changed.contains(&label.type_oid) {
             changed.push(label.type_oid);
         }
     }

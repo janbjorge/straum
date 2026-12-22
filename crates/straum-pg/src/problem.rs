@@ -83,6 +83,11 @@ pub(crate) enum ServerProblem {
     NoPublication {
         publication: String,
     },
+    /// `publish_via_partition_root` is on: a spec table attached to a
+    /// published root sends its changes as the root's.
+    PublicationViaRoot {
+        publication: String,
+    },
     /// The publication leaves out inserts, updates, deletes or truncates.
     PublicationActions {
         publication: String,
@@ -312,6 +317,12 @@ impl fmt::Display for ServerProblem {
             ServerProblem::PublicationActions { publication } => write!(
                 formatter,
                 "publication {publication} must publish insert, update, delete and truncate"
+            ),
+            ServerProblem::PublicationViaRoot { publication } => write!(
+                formatter,
+                "publication {publication} has publish_via_partition_root: ALTER PUBLICATION {} \
+                 SET (publish_via_partition_root = false)",
+                sql_name(publication)
             ),
             ServerProblem::PublicationChanged { publication } => write!(
                 formatter,

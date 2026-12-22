@@ -166,7 +166,8 @@ impl Decoder {
             // types equal, so changes after it apply until the next reading
             // of the WAL, 1 s at most. ADR-0004 accepts this window for an
             // enum rename. Stop here when an answer must never show it.
-            if table.types != types {
+            let moved = !table.layout.is_empty() && moved(table, relation, &positions);
+            if table.types != types || moved {
                 self.transaction.changes.push(unfit(table, Drift::Altered));
                 table.types = types;
             }
@@ -179,6 +180,25 @@ impl Decoder {
         self.relations.insert(relation.id, mappings);
         Ok(())
     }
+}
+
+/// Whether a column read now sits after a column that was not before it at
+/// the load: two names were swapped, or another column took the name. A
+/// swap undone before the next reading of the WAL shows only here.
+fn moved(table: &Checked, relation: &Relation, positions: &[usize]) -> bool {
+    for (column, &position) in table.columns.iter().zip(positions) {
+        let loaded = table.layout.iter().position(|name| name == column.as_str());
+        let Some(loaded) = loaded else {
+            return true;
+        };
+        let before = &table.layout[..loaded];
+        for now in &relation.columns[..position] {
+            if !before.contains(&now.name) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl Transaction {

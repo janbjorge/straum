@@ -51,6 +51,9 @@ pub(crate) struct Checked {
     /// its own, so the stream can't know one from a type Straum doesn't
     /// read without this list.
     pub(crate) enums: Vec<Oid>,
+    /// Every column the publication sends, read or not, in the order a
+    /// Relation lists them. Empty on a reload, which decodes none.
+    pub(crate) layout: Vec<String>,
 }
 
 impl Checked {
@@ -94,6 +97,7 @@ impl Checked {
             columns: identifiers(columns),
             types,
             enums: Vec::new(),
+            layout: Vec::new(),
         }
     }
 }
@@ -190,6 +194,8 @@ pub(crate) enum PublicationState {
     SomeActions,
     /// It publishes inserts, updates, deletes and truncates.
     AllActions,
+    /// It sends the changes of a partition as changes of its root.
+    ViaRoot,
 }
 
 /// One value of an enum type, as `pg_enum` lists it.
@@ -199,6 +205,9 @@ pub(crate) struct EnumLabel {
     pub(crate) oid: Oid,
     pub(crate) type_oid: Oid,
     pub(crate) label: String,
+    /// The transaction that last wrote its catalog row: a rename writes
+    /// it, so a label renamed and renamed back shows.
+    pub(crate) xmin: String,
 }
 
 /// A spec table as `pg_class` (PostgreSQL's list of tables) has it, with
@@ -416,6 +425,11 @@ fn check_server(
                     }));
                 }
                 PublicationState::AllActions => {}
+                PublicationState::ViaRoot => {
+                    problems.push(Problem::Server(ServerProblem::PublicationViaRoot {
+                        publication,
+                    }));
+                }
             }
         }
         // A reload reads no WAL, so any level serves, and no publication.
@@ -542,7 +556,10 @@ fn check_table(
         _ if !logical => None,
         (Some(published), _) => Some(published.as_slice()),
         (None, PublicationState::Missing) => None,
-        (None, PublicationState::SomeActions | PublicationState::AllActions) => {
+        (
+            None,
+            PublicationState::SomeActions | PublicationState::AllActions | PublicationState::ViaRoot,
+        ) => {
             // The identity fix comes first: PostgreSQL refuses an update of
             // a published table with no identity.
             if class.identity != "f" {
@@ -578,6 +595,7 @@ fn check_table(
         columns: read.columns,
         types: read.types,
         enums: read.enums,
+        layout: class.published.clone().unwrap_or_default(),
     })
 }
 
