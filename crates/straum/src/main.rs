@@ -212,7 +212,17 @@ impl From<ClientError> for Failure {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for argument in env::args_os().skip(1) {
+        match argument.into_string() {
+            Ok(argument) => args.push(argument),
+            Err(argument) => {
+                // Nothing more to do if stderr is gone too.
+                writeln!(io::stderr(), "straum: argument {argument:?} is not UTF-8").ok();
+                return ExitCode::from(USAGE_FAILURE);
+            }
+        }
+    }
     let mut variables = Vec::new();
     for (_, variable) in run_variables() {
         if let Ok(value) = env::var(&variable) {

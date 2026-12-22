@@ -2,9 +2,20 @@
 //! help and version, usage errors with exit 2, and the errors of a run
 //! that can't start.
 
+use std::ffi::OsStr;
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 
 use crate::{SPEC, Scratch, output, straum};
+
+#[test]
+fn refuses_an_argument_that_is_not_utf8() {
+    let mut command = straum(&["inspect"]);
+    command.arg(OsStr::from_bytes(b"bad\xff"));
+    let (code, _, stderr) = output(&mut command);
+    assert_eq!(code, Some(2));
+    assert_eq!(stderr, "straum: argument \"bad\\xFF\" is not UTF-8\n");
+}
 
 #[test]
 fn prints_help_and_version() {
