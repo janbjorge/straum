@@ -270,14 +270,19 @@ fn answer_each(
         // taking lines.
         match answer(server, entered.trim(), Timings::Hidden) {
             Outcome::Leave => return Ok(failed),
-            Outcome::Print(text) => match output.write_all(text.as_bytes()) {
-                // The reader has left, as `head` does after its lines.
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(failed),
-                written => written.map_err(PipeError::Writing)?,
-            },
+            Outcome::Print(text) => {
+                let text = for_stream(&io::stdout(), &text);
+                match output.write_all(text.as_bytes()) {
+                    // The reader has left, as `head` does after its lines.
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(failed),
+                    written => written.map_err(PipeError::Writing)?,
+                }
+            }
             Outcome::Failed(error) => {
                 failed += 1;
-                write_logged(&mut errors, &error.to_string()).map_err(PipeError::Writing)?;
+                let error = error.to_string();
+                write_logged(&mut errors, &for_stream(&io::stderr(), &error))
+                    .map_err(PipeError::Writing)?;
             }
         }
         if read_bytes == 0 {

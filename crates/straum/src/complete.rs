@@ -113,8 +113,8 @@ fn read_view(view: &Value) -> Option<View> {
         time: read_text(view.get("time")?)?,
         keys,
         measures,
-        from: view.get("from").and_then(read_text),
-        to: view.get("to").and_then(read_text),
+        from: view.get("from").and_then(read_bound),
+        to: view.get("to").and_then(read_bound),
     })
 }
 
@@ -126,12 +126,19 @@ fn read_key(key: &Value) -> Option<Key> {
     {
         column_type = format!("{column_type} scale {scale}");
     }
+    // The hint writes the type to the terminal.
+    column_type.retain(|character| !character.is_control());
     Some(Key { name, column_type })
 }
 
 fn read_text(value: &Value) -> Option<String> {
     let text = value.as_str()?;
     Some(text.to_owned())
+}
+
+/// A bound that Tab can write: one without a control character.
+fn read_bound(value: &Value) -> Option<String> {
+    read_text(value).filter(|text| !text.contains(char::is_control))
 }
 
 /// What Tab offers: each candidate replaces the line from `start`, a byte

@@ -496,3 +496,19 @@ fn a_name_that_is_no_identifier_is_not_offered() {
     let evil = VIEWS.replacen(r#""name":"logins""#, r#""name":"log\u001bins""#, 1);
     assert_eq!(read_views(&evil).unwrap().len(), held().len() - 1);
 }
+
+#[test]
+fn server_text_reaches_no_hint_or_candidate_as_an_escape() {
+    // U+009B is the one-character form of ESC [, and JSON takes it raw.
+    let evil = "\u{9b}2J";
+    let json = format!(
+        r#"{{"views":[{{"name":"v","time":"t","from":"{evil}","to":null,"keys":[{{"name":"t","type":"timestamp"}},{{"name":"k","type":"{evil}"}}],"measures":["n"]}}]}}"#
+    );
+    let views = read_views(&json).unwrap();
+    let line = "SELECT n FROM v WHERE k = $1; ";
+    let shown = hint(&views, line, line.len()).unwrap();
+    assert!(!shown.contains(char::is_control), "{shown:?}");
+    let line = "SELECT n FROM v WHERE t >= $1; ";
+    let offered = complete(&views, line, line.len()).candidates;
+    assert!(!offered.concat().contains(char::is_control), "{offered:?}");
+}
