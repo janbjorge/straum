@@ -276,7 +276,7 @@ impl fmt::Display for ServerProblem {
             ),
             ServerProblem::PublicationChanged { publication } => write!(
                 formatter,
-                "publication {publication} was altered after the load; \
+                "publication {publication} or a table in it was altered after the load; \
                  a change made in between can be missing"
             ),
             ServerProblem::SynchronousStandby { setting } => write!(

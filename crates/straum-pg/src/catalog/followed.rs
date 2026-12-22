@@ -202,6 +202,11 @@ fn publication_changed(
 /// table, or sets the actions it publishes. pgoutput reads each change
 /// with the publication of its time, so a change made between two such
 /// statements does not come, though the publication is then as it was.
+/// A table with no row in `pg_publication_rel` is published by its schema
+/// or by `FOR ALL TABLES`. `SET UNLOGGED` or `SET SCHEMA` takes it out
+/// with no write to those rows, so its `pg_class` row is part of the
+/// version too. A `GRANT` or a `VACUUM FULL` also writes that row, and
+/// stops Straum for nothing, which is safe.
 /// The read takes no lock on a table.
 pub(crate) fn publication_version(
     connection: &mut Connection,
@@ -228,6 +233,12 @@ pub(crate) fn publication_version(
                FROM pg_publication_namespace s JOIN pg_publication p ON p.oid = s.pnpubid
                JOIN pg_class c ON c.relnamespace = s.pnnspid
               WHERE p.pubname = {publication} AND c.oid IN ({oids})
+             UNION ALL
+             SELECT 'relation ' || c.oid || ':' || c.xmin
+               FROM pg_class c
+              WHERE c.oid IN ({oids}) AND NOT EXISTS (
+                    SELECT FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
+                     WHERE p.pubname = {publication} AND r.prrelid = c.oid)
          ) AS t(v)",
         publication = escape_literal(publication),
         oids = oids.join(", ")

@@ -110,7 +110,7 @@ const UNDONE: [[&str; 3]; 3] = [
 
 /// The error of a publication altered after the load.
 const CHANGED: &str =
-    "publication $S was altered after the load; a change made in between can be missing";
+    "publication $S or a table in it was altered after the load; a change made in between can be missing";
 
 #[test]
 fn a_publication_changed_and_changed_back_stops_the_stream() {
@@ -128,6 +128,42 @@ fn a_publication_changed_and_changed_back_stops_the_stream() {
         db.run(back);
         readings.push((change, source.wal().err().map(|error| error.to_string())));
         expected.push((change, Some(db.sql(CHANGED))));
+    }
+    assert_eq!(readings, expected);
+}
+
+/// A schema publication loses a table with no write to its own rows, and
+/// gets it back. The change made between did not come.
+#[test]
+fn a_table_out_of_a_schema_publication_and_back_stops_the_stream() {
+    let pg = postgres();
+    let mut readings = Vec::new();
+    let mut expected = Vec::new();
+    let cases = [
+        (
+            "$S",
+            "ALTER TABLE $S.trips SET UNLOGGED",
+            "ALTER TABLE $S.trips SET LOGGED",
+        ),
+        (
+            "$S_o",
+            "CREATE SCHEMA $S_o; ALTER TABLE $S.trips SET SCHEMA $S_o",
+            "ALTER TABLE $S_o.trips SET SCHEMA $S",
+        ),
+    ];
+    for (index, (schema, out, back)) in cases.into_iter().enumerate() {
+        let mut db = Db::new(&pg, &format!("schemaout{index}"), TABLES);
+        db.run(&Rng::new(3).trip(1));
+        db.run("DROP PUBLICATION $S; CREATE PUBLICATION $S FOR TABLES IN SCHEMA $S");
+        let mut source = loaded(&db, SPEC);
+        db.run("ANALYZE $S.trips");
+        db.run("CREATE INDEX ON $S.trips (fare)");
+        assert!(source.wal().is_ok(), "{out}");
+        db.run(&format!(
+            "BEGIN; {out}; UPDATE {schema}.trips SET fare = fare + 100; {back}; COMMIT"
+        ));
+        readings.push((out, source.wal().err().map(|error| error.to_string())));
+        expected.push((out, Some(db.sql(CHANGED))));
     }
     assert_eq!(readings, expected);
 }
