@@ -144,7 +144,11 @@ fn example(view: &HeldView) -> String {
         measures.push(measure.as_str());
     }
     let select = format!("SELECT {} FROM {}", measures.join(", "), view.name);
-    let Some(range) = &view.range else {
+    // An ask reads no bound past the year 9999, such as the end of a
+    // bucket of a sentinel time. An ask with no bound reads it.
+    let bounds = view.range.as_ref();
+    let bounds = bounds.and_then(|range| Some((rfc3339(range.start)?, rfc3339(range.end)?)));
+    let Some((start, end)) = bounds else {
         return format!(r#"{{"query": {}, "parameters": []}}"#, quoted(&select));
     };
     let time = &view.time.name;
@@ -152,18 +156,9 @@ fn example(view: &HeldView) -> String {
     format!(
         r#"{{"query": {}, "parameters": [{}, {}]}}"#,
         quoted(&query),
-        bound(range.start),
-        bound(range.end)
+        quoted(&start),
+        quoted(&end)
     )
-}
-
-/// A bound as RFC 3339, or as Unix seconds past the year 9999, which
-/// RFC 3339 cannot write.
-fn bound(seconds: i64) -> String {
-    match rfc3339(seconds) {
-        Some(time) => quoted(&time),
-        None => seconds.to_string(),
-    }
 }
 
 /// Whether `Accept` gives markdown more weight than HTML, or the same
@@ -216,13 +211,10 @@ mod tests {
     }
 
     #[test]
-    fn a_bound_past_the_year_9999_is_in_unix_seconds() {
+    fn a_range_past_the_year_9999_gets_an_ask_with_no_bound() {
         assert_eq!(
             example(&view(Some(0..i64::MAX))),
-            concat!(
-                r#"{"query": "SELECT logins, users FROM logins WHERE at >= $1 AND at < $2", "#,
-                r#""parameters": ["1970-01-01T00:00:00Z", 9223372036854775807]}"#
-            )
+            example(&view(None))
         );
     }
 }

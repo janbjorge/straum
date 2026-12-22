@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use serde_json::Value;
 use straum_domain::Literal;
 
-use crate::fake::{SPEC, writer};
+use crate::fake::{HOUR, JAN_1, LIMITS, SPEC, fake, int, trip, writer, writer_with};
 use crate::{Reply, call, header, request, serve, started};
 
 /// The `Link` header of each reply on `/` that is not 404.
@@ -99,6 +99,23 @@ fn the_example_ask_of_each_view_is_answered() {
         assert_eq!(answer.status, 200, "{line}: {}", answer.body);
     }
     assert_eq!(examples, 1, "{text}");
+    server.stop();
+}
+
+/// A time past the last one that a bound can write, such as a sentinel
+/// row in the year 9999, still gives an example ask that is answered.
+#[test]
+fn the_example_ask_with_a_sentinel_time_is_answered() {
+    let mut source = fake();
+    // 9999-12-31T00:00:00Z.
+    let sentinel = 253_402_214_400;
+    source.trips.push(trip((sentinel - JAN_1) / HOUR, 1, 1, int(1)));
+    let (_writer, server) = started(writer_with(LIMITS, source));
+    let text = call(server.address, "GET", "/llms.txt", "").body;
+    let line = text.lines().find(|line| line.starts_with(r#"{"query": "#));
+    let line = line.unwrap();
+    let answer = call(server.address, "POST", "/ask", line);
+    assert_eq!(answer.status, 200, "{line}: {}", answer.body);
     server.stop();
 }
 
