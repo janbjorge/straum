@@ -4,6 +4,8 @@
 //! the origin of the start that wrote it. A start uses only a file whose
 //! origin agrees with its own.
 
+use std::time::Duration;
+
 use postgres_protocol::escape::escape_literal;
 use straum_app::Origin;
 use straum_domain::{Spec, Store};
@@ -27,9 +29,15 @@ const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// which a role with only `SELECT` may open, and `dsn` kept on the
 /// server that the connection reached. It makes no slot. With a list of
 /// hosts, the snapshot of the start must reach this server, or the
-/// origin can name another server. [`refused`] gives the fix of an error.
-pub(crate) fn read_plain(dsn: &Dsn, spec: &Spec) -> Result<(Origin, Dsn), Error> {
+/// origin can name another server. A read that gives nothing for
+/// `timeout` fails. [`refused`] gives the fix of an error.
+pub(crate) fn read_plain(
+    dsn: &Dsn,
+    spec: &Spec,
+    timeout: Duration,
+) -> Result<(Origin, Dsn), Error> {
     let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
+    connection.set_read_timeout(timeout);
     let server = connection.same_server(dsn);
     let identified = connection.rows(IDENTITY)?;
     let system = first_row_value(&identified, 0).and_then(|value| value.parse().ok());
@@ -80,10 +88,12 @@ pub(crate) fn refused(connection: &mut Connection, error: Error) -> Error {
 /// The SQL that gives two hashes. The spec hash covers the spec as
 /// Straum parsed it, so a change of a comment or of white space keeps
 /// it. The schema hash covers each spec table in the order of the spec:
-/// its OID, its file node and its replica identity, then each column
-/// with its number, name and type, dropped columns too. A rewrite of a
-/// table, such as `VACUUM FULL` or `TRUNCATE`, gives a new file node.
-/// A table that is not there still adds its name.
+/// the OID of the database, then the OID of the table, its file node and
+/// its replica identity, then each column with its number, name and type,
+/// dropped columns too. A rewrite of a table, such as `VACUUM FULL` or
+/// `TRUNCATE`, gives a new file node. A database made from a template
+/// keeps the OIDs of the tables, but has its own OID. A table that is not
+/// there still adds its name.
 fn hashes(spec: &Spec) -> String {
     let mut names = Vec::new();
     for name in table_names(spec) {
@@ -92,7 +102,9 @@ fn hashes(spec: &Spec) -> String {
     format!(
         "SELECT encode(sha256(convert_to({spec}, 'UTF8')), 'hex'),
                 encode(sha256(convert_to(coalesce(string_agg(
-                    concat_ws(' ', t.n, t.name, c.oid, pg_relation_filenode(c.oid),
+                    concat_ws(' ', (SELECT d.oid FROM pg_catalog.pg_database d
+                                     WHERE d.datname = current_database()),
+                              t.n, t.name, c.oid, pg_relation_filenode(c.oid),
                               c.relreplident, a.attnum, a.attname,
                               format_type(a.atttypid, a.atttypmod), a.attisdropped),
                     E'\\n' ORDER BY t.n, a.attnum), ''), 'UTF8')), 'hex')

@@ -494,3 +494,52 @@ fn a_server_that_does_not_answer_fails_the_round() {
     let (store, _) = load_round(&mut source, &spec);
     assert_eq!(counted(&store), counted_in(&mut db));
 }
+
+/// The reads of the origin and of the clock fail at the read timeout.
+/// Functions that sleep stand in for a server that sends nothing.
+#[test]
+fn a_silent_server_fails_the_origin_and_the_clock() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "reloadmute", TABLES);
+    db.run(
+        "CREATE FUNCTION $S.pg_control_system(OUT system_identifier bigint, OUT x int)
+             LANGUAGE sql AS 'SELECT 1::bigint, 1 FROM pg_sleep(8)';
+         CREATE FUNCTION $S.clock_timestamp() RETURNS timestamptz
+             LANGUAGE sql AS 'SELECT now() FROM pg_sleep(8)';
+         ALTER ROLE postgres SET search_path = $S, pg_catalog",
+    );
+    let spec = db.spec(SPEC);
+    let mut source = reload_source(&db, db.dsn.clone());
+    source.settings.reload_read_timeout = Duration::from_secs(1);
+    let clock = Instant::now();
+    assert!(source.origin(&spec).is_err());
+    assert!(source.clock().is_err());
+    let waited = clock.elapsed();
+    assert!(waited < Duration::from_secs(12), "{waited:?}");
+}
+
+/// A database made from another as its template keeps the OIDs and the
+/// files of the tables, on the same server. Its origin is another one.
+#[test]
+fn a_cloned_database_has_another_origin() {
+    let pg = postgres();
+    let mut admin = sql_connection(&pg.dsn);
+    admin.execute("CREATE DATABASE clonea").unwrap();
+    let first = pg.dsn.with(&[("dbname", "clonea")]);
+    let mut seed = sql_connection(&first);
+    seed.execute("CREATE TABLE public.t (at timestamptz)").unwrap();
+    // A template database must have no session.
+    drop(seed);
+    std::thread::sleep(Duration::from_secs(1));
+    admin.execute("CREATE DATABASE cloneb TEMPLATE clonea").unwrap();
+    let second = pg.dsn.with(&[("dbname", "cloneb")]);
+    let spec = straum_notation::parse(
+        "CREATE VIEW v AS SELECT buckets(f.at, '1 hour') AS bucket, count(*) AS n \
+         FROM public.t AS f GROUP BY 1;",
+    )
+    .unwrap();
+    let original = source_over(first, "p", RELOAD).origin(&spec).unwrap();
+    let cloned = source_over(second, "p", RELOAD).origin(&spec).unwrap();
+    assert_ne!(original.schema, cloned.schema);
+    assert_eq!(original.spec_hash, cloned.spec_hash);
+}

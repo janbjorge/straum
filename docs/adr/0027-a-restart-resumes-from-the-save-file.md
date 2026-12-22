@@ -1,6 +1,6 @@
 # ADR-0027: A restart serves the save file
 
-Status: Accepted 2026-12-08; revised 2026-12-20
+Status: Accepted 2026-12-08; revised 2026-12-22
 
 ## Context
 
@@ -45,6 +45,7 @@ A start serves the saved store only when each check passes:
   binary and the spec (ADR-0026).
 - The file holds the snapshot time. A file with none gives a full load.
 - The system identifier and the timeline are the saved ones.
+- The database is the saved one, by its OID in the schema hash.
 - Each spec table, column and type is as saved.
 - The snapshot time is not after the clock of the server, and the age
   is below the interval.
@@ -77,8 +78,9 @@ Rejected:
   once only with the opt-in volume.
 - A failover, a point-in-time restore, a change of spec, schema or
   format, a stop during a save, or a lost file gives a full load.
-- A restore from a disk snapshot, or a clone, inside the interval is
-  not found, because it keeps the system identifier and the timeline.
+- A restore from a disk snapshot, or a clone of the server, inside the
+  interval is not found, because it keeps the system identifier and the
+  timeline.
   The next round corrects the store.
 - The logical stream gets no gain. Each of its starts loads in full.
 - The file holds cells and no rows, so it is not a log of changes

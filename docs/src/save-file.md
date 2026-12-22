@@ -261,7 +261,7 @@ first load when each check passes (`serve` in `serve.rs`):
 
 | Check | Passes when |
 | --- | --- |
-| Origin | The file reads whole. The format, the spec hash, the system identifier, the timeline and the schema hash agree |
+| Origin | The file reads whole. The format, the spec hash, the system identifier, the timeline and the schema hash agree. The schema hash includes the database |
 | Clock | The snapshot time is not after the clock of the server |
 | Age | The clock of the server minus the snapshot time is below the interval |
 
@@ -296,7 +296,7 @@ The checks have these limits:
 
 | Case | Result |
 | --- | --- |
-| A restore of PostgreSQL from a disk snapshot, or a clone, keeps the system identifier and the timeline | A start inside the interval serves the save. The next round corrects the store |
+| A restore of PostgreSQL from a disk snapshot, or a clone of the server, keeps the system identifier and the timeline | A start inside the interval serves the save. The next round corrects the store |
 | A schema change or a failover during a round | Its save has the old origin, so the next start loads in full |
 | A stop during a save | No save is younger than the interval, so the next start loads in full |
 

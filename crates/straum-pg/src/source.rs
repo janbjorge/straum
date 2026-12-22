@@ -727,7 +727,8 @@ impl Source for Postgres {
     /// Read on a plain connection of its own, with no slot, in the reload
     /// mode. The next open connects to the server that it reached.
     fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
-        let (origin, server) = match origin::read_plain(&self.settings.dsn, spec) {
+        let timeout = self.settings.reload_read_timeout;
+        let (origin, server) = match origin::read_plain(&self.settings.dsn, spec, timeout) {
             Ok(read) => read,
             Err(error) => return Err(self.refused_origin(spec, error).into()),
         };
@@ -743,6 +744,7 @@ impl Source for Postgres {
             .clone()
             .unwrap_or_else(|| self.settings.dsn.clone());
         let mut connection = Connection::connect(&dsn, ConnectionKind::Sql)?;
+        connection.set_read_timeout(self.settings.reload_read_timeout);
         Ok(server_time(&mut connection, CLOCK)?)
     }
 }
