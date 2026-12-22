@@ -182,19 +182,32 @@ impl Decoder {
     }
 }
 
-/// Whether a column read now sits after a column that was not before it at
-/// the load: two names were swapped, or another column took the name. A
-/// swap undone before the next reading of the WAL shows only here.
+/// Whether a column read may now be another than the one loaded: a swap
+/// of two names, or another column under its name. A swap undone before
+/// the next reading of the WAL shows only here. A plain rename of a column
+/// not read keeps each column read in its place, and a drop of one only
+/// moves them forward.
+// shortcut: a Relation names no `attnum`, so a drop, a rename and an add
+// together in that window can pass. Compare `attnum` if pgoutput sends it.
 fn moved(table: &Checked, relation: &Relation, positions: &[usize]) -> bool {
     for (column, &position) in table.columns.iter().zip(positions) {
         let loaded = table.layout.iter().position(|name| name == column.as_str());
         let Some(loaded) = loaded else {
             return true;
         };
-        let before = &table.layout[..loaded];
+        if position > loaded {
+            return true;
+        }
         for now in &relation.columns[..position] {
-            if !before.contains(&now.name) {
+            if table.layout[loaded..].contains(&now.name) {
                 return true;
+            }
+        }
+        if position < loaded {
+            for now in &relation.columns {
+                if !table.layout.contains(&now.name) {
+                    return true;
+                }
             }
         }
     }

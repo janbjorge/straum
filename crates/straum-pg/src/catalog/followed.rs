@@ -6,7 +6,7 @@
 //! or a column it reads was altered. A `synchronous_standby_names`
 //! reloaded since the start names Straum's connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use postgres_protocol::escape::escape_literal;
 
@@ -259,13 +259,13 @@ fn relabelled(
     if followed.labels.is_empty() {
         return Ok(());
     }
-    let mut oids = Vec::new();
+    let mut types = Vec::new();
     for label in &followed.labels {
-        oids.push(label.oid.to_string());
+        types.push(label.type_oid.to_string());
     }
     let rows = connection.rows(&format!(
-        "SELECT oid, enumlabel, xmin FROM pg_enum WHERE oid IN ({})",
-        oids.join(", ")
+        "SELECT oid, enumlabel, xmin FROM pg_enum WHERE enumtypid IN ({})",
+        types.join(", ")
     ))?;
     let mut now = HashMap::new();
     for row in rows {
@@ -275,10 +275,19 @@ fn relabelled(
         let oid: Oid = oid.parse().map_err(|_| shape("labels now"))?;
         now.insert(oid, (label, xmin));
     }
+    // `ADD VALUE .. BEFORE` can renumber the other labels, which writes
+    // their rows in the transaction that adds the value.
+    let mut added = HashSet::new();
+    for (oid, (_, xmin)) in &now {
+        if followed.labels.iter().all(|label| label.oid != *oid) {
+            added.insert(xmin);
+        }
+    }
     let mut changed = Vec::new();
     for label in &followed.labels {
-        let written = now.get(&label.oid);
-        let same = written.is_some_and(|(name, xmin)| *name == label.label && *xmin == label.xmin);
+        let same = now.get(&label.oid).is_some_and(|(name, xmin)| {
+            *name == label.label && (*xmin == label.xmin || added.contains(xmin))
+        });
         if !same && !changed.contains(&label.type_oid) {
             changed.push(label.type_oid);
         }

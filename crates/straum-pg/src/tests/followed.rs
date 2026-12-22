@@ -132,6 +132,53 @@ fn a_publication_changed_and_changed_back_stops_the_stream() {
     assert_eq!(readings, expected);
 }
 
+/// A rename of a column not read, and labels added before others until the
+/// enum is numbered again, change nothing Straum reads.
+#[test]
+fn an_unread_rename_and_a_renumbered_enum_keep_the_stream() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "unreadrename", TABLES);
+    let mut source = loaded(&db, SPEC);
+    db.run("ALTER TABLE $S.trips RENAME id TO trip_id");
+    db.run("INSERT INTO $S.trips (trip_id, at, zone_id, tip) VALUES (1, now(), 1, 2)");
+    let commit = source.next_commit(LONG).unwrap().unwrap();
+    assert!(
+        matches!(commit.changes[0], Change::Insert { .. }),
+        "{:?}",
+        commit.changes
+    );
+
+    let mut db = Db::new(&pg, "renumbered", TASKS);
+    let mut source = loaded(&db, TASKS_SPEC);
+    for index in 0..40 {
+        db.run(&format!(
+            "ALTER TYPE $S.kind ADD VALUE 'v{index}' BEFORE 'shelf'"
+        ));
+        assert!(source.wal().is_ok(), "value {index}");
+    }
+}
+
+/// A column read that swaps names with an earlier one not read, and back.
+#[test]
+fn a_swap_with_an_unread_column_and_back_does_not_read_as_loaded() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "swapunread", TABLES);
+    db.run(
+        "ALTER TABLE $S.trips DROP tip; ALTER TABLE $S.trips ADD unused int;
+         ALTER TABLE $S.trips ADD tip int",
+    );
+    let mut source = loaded(&db, SPEC);
+    db.run("ALTER TABLE $S.trips RENAME tip TO t; ALTER TABLE $S.trips RENAME unused TO tip");
+    db.run("INSERT INTO $S.trips (id, at, tip, t) VALUES (1, now(), 777, 2)");
+    db.run("ALTER TABLE $S.trips RENAME tip TO unused; ALTER TABLE $S.trips RENAME t TO tip");
+    let commit = source.next_commit(LONG).unwrap().unwrap();
+    assert!(
+        matches!(commit.changes[0], Change::Unfit { .. }),
+        "{:?}",
+        commit.changes
+    );
+}
+
 /// A change made and undone before the next reading of the WAL leaves the
 /// catalog as it was loaded. The stream still brings the change under the
 /// names of its time, and that stops Straum.

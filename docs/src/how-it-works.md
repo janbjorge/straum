@@ -124,7 +124,7 @@ It then stops only once the lock goes.
 | Renamed away, or replaced by another table under its name | stops |
 | Another table now inherits from it | stops |
 | `ALTER COLUMN .. TYPE`, for which logical decoding sends no rows | stops |
-| On logical decoding, a column Straum reads is behind a column that was not before it at the load, as after a swap of two names | stops |
+| On logical decoding, a column that Straum reads can now be another column, as after a swap of two names | stops |
 | On logical decoding, the publication drops it or changes after the load | stops |
 | `synchronous_standby_names` reloaded to name the connection ([checks](postgresql.md#what-straum-checks-at-start)) | stops |
 | `VACUUM FULL`, `CLUSTER`, a column `GRANT`, `SET STATISTICS`, `SET STORAGE`, `SET DEFAULT`, `SET NOT NULL`, `DROP NOT NULL` | stops nothing |
