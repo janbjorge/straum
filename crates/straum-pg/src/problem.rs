@@ -125,6 +125,10 @@ pub(crate) enum TableProblem {
     RowFilter {
         publication: String,
     },
+    /// Published by its schema or by `FOR ALL TABLES` only.
+    NotNamed {
+        publication: String,
+    },
     NotPublished {
         publication: String,
     },
@@ -311,7 +315,7 @@ impl fmt::Display for ServerProblem {
             ),
             ServerProblem::PublicationChanged { publication } => write!(
                 formatter,
-                "publication {publication} or a table in it was altered after the load; \
+                "publication {publication} was altered after the load; \
                  a change made in between can be missing"
             ),
             ServerProblem::SynchronousStandby { setting } => write!(
@@ -363,6 +367,13 @@ fn write_table(
             formatter,
             "{name}: publication {publication} filters the rows of {qualified}; \
              Straum needs every row"
+        ),
+        TableProblem::NotNamed { publication } => write!(
+            formatter,
+            "{name}: publication {publication} holds {qualified} only by its schema or FOR ALL \
+             TABLES; Straum needs FOR TABLE: DROP PUBLICATION {}, then run the SQL straum plan \
+             prints",
+            sql_name(publication)
         ),
         TableProblem::NotPublished { publication } => write!(
             formatter,

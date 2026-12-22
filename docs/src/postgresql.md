@@ -78,6 +78,10 @@ ALTER TABLE "public"."accounts" REPLICA IDENTITY FULL;
 CREATE PUBLICATION "straum" FOR TABLE "public"."accounts", "public"."events";
 ```
 
+The publication names each table. Straum refuses a table that the
+publication holds only `FOR TABLES IN SCHEMA` or `FOR ALL TABLES`. Such a
+publication can lose a table for a time with no trace.
+
 Then run the check. It opens a replication connection, so it finds a role
 without replication or a server that does not serve the stream.
 [`straum plan`](cli.md#straum-plan) lists the flags of the setup, such as

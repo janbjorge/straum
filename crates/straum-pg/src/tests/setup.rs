@@ -296,6 +296,11 @@ fn grouped(view: &str, group_by: &str) -> String {
     fact("", view).spec.replace("GROUP BY 1", group_by)
 }
 
+/// What the setup check says of a table that only its schema publishes.
+const BY_SCHEMA_ONLY: &str = "f: publication byschema holds byschema.f only by its schema or FOR \
+    ALL TABLES; Straum needs FOR TABLE: DROP PUBLICATION byschema, then run the SQL straum plan \
+    prints";
+
 /// A publication that is missing, publishes too little or leaves out a
 /// table or a row.
 fn publication_problems(pg: &PostgresContainer) {
@@ -329,6 +334,12 @@ fn publication_problems(pg: &PostgresContainer) {
             Some(
                 "f: publication unpub leaves out unpub.f: ALTER PUBLICATION unpub ADD TABLE unpub.f",
             ),
+        ),
+        case(
+            "byschema",
+            format!("{table} CREATE PUBLICATION $S FOR TABLES IN SCHEMA $S;"),
+            &spec,
+            Some(BY_SCHEMA_ONLY),
         ),
         case(
             "partitioned",

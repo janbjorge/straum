@@ -218,6 +218,9 @@ pub(crate) struct Class {
     /// out.
     pub(crate) published: Option<Vec<String>>,
     pub(crate) row_filter: bool,
+    /// The publication names the table in `FOR TABLE`, not only by its
+    /// schema or by `FOR ALL TABLES`.
+    pub(crate) named: bool,
     pub(crate) columns: Vec<Column>,
 }
 
@@ -605,6 +608,13 @@ fn check_reads(
     }
     if logical && class.row_filter {
         problems.push(names.table_problem(TableProblem::RowFilter {
+            publication: publication.to_owned(),
+        }));
+    }
+    // A table that only its schema or FOR ALL TABLES publishes can leave
+    // the publication and return with no write that the check can see.
+    if logical && class.published.is_some() && !class.named {
+        problems.push(names.table_problem(TableProblem::NotNamed {
             publication: publication.to_owned(),
         }));
     }

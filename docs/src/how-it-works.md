@@ -133,13 +133,6 @@ change that a commit made while the publication left out a spec table,
 filtered its rows or left out an action. This holds also when you change
 the publication back before the check.
 
-A publication `FOR TABLES IN SCHEMA` or `FOR ALL TABLES` can lose a
-table with no change to the publication. With such a publication, Straum
-also stops after a write to the `pg_class` row of a spec table, such as a
-`GRANT` on the table, `VACUUM FULL` or `CLUSTER`. The publication that
-[`straum plan`](cli.md#straum-plan) prints names each table, and has no
-such stop.
-
 ## The logical stream
 
 Without `--reload-every`, Straum opens a temporary logical slot at a

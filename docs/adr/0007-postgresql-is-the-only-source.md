@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-21
+Status: Accepted 2026-11-10; revised 2026-12-22
 
 ## Context
 
@@ -65,10 +65,15 @@ for each, since dims load first. A reader thread decodes batches of
 snapshot commits right after the last load.
 
 Every table a spec names, fact or dim, has `REPLICA IDENTITY FULL` and
-is in the publication; `straum plan` prints both and every start checks
-them, naming the fix. Updates and deletes apply from the old row the
+is named in the publication, `FOR TABLE`; `straum plan` prints both and every
+start checks them, naming the fix. Updates and deletes apply from the old row the
 WAL carries; truncate empties the cells or the projection. No table
 needs a primary key, and there is no `key` or `append` option.
+
+A publication `FOR TABLES IN SCHEMA` or `FOR ALL TABLES` is refused. `SET
+UNLOGGED` or `SET SCHEMA` takes a table out of it and back with no write
+to its rows, and a change made between does not come. A version of the
+`pg_class` row was rejected: `TRUNCATE` writes that row too.
 
 PostgreSQL is the only source: `straum-pg` is the one adapter behind
 `Source`, and `straum` the one binary. Demos and benchmarks run on a

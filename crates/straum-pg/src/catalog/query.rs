@@ -142,7 +142,10 @@ fn classes(
                 has_table_privilege(c.oid, 'SELECT'),
                 p.tablename IS NOT NULL, p.rowfilter IS NOT NULL,
                 EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid),
-                row_security_active(c.oid)
+                row_security_active(c.oid),
+                EXISTS (SELECT 1 FROM pg_publication_rel r
+                          JOIN pg_publication b ON b.oid = r.prpubid
+                         WHERE b.pubname = {publication} AND r.prrelid = c.oid)
            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
            LEFT JOIN pg_publication_tables p
                   ON p.pubname = {publication}
@@ -162,6 +165,7 @@ fn classes(
             row_filter,
             children,
             row_security,
+            named,
         ] = row.try_into().map_err(|_| shape("relations"))?;
         classes.push(Class {
             oid: (oid.as_deref().unwrap_or_default().parse()).map_err(|_| shape("relations"))?,
@@ -177,6 +181,7 @@ fn classes(
             // Filled with the columns, each tested against the publication.
             published: published.as_deref().and_then(published_table),
             row_filter: row_filter.as_deref() == Some("t"),
+            named: named.as_deref() == Some("t"),
             columns: Vec::new(),
         });
     }
