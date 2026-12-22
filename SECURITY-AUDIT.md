@@ -103,7 +103,7 @@ Do the quick wins first. Each group is sorted by severity.
 | S-17 | Low | S | docs | The docs present the role as least privilege, but REPLICATION reads far past the spec tables | Fixed |
 | S-18 | Low | S | cli | A malformed DSN writes the PostgreSQL password into logs | Fixed |
 | S-19 | Low | S | cli | The CLI reads a server reply with no size limit | Fixed |
-| S-20 | Low | M | cli | Server text goes to the operator terminal without escape-sequence filtering | Open |
+| S-20 | Low | M | cli | Server text goes to the operator terminal without escape-sequence filtering | Fixed |
 | S-21 | Low | S | cli | `straum plan --out` writes the SCRAM verifier to a world-readable file | Fixed |
 | S-22 | Low | S | notation | Errors repeat the whole text parameter, Debug-escaped (about 3x reply amplification) | Fixed |
 | S-23 | Low | M | supply | Demo and try-out paths run unpinned remote code and images; `try.yaml` runs the result against the user database | Open |
