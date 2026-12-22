@@ -218,6 +218,7 @@ fn main() -> ExitCode {
             Ok(argument) => args.push(argument),
             Err(argument) => {
                 // Nothing more to do if stderr is gone too.
+                let argument = argument.to_string_lossy();
                 writeln!(io::stderr(), "straum: argument {argument:?} is not UTF-8").ok();
                 return ExitCode::from(USAGE_FAILURE);
             }

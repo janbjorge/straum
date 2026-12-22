@@ -109,8 +109,7 @@ const UNDONE: [[&str; 3]; 3] = [
 ];
 
 /// The error of a publication altered after the load.
-const CHANGED: &str =
-    "publication $S or a table in it was altered after the load; a change made in between can be missing";
+const CHANGED: &str = "publication $S or a table in it was altered after the load; a change made in between can be missing";
 
 #[test]
 fn a_publication_changed_and_changed_back_stops_the_stream() {

@@ -957,16 +957,38 @@ fn a_name_an_ask_can_say_only_in_some_places_is_refused() {
     for word in ["any", "some", "returning"] {
         let view = base("f.a AS a,", &format!("f.a AS {word},"));
         let errors = sql_errors(&view);
-        assert!(any_message(&errors, None, &message(word)), "{view}: {errors:?}");
+        assert!(
+            any_message(&errors, None, &message(word)),
+            "{view}: {errors:?}"
+        );
     }
     for word in ["limit", "where", "table", "on"] {
         let view = base("VIEW t AS", &format!("VIEW {word} AS"));
         let errors = sql_errors(&view);
-        assert!(any_message(&errors, None, &message(word)), "{view}: {errors:?}");
+        assert!(
+            any_message(&errors, None, &message(word)),
+            "{view}: {errors:?}"
+        );
     }
     for word in [
-        "year", "month", "day", "hour", "time", "timestamp", "level", "status", "region", "name",
-        "zone", "start", "end", "usage", "events", "action", "source", "number",
+        "year",
+        "month",
+        "day",
+        "hour",
+        "time",
+        "timestamp",
+        "level",
+        "status",
+        "region",
+        "name",
+        "zone",
+        "start",
+        "end",
+        "usage",
+        "events",
+        "action",
+        "source",
+        "number",
     ] {
         let view = base("f.a AS a,", &format!("f.a AS {word},"));
         let parsed = parse(&view);

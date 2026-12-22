@@ -14,7 +14,7 @@ fn refuses_an_argument_that_is_not_utf8() {
     command.arg(OsStr::from_bytes(b"bad\xff"));
     let (code, _, stderr) = output(&mut command);
     assert_eq!(code, Some(2));
-    assert_eq!(stderr, "straum: argument \"bad\\xFF\" is not UTF-8\n");
+    assert_eq!(stderr, "straum: argument \"bad\u{fffd}\" is not UTF-8\n");
 }
 
 #[test]
