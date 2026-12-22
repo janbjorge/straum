@@ -775,18 +775,28 @@ pub(super) fn askable_view(name: &Identifier) -> bool {
         .is_ok_and(|parsed| parsed.view == *name)
 }
 
+/// Whether an ask can say `name` as the time, inside `buckets` too.
+pub(super) fn askable_time(name: &Identifier) -> bool {
+    !is_sql_keyword(name.as_str())
+        || parse_ask(
+            &format!(
+                "SELECT a, buckets({name}, '1 day') FROM v GROUP BY a, buckets({name}, '1 day')"
+            ),
+            &[],
+        )
+        .is_ok()
+}
+
 /// Full parse check for a name that matches an SQL keyword.
 fn askable_by_parse(name: &Identifier) -> bool {
     // A word SQL reads as its own can depend on its place, so ask for the
-    // name first and after others, and as the time of `buckets`.
+    // name first and after others.
     let first =
         format!("SELECT {name} FROM v WHERE {name} = $1 GROUP BY {name} HAVING {name} > $1");
     let later = format!(
         "SELECT a, {name} FROM v WHERE a = $1 AND {name} IN ($1, $2) AND {name} >= $1 AND {name} < $1 \
          GROUP BY a, {name} HAVING a > $1 AND {name} < $1"
     );
-    let time =
-        format!("SELECT a, buckets({name}, '1 day') FROM v GROUP BY a, buckets({name}, '1 day')");
     let Ok(parsed) = parse_ask(&first, &[Literal::Int(1)]) else {
         return false;
     };
@@ -796,7 +806,6 @@ fn askable_by_parse(name: &Identifier) -> bool {
         && parsed.having.len() == 1
         && parsed.having[0].measure == *name
         && parse_ask(&later, &[Literal::Int(1), Literal::Int(2)]).is_ok()
-        && parse_ask(&time, &[]).is_ok()
 }
 
 /// Whether `name` matches any keyword in `sqlparser`'s sorted uppercase table.

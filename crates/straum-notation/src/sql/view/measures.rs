@@ -64,7 +64,7 @@ impl Walker {
         function: &sql::Function,
         alias: &sql::Ident,
     ) -> Result<Time, Reported> {
-        let name = self.read_output_name(alias);
+        let name = self.read_time_name(alias);
         let at = line(function);
         let arguments = self.buckets_arguments(function)?;
         let [

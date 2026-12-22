@@ -438,6 +438,21 @@ impl Walker {
         Ok(name)
     }
 
+    /// The time's name, which an ask also says inside `buckets`.
+    fn read_time_name(&mut self, alias: &sql::Ident) -> Result<Identifier, Reported> {
+        let name = self.read_output_name(alias)?;
+        if !ask::askable_time(&name) {
+            self.error(
+                alias.span.start.line,
+                format!(
+                    "{name} is a word SQL reserves, so no ask could name it; name it otherwise"
+                ),
+            );
+            return Err(Reported);
+        }
+        Ok(name)
+    }
+
     fn bare_name(&mut self, name: &sql::ObjectName, what: &str) -> Result<Identifier, Reported> {
         let sql::ObjectName(parts) = name;
         let [part] = parts.as_slice() else {

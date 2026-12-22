@@ -954,7 +954,7 @@ fn a_name_no_ask_can_say_is_refused() {
 #[test]
 fn a_name_an_ask_can_say_only_in_some_places_is_refused() {
     let message = |word| format!("{word} is a word SQL reserves, so no ask could name it");
-    for word in ["any", "some", "returning"] {
+    for word in ["any", "some"] {
         let view = base("f.a AS a,", &format!("f.a AS {word},"));
         let errors = sql_errors(&view);
         assert!(
@@ -962,6 +962,15 @@ fn a_name_an_ask_can_say_only_in_some_places_is_refused() {
             "{view}: {errors:?}"
         );
     }
+    // `returning` reads as SQL's own only inside `buckets`, as the time.
+    let view = base("count(*) AS n", "count(*) AS returning");
+    assert!(parse(&view).is_ok(), "{view}: {:?}", parse(&view));
+    let view = base("AS bucket,", "AS returning,");
+    let errors = sql_errors(&view);
+    assert!(
+        any_message(&errors, None, &message("returning")),
+        "{view}: {errors:?}"
+    );
     for word in ["limit", "where", "table", "on"] {
         let view = base("VIEW t AS", &format!("VIEW {word} AS"));
         let errors = sql_errors(&view);
