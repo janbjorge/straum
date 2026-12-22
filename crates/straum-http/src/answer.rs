@@ -558,9 +558,11 @@ fn line_bytes(line: &[Cell], widths: &[usize]) -> usize {
 
 fn padded(cell: &Cell, width: usize) -> String {
     let text = &cell.text;
+    // A format width stops at u16::MAX; a cell can be longer.
+    let pad = " ".repeat(width.saturating_sub(text.chars().count()));
     match cell.align {
-        Align::Left => format!("{text:<width$}"),
-        Align::Right => format!("{text:>width$}"),
+        Align::Left => format!("{text}{pad}"),
+        Align::Right => format!("{pad}{text}"),
     }
 }
 
@@ -1105,6 +1107,18 @@ bucket               | shared | fare
 1 of 2 rows, as of 1970-01-01T00:00:00Z
 "
         );
+    }
+
+    #[test]
+    fn a_table_writes_a_cell_past_the_widest_format_width() {
+        let long = "x".repeat(70_000);
+        let rows = vec![
+            row(Datum::Text(long.as_str().into()), Value::Int(1)),
+            row(Datum::Null, Value::Int(2)),
+        ];
+        let table = whole_table(&windowed(rows, first(2)));
+        assert!(table.contains(&long));
+        assert!(table.contains(&format!("| null{} | ", " ".repeat(69_996))));
     }
 
     /// Text from the data can't forge a row of the table or reach the
