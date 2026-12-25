@@ -43,7 +43,7 @@ start also reads the system identifier and the timeline ([A start in the
 reload mode](save-file.md#a-start-in-the-reload-mode)). Stock PostgreSQL gives
 `EXECUTE` on them to `PUBLIC`, but we did not test this on a managed service.
 A role that may not run them fails the start, and the error gives the grant:
-`GRANT EXECUTE ON FUNCTION pg_control_system(), pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO straum`
+`GRANT EXECUTE ON FUNCTION pg_control_system(), pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO "straum"`
 
 ## 1. Run the setup SQL
 

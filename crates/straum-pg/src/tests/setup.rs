@@ -112,7 +112,7 @@ fn a_stored_generated_column_is_followed_once_published() {
          can't publish: read the columns it is computed from"
     } else {
         "f: publication generated leaves out generated column doubled of generated.f: \
-         ALTER PUBLICATION generated SET (publish_generated_columns = stored), \
+         ALTER PUBLICATION \"generated\" SET (publish_generated_columns = stored), \
          or name it in the publication's column list"
     };
     let found = setup_problems("generated", db.pg().open(&db.spec(&spec)));
@@ -164,7 +164,7 @@ fn a_virtual_generated_column_says_to_read_its_sources() {
         found,
         [
             "f: publication generatedvirtual leaves out generated column doubled of \
-             generatedvirtual.f: ALTER PUBLICATION generatedvirtual SET \
+             generatedvirtual.f: ALTER PUBLICATION \"generatedvirtual\" SET \
              (publish_generated_columns = stored), or name it in the publication's \
              column list",
             "f: column tripled of generatedvirtual.f is a virtual generated column, \
@@ -336,8 +336,8 @@ fn grouped(view: &str, group_by: &str) -> String {
 
 /// What the setup check says of a table that only its schema publishes.
 const BY_SCHEMA_ONLY: &str = "f: publication byschema holds byschema.f only by its schema or FOR \
-    ALL TABLES; Straum needs FOR TABLE: DROP PUBLICATION byschema, then run the SQL straum plan \
-    prints";
+    ALL TABLES; Straum needs FOR TABLE: DROP PUBLICATION \"byschema\", then run the SQL straum \
+    plan prints";
 
 /// A publication that is missing, publishes too little or leaves out a
 /// table or a row.
@@ -370,7 +370,7 @@ fn publication_problems(pg: &PostgresContainer) {
             format!("{table} CREATE TABLE $S.g (); CREATE PUBLICATION $S FOR TABLE $S.g;"),
             &spec,
             Some(
-                "f: publication unpub leaves out unpub.f: ALTER PUBLICATION unpub ADD TABLE unpub.f",
+                r#"f: publication unpub leaves out unpub.f: ALTER PUBLICATION "unpub" ADD TABLE "unpub"."f""#,
             ),
         ),
         case(
@@ -471,7 +471,7 @@ fn table_problems(pg: &PostgresContainer) {
             &spec,
             Some(
                 "fact f: Straum needs the whole old row of every update and delete: \
-             ALTER TABLE identity.f REPLICA IDENTITY FULL",
+             ALTER TABLE \"identity\".\"f\" REPLICA IDENTITY FULL",
             ),
         ),
     ];
@@ -809,7 +809,7 @@ fn dim_problems(pg: &PostgresContainer) {
             DIM_SPEC,
             Some(
                 "d: publication dimunpublished leaves out dimunpublished.d: \
-             ALTER PUBLICATION dimunpublished ADD TABLE dimunpublished.d",
+             ALTER PUBLICATION \"dimunpublished\" ADD TABLE \"dimunpublished\".\"d\"",
             ),
         ),
         case(
@@ -818,7 +818,7 @@ fn dim_problems(pg: &PostgresContainer) {
             DIM_SPEC,
             Some(
                 "dim d: Straum needs the whole old row of every update and delete: \
-             ALTER TABLE dimidentity.d REPLICA IDENTITY FULL",
+             ALTER TABLE \"dimidentity\".\"d\" REPLICA IDENTITY FULL",
             ),
         ),
         case(
@@ -882,7 +882,7 @@ fn dim_role_problems(pg: &PostgresContainer) {
     let mut source = source_logical(pg.dsn_as(name, "r"), name);
     assert_eq!(
         setup_problems(name, source.open(&db.spec(DIM_SPEC))),
-        ["d: Straum's role can't read dimnoselect.d: GRANT SELECT ON dimnoselect.d"],
+        [r#"d: Straum's role can't read dimnoselect.d: GRANT SELECT ON "dimnoselect"."d""#],
         "{name}"
     );
 }
@@ -906,7 +906,7 @@ fn row_security_problems(pg: &PostgresContainer) {
         setup_problems(name, source_logical(dsn.clone(), name).open(&spec)),
         [
             "f: row-level security filters what policed reads of policed.f; \
-             Straum needs every row: ALTER ROLE policed BYPASSRLS, as a superuser"
+             Straum needs every row: ALTER ROLE \"policed\" BYPASSRLS, as a superuser"
         ],
     );
     // Past the check, a read the policy would cut fails whole.
@@ -1054,7 +1054,7 @@ fn chain_problems(pg: &PostgresContainer) {
             CHAIN_SPEC,
             Some(
                 "s: publication semiunpublished leaves out semiunpublished.s: \
-             ALTER PUBLICATION semiunpublished ADD TABLE semiunpublished.s",
+             ALTER PUBLICATION \"semiunpublished\" ADD TABLE \"semiunpublished\".\"s\"",
             ),
         ),
     ];
@@ -1080,8 +1080,9 @@ fn the_role_must_read_every_table() {
     let mut reader = source_logical(pg.dsn_as("reader", "r"), "access");
     let error = reader.open(&spec).unwrap_err().to_string();
     for table in ["zones", "trips", "logins"] {
-        let line =
-            format!("Straum's role can't read access.{table}: GRANT SELECT ON access.{table}");
+        let line = format!(
+            r#"Straum's role can't read access.{table}: GRANT SELECT ON "access"."{table}""#
+        );
         assert!(error.contains(&line), "{error}");
     }
 }
@@ -1126,7 +1127,9 @@ fn reload_check_still_refuses_a_table_without_select() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("Straum's role can't read noselect.logins: GRANT SELECT ON noselect.logins"),
+        error.contains(
+            r#"Straum's role can't read noselect.logins: GRANT SELECT ON "noselect"."logins""#
+        ),
         "{error}"
     );
     assert!(!error.contains("noselect.trips"), "{error}");
@@ -1161,7 +1164,7 @@ fn logical_check_still_refuses_an_unlogged_table() {
         check_lines(&spec, &catalog, &db.name, Replication::Logical),
         Some(vec![
             "trips: publication unloggedlogical leaves out unloggedlogical.trips: \
-             ALTER PUBLICATION unloggedlogical ADD TABLE unloggedlogical.trips"
+             ALTER PUBLICATION \"unloggedlogical\" ADD TABLE \"unloggedlogical\".\"trips\""
                 .to_owned()
         ])
     );

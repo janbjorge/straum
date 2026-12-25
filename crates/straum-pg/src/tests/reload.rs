@@ -160,7 +160,7 @@ fn a_refused_call_gives_the_setup_problem_first() {
         let spec = db.spec(SPEC);
         let mut part = reload_source(&db, pg.dsn_as(&format!("{name}part"), "r"));
         let error = call(&mut part, &spec);
-        let fix = format!("GRANT SELECT ON {name}.logins");
+        let fix = format!(r#"GRANT SELECT ON "{name}"."logins""#);
         assert!(error.contains(&fix), "{name}: {error}");
         assert!(!error.contains(server), "{name}: {error}");
         let mut whole = reload_source(&db, pg.dsn_as(&format!("{name}all"), "r"));
@@ -460,7 +460,7 @@ fn a_refused_identity_gives_the_setup_problem() {
     let error = source.origin(&spec).unwrap_err().to_string();
     let fix = "Straum's role can't read the system identifier and the timeline for the \
                save file: GRANT EXECUTE ON FUNCTION pg_control_system(), \
-               pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO reloadrevoked";
+               pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO \"reloadrevoked\"";
     assert_eq!(error, fix);
     db.run("GRANT EXECUTE ON FUNCTION pg_control_system() TO reloadrevoked");
     assert!(source.origin(&spec).is_ok());

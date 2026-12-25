@@ -52,7 +52,7 @@ fn a_table_left_out_of_the_publication_stops_the_stream() {
     assert_stops(
         &mut source,
         &db,
-        "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips",
+        r#"trips: publication $S leaves out $S.trips: ALTER PUBLICATION "$S" ADD TABLE "$S"."trips""#,
     );
 }
 
@@ -304,7 +304,7 @@ fn a_publication_via_the_partition_root_is_refused() {
         error,
         db.sql(
             "publication $S has publish_via_partition_root: \
-             ALTER PUBLICATION $S SET (publish_via_partition_root = false)"
+             ALTER PUBLICATION \"$S\" SET (publish_via_partition_root = false)"
         )
     );
 }
@@ -856,7 +856,7 @@ fn a_setup_failure_during_wal_read_does_not_reconnect() {
     assert_stops(
         &mut source,
         &db,
-        "trips: publication $S leaves out $S.trips: ALTER PUBLICATION $S ADD TABLE $S.trips",
+        r#"trips: publication $S leaves out $S.trips: ALTER PUBLICATION "$S" ADD TABLE "$S"."trips""#,
     );
     assert_eq!(tracker.taken(), 5);
 }
