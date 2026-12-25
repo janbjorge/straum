@@ -52,7 +52,6 @@ impl Display for Server {
 #[derive(Debug)]
 pub(crate) enum ClientError {
     NotAViewName(String),
-    NotAnHttpUrl(String),
     Unreachable {
         url: String,
         wanted: Wanted,
@@ -114,12 +113,6 @@ impl Display for ClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self {
             ClientError::NotAViewName(name) => write!(formatter, "{name:?} is not a view's name"),
-            ClientError::NotAnHttpUrl(url) => {
-                write!(
-                    formatter,
-                    "--url or STRAUM_URL takes http://HOST:PORT with a port, not {url:?}"
-                )
-            }
             ClientError::Unreachable { url, wanted, error } => {
                 let wanted = wanted.as_str();
                 write!(formatter, "asking {url} for {wanted}: {error}")?;
@@ -495,9 +488,7 @@ struct Reply {
 /// The reply to one request, or why it is no answer.
 fn fetch_reply(server: &Server, request: &Request) -> Result<Reply, ClientError> {
     let url = server.url.as_str();
-    let Some(address) = address_of(url) else {
-        return Err(ClientError::NotAnHttpUrl(url.to_owned()));
-    };
+    let address = address_of(url).expect("the command line refuses a URL with no address");
     let sent = Instant::now();
     let reply = match exchange(address, &request_text(address, request), server.timeout) {
         Ok(reply) => reply,
