@@ -372,6 +372,23 @@ fn a_quoted_value_is_one_parameter() {
     );
 }
 
+/// A semicolon in a string literal is part of the ask, as when the shell
+/// sends it: the parameters start past the next one.
+#[test]
+fn a_semicolon_in_a_literal_starts_no_parameters() {
+    let query = "SELECT status, orders FROM orders WHERE status = 'a;b' AND shipped = $1";
+    assert_eq!(offers(&format!("{query}; ")), ["true ", "false "]);
+    assert_eq!(
+        hinted(&format!("{query}; ")).as_deref(),
+        Some("(the boolean for shipped = $1)")
+    );
+    assert_eq!(
+        offers(&format!("{query} GR")),
+        ["GROUP BY status; ", "GROUP BY status HAVING "]
+    );
+    assert_eq!(hinted(&format!("{query} ")), None);
+}
+
 #[test]
 fn inside_an_open_quote_nothing_is_offered_or_hinted() {
     let query = "SELECT orders FROM orders WHERE shipped = $3 \

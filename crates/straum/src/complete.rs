@@ -15,7 +15,7 @@ use serde_json::Value;
 use straum_domain::Identifier;
 
 use crate::help::SHELL_HELP;
-use crate::line::{has_open_quote, parameter_words};
+use crate::line::{has_open_quote, parameter_words, split_ask};
 
 /// What HAVING compares a measure with, as the ask writes it.
 const COMPARISONS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
@@ -227,7 +227,7 @@ fn word_start(before: &str, is_break: fn(char) -> bool) -> usize {
 /// What Tab offers with the cursor at byte `cursor` of `line`.
 pub(crate) fn complete(views: &[View], line: &str, cursor: usize) -> Completion {
     let before = &line[..cursor];
-    let offered = if let Some((query, _)) = before.split_once(';') {
+    let offered = if let Some((query, _)) = split_ask(before) {
         parameter_candidates(views, before, query)
     } else {
         let start = word_start(before, is_word_break);
@@ -642,7 +642,7 @@ fn slot(views: &[View], query: &str, given: &str) -> Option<Slot> {
 /// What the next parameter is, shown past the cursor while none of it is
 /// typed.
 pub(crate) fn hint(views: &[View], line: &str, cursor: usize) -> Option<String> {
-    let (query, given) = line.split_once(';')?;
+    let (query, given) = split_ask(line)?;
     if cursor != line.len() {
         return None;
     }

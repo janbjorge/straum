@@ -34,7 +34,7 @@ use rustyline::{CompletionType, Config, Context, Editor};
 use crate::client::{ClientError, Output, RowWindow, Server, Timed, ask, rows, spec, views};
 use crate::complete::{Completion, View, complete, hint, read_views};
 use crate::help::SHELL_HELP;
-use crate::line::parameter_words;
+use crate::line::{parameter_words, split_ask};
 use crate::{for_stream, write_logged};
 
 const PROMPT: &str = "straum> ";
@@ -120,23 +120,6 @@ fn answer(server: &Server, line: &str, timings: Timings) -> Outcome {
         Ok(text) => Outcome::Print(text),
         Err(error) => Outcome::Failed(LineError::from(error)),
     }
-}
-
-/// The ask and its parameters, split at the first semicolon outside a
-/// single-quoted string literal. A doubled quote inside a literal
-/// closes it and opens it again, so it needs no case of its own. A
-/// literal with no closing quote has no semicolon outside it: the
-/// whole line is the ask, and Straum says what is wrong.
-fn split_ask(line: &str) -> Option<(&str, &str)> {
-    let mut quoted = false;
-    for (index, character) in line.char_indices() {
-        match character {
-            '\'' => quoted = !quoted,
-            ';' if !quoted => return Some((&line[..index], &line[index + 1..])),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// What an ask or a view's rows print: the table, and under it how long

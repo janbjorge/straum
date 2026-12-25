@@ -1,8 +1,25 @@
-//! How `straum shell` splits the parameters of a line, the text past its
-//! semicolon, into words. `shell.rs` sends the words as an ask's
+//! How `straum shell` splits a line into its ask and its parameters, and
+//! the parameters into words. `shell.rs` sends the words as an ask's
 //! parameters; `complete.rs` counts them to tell which parameter comes
 //! next, and asks whether a quote is still open, which means the user is
 //! still typing a value. A word in single quotes may hold spaces.
+
+/// The ask and its parameters, split at the first semicolon outside a
+/// single-quoted string literal. A doubled quote inside a literal
+/// closes it and opens it again, so it needs no case of its own. A
+/// literal with no closing quote has no semicolon outside it: the
+/// whole line is the ask, and Straum says what is wrong.
+pub(crate) fn split_ask(line: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    for (index, character) in line.char_indices() {
+        match character {
+            '\'' => quoted = !quoted,
+            ';' if !quoted => return Some((&line[..index], &line[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
 
 /// The parameters of a shell line, the text past its semicolon, a word
 /// each. A word that opens with a single quote runs to the quote that
