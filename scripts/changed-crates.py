@@ -21,8 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CRATES = "crates"
 # A crate whose code the tests of another crate run as well. straum-pg's
 # tests reach straum-libpq through servers, real and fake; straum-libpq's
-# own tests have none. Without them its coverage stays under the 98% that
-# just cov asks for.
+# own tests have none. Without them just cov reports too low a coverage
+# for it.
 TESTED_BY = {"straum-libpq": "straum-pg"}
 # A change to one of these files can change every crate.
 ROOT_FILES = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"}

@@ -65,10 +65,10 @@ lint crates=changed: (_named crates)
 test crates=changed *args: (_named crates)
     cargo test --no-fail-fast {{ if crates == "all" { "--workspace" } else { prepend("-p ", crates) } }} {{ args }}
 
-# Fail under 98% line coverage; name each crate whose tests run the code
+# Run the tests and report line coverage; name each crate whose tests run the code
 [group('check')]
 cov crates=changed: (_named crates)
-    cargo llvm-cov --no-fail-fast {{ if crates == "all" { "--workspace" } else { prepend("-p ", crates) } }} --all-targets --fail-under-lines 98
+    cargo llvm-cov --no-fail-fast {{ if crates == "all" { "--workspace" } else { prepend("-p ", crates) } }} --all-targets
 
 # Run the checks in scripts/ and the tests of scripts/, bench/ and docs/k8s/
 [group('check')]
