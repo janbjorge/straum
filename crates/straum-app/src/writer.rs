@@ -636,8 +636,9 @@ impl<S: Source> Writer<S> {
     }
 
     /// Applies `first` and any queued commits under one write lock, up to
-    /// [`APPLY_BUDGET`] or a waiting reader. Updates progress once for the
-    /// batch and drops evicted touch records after releasing the store lock.
+    /// [`APPLY_BUDGET`] or a waiting reader. Moves the applied position at
+    /// each commit, counts the batch once and drops evicted touch records
+    /// after releasing the store lock.
     fn apply_batch(&mut self, first: Commit) -> Result<Lsn, Error> {
         // One wait for the lock applies a batch of queued commits, so a
         // long ask delays a batch and not each commit.
@@ -650,7 +651,6 @@ impl<S: Source> Writer<S> {
         let mut changes: u64 = 0;
         let mut ahead: u64 = 0;
         let mut last_lsn;
-        let mut last_committed;
         loop {
             if ahead_of_clock(unix_seconds(commit.committed)) {
                 ahead = ahead.saturating_add(1);
@@ -662,7 +662,13 @@ impl<S: Source> Writer<S> {
             let change_count = u64::try_from(commit.changes.len()).unwrap_or(u64::MAX);
             changes = changes.saturating_add(change_count);
             last_lsn = commit.lsn;
-            last_committed = commit.committed;
+            // A feed reads the position without the store's lock, so each
+            // commit moves it, and not only the end of the batch.
+            let mut progress = self.app.progress();
+            let following = progress.following();
+            following.applied = last_lsn;
+            following.committed = Some(commit.committed);
+            drop(progress);
             // Yield to a waiting reader, or once the batch budget ends. The
             // budget also bounds how late a reading of the WAL starts.
             if self.app.has_waiting_readers() || Instant::now() >= batch_deadline {
@@ -674,10 +680,7 @@ impl<S: Source> Writer<S> {
             }
         }
         let mut progress = self.app.progress();
-        let following = progress.following();
-        following.applied = last_lsn;
-        following.committed = Some(last_committed);
-        following.applying.count_batch(commits, changes);
+        progress.following().applying.count_batch(commits, changes);
         drop(progress);
         drop(state);
         drop(evicted);
