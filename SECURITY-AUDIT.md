@@ -226,12 +226,12 @@ override.
 
 Done: Since v0.30.0 (5e74895d), Straum logs one warning at start when
 `sslmode` is `prefer` or `allow` and a host is a TCP host that is not
-loopback. The warning says to give `sslmode=verify-full`. Straum does not
-refuse the DSN, because that would break setups that run now.
+loopback. The warning says to give `sslmode=verify-full`. By decision,
+`require` and `disable` get no warning. `docs/src/postgresql.md` tells what
+each mode checks.
 
-Not done: `require` checks no certificate without a root file, and gets no
-warning. `disable` gets none, because the warning gives it as the choice for
-a private network. Straum gives no `require_auth`.
+Open: Straum does not refuse a weak `sslmode`, because that would break setups
+that run now. Straum gives no default `require_auth`.
 
 ### S-05: A crash while the save file is read leaves the file, so each restart crashes the same way
 
