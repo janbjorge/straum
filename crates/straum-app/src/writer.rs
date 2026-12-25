@@ -1004,97 +1004,6 @@ mod tests {
         assert_eq!(answered.answer.rows[0].values[0], Value::Int(1));
     }
 
-    /// A source whose server stands still: the WAL it reads never moves,
-    /// and each commit it sends is empty.
-    struct StandingStill;
-
-    impl Source for StandingStill {
-        fn open(&mut self, _spec: &Spec) -> Result<Opened, SourceError> {
-            Ok(Opened {
-                start: Lsn(1),
-                at: SystemTime::UNIX_EPOCH,
-            })
-        }
-
-        fn estimate(&mut self, _tables: &[Identifier]) -> Result<Estimate, SourceError> {
-            Ok(Estimate {
-                rows: Some(0),
-                bytes: 0,
-            })
-        }
-
-        fn load(
-            &mut self,
-            _tables: &[Identifier],
-            _store: &mut Store,
-            _counts: &LoadCounts,
-        ) -> Result<(), SourceError> {
-            Ok(())
-        }
-
-        fn next_commit(&mut self, _wait: Duration) -> Result<Option<Commit>, SourceError> {
-            Ok(Some(Commit {
-                lsn: Lsn(2),
-                committed: SystemTime::UNIX_EPOCH,
-                changes: Vec::new(),
-            }))
-        }
-
-        fn wal(&mut self) -> Result<Wal, SourceError> {
-            Ok(Wal {
-                written: Lsn(1),
-                applied: Lsn(1),
-                restart: Lsn(1),
-            })
-        }
-
-        fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
-            Err("this source has no origin".into())
-        }
-
-        fn clock(&mut self) -> Result<SystemTime, SourceError> {
-            Err("this source has no clock".into())
-        }
-    }
-
-    /// A source whose server never answers.
-    struct Unreachable;
-
-    impl Source for Unreachable {
-        fn open(&mut self, _spec: &Spec) -> Result<Opened, SourceError> {
-            Err("connection refused".into())
-        }
-
-        fn estimate(&mut self, _tables: &[Identifier]) -> Result<Estimate, SourceError> {
-            Err("connection refused".into())
-        }
-
-        fn load(
-            &mut self,
-            _tables: &[Identifier],
-            _store: &mut Store,
-            _counts: &LoadCounts,
-        ) -> Result<(), SourceError> {
-            Err("connection refused".into())
-        }
-
-        fn next_commit(&mut self, _wait: Duration) -> Result<Option<Commit>, SourceError> {
-            Err("connection refused".into())
-        }
-
-        fn wal(&mut self) -> Result<Wal, SourceError> {
-            Err("connection refused".into())
-        }
-
-        fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
-            Err("connection refused".into())
-        }
-
-        fn clock(&mut self) -> Result<SystemTime, SourceError> {
-            Err("connection refused".into())
-        }
-    }
-
     /// A source with a queue of commits, each of one insert into `trips`.
     /// It counts the readings of the WAL, and keeps the wait of each ask
     /// for a commit. An ask that finds the queue empty returns at once.
@@ -1112,6 +1021,8 @@ mod tests {
         readings: usize,
         /// How long each reading of the WAL takes.
         reading: Duration,
+        /// The server refuses the connection.
+        refused: bool,
     }
 
     impl Queued {
@@ -1136,26 +1047,36 @@ mod tests {
                 asked: Vec::new(),
                 readings: 0,
                 reading: Duration::ZERO,
+                refused: false,
             }
         }
     }
 
     impl Source for Queued {
-        fn open(&mut self, spec: &Spec) -> Result<Opened, SourceError> {
-            StandingStill.open(spec)
+        fn open(&mut self, _spec: &Spec) -> Result<Opened, SourceError> {
+            if self.refused {
+                return Err("connection refused".into());
+            }
+            Ok(Opened {
+                start: Lsn(1),
+                at: SystemTime::UNIX_EPOCH,
+            })
         }
 
-        fn estimate(&mut self, tables: &[Identifier]) -> Result<Estimate, SourceError> {
-            StandingStill.estimate(tables)
+        fn estimate(&mut self, _tables: &[Identifier]) -> Result<Estimate, SourceError> {
+            Ok(Estimate {
+                rows: Some(0),
+                bytes: 0,
+            })
         }
 
         fn load(
             &mut self,
-            tables: &[Identifier],
-            store: &mut Store,
-            counts: &LoadCounts,
+            _tables: &[Identifier],
+            _store: &mut Store,
+            _counts: &LoadCounts,
         ) -> Result<(), SourceError> {
-            StandingStill.load(tables, store, counts)
+            Ok(())
         }
 
         fn next_commit(&mut self, wait: Duration) -> Result<Option<Commit>, SourceError> {
@@ -1184,16 +1105,27 @@ mod tests {
         fn wal(&mut self) -> Result<Wal, SourceError> {
             self.readings += 1;
             thread::sleep(self.reading);
-            StandingStill.wal()
+            Ok(Wal {
+                written: Lsn(1),
+                applied: Lsn(1),
+                restart: Lsn(1),
+            })
         }
 
-        fn origin(&mut self, spec: &Spec) -> Result<Origin, SourceError> {
-            StandingStill.origin(spec)
+        fn origin(&mut self, _spec: &Spec) -> Result<Origin, SourceError> {
+            Err("this source has no origin".into())
         }
 
         fn clock(&mut self) -> Result<SystemTime, SourceError> {
-            StandingStill.clock()
+            Err("this source has no clock".into())
         }
+    }
+
+    /// A writer whose server refuses the connection.
+    fn refused() -> Writer<Queued> {
+        let mut source = Queued::of(0);
+        source.refused = true;
+        Writer::new(app(), source)
     }
 
     /// The writer applies every queued commit after one wait for the
@@ -1318,12 +1250,11 @@ mod tests {
     /// leaves its app not ready.
     #[test]
     fn a_failed_writer_leaves_its_app_not_ready() {
-        let mut writer = Writer::new(app(), StandingStill);
+        let mut writer = Writer::new(app(), Queued::of(1));
         assert_eq!(writer.step().unwrap(), Step::Started(Lsn(1)));
         assert_eq!(writer.step().unwrap(), Step::Applied(Lsn(2)));
-        assert_eq!(writer.step().unwrap(), Step::Applied(Lsn(2)));
 
-        let mut failed = Writer::new(app(), Unreachable);
+        let mut failed = refused();
         assert_eq!(failed.step().unwrap_err().to_string(), "connection refused");
         assert!(!failed.app().status().ready);
         assert!(matches!(
@@ -1335,7 +1266,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a writer that failed takes no more steps")]
     fn a_failed_writer_takes_no_more_steps() {
-        let mut writer = Writer::new(app(), Unreachable);
+        let mut writer = refused();
         writer.step().unwrap_err();
         let _ = writer.step();
     }
@@ -1346,7 +1277,7 @@ mod tests {
     #[test]
     fn a_reading_of_the_wal_and_the_status_wait_on_no_ask() {
         let app = app();
-        let mut writer = Writer::new(app.clone(), StandingStill);
+        let mut writer = Writer::new(app.clone(), Queued::of(1));
         assert_eq!(writer.step().unwrap(), Step::Started(Lsn(1)));
         let held = app.write();
         let (done, finished) = mpsc::channel();
