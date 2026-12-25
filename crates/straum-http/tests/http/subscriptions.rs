@@ -311,13 +311,18 @@ fn a_subscription_past_the_turns_of_the_subscriptions_is_busy() {
     server.stop();
 }
 
+/// How long the feed in the test below takes to start its run: two
+/// gaps, and a margin.
+const RUN_STARTS: Duration = Duration::from_millis(700);
+
 /// A subscription to the ask of a feed adds no run, so it takes no turn
-/// of the subscriptions. While first asks hold all of these turns, it
-/// gets 200, and a subscription to another ask gets 503 busy.
+/// of the subscriptions. While the run of the feed and first asks hold
+/// all of these turns, it gets 200, and a subscription to another ask
+/// gets 503 busy.
 #[test]
 fn a_subscription_to_the_ask_of_a_feed_needs_no_turn_of_the_subscriptions() {
     let cores = thread::available_parallelism().map_or(1, NonZero::get);
-    // With one core, a first ask also holds the one ask turn.
+    // With one core, the run of the feed also holds the one ask turn.
     if cores < 2 {
         return;
     }
@@ -330,11 +335,11 @@ fn a_subscription_to_the_ask_of_a_feed_needs_no_turn_of_the_subscriptions() {
     let mut feed = subscribe(address, &by_hour_and_kind());
     data(&feed.next_event().unwrap(), "16/B374D848", "rows");
     let applying = thread::spawn(move || writer.step().unwrap());
-    thread::sleep(SETTLE);
-    // Each first ask waits for the lock that the writer holds, with a turn
-    // of the subscriptions.
+    // The feed sees the commit at its next gap. Its run then waits for
+    // the lock that the writer holds, with a turn of the subscriptions.
+    thread::sleep(RUN_STARTS);
     let mut waiting = Vec::new();
-    for hours in 1..=cores / 2 {
+    for hours in 1..cores / 2 {
         waiting.push(thread::spawn(move || {
             subscribe(address, &by_hour_and_kind_until(hours)).status
         }));
