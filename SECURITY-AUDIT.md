@@ -224,6 +224,15 @@ refuse to start (or log a loud warning) unless it is `verify-ca` or
 `verify-full`. Add a default `require_auth=scram-sha-256` that the DSN can
 override.
 
+Done: Since v0.30.0 (5e74895d), Straum logs one warning at start when
+`sslmode` is `prefer` or `allow` and a host is a TCP host that is not
+loopback. The warning says to give `sslmode=verify-full`. Straum does not
+refuse the DSN, because that would break setups that run now.
+
+Not done: `require` checks no certificate without a root file, and gets no
+warning. `disable` gets none, because the warning gives it as the choice for
+a private network. Straum gives no `require_auth`.
+
 ### S-05: A crash while the save file is read leaves the file, so each restart crashes the same way
 
 - Severity: Medium
