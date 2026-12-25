@@ -22,8 +22,10 @@ agents, and it applies to people too. These are the main ones:
 - Change the documents that describe the change in the same commit.
 - Write prose in ASD-STE100 Simplified Technical English
   ([ADR-0020](docs/adr/0020-prose-follows-asd-ste100-simplified-technical-english.md)).
-- Give each behavior a positive test and a negative test.
-- Do not add a dependency that `std` can replace.
+- Test each behavior that can give a wrong answer, lose data or refuse a
+  user.
+- Do not add a dependency that `std` can replace, or one for a small
+  helper.
 
 The records in [docs/adr/](docs/adr/) hold the settled decisions. If a
 change goes against a record, say so in the issue first.

@@ -110,16 +110,24 @@ document describes the change, say so.
   you change a rule, change that page too.
 - The Straum SQL walker rejects each construct that it does not list,
   and names that construct (ADR-0004).
-- Before you add a dependency, examine `std`. Add a crate only for a
-  capability that `std` does not have, or for a large measured gain.
+- Before you add a dependency, examine `std`. Add a crate only for one of
+  these reasons:
+  - `std` does not have the capability.
+  - The crate gives a large measured gain.
+  - The crate replaces about 200 lines or more of our own code.
+
   Write the reason next to it in `Cargo.toml`. If the reason is
   architectural, write it in an ADR. Do not add a convenience crate for
   a small helper.
 - Use the terms of `docs/src/glossary.md` in docs, comments and error
   text.
-- Give each behaviour a positive test and a negative test. For state
-  that changes over time, write a property test against a reference. A
-  planted bug must make that test fail.
+- Test each behaviour that can give a wrong answer, lose data or refuse
+  a user. Write a property test only for state that changes over time.
+  Compare that state with a reference. A planted bug must make that test
+  fail.
+- For an edge case, first refuse it with a clear error, or write one
+  sentence in the docs. Write code for it only when the result would be
+  wrong with no error, or when data would be lost.
 - Record each settled decision in `docs/adr/`, as ADR-0001 tells.
 - Commit directly to `main`. Make one change in each commit, with a
   short imperative subject. Do not use branches or PRs. Add code in the

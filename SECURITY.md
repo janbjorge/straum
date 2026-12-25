@@ -12,6 +12,12 @@ problem, and its effect.
 
 Only the newest release gets fixes. Upgrade to it before you report.
 
+## Who Straum trusts
+
+Straum trusts the operator, the PostgreSQL server that the DSN names, and
+the save directory. It does not trust HTTP clients, the network, or the
+text in table rows.
+
 ## What is in scope
 
 Straum has no authentication and no TLS on its HTTP port. A client that
