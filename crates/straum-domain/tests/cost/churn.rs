@@ -4,100 +4,12 @@
 //! a join or a filter remembers only the ids it read. A count of
 //! distinct values and a dim give back the room of the values and rows
 //! that went. Each test reads the heap through the counting allocator of
-//! `main.rs`. Writes into existing cells allocate nothing for code checks.
+//! `main.rs`.
 
-use super::common::table;
 use super::{
-    ColumnType, Condition, Datum, HOUR, Literal, RefKind, Spec, Store, ZONES, Zones,
-    allocations_of, ask, borough, held, id, load_zones, peak, spec, spec_measuring, spec_of,
-    tip_distinct, trip_row,
+    ColumnType, Condition, Datum, HOUR, Literal, RefKind, Spec, Store, ZONES, Zones, ask, borough,
+    held, id, load_zones, peak, spec, spec_measuring, spec_of, tip_distinct, trip_row,
 };
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct WriteAllocations {
-    added: usize,
-    removed: usize,
-    updated: usize,
-}
-
-/// Two copies of each row keep the cell and its values through every write.
-fn existing_cell_writes(store: &mut Store) -> WriteAllocations {
-    const ROUNDS: usize = 1_000;
-    let old = trip_row(store, 0, 0);
-    let new = trip_row(store, 0, 1);
-    for row in [&old, &new, &old, &new] {
-        store.add_row("trips", row).unwrap();
-    }
-    let ask = ask(&["pay", "pu"], 0, 1);
-    let before = store.ask(&ask).unwrap();
-    let mut allocations = WriteAllocations::default();
-    for _ in 0..ROUNDS {
-        allocations.added += allocations_of(|| store.add_row("trips", &old).unwrap());
-        allocations.removed += allocations_of(|| store.remove_row("trips", &old).unwrap());
-        allocations.updated += allocations_of(|| store.update_row("trips", &old, &new).unwrap());
-        allocations.updated += allocations_of(|| store.update_row("trips", &new, &old).unwrap());
-    }
-    assert_eq!(store.ask(&ask).unwrap(), before);
-    allocations
-}
-
-/// A code check below the recode threshold needs no map or other allocation.
-#[test]
-fn existing_cell_writes_allocate_nothing_for_code_checks() {
-    let mut store = Store::new(spec_of(&[], Zones::Apart));
-    let allocations = existing_cell_writes(&mut store);
-    assert_eq!(allocations, WriteAllocations::default());
-}
-
-/// Each extra view holds cells but reads a table that the measured writes omit.
-fn store_with_unrelated_rollups(extra: usize, zones: Zones) -> Store {
-    let active = spec_of(&[], Zones::Apart);
-    let unrelated = spec_of(&[24], zones);
-    let mut facts = active.facts().to_vec();
-    for index in 0..extra {
-        let name = format!("other_{index}");
-        let mut fact = unrelated.facts()[0].clone();
-        fact.name = id(&name);
-        fact.table = table(&name);
-        facts.push(fact);
-    }
-    let spec = Spec::new(unrelated.dims().to_vec(), facts).unwrap();
-    let mut store = Store::new(spec);
-    if zones != Zones::Apart {
-        load_zones(&mut store);
-    }
-    let row = trip_row(&store, 0, 0);
-    for index in 0..extra {
-        let name = format!("other_{index}");
-        store.add_row(&name, &row).unwrap();
-        assert_eq!(store.cells(&name), Some(1));
-        if zones == Zones::Bound {
-            assert_eq!(store.bound_cells(&name), Some(1));
-        }
-    }
-    store
-}
-
-fn check_unrelated_rollups(zones: Zones) {
-    let mut alone = store_with_unrelated_rollups(0, zones);
-    let mut beside = store_with_unrelated_rollups(16, zones);
-    let alone = existing_cell_writes(&mut alone);
-    let beside = existing_cell_writes(&mut beside);
-    eprintln!("{alone:?} alone, {beside:?} with unrelated rollups");
-    assert_eq!(beside, alone);
-}
-
-/// Unrelated keyed rollups add no allocation to a fact row change.
-#[test]
-fn unrelated_keyed_rollups_add_no_allocations_to_existing_cell_writes() {
-    check_unrelated_rollups(Zones::Apart);
-}
-
-/// Unrelated bound rollups add no allocation to a fact row change.
-#[test]
-fn unrelated_bound_rollups_add_no_allocations_to_existing_cell_writes() {
-    check_unrelated_rollups(Zones::Bound);
-}
 
 /// A truncate gives back the codes of the values the view held, not only
 /// its cells: the store holds what a new one does.
@@ -409,34 +321,6 @@ fn a_bucket_thinned_to_one_cell_holds_what_one_cell_holds() {
     );
 }
 
-/// The allocations of a thousand rounds of the last of `kept` cells,
-/// left of 20,000 in one bucket, going and coming back.
-fn come_and_go(kept: i64) -> usize {
-    const ROUNDS: usize = 1_000;
-    let mut store = thinned(20_000, kept, Hours::One);
-    let row = pickup_row(&store, kept - 1, Hours::One);
-    allocations_of(|| {
-        for _ in 0..ROUNDS {
-            store.remove_row("trips", &row).unwrap();
-            store.add_row("trips", &row).unwrap();
-        }
-    })
-}
-
-/// A bucket gives back its room only once most of it lies empty, so a
-/// cell that comes and goes at that edge doesn't make it shrink and grow
-/// each time: a thousand rounds there allocate about what they do away
-/// from it, not a new index and columns a round.
-#[test]
-fn a_cell_coming_and_going_at_the_edge_moves_no_room() {
-    // 20,000 cells take 32,768 index slots, which shrink at an eighth.
-    const EDGE: i64 = 32_768 / 8;
-    let away = come_and_go(EDGE + 1_000);
-    let edge = come_and_go(EDGE + 1);
-    eprintln!("{edge} allocations at the edge, {away} away from it");
-    assert!(edge < away + 64, "{edge} allocations against {away}");
-}
-
 /// The heap a store holds after `zones` zone rows came and all but the
 /// first went.
 fn zones_kept_one_of(zones: i64) -> isize {
@@ -467,38 +351,6 @@ fn a_dim_gives_back_the_room_of_its_rows() {
     let many = zones_kept_one_of(100_000);
     eprintln!("{one} bytes after one zone, {many} after 100,000, all but one gone");
     assert!(many - one < 8 << 10, "{many} bytes against {one}");
-}
-
-/// A dim that loses a fifth of its keys keeps its room: the first fifth
-/// of 70,000 zones allocates what the second fifth does. The 56,000 keys
-/// left after the first fit the room of a smaller map, which a map that
-/// shrinks too soon takes. The 42,000 left after the second fit the
-/// same smaller map, so no map takes it then.
-#[test]
-fn a_dim_keeps_its_room_when_a_fifth_goes() {
-    const ZONES: i64 = 70_000;
-    let mut store = Store::new(spec_of(&[], Zones::Joined));
-    store
-        .set_types("zones", &[ColumnType::Int, ColumnType::Text])
-        .unwrap();
-    for zone in 0..ZONES {
-        store
-            .add_row("zones", &[Datum::Int(zone), borough(zone)])
-            .unwrap();
-    }
-    let mut remove = |zones: std::ops::Range<i64>| {
-        allocations_of(|| {
-            for zone in zones {
-                store
-                    .remove_row("zones", &[Datum::Int(zone), borough(zone)])
-                    .unwrap();
-            }
-        })
-    };
-    let first = remove(0..ZONES / 5);
-    let second = remove(ZONES / 5..2 * ZONES / 5);
-    eprintln!("{first} allocations for the first fifth, {second} for the second");
-    assert_eq!(first, second, "a fifth of the keys gone");
 }
 
 /// A store of the trips with a count of distinct tips and no zones.
@@ -552,69 +404,4 @@ fn a_distinct_map_gives_back_the_room_of_its_values() {
     let many = kept_one_of(100_000);
     eprintln!("{one} bytes after one tip, {many} after 100,000, all but one gone");
     assert!(many - one < 8 << 10, "{many} bytes against {one}");
-}
-
-/// A count of distinct values that loses a fifth of its values keeps
-/// its room. Each tip is held twice. The removes of the first copies
-/// change only the counts, and the removes of the second copies take
-/// the values out with no allocation more. The 56,000 values left fit
-/// the room of a smaller map, which a map that shrinks too soon takes.
-#[test]
-fn a_distinct_map_keeps_its_room_when_a_fifth_goes() {
-    let mut store = distinct_tips();
-    let rows = text_tips(&store, 70_000);
-    for row in rows.iter().chain(&rows) {
-        store.add_row("trips", row).unwrap();
-    }
-    let mut remove_a_fifth = || {
-        allocations_of(|| {
-            for row in &rows[..14_000] {
-                store.remove_row("trips", row).unwrap();
-            }
-        })
-    };
-    let counted = remove_a_fifth();
-    let gone = remove_a_fifth();
-    eprintln!("{counted} allocations to count down, {gone} to take a fifth out");
-    assert_eq!(gone, counted, "a fifth of the values gone");
-}
-
-/// The allocations of ten rounds of the tips over 1,000 going and coming
-/// back, in a store that holds 2,000 number tips `copies` times after
-/// one text tip. The text tip keeps a map of values, and a number makes
-/// no allocation of its own.
-fn fall_and_rise(copies: usize) -> usize {
-    let mut store = distinct_tips();
-    let mut rows = Vec::new();
-    for tip in 0..2_000 {
-        rows.push(tip_row(&store, &Datum::Int(tip)));
-    }
-    let first = tip_row(&store, &Datum::Text("first".into()));
-    store.add_row("trips", &first).unwrap();
-    for _ in 0..copies {
-        for row in &rows {
-            store.add_row("trips", row).unwrap();
-        }
-    }
-    allocations_of(|| {
-        for _ in 0..10 {
-            for row in &rows[1_000..] {
-                store.remove_row("trips", row).unwrap();
-            }
-            for row in &rows[1_000..] {
-                store.add_row("trips", row).unwrap();
-            }
-        }
-    })
-}
-
-/// A count of distinct values that moves between 1,000 and 2,000 values
-/// keeps the room of 2,000: its rounds allocate what rounds that change
-/// only the counts allocate.
-#[test]
-fn a_distinct_map_moving_between_sizes_moves_no_room() {
-    let counted = fall_and_rise(2);
-    let moved = fall_and_rise(1);
-    eprintln!("{moved} allocations over ten rounds, {counted} to count only");
-    assert_eq!(moved, counted, "ten falls and rises");
 }

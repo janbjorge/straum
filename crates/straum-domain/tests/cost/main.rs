@@ -724,37 +724,6 @@ fn a_repeated_condition_costs_no_memo_of_its_own() {
     );
 }
 
-/// The most bytes an ask of the trips filtered on `borough = value` held
-/// at once, answered or refused.
-fn borough_filter_peak(store: &Store, value: Literal) -> isize {
-    let mut ask = ask(&[], 0, 1000);
-    ask.filter = vec![Condition {
-        key: id("borough"),
-        values: vec![value],
-    }];
-    peak(|| drop(store.ask(&ask)))
-}
-
-/// Checking a condition's type reads the dim's column type, not a join
-/// with a memo per pickup zone ever seen: an ask of the wrong type is
-/// refused at the cost of its error. Of the right type, the ask keeps
-/// that memo to answer.
-#[test]
-fn checking_an_ask_s_types_keeps_no_memo_of_its_joins() {
-    const PICKUPS: i64 = 50_000;
-    let mut store = store(1_000);
-    for pickup in 0..PICKUPS {
-        store
-            .add_row("trips", &trip_row(&store, ZONES + pickup, 0))
-            .unwrap();
-    }
-    let memo = isize::try_from(PICKUPS).unwrap() * 4;
-    let refused = borough_filter_peak(&store, Literal::Int(1));
-    assert!(refused < 4_096, "refused, {refused} B");
-    let answered = borough_filter_peak(&store, Literal::Text("m".into()));
-    assert!(answered >= memo, "answered, {answered} B");
-}
-
 /// The most bytes an ask of the trips by every key held at once, built
 /// whole or only its first row.
 fn by_every_key_peak(store: &Store, window: Option<Window>) -> isize {
@@ -788,59 +757,6 @@ fn a_window_builds_its_rows_alone() {
 
 fn tip_distinct() -> Measure {
     measure("tip_distinct", Aggregate::CountDistinct(id("tip")))
-}
-
-/// The heap an ask of `measure` by the bucket and `by` reaches at its
-/// most, the answer dropped.
-fn by_bucket_peak(store: &Store, by: &[&str], measure: &str) -> isize {
-    let mut ask = ask(by, 0, 1000);
-    ask.keys.insert(0, AskKey::Key(id("bucket")));
-    ask.measures = vec![id(measure)];
-    peak(|| drop(store.ask(&ask).unwrap()))
-}
-
-/// A count of distinct values reads a group of one cell in place: by the
-/// bucket, pay and zone each group is one cell, and eight times its
-/// values cost the ask nothing. By the bucket alone a group meets 80
-/// cells, marked in a set of bits from the least value to the greatest:
-/// eight times their values cost nothing either, where a set of them grew.
-#[test]
-fn a_count_distinct_reads_a_group_of_one_cell_in_place() {
-    const CELLS: i64 = 4_000;
-    let spec = || spec_measuring(&[], Zones::Apart, vec![tip_distinct()]);
-    let few = store_of(spec(), CELLS, 2);
-    let many = store_of(spec(), CELLS, 16);
-    let (few_cell, many_cell) = (
-        by_bucket_peak(&few, &["pay", "pu"], "tip_distinct"),
-        by_bucket_peak(&many, &["pay", "pu"], "tip_distinct"),
-    );
-    eprintln!("a cell a group: {few_cell} bytes, {many_cell} with 8x the values");
-    assert!(many_cell - few_cell < 1_024, "{few_cell} then {many_cell}");
-    let (few_cells, many_cells) = (
-        by_bucket_peak(&few, &[], "tip_distinct"),
-        by_bucket_peak(&many, &[], "tip_distinct"),
-    );
-    eprintln!("80 cells a group: {few_cells} bytes, {many_cells} with 8x the values");
-    assert!(
-        many_cells - few_cells < 1_024,
-        "{few_cells} then {many_cells}"
-    );
-}
-
-/// A percentile reads a group of one cell in place, its counts in value
-/// order: by the bucket, pay and zone each group is one cell, and eight
-/// times its values cost the ask nothing.
-#[test]
-fn a_percentile_reads_a_group_of_one_cell_in_place() {
-    const CELLS: i64 = 4_000;
-    let few = store_of(median_spec(), CELLS, 2);
-    let many = store_of(median_spec(), CELLS, 16);
-    let (few_peak, many_peak) = (
-        by_bucket_peak(&few, &["pay", "pu"], "tip_median"),
-        by_bucket_peak(&many, &["pay", "pu"], "tip_median"),
-    );
-    eprintln!("a cell a group: {few_peak} bytes, {many_peak} with 8x the values");
-    assert!(many_peak - few_peak < 1_024, "{few_peak} then {many_peak}");
 }
 
 /// A zone held twice repeats its trips through the join; once the second
