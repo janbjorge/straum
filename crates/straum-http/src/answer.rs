@@ -40,7 +40,7 @@ use jiff::Timestamp;
 use straum_app::Answered;
 use straum_domain::{
     AnswerColumn, AnswerRow, Ask, Cut, Datum, Value, format_date, format_uuid, push_decimal,
-    push_wide_decimal,
+    push_uuid, push_wide_decimal,
 };
 
 use crate::json::{push_quoted, quoted};
@@ -614,22 +614,6 @@ fn push_datum_json(out: &mut String, datum: &Datum, scale: u32) {
             out.push('"');
         }
     }
-}
-
-fn push_uuid(out: &mut String, bytes: &[u8; 16]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buffer = [0u8; 36];
-    let mut cursor = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if matches!(index, 4 | 6 | 8 | 10) {
-            buffer[cursor] = b'-';
-            cursor += 1;
-        }
-        buffer[cursor] = HEX[(byte >> 4) as usize];
-        buffer[cursor + 1] = HEX[(byte & 0x0f) as usize];
-        cursor += 2;
-    }
-    out.push_str(std::str::from_utf8(&buffer).expect("ASCII UUID"));
 }
 
 fn value_json(value: &Value, scale: u32) -> String {

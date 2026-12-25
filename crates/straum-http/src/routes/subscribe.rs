@@ -42,18 +42,17 @@ use std::task::Poll;
 use std::time::Duration;
 
 use http_body_util::Either;
-use hyper::Response;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+use hyper::{Response, StatusCode};
 use straum_app::{Answered, Lsn, Since, Status};
 use straum_domain::{Ask, Cut};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::{
-    Parsed, RESERVATION_CHUNK, Refusal, Reply, Reservation, Unwritten, Writing, answer_error,
-    answer_window, busy, every_row, one_answer_bytes, past_partials, range_refusal, read_ask,
-    refusal, take_turn, within_answer_rows,
+    BUSY, RESERVATION_CHUNK, Refusal, Reply, Reservation, Unwritten, Writing, answer_window,
+    every_row, one_answer_bytes, past_partials, read_ask, refusal, take_turn, within_answer_rows,
 };
 use crate::answer::{self, RowWriter};
 use crate::events::{self, Events, Sender};
@@ -213,10 +212,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A turn of the subscriptions' share, if the run needs one, and a turn
-/// to read the store.
+/// A turn of the subscriptions' share, and a turn to read the store.
 struct Turns {
-    _share: Option<OwnedSemaphorePermit>,
+    _share: OwnedSemaphorePermit,
     _ask: OwnedSemaphorePermit,
 }
 
@@ -226,7 +224,7 @@ fn take_turns(shares: &Shares, ask_turns: &Arc<Semaphore>) -> Option<Turns> {
     let share = take_turn(&shares.turns)?;
     let ask = take_turn(ask_turns)?;
     Some(Turns {
-        _share: Some(share),
+        _share: share,
         _ask: ask,
     })
 }
@@ -637,50 +635,40 @@ pub(super) async fn post(
     ends: Ends,
 ) -> Reply {
     let Writing { format, max_rows } = writing;
-    let Parsed { asked, turn, .. } = match read_ask(body, sent_as, served, format).await {
-        Ok(parsed) => parsed,
-        Err(refused) => return refused,
-    };
-    // As in `POST /ask`, a range that jiff cannot write gets 400 before a
-    // full share gets 503. The spec check is part of the ask, which needs
-    // a turn of the share, so it cannot come first (ADR-0022).
-    if let Some(refused) = range_refusal(&asked, format) {
-        return refused;
-    }
-    let shares = &served.subscriptions;
-    // A client of the ask of a feed adds no run, so it takes no turn of
-    // the share.
-    let mut share = None;
-    if !shares.runs(&asked) {
-        let Some(taken) = take_turn(&shares.turns) else {
-            return busy(format);
+    let run = move |served: &Served, asked: Ask, _| {
+        // As in `POST /ask`, a range that jiff cannot write gets 400 before a
+        // full share gets 503. The spec check is part of the ask, which needs
+        // a turn of the share, so it cannot come first (ADR-0022).
+        let shares = &served.subscriptions;
+        // A client of the ask of a feed adds no run, so it takes no turn of
+        // the share.
+        let _share = if shares.runs(&asked) {
+            None
+        } else {
+            let Some(taken) = take_turn(&shares.turns) else {
+                return Err(Refusal {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    lines: vec![BUSY.to_owned()],
+                });
+            };
+            Some(taken)
         };
-        share = Some(taken);
-    }
-    let turns = Turns {
-        _share: share,
-        _ask: turn,
+        let max_bytes = shares.max_bytes;
+        let budget = Budget::new(&shares.bytes, &served.answer_bytes, max_bytes);
+        let mut taken = Reservation::new(&served.answer_bytes, max_bytes);
+        every_row(&served.app, &asked, max_rows, &mut taken, max_bytes)
+            .and_then(|answered| first(asked, &answered, budget, max_bytes))
+            .map_err(|error| refusal(&error, served.syntax.describe))
     };
-    let budget = Budget::new(&shares.bytes, &served.answer_bytes, shares.max_bytes);
-    let max_bytes = shares.max_bytes;
-    let mut taken = Reservation::new(&served.answer_bytes, max_bytes);
-    let app = served.app.clone();
-    let started = tokio::task::spawn_blocking(move || -> Result<First, Unwritten> {
-        let _turns = turns;
-        let answered = every_row(&app, &asked, max_rows, &mut taken, max_bytes)?;
-        first(asked, &answered, budget, max_bytes)
-    })
-    .await;
-    let First { ask, state, event } = match started {
-        Ok(Ok(first)) => first,
-        Ok(Err(error)) => return answer_error(&error, served.syntax.describe, format),
-        // A panic is not the ask's error: pass it on, and send no reply.
-        Err(error) => panic::resume_unwind(error.into_panic()),
+    let First { ask, state, event } = match read_ask(body, sent_as, served, format, run).await {
+        Ok(first) => first,
+        Err(refused) => return refused,
     };
     let (sender, events) = events::channel();
     // A new channel has room for the first event, and its body is here.
     sender.try_send(event).expect("the body is here");
-    if let Joined::New(listed, first) = shares.join(ask, state, sender, ends.deadline) {
+    let joined = (served.subscriptions).join(ask, state, sender, ends.deadline);
+    if let Joined::New(listed, first) = joined {
         tokio::spawn(follow(
             Arc::clone(served),
             listed,

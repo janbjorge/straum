@@ -448,7 +448,7 @@ impl hyper::body::Body for FramedBody {
 }
 
 #[test]
-fn collect_ask_body_avoids_copy_for_single_frame_and_joins_multiple_frames() {
+fn collect_ask_body_joins_frames_and_holds_their_bytes() {
     let runtime = crate::runtime().unwrap();
     let sem = Arc::new(Semaphore::new(MAX_ASK_BYTES));
 
@@ -463,15 +463,14 @@ fn collect_ask_body_avoids_copy_for_single_frame_and_joins_multiple_frames() {
     assert_eq!(sem.available_permits(), MAX_ASK_BYTES);
 
     let original = Bytes::from(b"{\"query\":\"SELECT 1\"}".to_vec());
-    let original_ptr = original.as_ptr();
     let mut single_res = Reservation::new(&sem, MAX_ASK_BYTES);
     let single = runtime
         .block_on(collect_ask_body(
-            FramedBody::from_chunks([Bytes::new(), original, Bytes::new()]),
+            FramedBody::from_chunks([Bytes::new(), original.clone(), Bytes::new()]),
             &mut single_res,
         ))
         .unwrap();
-    assert_eq!(single.as_ptr(), original_ptr);
+    assert_eq!(single, original);
     assert_eq!(sem.available_permits(), MAX_ASK_BYTES - single.len());
     drop(single_res);
 
@@ -510,7 +509,7 @@ fn collect_ask_body_avoids_copy_for_single_frame_and_joins_multiple_frames() {
 }
 
 #[test]
-fn stack_headers_format_lsn_and_server_timing() {
+fn headers_format_lsn_and_server_timing() {
     for value in [0u64, 1, 0x1234_5678_9abc_def0, u64::MAX] {
         let lsn = Lsn(value);
         assert_eq!(lsn_header(lsn).to_str().unwrap(), lsn.to_string());
@@ -537,8 +536,4 @@ fn stack_headers_format_lsn_and_server_timing() {
         server_timing(&phases).to_str().unwrap(),
         "parse;dur=0.125, answer;dur=2.000, json;dur=0.500, total;dur=3.000"
     );
-    let mut small = StackBuf::<4>::new();
-    assert!(write!(small, "abcd").is_ok());
-    assert_eq!(small.as_bytes(), b"abcd");
-    assert!(write!(small, "e").is_err());
 }
