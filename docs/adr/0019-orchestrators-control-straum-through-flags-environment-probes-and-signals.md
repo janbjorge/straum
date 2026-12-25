@@ -1,6 +1,6 @@
 # ADR-0019: Orchestrators control Straum through flags, the environment, probes and signals
 
-Status: Accepted 2026-11-26; revised 2026-12-19
+Status: Accepted 2026-11-26; revised 2026-12-25
 
 ## Context
 
@@ -87,6 +87,8 @@ Straum does not take these alternatives:
   derives it from the flag.
 - `plan` reads no run variable, so the variables of `run` do not set
   `--publication` or `--reload-every` for `plan`.
-- A value that is not UTF-8 counts as unset, as for `STRAUM_URL`.
+- A value that is not UTF-8 is a usage error that names the variable, as
+  for `STRAUM_URL` and `STRAUM_DSN`. Each command makes this check, also
+  for a variable that it does not read.
 - Docker's 10 s and Nomad's 5 s can end a drain early. Set
   `stop_grace_period` or `kill_timeout` above 10 s.
