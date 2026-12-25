@@ -6,7 +6,7 @@
 //! up to.
 
 use crate::hash::{FastMap, FastSet, Seeded};
-use crate::rollup::DistinctCells;
+use crate::rollup::{DistinctCells, ONE_KIND};
 use crate::value::Datum;
 use crate::value_counts::ValueCounts;
 
@@ -66,44 +66,16 @@ impl<'s> Distinct<'s> {
         self.numbers.meet(counts);
     }
 
-    /// The values met, a number met both as a number and as a value
-    /// counted once.
+    /// The values met: numbers, or values of another kind, which add up to
+    /// nothing.
     pub(crate) fn tally(&self, tallied: Tallied) -> Tally {
-        if matches!(self.numbers, Numbers::None) && matches!(tallied, Tallied::Count) {
-            let count = match &self.values {
-                Values::None => 0,
-                Values::OneCell(values) => values.len(),
-                Values::Cells(seen) => seen.len(),
-            };
-            return Tally { count, sum: 0 };
-        }
-        let mut tally = self.numbers.tally(tallied);
-        match &self.values {
-            Values::None => {}
-            Values::OneCell(values) => {
-                for value in values.keys() {
-                    self.add_unless_a_number(&mut tally, value);
-                }
-            }
-            Values::Cells(seen) => {
-                for value in seen {
-                    self.add_unless_a_number(&mut tally, value);
-                }
-            }
-        }
-        tally
-    }
-
-    /// Adds `value` to `tally` unless a cell of numbers holds it, which
-    /// counted it already.
-    fn add_unless_a_number(&self, tally: &mut Tally, value: &Datum) {
-        if self.numbers.has(value) {
-            return;
-        }
-        tally.count += 1;
-        if let &Datum::Int(number) = value {
-            tally.sum += i128::from(number);
-        }
+        let count = match &self.values {
+            Values::None => return self.numbers.tally(tallied),
+            Values::OneCell(values) => values.len(),
+            Values::Cells(seen) => seen.len(),
+        };
+        assert!(matches!(self.numbers, Numbers::None), "{ONE_KIND}");
+        Tally { count, sum: 0 }
     }
 }
 
@@ -136,25 +108,6 @@ impl<'s> Numbers<'s> {
                 tally
             }
             Numbers::Cells(cells) => distinct_of_cells(cells, tallied),
-        }
-    }
-
-    /// Whether a cell met holds `value`, a number.
-    fn has(&self, value: &Datum) -> bool {
-        let &Datum::Int(number) = value else {
-            return false;
-        };
-        match self {
-            Numbers::None => false,
-            Numbers::OneCell(counts) => counts.has(number, 1),
-            Numbers::Cells(cells) => {
-                for counts in cells {
-                    if counts.has(number, 1) {
-                        return true;
-                    }
-                }
-                false
-            }
         }
     }
 }

@@ -27,7 +27,7 @@ mod state;
 mod tests;
 
 pub(crate) use cells::Cells;
-pub(crate) use distinct::DistinctCells;
+pub(crate) use distinct::{DistinctCells, ONE_KIND};
 pub use level::KeptFrom;
 use level::{CodedRows, Horizon, Level, MoveCell, Shift};
 pub use row_error::RowError;

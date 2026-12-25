@@ -1,10 +1,12 @@
 //! What a count of distinct values keeps of one column: a count per
 //! value, one entry per cell of a bucket. A column starts out keeping
 //! numbers as a min or max does, each cell's values ascending in as few
-//! bytes as they need. The first value of another kind turns it into a
-//! map per cell, which holds any value. A row adds one to its value's
-//! count, a removed row takes one away, and a whole cell's counts move
-//! between keyed and bound cells.
+//! bytes as they need. The first value that is not a number turns it into
+//! a map per cell. A row adds one to its value's count, a removed row takes
+//! one away, and a whole cell's counts move between keyed and bound cells.
+//!
+//! One column holds numbers or values of another kind, never both: the
+//! source reads each value of a column as the one type it loaded.
 
 use crate::column::put;
 use crate::direction::Direction;
@@ -19,7 +21,7 @@ use crate::value_counts::ValueCounts;
 pub(crate) enum DistinctCells {
     /// Numbers only, as [`crate::rollup::State::Extent`] keeps them.
     Numbers(Vec<ValueCounts>),
-    /// Values of any kind, numbers among them.
+    /// Values that are not numbers.
     Values(Vec<FastMap<Datum, u64>>),
 }
 
@@ -93,25 +95,9 @@ impl DistinctCells {
             (DistinctCells::Numbers(counts), DistinctCells::Numbers(source)) => {
                 counts[cell].covers(&source[given])
             }
-            (DistinctCells::Values(counts), DistinctCells::Numbers(source)) => {
-                for entry in source[given].iter() {
-                    if count_in(&counts[cell], &Datum::Int(entry.value)) < entry.count {
-                        return false;
-                    }
-                }
-                true
-            }
-            (DistinctCells::Numbers(counts), DistinctCells::Values(source)) => {
-                for (value, &count) in &source[given] {
-                    let &Datum::Int(number) = value else {
-                        return false;
-                    };
-                    if !counts[cell].has(number, count) {
-                        return false;
-                    }
-                }
-                true
-            }
+            // One of the two has met no value yet, so it holds no other.
+            (DistinctCells::Values(_), DistinctCells::Numbers(source)) => source[given].is_empty(),
+            (DistinctCells::Numbers(_), DistinctCells::Values(source)) => source[given].is_empty(),
             (DistinctCells::Values(counts), DistinctCells::Values(source)) => {
                 for (value, &count) in &source[given] {
                     if count_in(&counts[cell], value) < count {
@@ -132,25 +118,14 @@ impl DistinctCells {
         given: usize,
         direction: Direction,
     ) {
-        match (self, source, direction) {
-            (DistinctCells::Numbers(counts), DistinctCells::Numbers(source), _) => {
+        match (self, source) {
+            (DistinctCells::Numbers(counts), DistinctCells::Numbers(source)) => {
                 counts[cell].shift_counts(&source[given], direction);
             }
-            (DistinctCells::Values(counts), DistinctCells::Numbers(source), _) => {
-                for entry in source[given].iter() {
-                    let value = Datum::Int(entry.value);
-                    shift_value(&mut counts[cell], &value, entry.count, direction);
-                }
+            (DistinctCells::Values(_), DistinctCells::Numbers(source)) => {
+                assert!(source[given].is_empty(), "{ONE_KIND}");
             }
-            (DistinctCells::Numbers(counts), DistinctCells::Values(source), Direction::Remove) => {
-                for (value, &count) in &source[given] {
-                    let &Datum::Int(number) = value else {
-                        unreachable!("covers checked");
-                    };
-                    assert!(counts[cell].sub(number, count), "covers checked");
-                }
-            }
-            (cells, DistinctCells::Values(source), _) => {
+            (cells, DistinctCells::Values(source)) => {
                 let counts = cells.values();
                 for (value, &count) in &source[given] {
                     shift_value(&mut counts[cell], value, count, direction);
@@ -159,16 +134,14 @@ impl DistinctCells {
         }
     }
 
-    /// The maps of values, which a column of numbers turns into first.
+    /// The maps of values, which a column that met no value yet turns into
+    /// first.
     fn values(&mut self) -> &mut Vec<FastMap<Datum, u64>> {
         if let DistinctCells::Numbers(numbers) = self {
             let mut maps = Vec::with_capacity(numbers.len());
             for counts in numbers.iter() {
-                let mut map = FastMap::default();
-                for entry in counts.iter() {
-                    map.insert(Datum::Int(entry.value), entry.count);
-                }
-                maps.push(map);
+                assert!(counts.is_empty(), "{ONE_KIND}");
+                maps.push(FastMap::default());
             }
             *self = DistinctCells::Values(maps);
         }
@@ -178,6 +151,9 @@ impl DistinctCells {
         }
     }
 }
+
+/// Why a column of numbers meets no other value.
+pub(crate) const ONE_KIND: &str = "a column holds values of one type";
 
 fn count_in(counts: &FastMap<Datum, u64>, value: &Datum) -> u64 {
     match counts.get(value) {
@@ -212,6 +188,7 @@ fn shift_value(counts: &mut FastMap<Datum, u64>, value: &Datum, count: u64, dire
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ops::Range;
 
     use crate::aggregate::{Aggregate, Partials};
     use crate::column::Counts;
@@ -223,12 +200,12 @@ mod tests {
 
     use super::super::state::{CellRows, State, StateKind};
 
-    const COLUMNS: usize = 3;
+    const COLUMNS: usize = 4;
     const CELLS: usize = 4;
     /// Groups an ask puts cells in, group 0 the one never finished.
     const GROUPS: usize = 3;
-    /// The one column given text as well as numbers.
-    const MIXED: usize = 2;
+    /// The first column given text; those before it are given numbers.
+    const TEXT: usize = 2;
     /// How far apart a run's numbers lie: in one word of bits, across
     /// several, and too far apart for bits, so sorted.
     const SPACINGS: [i64; 3] = [1, 7, 1_000];
@@ -279,11 +256,11 @@ mod tests {
         }
     }
 
-    /// A number, near enough to others to repeat; text in the mixed
-    /// column now and then.
+    /// A number, near enough to others to repeat, as text in a column of
+    /// text.
     fn value(rng: &mut Rng, column: usize, spacing: i64) -> Datum {
         let number = i64::try_from(rng.below(40)).unwrap() - 10;
-        if column == MIXED && rng.below(3) == 0 {
+        if column >= TEXT {
             return Datum::Text(number.to_string().into());
         }
         Datum::Int(number * spacing)
@@ -346,7 +323,7 @@ mod tests {
     /// as a keyed cell moves into a bound one.
     fn absorb(followed: &mut Followed, rng: &mut Rng) {
         let (to, from) = (place(rng), place(rng));
-        if to.column == from.column {
+        if to.column == from.column || (to.column < TEXT) != (from.column < TEXT) {
             return;
         }
         let (state, source) = pair(&mut followed.columns, to.column, from.column);
@@ -368,7 +345,7 @@ mod tests {
         }
     }
 
-    /// Puts `FLOOD` text values into a cell of the mixed column, then
+    /// Puts `FLOOD` text values into a cell of the first text column, then
     /// takes them out in a random order. The map grows past the room it
     /// keeps, and must give the room back as the values go.
     fn flood(followed: &mut Followed, rng: &mut Rng) {
@@ -376,16 +353,16 @@ mod tests {
         let mut values = Vec::with_capacity(FLOOD);
         for value in 0..FLOOD {
             let datum = Datum::Text(format!("flood {value}").into());
-            followed.columns[MIXED].add(cell, &datum);
-            *followed.reference[MIXED][cell]
+            followed.columns[TEXT].add(cell, &datum);
+            *followed.reference[TEXT][cell]
                 .entry(datum.clone())
                 .or_default() += 1;
             values.push(datum);
         }
         while !values.is_empty() {
             let datum = values.swap_remove(rng.position_below(values.len()));
-            followed.columns[MIXED].remove(cell, 1, &datum).unwrap();
-            take_from(&mut followed.reference[MIXED][cell], &datum, 1);
+            followed.columns[TEXT].remove(cell, 1, &datum).unwrap();
+            take_from(&mut followed.reference[TEXT][cell], &datum, 1);
             assert_room(followed);
         }
     }
@@ -417,9 +394,10 @@ mod tests {
         cells.push(BTreeMap::new());
     }
 
-    /// Asks the count and sum of the distinct values of each group, the
-    /// cells put in groups at random, against a set of every value.
-    fn ask(followed: &Followed, rng: &mut Rng) {
+    /// Asks the count and sum of the distinct values of each group in
+    /// `columns`, all of one kind, the cells put in groups at random,
+    /// against a set of every value.
+    fn ask(followed: &Followed, columns: Range<usize>, rng: &mut Rng) {
         let column_name = Identifier::new("x").unwrap();
         let counted = Aggregate::CountDistinct(column_name.clone());
         let summed = Aggregate::SumDistinct(column_name);
@@ -429,7 +407,7 @@ mod tests {
         sums.grow(GROUPS);
         let rows = Counts::Zero(CELLS);
         let mut expected = vec![BTreeSet::new(); GROUPS];
-        for column in 0..COLUMNS {
+        for column in columns {
             let mut groups = Vec::with_capacity(CELLS);
             for cell in 0..CELLS {
                 let group = rng.position_below(GROUPS);
@@ -447,8 +425,8 @@ mod tests {
     }
 
     /// What `sum(DISTINCT x)` gives over `values`: the numbers added,
-    /// null with no value. A sum reads only columns of numbers, so the
-    /// text of the mixed column adds nothing.
+    /// null with no value. A sum reads only columns of numbers, so text
+    /// adds nothing.
     fn sum_of(values: &BTreeSet<&Datum>) -> Value {
         if values.is_empty() {
             return Value::Null;
@@ -482,7 +460,8 @@ mod tests {
                     _ => replace(&mut followed, &mut rng),
                 }
                 assert_room(&followed);
-                ask(&followed, &mut rng);
+                ask(&followed, 0..TEXT, &mut rng);
+                ask(&followed, TEXT..COLUMNS, &mut rng);
             }
         }
     }

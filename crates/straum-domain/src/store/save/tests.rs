@@ -31,6 +31,11 @@ fn trip_type(column: &str) -> ColumnType {
 /// values, a null-time bucket, a dim key with two rows, bound cells and a
 /// horizon.
 fn golden() -> Store {
+    store_of(golden_rows())
+}
+
+/// The golden store with the trips `rows` in place of its own.
+fn store_of(rows: Vec<Vec<(&'static str, Datum)>>) -> Store {
     let spec = spec();
     let columns = spec.fact("trips").expect("the trips").columns();
     let mut store = Store::new(spec);
@@ -49,7 +54,7 @@ fn golden() -> Store {
     ] {
         store.add_row("zones", &[key, borough]).unwrap();
     }
-    for values in golden_rows() {
+    for values in rows {
         store.add_row("trips", &row(&columns, &values)).unwrap();
     }
     store.advance(AT + i64::from(HOUR));
@@ -205,7 +210,15 @@ fn the_same_state_gives_the_same_bytes() {
 
 #[test]
 fn a_decoded_store_answers_as_the_encoded_one() {
-    let store = golden();
+    // The golden store counts a number among the riders, which no source
+    // gives and no ask reads. Its bytes are pinned, so that row stays.
+    let mut rows = golden_rows();
+    for (name, value) in rows.iter_mut().flatten() {
+        if *name == "rider" && *value == Datum::Int(5) {
+            *value = Datum::Text("cy".into());
+        }
+    }
+    let store = store_of(rows);
     assert_eq!(store.bound_cells("trips"), Some(8));
     let bytes = bytes(&store);
     let mut decoded = decode(spec(), vec![bytes.clone()]).unwrap();
