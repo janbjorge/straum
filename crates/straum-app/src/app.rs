@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -52,91 +52,6 @@ pub struct Limits {
     pub max_dim_rows: usize,
 }
 
-/// Values that asks and status checks read without taking the store or
-/// progress lock.
-struct Live {
-    /// Readers waiting for the store's read lock, so the writer can yield
-    /// between commits instead of holding a long batch.
-    waiting_readers: AtomicUsize,
-    /// `true` while a stream is applied.
-    has_applied: AtomicBool,
-    /// Last applied LSN, valid when `has_applied` is `true`.
-    applied_lsn: AtomicU64,
-    /// Reference point for `caught_up_nanos`.
-    epoch: Instant,
-    /// `true` while a stream has a lag bound.
-    has_caught_up: AtomicBool,
-    /// Nanoseconds after `epoch` when Straum was last known to be caught up.
-    /// Negative for a time before `epoch`.
-    caught_up_nanos: AtomicI64,
-}
-
-impl Live {
-    fn new() -> Live {
-        Live {
-            waiting_readers: AtomicUsize::new(0),
-            has_applied: AtomicBool::new(false),
-            applied_lsn: AtomicU64::new(0),
-            epoch: Instant::now(),
-            has_caught_up: AtomicBool::new(false),
-            caught_up_nanos: AtomicI64::new(0),
-        }
-    }
-
-    fn applied(&self) -> Option<Lsn> {
-        if !self.has_applied.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(Lsn(self.applied_lsn.load(Ordering::Acquire)))
-    }
-
-    fn caught_up(&self) -> Option<Instant> {
-        if !self.has_caught_up.load(Ordering::Acquire) {
-            return None;
-        }
-        let nanos = self.caught_up_nanos.load(Ordering::Acquire);
-        let offset = Duration::from_nanos(nanos.unsigned_abs());
-        // A negative offset is a save older than the process.
-        let at = if nanos < 0 {
-            self.epoch.checked_sub(offset)
-        } else {
-            self.epoch.checked_add(offset)
-        };
-        Some(at.unwrap_or(self.epoch))
-    }
-
-    fn set_applied(&self, lsn: Lsn) {
-        self.applied_lsn.store(lsn.0, Ordering::Release);
-        self.has_applied.store(true, Ordering::Release);
-    }
-
-    fn set_caught_up(&self, lag: &Lag) {
-        let now = Instant::now();
-        let behind = lag.behind(now);
-        let since_epoch = now.saturating_duration_since(self.epoch);
-        let offset = i128::try_from(since_epoch.as_nanos()).unwrap_or(i128::MAX)
-            - i128::try_from(behind.as_nanos()).unwrap_or(i128::MAX);
-        let nanos = i64::try_from(offset).unwrap_or(if offset < 0 { i64::MIN } else { i64::MAX });
-        self.caught_up_nanos.store(nanos, Ordering::Release);
-        self.has_caught_up.store(true, Ordering::Release);
-    }
-
-    fn clear(&self) {
-        self.has_applied.store(false, Ordering::Release);
-        self.has_caught_up.store(false, Ordering::Release);
-    }
-}
-
-/// Decrements `waiting_readers` once the read lock is acquired or on unwind.
-// Borrows the counter so each read avoids an `Arc` clone.
-struct WaitingReader<'a>(&'a AtomicUsize);
-
-impl Drop for WaitingReader<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
 /// The store as the writer last left it, for asks. Clones share it.
 #[derive(Clone)]
 pub struct App {
@@ -145,8 +60,9 @@ pub struct App {
     /// of the WAL never wait on the store's: a long ask holds it for
     /// reading, and a writer waiting for it holds back every new reader.
     progress: Arc<Mutex<Progress>>,
-    /// Lock-free mirror of applied LSN, caught-up time, and waiting readers.
-    live: Arc<Live>,
+    /// Asks that wait for the store's lock: the writer ends its batch for
+    /// them.
+    waiting_readers: Arc<AtomicUsize>,
     /// What the table loading now has read, counted by the source while
     /// the writer waits on it, so read without a lock.
     pub(crate) counts: Arc<LoadCounts>,
@@ -168,9 +84,6 @@ pub(crate) struct State {
     pub(crate) touched: VecDeque<Touches>,
     /// `touched` holds every commit after this one, up to `applied`.
     pub(crate) floor: Lsn,
-    /// Last Unix second passed to [`Store::advance`], so duplicate or
-    /// earlier commit timestamps skip redundant horizon checks.
-    pub(crate) last_advanced: Option<i64>,
 }
 
 /// What one commit touched of each view.
@@ -327,7 +240,6 @@ impl App {
                 applied: None,
                 touched: VecDeque::with_capacity(TOUCHED_COMMITS),
                 floor: Lsn(0),
-                last_advanced: None,
             })),
             progress: Arc::new(Mutex::new(Progress {
                 last_save: None,
@@ -335,7 +247,7 @@ impl App {
                 following: None,
                 loading: None,
             })),
-            live: Arc::new(Live::new()),
+            waiting_readers: Arc::new(AtomicUsize::new(0)),
             counts: Arc::new(LoadCounts::default()),
             limits,
             memory: MemoryReadings::default(),
@@ -429,9 +341,9 @@ impl App {
     fn answered(&self, read: WindowAnswer, applied: Lsn) -> Answered {
         // Straum never counts as applied what the store lacks, so the time
         // the progress was last caught up is never ahead of the answer.
-        let caught_up = self.live.caught_up().expect(FOLLOWING);
-        let since = Instant::now().saturating_duration_since(caught_up);
-        let as_of = time_ago(since);
+        let as_of = (self.progress().following.as_ref())
+            .expect(FOLLOWING)
+            .as_of();
         Answered {
             answer: read.answer,
             cut: read.cut,
@@ -479,9 +391,13 @@ impl App {
     }
 
     /// Every commit up to here is applied, as [`Status::applied`]. It
-    /// takes no lock, so neither an ask nor a progress update delays it.
+    /// takes only the progress's lock, so no ask delays it.
     pub fn applied(&self) -> Option<Lsn> {
-        self.live.applied()
+        let progress = self.progress();
+        progress
+            .following
+            .as_ref()
+            .map(|following| following.applied)
     }
 
     /// `loading` with what the source has counted of it so far.
@@ -496,28 +412,15 @@ impl App {
     }
 
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.live.waiting_readers.fetch_add(1, Ordering::AcqRel);
-        let waiting = WaitingReader(&self.live.waiting_readers);
-        let guard = self.state.read().expect(POISONED);
-        drop(waiting);
-        guard
+        self.waiting_readers.fetch_add(1, Ordering::AcqRel);
+        let guard = self.state.read();
+        self.waiting_readers.fetch_sub(1, Ordering::Release);
+        guard.expect(POISONED)
     }
 
     /// Whether at least one reader is waiting for the store's read lock.
     pub(crate) fn has_waiting_readers(&self) -> bool {
-        self.live.waiting_readers.load(Ordering::Acquire) > 0
-    }
-
-    pub(crate) fn publish_applied(&self, lsn: Lsn) {
-        self.live.set_applied(lsn);
-    }
-
-    pub(crate) fn publish_caught_up(&self, lag: &Lag) {
-        self.live.set_caught_up(lag);
-    }
-
-    pub(crate) fn clear_live(&self) {
-        self.live.clear();
+        self.waiting_readers.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, State> {
@@ -572,7 +475,7 @@ impl std::error::Error for AnswerError {}
 pub(crate) mod tests {
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
 
     use straum_domain::{Ask, AskError, Cut, Identifier, Instead, Start, Window};
 
@@ -720,10 +623,6 @@ pub(crate) mod tests {
         assert_eq!(app.ask(&count()).unwrap().cut, Cut::whole(1));
     }
 
-    fn time_apart(first: SystemTime, second: SystemTime) -> Duration {
-        (first.duration_since(second)).unwrap_or_else(|earlier| earlier.duration())
-    }
-
     fn one_span(start: i64, end: i64) -> Vec<super::Range<i64>> {
         vec![super::Range { start, end }]
     }
@@ -732,8 +631,6 @@ pub(crate) mod tests {
         let mut state = app.write();
         state.applied = Some(lsn);
         let lag = Lag::new(Instant::now());
-        app.publish_applied(lsn);
-        app.publish_caught_up(&lag);
         app.progress().following = Some(Following {
             applied: lsn,
             committed: None,
@@ -745,58 +642,6 @@ pub(crate) mod tests {
             },
             applying: Applying::starting(Instant::now()),
         });
-    }
-
-    /// `App::applied()` and `App::answered()` take zero mutexes, handle LSN 0,
-    /// and match `status()` before and after lag updates and clear.
-    #[test]
-    fn lock_free_applied_and_answered_match_status_without_taking_progress_lock() {
-        let app = app();
-        assert_eq!(app.applied(), None);
-        assert_eq!(app.live.caught_up(), None);
-
-        // LSN 0 is valid and must not be confused with None.
-        follow_at(&app, Lsn(0));
-        assert_eq!(app.applied(), Some(Lsn(0)));
-
-        // Holding the progress mutex must not block applied() or ask()/answered().
-        let progress_guard = app.progress();
-        assert_eq!(app.applied(), Some(Lsn(0)));
-        let answered = app.ask(&count()).unwrap();
-        assert_eq!(answered.applied, Lsn(0));
-        drop(progress_guard);
-
-        let status = app.status();
-        assert_eq!(status.applied, Some(Lsn(0)));
-        assert!(time_apart(answered.as_of, status.as_of.unwrap()) < Duration::from_millis(20));
-
-        // Advance WAL caught-up time and applied LSN, verify parity again.
-        thread::sleep(Duration::from_millis(30));
-        {
-            let mut state = app.write();
-            state.applied = Some(Lsn(42));
-            app.publish_applied(Lsn(42));
-            let mut progress = app.progress();
-            let following = progress.following.as_mut().unwrap();
-            let wal = Wal {
-                written: Lsn(42),
-                applied: Lsn(42),
-                restart: Lsn(42),
-            };
-            following.applied = Lsn(42);
-            following.lag.read(&wal, Instant::now());
-            app.publish_caught_up(&following.lag);
-        }
-        let after = app.ask(&count()).unwrap();
-        let status_after = app.status();
-        assert_eq!(app.applied(), Some(Lsn(42)));
-        assert_eq!(after.applied, Lsn(42));
-        assert!(after.as_of >= answered.as_of);
-        assert!(time_apart(after.as_of, status_after.as_of.unwrap()) < Duration::from_millis(20));
-
-        app.clear_live();
-        assert_eq!(app.applied(), None);
-        assert_eq!(app.live.caught_up(), None);
     }
 
     /// An ask rejected by the spec fails before acquiring the store's lock.

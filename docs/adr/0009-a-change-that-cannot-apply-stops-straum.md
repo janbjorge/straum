@@ -1,6 +1,6 @@
 # ADR-0009: A change that can't apply stops Straum
 
-Status: Accepted 2026-11-10; revised 2026-12-21
+Status: Accepted 2026-11-10; revised 2026-12-25
 
 ## Context
 
@@ -80,9 +80,10 @@ Rejected:
   connection, then gives the error of the stream thread, or else the
   verdict of the watchdog.
 - The writer applies the queued commits of a batch under one lock. The
-  batch ends when the queue is empty or a reading is due. The wait for the
-  lock does not count against the time of that reading. The reading never
-  runs under the lock.
+  batch ends when the queue is empty, when an ask waits, or after 10 ms.
+  The wait for the lock does not count. A reading of the WAL never runs
+  under the lock, so a batch delays it by 10 ms and the rest of one commit
+  at most.
 - The watchdog reads what the slot holds every second on its own
   connection. Past `--max-retained-wal` it shuts the sockets of the
   stream and the load, and has PostgreSQL end the session of the slot each

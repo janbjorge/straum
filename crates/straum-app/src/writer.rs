@@ -60,8 +60,8 @@ pub struct Writer<S> {
     /// When the server's WAL was last read: the time before the reading.
     wal_read_at: Instant,
     /// When the next reading of the WAL falls due: `WAL_EVERY` after the
-    /// last reading ended, so a slow reading leaves time to apply. A batch
-    /// ends later than it by the time that the writer waited for the lock.
+    /// last reading ended, so a slow reading leaves time to apply. It
+    /// starts after the batch that runs then.
     wal_due_at: Instant,
     /// Where the start says what it is doing, line by line.
     report: Report,
@@ -138,7 +138,7 @@ impl State {
     /// it no longer fits, and why. Returns any evicted `Touches` so the
     /// caller can drop it outside the store's write lock.
     fn apply(&mut self, commit: &Commit) -> Result<Option<Touches>, Error> {
-        if let Err(error) = apply_commit(&mut self.store, &mut self.last_advanced, commit) {
+        if let Err(error) = apply_commit(&mut self.store, commit) {
             // The earlier changes of this commit are in the store. Clear
             // the stream before the write guard drops, so an ask waiting
             // on it cannot read them.
@@ -151,20 +151,14 @@ impl State {
 }
 
 /// Applies the commit to every fact and dim of `store`, or names the
-/// first table it no longer fits, and why. Skips `store.advance` when
-/// the commit's second does not move past `last_advanced`.
-fn apply_commit(
-    store: &mut Store,
-    last_advanced: &mut Option<i64>,
-    commit: &Commit,
-) -> Result<(), Error> {
+/// first table it no longer fits, and why.
+fn apply_commit(store: &mut Store, commit: &Commit) -> Result<(), Error> {
     // Before the changes, so a row older than the horizon makes no
     // narrow cell that the next advance would drop. A time far past the
     // clock moves no horizon, because a horizon never moves back.
     let second = unix_seconds(commit.committed);
-    if !ahead_of_clock(second) && !last_advanced.is_some_and(|previous| second <= previous) {
+    if !ahead_of_clock(second) {
         store.advance(second);
-        *last_advanced = Some(second);
     }
     for change in &commit.changes {
         let table = change.table();
@@ -274,8 +268,8 @@ impl<S: Source> Writer<S> {
     /// Loads every table when nothing is loaded yet, else applies the next
     /// commit, waiting for one and reading the server's WAL meanwhile. Under
     /// the same lock, it applies each commit queued after it, until the
-    /// queue is empty or a reading of the WAL is due. The wait for the lock
-    /// does not count, so a long ask delays the reading and not the batch.
+    /// queue is empty, an ask waits or the batch took 10 ms. The wait for
+    /// the lock does not count, so a long ask does not cut the batch.
     /// After an error Straum is not ready and the writer is done: Straum
     /// starts again with a new app and writer, from a new stream. A writer
     /// of [`Writer::reloading`] waits for the next round in place of a
@@ -298,7 +292,6 @@ impl<S: Source> Writer<S> {
             // No state of a failed run is answered from.
             let mut state = self.app.write();
             state.applied = None;
-            self.app.clear_live();
             let mut progress = self.app.progress();
             progress.following = None;
             progress.loading = None;
@@ -399,8 +392,7 @@ impl<S: Source> Writer<S> {
             applied: lsn,
             restart: lsn,
         };
-        let advanced = Some(unix_seconds(save.taken));
-        self.swap(store, lsn, Lag::new(opened), wal, advanced);
+        self.swap(store, lsn, Lag::new(opened), wal);
         if let Some(reload) = &mut self.reload {
             reload.due_at = opened + reload.every;
             reload.taken = Some(save.taken);
@@ -439,10 +431,9 @@ impl<S: Source> Writer<S> {
         // narrow cell, and the load holds only what the store keeps. A
         // snapshot far past the clock moves no horizon, as a commit.
         let second = unix_seconds(at);
-        let advanced = (!ahead_of_clock(second)).then(|| {
+        if !ahead_of_clock(second) {
             store.advance(second);
-            second
-        });
+        }
         for (index, (load, estimate)) in loads.iter().zip(estimates).enumerate() {
             let loading = Loading {
                 table: load.table.clone(),
@@ -464,7 +455,7 @@ impl<S: Source> Writer<S> {
             }
             loaded?;
         }
-        self.follow(store, start, opened, advanced)?;
+        self.follow(store, start, opened)?;
         if let Some(reload) = &mut self.reload {
             reload.taken = Some(at);
         }
@@ -474,30 +465,17 @@ impl<S: Source> Writer<S> {
     /// Swaps `store` in, which holds each commit up to `start` and
     /// nothing written after `opened` that the stream has not given,
     /// and follows the stream from there.
-    fn follow(
-        &mut self,
-        store: Store,
-        start: Lsn,
-        opened: Instant,
-        last_advanced: Option<i64>,
-    ) -> Result<(), Error> {
+    fn follow(&mut self, store: Store, start: Lsn, opened: Instant) -> Result<(), Error> {
         let wal = self.read_wal()?;
         let mut lag = Lag::new(opened);
         lag.read(&wal, self.wal_read_at);
-        self.swap(store, start, lag, wal, last_advanced);
+        self.swap(store, start, lag, wal);
         Ok(())
     }
 
     /// Swaps `store` in at `start`, with `lag` and the reading `wal`,
     /// then drops the old store outside the lock.
-    fn swap(
-        &mut self,
-        mut store: Store,
-        start: Lsn,
-        lag: Lag,
-        wal: Wal,
-        last_advanced: Option<i64>,
-    ) {
+    fn swap(&mut self, mut store: Store, start: Lsn, lag: Lag, wal: Wal) {
         let mut state = self.app.write();
         // The load touched every view before any ask could read it.
         store.take_touched();
@@ -505,9 +483,6 @@ impl<S: Source> Writer<S> {
         state.applied = Some(start);
         state.touched.clear();
         state.floor = start;
-        state.last_advanced = last_advanced;
-        self.app.publish_applied(start);
-        self.app.publish_caught_up(&lag);
         let mut progress = self.app.progress();
         progress.loading = None;
         progress.following = Some(Following {
@@ -661,17 +636,14 @@ impl<S: Source> Writer<S> {
     }
 
     /// Applies `first` and any queued commits under one write lock, up to
-    /// [`APPLY_BUDGET`], the next WAL reading, or a waiting reader. Updates
-    /// progress once for the batch and drops evicted touch records after
-    /// releasing the store lock.
+    /// [`APPLY_BUDGET`] or a waiting reader. Updates progress once for the
+    /// batch and drops evicted touch records after releasing the store lock.
     fn apply_batch(&mut self, first: Commit) -> Result<Lsn, Error> {
         // One wait for the lock applies a batch of queued commits, so a
         // long ask delays a batch and not each commit.
-        let asked = Instant::now();
         let mut evicted = Vec::new();
         let mut state = self.app.write();
         // The wait for the lock is the time of an ask, not of the batch.
-        let due_at = self.wal_due_at + asked.elapsed();
         let batch_deadline = Instant::now() + APPLY_BUDGET;
         let mut commit = first;
         let mut commits: u64 = 0;
@@ -691,11 +663,9 @@ impl<S: Source> Writer<S> {
             changes = changes.saturating_add(change_count);
             last_lsn = commit.lsn;
             last_committed = commit.committed;
-            self.app.publish_applied(last_lsn);
-            let now = Instant::now();
-            // Yield to a waiting reader, once the batch budget ends, or
-            // when a reading of the WAL falls due.
-            if self.app.has_waiting_readers() || now >= batch_deadline || now >= due_at {
+            // Yield to a waiting reader, or once the batch budget ends. The
+            // budget also bounds how late a reading of the WAL starts.
+            if self.app.has_waiting_readers() || Instant::now() >= batch_deadline {
                 break;
             }
             match self.source.next_commit(Duration::ZERO)? {
@@ -795,7 +765,6 @@ impl<S: Source> Writer<S> {
         let mut progress = self.app.progress();
         let following = progress.following();
         following.lag.read(&wal, self.wal_read_at);
-        self.app.publish_caught_up(&following.lag);
         following.wal = wal;
         following.applying.close(self.wal_read_at);
         Ok(())
@@ -1283,19 +1252,25 @@ mod tests {
         }
     }
 
-    /// A reading of the WAL that falls due ends a batch: the reading
-    /// never runs under the store's lock, so a long batch delays it at
-    /// most one commit.
+    /// A batch ends after its time budget, also when a reading of the WAL
+    /// falls due in it. The reading never runs under the store's lock: it
+    /// starts the next step.
     #[test]
-    fn a_due_reading_of_the_wal_ends_a_batch() {
-        let mut source = Queued::of(3);
+    fn a_batch_ends_after_its_budget_and_a_due_reading_follows() {
+        const QUEUED: u64 = 40;
+        let mut source = Queued::of(QUEUED);
         source.pause = WAL_EVERY;
+        source.per_commit = Duration::from_millis(2);
         let mut writer = Writer::new(app(), source);
         writer.step().unwrap();
         let readings = writer.source.readings;
-        assert_eq!(writer.step().unwrap(), Step::Applied(Lsn(2)));
+        let step = writer.step().unwrap();
+        assert!(
+            matches!(step, Step::Applied(end) if end > Lsn(2) && end < Lsn(QUEUED + 1)),
+            "expected a batch of some commits and not all, got {step:?}",
+        );
         assert_eq!(writer.source.readings, readings);
-        assert_eq!(writer.step().unwrap(), Step::Applied(Lsn(4)));
+        writer.step().unwrap();
         assert_eq!(writer.source.readings, readings + 1);
     }
 
@@ -1418,22 +1393,6 @@ mod tests {
         );
     }
 
-    /// Without a waiting reader, a long batch still applies multiple commits
-    /// and yields once `APPLY_BUDGET` expires rather than running for `WAL_EVERY`.
-    #[test]
-    fn a_long_batch_yields_after_the_apply_budget() {
-        const QUEUED: u64 = 40;
-        let mut source = Queued::of(QUEUED);
-        source.per_commit = Duration::from_millis(2);
-        let mut writer = Writer::new(app(), source);
-        writer.step().unwrap();
-        let step = writer.step().unwrap();
-        assert!(
-            matches!(step, Step::Applied(end) if end > Lsn(2) && end < Lsn(QUEUED + 1)),
-            "expected batch > 1 commit and yield after APPLY_BUDGET, got {step:?}",
-        );
-    }
-
     fn retention_spec() -> Spec {
         straum_notation::parse(
             "CREATE VIEW trips AS
@@ -1453,43 +1412,19 @@ mod tests {
         }
     }
 
-    /// `apply_commit` skips `store.advance` on duplicate or earlier timestamps
-    /// and advances only when a commit moves past `last_advanced`.
+    /// A commit moves the horizon forward only. One at an equal or earlier
+    /// time leaves it.
     #[test]
-    fn apply_commit_skips_redundant_advance_and_advances_on_newer_timestamp() {
+    fn a_commit_at_an_earlier_time_moves_no_horizon() {
         const DAY: u64 = 86_400;
         let mut store = Store::new(retention_spec());
-        // Seed `last_advanced` ahead of the store to prove <= skips `store.advance`.
-        let mut last_advanced = Some(100 * i64::try_from(DAY).unwrap());
-        apply_commit(&mut store, &mut last_advanced, &commit_at(1, 10 * DAY)).unwrap();
-        assert_eq!(store.horizons("trips").unwrap()[0].kept_from, None);
-        apply_commit(&mut store, &mut last_advanced, &commit_at(2, 100 * DAY)).unwrap();
-        assert_eq!(store.horizons("trips").unwrap()[0].kept_from, None);
-        // Newer timestamp advances the horizon and updates `last_advanced`.
-        apply_commit(&mut store, &mut last_advanced, &commit_at(3, 101 * DAY)).unwrap();
-        assert_eq!(last_advanced, Some(101 * i64::try_from(DAY).unwrap()));
-        assert_eq!(
-            store.horizons("trips").unwrap()[0].kept_from,
-            Some(100 * i64::try_from(DAY).unwrap())
-        );
-
-        // Normal monotonic sequence from None.
-        let mut fresh = Store::new(retention_spec());
-        let mut fresh_advanced = None;
-        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(1, 10 * DAY)).unwrap();
-        assert_eq!(fresh_advanced, Some(10 * i64::try_from(DAY).unwrap()));
-        assert_eq!(
-            fresh.horizons("trips").unwrap()[0].kept_from,
-            Some(9 * i64::try_from(DAY).unwrap())
-        );
-        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(2, 10 * DAY)).unwrap();
-        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(3, 5 * DAY)).unwrap();
-        assert_eq!(fresh_advanced, Some(10 * i64::try_from(DAY).unwrap()));
-        apply_commit(&mut fresh, &mut fresh_advanced, &commit_at(4, 12 * DAY)).unwrap();
-        assert_eq!(fresh_advanced, Some(12 * i64::try_from(DAY).unwrap()));
-        assert_eq!(
-            fresh.horizons("trips").unwrap()[0].kept_from,
-            Some(11 * i64::try_from(DAY).unwrap())
-        );
+        for (lsn, day, kept_from) in [(1, 10, 9), (2, 10, 9), (3, 5, 9), (4, 12, 11)] {
+            apply_commit(&mut store, &commit_at(lsn, day * DAY)).unwrap();
+            assert_eq!(
+                store.horizons("trips").unwrap()[0].kept_from,
+                Some(kept_from * i64::try_from(DAY).unwrap()),
+                "commit {lsn}"
+            );
+        }
     }
 }

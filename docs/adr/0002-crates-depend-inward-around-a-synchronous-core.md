@@ -1,6 +1,6 @@
 # ADR-0002: Crates depend inward around a synchronous core
 
-Status: Accepted 2026-11-10; revised 2026-12-08
+Status: Accepted 2026-11-10; revised 2026-12-25
 
 ## Context
 
@@ -82,9 +82,9 @@ matters.
   15-minute bucket of the taxi month holds the lock 2.4 to 3.0 s.
   After one wait for the lock, the writer applies every commit that
   the stream has queued. So a long ask delays one batch, not each
-  commit. A batch stops when the queue is empty, or when a reading of
-  the WAL is due, about once a second. The time that the writer waits
-  for the lock does not count, so a long ask moves the reading later.
+  commit. A batch stops when the queue is empty, when an ask waits for
+  the lock, or after 10 ms. The time that the writer waits for the lock
+  does not count, so a long ask does not cut the batch.
   `/readyz` and `/status` don't wait behind it. They read only the
   progress, which the writer never holds while it waits for the
   store's lock.

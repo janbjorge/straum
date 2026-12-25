@@ -7,7 +7,6 @@
 
 use std::error;
 use std::fmt;
-use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::{Duration, SystemTime};
 
@@ -91,42 +90,25 @@ pub struct Estimate {
     pub bytes: u64,
 }
 
-/// Pads a value to its own 64-byte cache line, so concurrent updates
-/// from different threads do not share a line.
-// Generic over the atomic counter type so `LoadCounts` wraps both widths
-// with one definition.
-#[derive(Debug, Default)]
-#[repr(align(64))]
-pub struct CacheLine<T>(T);
-
-impl<T> Deref for CacheLine<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
 /// What a load has read so far. The source counts as it reads; the status
-/// reads it from another thread meanwhile. Each counter sits on its own
-/// cache line to prevent false sharing.
+/// reads it from another thread meanwhile.
 #[derive(Debug)]
 pub struct LoadCounts {
     /// Rows read of the table loading now.
-    pub rows: CacheLine<AtomicU64>,
+    pub rows: AtomicU64,
     /// Bytes of commits the stream holds while the tables load.
-    pub held_bytes: CacheLine<AtomicUsize>,
+    pub held_bytes: AtomicUsize,
     /// The load fails once `rows` passes this, so a dim past
     /// `--max-dim-rows` never fills memory. `u64::MAX` by default.
-    pub max_rows: CacheLine<AtomicU64>,
+    pub max_rows: AtomicU64,
 }
 
 impl Default for LoadCounts {
     fn default() -> LoadCounts {
         LoadCounts {
-            rows: CacheLine::default(),
-            held_bytes: CacheLine::default(),
-            max_rows: CacheLine(AtomicU64::new(u64::MAX)),
+            rows: AtomicU64::new(0),
+            held_bytes: AtomicUsize::new(0),
+            max_rows: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -249,36 +231,12 @@ impl fmt::Display for Lsn {
 
 #[cfg(test)]
 mod tests {
-    use std::mem::{align_of, offset_of, size_of};
-    use std::sync::atomic::Ordering;
-
-    use super::{LoadCounts, Lsn};
+    use super::Lsn;
 
     #[test]
     fn lsn_display() {
         assert_eq!(Lsn(0x16_B374_D848).to_string(), "16/B374D848");
         assert_eq!(Lsn(0x1_0000_0000).to_string(), "1/0");
         assert_eq!(Lsn(0).to_string(), "0/0");
-    }
-
-    #[test]
-    fn load_counts_sits_on_separate_cache_lines_and_counts_accurately() {
-        assert!(size_of::<LoadCounts>() >= 128);
-        assert!(align_of::<LoadCounts>() >= 64);
-        assert!(offset_of!(LoadCounts, held_bytes).abs_diff(offset_of!(LoadCounts, rows)) >= 64);
-
-        let counts = LoadCounts::default();
-        assert_eq!(counts.rows.load(Ordering::Relaxed), 0);
-        assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 0);
-        assert_eq!(counts.max_rows.load(Ordering::Relaxed), u64::MAX);
-
-        counts.rows.fetch_add(42, Ordering::Relaxed);
-        counts.held_bytes.store(1_024, Ordering::Relaxed);
-        assert_eq!(counts.rows.load(Ordering::Relaxed), 42);
-        assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 1_024);
-
-        counts.rows.store(0, Ordering::Relaxed);
-        assert_eq!(counts.rows.load(Ordering::Relaxed), 0);
-        assert_eq!(counts.held_bytes.load(Ordering::Relaxed), 1_024);
     }
 }
