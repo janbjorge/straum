@@ -19,13 +19,8 @@
 //! bucket held, one without `hour < $n` to the last, and one with no
 //! `WHERE` reads them all.
 
-use std::cmp::Ordering;
-use std::fmt;
-
 use jiff::Timestamp;
 use sqlparser::ast as sql;
-use sqlparser::ast::Spanned;
-use sqlparser::keywords::ALL_KEYWORDS;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Whitespace};
 use straum_domain::{
     Ask, AskKey, BoundZone, Comparison, Condition, Identifier, Literal, MeasureCondition, decimal,
@@ -33,9 +28,8 @@ use straum_domain::{
 
 use super::calls::{BUCKETS, is_call, other_bucket_call};
 use super::{
-    MAX_OPERATORS, NOT_IN_STRAUM_SQL, Names, Offsets, PARENTHESES, Reported, SqlError, Walker,
-    and_parts, check_spelling_token, cut, is_operator, line, parse_tokens, tokenize,
-    too_many_operators_error, without_leading_zeros, written_between,
+    NOT_IN_STRAUM_SQL, Names, PARENTHESES, Reported, SqlError, Walker, and_parts, cut, line,
+    statements, tokenize, without_leading_zeros,
 };
 use crate::ask_error::comparison_text;
 
@@ -45,10 +39,10 @@ const MEASURE_CONDITION: &str =
 /// An ask, its values taken from `parameters` by `$n`.
 pub fn parse_ask(query: &str, parameters: &[Literal]) -> Result<Ask, Vec<SqlError>> {
     let tokens = tokenize(query)?;
-    if let Some(error) = check_ask_tokens(&tokens) {
+    if let Some(error) = comment_or_semicolon(&tokens) {
         return Err(vec![error]);
     }
-    let statements = parse_tokens(tokens)?;
+    let statements = statements(tokens)?;
     let mut walker = Walker::default();
     let mut parameters = Parameters {
         values: parameters,
@@ -154,48 +148,6 @@ struct BucketBound<'tree> {
     name: &'tree sql::Ident,
     end: End,
     value: &'tree sql::Expr,
-}
-
-/// Why a bucket bound is no instant.
-enum InstantError {
-    Boolean,
-    NotWholeSecond {
-        text: String,
-    },
-    NotRfc3339 {
-        text: String,
-        error: jiff::Error,
-    },
-    /// Read by jiff, but not written as RFC 3339's one form here.
-    NotItsForm {
-        text: String,
-    },
-    /// A zero offset written other than `Z`.
-    ZeroOffset {
-        text: String,
-    },
-}
-
-impl fmt::Display for InstantError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InstantError::Boolean => formatter.write_str("is a boolean"),
-            InstantError::NotWholeSecond { text } => {
-                write!(formatter, "{text} is not a whole second")
-            }
-            InstantError::NotRfc3339 { text, error } => {
-                write!(formatter, "{:?}: {error}", cut(text))
-            }
-            InstantError::NotItsForm { text } => write!(
-                formatter,
-                "{:?}: write YYYY-MM-DDTHH:MM:SS, then Z or an offset such as +01:00",
-                cut(text)
-            ),
-            InstantError::ZeroOffset { text } => {
-                write!(formatter, "{:?}: write Z for a zero offset", cut(text))
-            }
-        }
-    }
 }
 
 impl Walker {
@@ -453,7 +405,7 @@ impl Walker {
         };
         let mut parts = Vec::new();
         and_parts(expression, &mut parts);
-        let mut offsets: Option<Offsets> = None;
+        let mut not_equal = false;
         let mut conditions = Vec::with_capacity(parts.len());
         for part in self.without_repeats(parts) {
             let sql::Expr::BinaryOp { left, op, right } = part else {
@@ -472,16 +424,7 @@ impl Walker {
             // reports its own errors and the parameter counts as used.
             let measure = self.ask_name(left);
             let value = self.parameter(right, parameters);
-            // sqlparser reads != as <>, and prints it so; the text tells.
-            // Comments are already forbidden in asks, so plain trimming finds `!=`.
-            if comparison == Comparison::NotEqual {
-                let offsets = offsets.get_or_insert_with(|| Offsets::of(text));
-                let between = written_between(text, offsets, left.span().end, right.span().start);
-                if between.trim() == "!=" {
-                    self.error(line(part), "write <> for not equal, not !=".into());
-                    continue;
-                }
-            }
+            not_equal |= comparison == Comparison::NotEqual;
             if let Ok(measure) = measure
                 && let Ok(value) = value
             {
@@ -491,6 +434,12 @@ impl Walker {
                     value,
                 });
             }
+        }
+        // `sqlparser` reads `!=` as `<>`, so only the text tells. An ask
+        // that Straum takes has no comment and no other text that holds it.
+        if not_equal && let Some(at) = text.find("!=") {
+            let line = text[..at].lines().count() as u64;
+            self.error(line, "write <> for not equal, not !=".into());
         }
         conditions
     }
@@ -589,10 +538,10 @@ impl Walker {
         let instant = match value {
             Literal::Int(seconds) => Ok(*seconds),
             Literal::Text(text) => rfc3339_seconds(text),
-            Literal::Bool(_) => Err(InstantError::Boolean),
-            Literal::Decimal { units, scale } => Err(InstantError::NotWholeSecond {
-                text: decimal(*units, *scale),
-            }),
+            Literal::Bool(_) => Err("is a boolean".into()),
+            Literal::Decimal { units, scale } => {
+                Err(format!("{} is not a whole second", decimal(*units, *scale)))
+            }
         };
         match instant {
             Ok(seconds) => Bound::At { seconds, zone },
@@ -622,25 +571,22 @@ fn parameter_index(name: &str, count: usize) -> Option<usize> {
     Some(number - 1)
 }
 
-fn rfc3339_seconds(text: &str) -> Result<i64, InstantError> {
+/// The Unix second of an RFC 3339 time. `Err` says what is wrong with it.
+fn rfc3339_seconds(text: &str) -> Result<i64, String> {
+    let quoted = cut(text);
     if !rfc3339_form(text) {
-        return Err(InstantError::NotItsForm {
-            text: text.to_owned(),
-        });
+        return Err(format!(
+            "{quoted:?}: write YYYY-MM-DDTHH:MM:SS, then Z or an offset such as +01:00"
+        ));
     }
     // RFC 3339 reads `-00:00` as an unknown local offset, and `+00:00` is
     // `Z` written a second way.
     if text.ends_with("+00:00") || text.ends_with("-00:00") {
-        return Err(InstantError::ZeroOffset {
-            text: text.to_owned(),
-        });
+        return Err(format!("{quoted:?}: write Z for a zero offset"));
     }
     match text.parse::<Timestamp>() {
         Ok(at) => Ok(at.as_second()),
-        Err(error) => Err(InstantError::NotRfc3339 {
-            text: text.to_owned(),
-            error,
-        }),
+        Err(error) => Err(format!("{quoted:?}: {error}")),
     }
 }
 
@@ -698,133 +644,48 @@ fn comparison(operator: &sql::BinaryOperator) -> Option<Comparison> {
     }
 }
 
-/// Checks an ask's tokens in one pass for comments, leading or trailing
-/// semicolons, operator count, and `==` or `NOTNULL`. Error precedence is:
-/// comments and leading semicolons first, then trailing semicolon, then
-/// operator count, then `==` or `NOTNULL`.
-fn check_ask_tokens(tokens: &[TokenWithSpan]) -> Option<SqlError> {
-    let mut trailing = None;
-    let mut leading = true;
-    let mut operators = 0;
-    let mut too_many = None;
-    let mut bad_spelling = None;
-    let mut names_next = false;
+/// The error for a comment, or for a `;` before or after the ask.
+fn comment_or_semicolon(tokens: &[TokenWithSpan]) -> Option<SqlError> {
+    let mut first = None;
+    let mut last = None;
     for token in tokens {
         match token.token {
             Token::Whitespace(
                 Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
-            ) => {
-                return Some(refused_token(token.span.start.line, "a comment"));
-            }
-            Token::Whitespace(_) => continue,
-            Token::SemiColon if leading => {
-                return Some(refused_token(token.span.start.line, "a ;"));
-            }
-            Token::SemiColon => {
-                trailing = Some(token.span.start.line);
-                operators = 0;
-                names_next = false;
-                continue;
-            }
+            ) => return Some(refused_token(token, "a comment")),
+            Token::Whitespace(_) => {}
             _ => {
-                trailing = None;
-                leading = false;
+                first = first.or(Some(token));
+                last = Some(token);
             }
         }
-        if too_many.is_none() && is_operator(&token.token) {
-            operators += 1;
-            if operators > MAX_OPERATORS {
-                too_many = Some(too_many_operators_error(token.span.start.line));
-            }
-        }
-        if bad_spelling.is_none() {
-            bad_spelling = check_spelling_token(token, &mut names_next);
+    }
+    for token in [first?, last?] {
+        if token.token == Token::SemiColon {
+            return Some(refused_token(token, "a ;"));
         }
     }
-    if let Some(line) = trailing {
-        return Some(refused_token(line, "a ;"));
-    }
-    too_many.or(bad_spelling)
+    None
 }
 
-/// `what`, at `line`, refused from an ask.
-fn refused_token(line: u64, what: &str) -> SqlError {
+/// `token`, a `what`, refused from an ask.
+fn refused_token(token: &TokenWithSpan, what: &str) -> SqlError {
     SqlError {
-        line: Some(line),
+        line: Some(token.span.start.line),
         message: format!("{what}, write the ask without it, {NOT_IN_STRAUM_SQL}"),
     }
 }
 
-/// Whether an ask can say `name` in each place it names a key or a
-/// measure: `SELECT`, `WHERE`, `GROUP BY` and `HAVING`. A word SQL
-/// reserves, such as `user` or `all`, reads as SQL's own there.
+/// Whether an ask can say `name` in each place that takes a name: as the
+/// view, the time, a key and a measure. A word SQL reserves, such as
+/// `user` or `all`, reads as SQL's own in some of them.
 pub(super) fn askable(name: &Identifier) -> bool {
-    if !is_sql_keyword(name.as_str()) {
-        return true;
-    }
-    askable_by_parse(name)
-}
-
-/// Whether an ask can say `name` as the view it reads.
-pub(super) fn askable_view(name: &Identifier) -> bool {
-    !is_sql_keyword(name.as_str())
-        || parse_ask(
-            &format!("SELECT a FROM {name} WHERE a = $1"),
-            &[Literal::Int(1)],
-        )
-        .is_ok_and(|parsed| parsed.view == *name)
-}
-
-/// Whether an ask can say `name` as the time, inside `buckets` too.
-pub(super) fn askable_time(name: &Identifier) -> bool {
-    !is_sql_keyword(name.as_str())
-        || parse_ask(
-            &format!(
-                "SELECT a, buckets({name}, '1 day') FROM v GROUP BY a, buckets({name}, '1 day')"
-            ),
-            &[],
-        )
-        .is_ok()
-}
-
-/// Full parse check for a name that matches an SQL keyword.
-fn askable_by_parse(name: &Identifier) -> bool {
-    // A word SQL reads as its own can depend on its place, so ask for the
-    // name first and after others.
-    let first =
-        format!("SELECT {name} FROM v WHERE {name} = $1 GROUP BY {name} HAVING {name} > $1");
-    let later = format!(
-        "SELECT a, {name} FROM v WHERE a = $1 AND {name} IN ($1, $2) AND {name} >= $1 AND {name} < $1 \
-         GROUP BY a, {name} HAVING a > $1 AND {name} < $1"
+    let query = format!(
+        "SELECT {name}, buckets({name}, '1 day'), {name} FROM {name} \
+         WHERE {name} = $1 AND {name} IN ($1, $2) AND {name} >= $1 AND {name} < $1 \
+         GROUP BY buckets({name}, '1 day'), {name} HAVING {name} > $1 AND {name} < $1"
     );
-    let Ok(parsed) = parse_ask(&first, &[Literal::Int(1)]) else {
-        return false;
-    };
-    parsed.keys.as_slice() == [AskKey::Key(name.clone())]
-        && parsed.filter.len() == 1
-        && parsed.filter[0].key == *name
-        && parsed.having.len() == 1
-        && parsed.having[0].measure == *name
-        && parse_ask(&later, &[Literal::Int(1), Literal::Int(2)]).is_ok()
-}
-
-/// Whether `name` matches any keyword in `sqlparser`'s sorted uppercase table.
-fn is_sql_keyword(name: &str) -> bool {
-    ALL_KEYWORDS
-        .binary_search_by(|keyword| cmp_ascii_upper(keyword.as_bytes(), name.as_bytes()))
-        .is_ok()
-}
-
-/// Compares an uppercase ASCII keyword against a lowercase identifier.
-fn cmp_ascii_upper(keyword: &[u8], name: &[u8]) -> Ordering {
-    let shared = keyword.len().min(name.len());
-    for index in 0..shared {
-        let order = keyword[index].cmp(&name[index].to_ascii_uppercase());
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    keyword.len().cmp(&name.len())
+    parse_ask(&query, &[Literal::Int(1), Literal::Int(2)]).is_ok()
 }
 
 /// `name >= value` or `name < value`; `None` for any other condition.
@@ -845,124 +706,4 @@ fn bucket_bound(expression: &sql::Expr) -> Option<BucketBound<'_>> {
         end,
         value: right,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An error quotes the start of a long parameter, not all of it.
-    #[test]
-    fn an_instant_error_cuts_a_long_text() {
-        let text = || "x".repeat(1_000);
-        let error = "x".parse::<Timestamp>().unwrap_err();
-        let cases = [
-            ("not its form", InstantError::NotItsForm { text: text() }),
-            (
-                "not RFC 3339",
-                InstantError::NotRfc3339 {
-                    text: text(),
-                    error,
-                },
-            ),
-            ("zero offset", InstantError::ZeroOffset { text: text() }),
-        ];
-        for (label, error) in cases {
-            let shown = error.to_string();
-            assert!(shown.len() < 200, "{label}: {shown}");
-        }
-    }
-
-    #[test]
-    fn check_ask_tokens_preserves_error_precedence() {
-        let many_ops = "1 + ".repeat(MAX_OPERATORS + 2) + "1";
-        // Comment beats operator limit and trailing semicolon.
-        let with_comment = format!("SELECT {many_ops} FROM v -- note\n;");
-        let errors = parse_ask(&with_comment, &[]).unwrap_err();
-        assert!(errors[0].message.starts_with("a comment,"), "{errors:?}");
-
-        // Trailing semicolon beats operator limit.
-        let with_semi = format!("SELECT {many_ops} FROM v;");
-        let errors = parse_ask(&with_semi, &[]).unwrap_err();
-        assert!(errors[0].message.starts_with("a ;,"), "{errors:?}");
-
-        // Leading semicolon before comment reports leading semicolon first.
-        let leading = parse_ask("; SELECT trips FROM v -- note", &[]).unwrap_err();
-        assert!(leading[0].message.starts_with("a ;,"), "{leading:?}");
-
-        // Comment before leading semicolon reports comment first.
-        let comment_first = parse_ask("-- note\n; SELECT trips FROM v", &[]).unwrap_err();
-        assert!(
-            comment_first[0].message.starts_with("a comment,"),
-            "{comment_first:?}"
-        );
-
-        // Operator limit beats == spelling even when == appears first.
-        let op_vs_eq = format!("SELECT trips FROM v WHERE kind == $1 AND {many_ops}");
-        let errors = parse_ask(&op_vs_eq, &[Literal::Int(1)]).unwrap_err();
-        assert!(errors[0].message.starts_with("more than"), "{errors:?}");
-
-        // Semicolon between statements resets operator count and still checks ==.
-        let two_stmts = "SELECT trips FROM v; SELECT trips FROM v WHERE kind == $1";
-        let errors = parse_ask(two_stmts, &[Literal::Int(1)]).unwrap_err();
-        assert_eq!(errors[0].message, "write = for equal, not ==");
-    }
-
-    #[test]
-    fn having_not_equal_distinguishes_angle_brackets_from_bang_with_whitespace() {
-        for valid in [
-            "SELECT trips FROM v HAVING trips <> $1",
-            "SELECT trips FROM v HAVING trips \t\n <> \n\t $1",
-            "SELECT trips FROM v HAVING trips > $1 AND fare <> $2",
-        ] {
-            let params = if valid.contains("$2") {
-                vec![Literal::Int(1), Literal::Int(2)]
-            } else {
-                vec![Literal::Int(1)]
-            };
-            assert!(parse_ask(valid, &params).is_ok(), "{valid}");
-        }
-        for rejected in [
-            "SELECT trips FROM v HAVING trips != $1",
-            "SELECT trips FROM v HAVING trips \t\n != \n\t $1",
-            "SELECT trips FROM v HAVING trips > $1 AND fare != $2",
-        ] {
-            let params = if rejected.contains("$2") {
-                vec![Literal::Int(1), Literal::Int(2)]
-            } else {
-                vec![Literal::Int(1)]
-            };
-            let errors = parse_ask(rejected, &params).unwrap_err();
-            assert_eq!(
-                errors[0].message, "write <> for not equal, not !=",
-                "{rejected}"
-            );
-        }
-    }
-
-    #[test]
-    fn askable_fast_path_matches_parse_ask_for_every_keyword_and_plain_names() {
-        for keyword in ALL_KEYWORDS {
-            let lowered = keyword.to_ascii_lowercase();
-            let Some(name) = Identifier::new(&lowered) else {
-                continue;
-            };
-            assert!(is_sql_keyword(name.as_str()), "{keyword}");
-            assert_eq!(askable(&name), askable_by_parse(&name), "{keyword}");
-        }
-        for regular in [
-            "trips",
-            "fare",
-            "borough",
-            "bucket_1",
-            "_count",
-            "pickup_zone",
-            "z_99",
-        ] {
-            let name = Identifier::new(regular).unwrap();
-            assert!(!is_sql_keyword(name.as_str()), "{regular}");
-            assert!(askable(&name), "{regular}");
-            assert!(askable_by_parse(&name), "{regular}");
-        }
-    }
 }

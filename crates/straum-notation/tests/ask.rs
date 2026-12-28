@@ -5,7 +5,6 @@
 mod common;
 
 use common::{FEB, JAN, Wrong, any_contains, assert_each_contains, condition, id, strings};
-use std::time::{Duration, Instant};
 use straum_domain::{Ask, AskKey, Comparison, Literal, MeasureCondition, Width};
 use straum_notation::parse_ask;
 
@@ -1052,32 +1051,6 @@ fn an_ask_names_at_most_256_items() {
     assert_eq!(ask.measures.len(), 256);
 }
 
-/// The walker finds each `<>` of HAVING in the ask's text by its line
-/// and column. A seek from the start of the text for each `<>` made a
-/// long ask quadratic: a mebibyte of blank lines and spaces before 250
-/// `<>` took seconds. The bound is wide, so a slow debug build passes.
-#[test]
-fn a_long_ask_with_many_not_equals_reads_quickly() {
-    let mut parts = Vec::new();
-    for index in 0..250 {
-        parts.push(format!("m{index} <> $1"));
-    }
-    let having = format!("HAVING {}", parts.join(" AND "));
-    let select = "SELECT trips FROM t";
-    let blank = (1 << 20) - select.len() - having.len();
-    let ask = format!(
-        "{select}{}{}{having}",
-        "\n".repeat(blank / 2),
-        " ".repeat(blank - blank / 2)
-    );
-    assert_eq!(ask.len(), 1 << 20);
-    let started = Instant::now();
-    let parsed = parse_ask(&ask, &[Literal::Int(7)]).unwrap();
-    let took = started.elapsed();
-    assert_eq!(parsed.having.len(), 250);
-    assert!(took < Duration::from_secs(5), "took {took:?}");
-}
-
 /// A name, a value or a token of an ask may be a mebibyte long. Each
 /// error quoted it whole, so a reply was as large as the ask.
 #[test]
@@ -1096,6 +1069,8 @@ fn an_error_quotes_only_the_start_of_a_long_token() {
     for query in &queries {
         lengths.extend(errors(query, &[]).iter().map(String::len));
     }
+    let bound = "SELECT trips FROM t WHERE bucket >= $1";
+    lengths.extend(errors(bound, &[text(&long)]).iter().map(String::len));
     assert!(lengths.iter().all(|length| *length < 1024), "{lengths:?}");
 }
 

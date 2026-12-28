@@ -908,99 +908,45 @@ fn rare_clauses_are_rejected_by_name() {
     ]);
 }
 
-/// A key or measure an ask could not name is refused where the view
-/// names it: these words read as SQL's own in an ask. Names that only
-/// look like SQL's stay.
+/// A word that SQL reads as its own in some place of an ask is refused as
+/// the name of a view, its time, a key or a measure. Other keywords stay.
 #[test]
-fn a_name_no_ask_can_say_is_refused() {
+fn a_name_an_ask_can_not_say_everywhere_is_refused() {
     let reserved = [
-        "top",
         "all",
-        "distinct",
-        "user",
-        "not",
-        "null",
-        "true",
-        "false",
-        "interval",
+        "any",
         "current_date",
-        "current_time",
+        "distinct",
         "from",
-        "exists",
-        "trim",
+        "interval",
+        "null",
+        "on",
+        "returning",
+        "table",
+        "true",
+        "user",
+        "where",
     ];
+    let named = |word: &str| {
+        [
+            base("VIEW t AS", &format!("VIEW {word} AS")),
+            base("AS bucket,", &format!("AS {word},")),
+            base("f.a AS a,", &format!("f.a AS {word},")),
+            base("count(*) AS n", &format!("count(*) AS {word}")),
+        ]
+    };
     for word in reserved {
-        for (from, to) in [
-            ("f.a AS a,", format!("f.a AS {word},")),
-            ("count(*) AS n", format!("count(*) AS {word}")),
-        ] {
-            let view = base(from, &to);
+        let message = format!("{word} is a word SQL reserves in an ask; name it otherwise");
+        for view in named(word) {
             let errors = sql_errors(&view);
-            let message = format!("{word} is a word SQL reserves, so no ask could name it");
             assert!(any_message(&errors, None, &message), "{view}: {errors:?}");
         }
     }
-    // `name` is BASE's own.
     for word in [
-        "count", "sum", "type", "kind", "key", "value", "user_id", "date",
+        "count", "date", "day", "end", "hour", "level", "time", "value",
     ] {
-        let view = base("f.a AS a,", &format!("f.a AS {word},"));
-        assert!(parse(&view).is_ok(), "{view}: {:?}", parse(&view));
-    }
-}
-
-/// A name SQL reads as its own in some places only, or as the view an ask
-/// reads, is refused too.
-#[test]
-fn a_name_an_ask_can_say_only_in_some_places_is_refused() {
-    let message = |word| format!("{word} is a word SQL reserves, so no ask could name it");
-    for word in ["any", "some"] {
-        let view = base("f.a AS a,", &format!("f.a AS {word},"));
-        let errors = sql_errors(&view);
-        assert!(
-            any_message(&errors, None, &message(word)),
-            "{view}: {errors:?}"
-        );
-    }
-    // `returning` reads as SQL's own only inside `buckets`, as the time.
-    let view = base("count(*) AS n", "count(*) AS returning");
-    assert!(parse(&view).is_ok(), "{view}: {:?}", parse(&view));
-    let view = base("AS bucket,", "AS returning,");
-    let errors = sql_errors(&view);
-    assert!(
-        any_message(&errors, None, &message("returning")),
-        "{view}: {errors:?}"
-    );
-    for word in ["limit", "where", "table", "on"] {
-        let view = base("VIEW t AS", &format!("VIEW {word} AS"));
-        let errors = sql_errors(&view);
-        assert!(
-            any_message(&errors, None, &message(word)),
-            "{view}: {errors:?}"
-        );
-    }
-    for word in [
-        "year",
-        "month",
-        "day",
-        "hour",
-        "time",
-        "timestamp",
-        "level",
-        "status",
-        "region",
-        "name",
-        "zone",
-        "start",
-        "end",
-        "usage",
-        "events",
-        "action",
-        "source",
-        "number",
-    ] {
-        let view = base("f.a AS a,", &format!("f.a AS {word},"));
-        let parsed = parse(&view);
-        assert!(parsed.is_ok() || word == "name", "{view}: {parsed:?}");
+        for view in named(word) {
+            assert!(parse(&view).is_ok(), "{view}: {:?}", parse(&view));
+        }
     }
 }

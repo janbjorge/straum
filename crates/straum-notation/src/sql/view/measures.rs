@@ -29,13 +29,6 @@ enum Over {
     Column(fn(Identifier) -> Aggregate),
 }
 
-/// A fraction's digits before and after its point.
-// Two slices of the fraction as written, so nothing is copied.
-struct Decimal<'text> {
-    whole: &'text str,
-    places: &'text str,
-}
-
 impl Walker {
     /// A measure item: an aggregate `AS` its name.
     pub(super) fn measure(
@@ -64,7 +57,7 @@ impl Walker {
         function: &sql::Function,
         alias: &sql::Ident,
     ) -> Result<Time, Reported> {
-        let name = self.read_time_name(alias);
+        let name = self.read_output_name(alias);
         let at = line(function);
         let arguments = self.buckets_arguments(function)?;
         let [
@@ -335,7 +328,7 @@ impl Walker {
     fn fraction(&mut self, expression: &sql::Expr) -> Result<Fraction, Reported> {
         let at = line(expression);
         let text = written_digits(expression).unwrap_or_default();
-        let Decimal { whole, places } = split_decimal(text);
+        let (whole, places) = text.split_once('.').unwrap_or((text, ""));
         if !is_digits_nonempty(whole)
             || !(places.is_empty() || is_digits_nonempty(places))
             || text.ends_with('.')
@@ -343,49 +336,26 @@ impl Walker {
             self.refuse(at, "fraction, write a number from 0 to 1,", expression);
             return Err(Reported);
         }
-        let shortest = shortest_decimal(whole, places);
-        let Some(fraction) = fraction_of(shortest.whole, shortest.places) else {
+        let places = places.trim_end_matches('0');
+        let Some(fraction) = fraction_of(whole, places) else {
             self.error(
                 at,
                 format!("fraction {text}: write a number from 0 to 1 in at most 19 places"),
             );
             return Err(Reported);
         };
-        let canonical = written_decimal(&shortest);
-        if canonical != text {
-            self.error(at, format!("fraction {text}: write {canonical}"));
+        // A fraction with places is below 1, so only a zero is before them.
+        let shortest = match places {
+            "" if whole.ends_with('1') => "1".to_owned(),
+            "" => "0".to_owned(),
+            places => format!("0.{places}"),
+        };
+        if shortest != text {
+            self.error(at, format!("fraction {text}: write {shortest}"));
             return Err(Reported);
         }
         Ok(fraction)
     }
-}
-
-fn split_decimal(text: &str) -> Decimal<'_> {
-    match text.split_once('.') {
-        Some((whole, places)) => Decimal { whole, places },
-        None => Decimal {
-            whole: text,
-            places: "",
-        },
-    }
-}
-
-/// The decimal without leading zeros before its point or trailing ones
-/// after it, keeping one zero where none would be left: `0.5`, `1`, `0`.
-fn shortest_decimal<'text>(whole: &'text str, places: &'text str) -> Decimal<'text> {
-    let whole = whole.trim_start_matches('0');
-    let whole = if whole.is_empty() { "0" } else { whole };
-    Decimal {
-        whole,
-        places: places.trim_end_matches('0'),
-    }
-}
-
-fn written_decimal(decimal: &Decimal<'_>) -> String {
-    if decimal.places.is_empty() {
-        return decimal.whole.to_owned();
-    }
-    format!("{}.{}", decimal.whole, decimal.places)
 }
 
 fn fraction_of(whole: &str, places: &str) -> Option<Fraction> {

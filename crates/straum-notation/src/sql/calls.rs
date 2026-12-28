@@ -291,36 +291,10 @@ fn parse_width(text: &str) -> Result<Width, String> {
         return Err(WIDTH_FORM.into());
     };
     let width = Width { seconds };
-    if !is_canonical_width(text, count_text, unit_text, name, count, scale, seconds) {
+    if text != width.to_string() {
         return Err(format!("write '{width}'"));
     }
     Ok(width)
-}
-
-/// Whether `text` is already written in the canonical `Width::fmt` form.
-fn is_canonical_width(
-    text: &str,
-    count_text: &str,
-    unit_text: &str,
-    name: &str,
-    count: u32,
-    scale: u32,
-    seconds: u32,
-) -> bool {
-    let one_space = text.len() == count_text.len() + 1 + unit_text.len()
-        && text.as_bytes()[count_text.len()] == b' ';
-    let plural_fits = (count == 1) == (unit_text.len() == name.len());
-    if !one_space || !plural_fits || count_text.starts_with('0') {
-        return false;
-    }
-    let mut largest = scale;
-    for candidate in UNITS {
-        if seconds.is_multiple_of(candidate.seconds) {
-            largest = candidate.seconds;
-            break;
-        }
-    }
-    largest == scale
 }
 
 #[cfg(test)]

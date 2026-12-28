@@ -71,7 +71,13 @@ fn tokenize(text: &str) -> Result<Vec<TokenWithSpan>, Vec<SqlError>> {
         .map_err(|error| parser_error(&ParserError::from(error)))
 }
 
-fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
+fn statements(tokens: Vec<TokenWithSpan>) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
+    if let Some(error) = too_many_operators(&tokens) {
+        return Err(vec![error]);
+    }
+    if let Some(error) = other_operator_spelling(&tokens) {
+        return Err(vec![error]);
+    }
     let dialect = PostgreSqlDialect {};
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let statements = parser
@@ -86,17 +92,6 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<sql::Statement>, Vec<S
         }]);
     }
     Ok(statements)
-}
-
-fn statements(text: &str) -> Result<Vec<sql::Statement>, Vec<SqlError>> {
-    let tokens = tokenize(text)?;
-    if let Some(error) = too_many_operators(&tokens) {
-        return Err(vec![error]);
-    }
-    if let Some(error) = other_operator_spelling(&tokens) {
-        return Err(vec![error]);
-    }
-    parse_tokens(tokens)
 }
 
 /// `sqlparser`'s error, which knows no line of its own. It quotes the
@@ -125,17 +120,6 @@ pub(crate) fn cut(text: &str) -> String {
     }
 }
 
-/// The error when a statement has more than [`MAX_OPERATORS`] operators.
-fn too_many_operators_error(line: u64) -> SqlError {
-    SqlError {
-        line: Some(line),
-        message: format!(
-            "more than {MAX_OPERATORS} operators in one statement; \
-             Straum SQL takes fewer"
-        ),
-    }
-}
-
 /// The error for the first statement of `tokens` with more than
 /// [`MAX_OPERATORS`] operators, at the line of the one past it.
 fn too_many_operators(tokens: &[TokenWithSpan]) -> Option<SqlError> {
@@ -147,34 +131,16 @@ fn too_many_operators(tokens: &[TokenWithSpan]) -> Option<SqlError> {
             operators += 1;
         }
         if operators > MAX_OPERATORS {
-            return Some(too_many_operators_error(token.span.start.line));
+            return Some(SqlError {
+                line: Some(token.span.start.line),
+                message: format!(
+                    "more than {MAX_OPERATORS} operators in one statement; \
+                     Straum SQL takes fewer"
+                ),
+            });
         }
     }
     None
-}
-
-/// Checks one token for `==` or `NOTNULL` and updates whether the next
-/// token is a name (after `.` or `AS`).
-fn check_spelling_token(token: &TokenWithSpan, names_next: &mut bool) -> Option<SqlError> {
-    let message = match &token.token {
-        Token::Whitespace(_) => return None,
-        Token::DoubleEq => "write = for equal, not ==",
-        Token::Word(word) if word.keyword == Keyword::NOTNULL && !*names_next => {
-            "write IS NOT NULL, not NOTNULL"
-        }
-        Token::Word(word) => {
-            *names_next = word.keyword == Keyword::AS;
-            return None;
-        }
-        other => {
-            *names_next = *other == Token::Period;
-            return None;
-        }
-    };
-    Some(SqlError {
-        line: Some(token.span.start.line),
-        message: message.into(),
-    })
 }
 
 /// The error for the first `==` or `NOTNULL` of `tokens`, naming the one
@@ -184,9 +150,26 @@ fn other_operator_spelling(tokens: &[TokenWithSpan]) -> Option<SqlError> {
     // After a `.` or `AS`, PostgreSQL reads `notnull` as a name.
     let mut names_next = false;
     for token in tokens {
-        if let Some(error) = check_spelling_token(token, &mut names_next) {
-            return Some(error);
-        }
+        let (is_not_null, is_as) = match &token.token {
+            Token::Whitespace(_) => continue,
+            Token::Word(word) => (
+                word.keyword == Keyword::NOTNULL,
+                word.keyword == Keyword::AS,
+            ),
+            _ => (false, false),
+        };
+        let message = if token.token == Token::DoubleEq {
+            "write = for equal, not =="
+        } else if is_not_null && !names_next {
+            "write IS NOT NULL, not NOTNULL"
+        } else {
+            names_next = is_as || token.token == Token::Period;
+            continue;
+        };
+        return Some(SqlError {
+            line: Some(token.span.start.line),
+            message: message.into(),
+        });
     }
     None
 }
@@ -404,49 +387,19 @@ impl Walker {
         Err(Reported)
     }
 
-    /// A key's or measure's name, `AS name`, which asks must be able to
-    /// say.
+    /// The name of a time, a key or a measure, `AS name`, which asks must
+    /// be able to say.
     fn read_output_name(&mut self, alias: &sql::Ident) -> Result<Identifier, Reported> {
         let name = self.read_identifier(alias)?;
+        self.askable(alias.span.start.line, name)
+    }
+
+    /// `name`, refused at `at` unless an ask can say it.
+    fn askable(&mut self, at: u64, name: Identifier) -> Result<Identifier, Reported> {
         if !ask::askable(&name) {
             self.error(
-                alias.span.start.line,
-                format!(
-                    "{name} is a word SQL reserves, so no ask could name it; name it otherwise"
-                ),
-            );
-            return Err(Reported);
-        }
-        Ok(name)
-    }
-
-    /// A view's name, which asks must be able to say.
-    fn askable_view_name(
-        &mut self,
-        view: &sql::CreateView,
-        name: Identifier,
-    ) -> Result<Identifier, Reported> {
-        if !ask::askable_view(&name) {
-            self.error(
-                line(&view.name),
-                format!(
-                    "{name} is a word SQL reserves, so no ask could name it; name it otherwise"
-                ),
-            );
-            return Err(Reported);
-        }
-        Ok(name)
-    }
-
-    /// The time's name, which an ask also says inside `buckets`.
-    fn read_time_name(&mut self, alias: &sql::Ident) -> Result<Identifier, Reported> {
-        let name = self.read_output_name(alias)?;
-        if !ask::askable_time(&name) {
-            self.error(
-                alias.span.start.line,
-                format!(
-                    "{name} is a word SQL reserves, so no ask could name it; name it otherwise"
-                ),
+                at,
+                format!("{name} is a word SQL reserves in an ask; name it otherwise"),
             );
             return Err(Reported);
         }
@@ -823,83 +776,26 @@ pub(super) fn has_ascii_uppercase(text: &str) -> bool {
     false
 }
 
-/// The byte offset of each `sqlparser` location in a text. Lines and
-/// columns count from 1, as `sqlparser` counts them, and columns in
-/// characters, not bytes.
-// One pass over the text, then a binary search for each location. A seek
-// from the start of the text for each location made a long ask quadratic.
-pub(super) struct Offsets {
-    /// The character index at which each line starts.
-    line_starts: Vec<usize>,
-    /// A step at the start of the text and after each character of more
-    /// than one byte. Only one-byte characters come between two steps.
-    steps: Vec<Step>,
-    /// The byte length of the text.
-    end: usize,
-}
-
-/// A character index and its byte offset.
-#[derive(Clone, Copy)]
-struct Step {
-    characters: usize,
-    offset: usize,
-}
-
-impl Offsets {
-    pub(super) fn of(text: &str) -> Offsets {
-        let mut line_starts = vec![0];
-        let mut steps = vec![Step {
-            characters: 0,
-            offset: 0,
-        }];
-        for (characters, (offset, character)) in text.char_indices().enumerate() {
-            if character == '\n' {
-                line_starts.push(characters + 1);
-            } else if !character.is_ascii() {
-                steps.push(Step {
-                    characters: characters + 1,
-                    offset: offset + character.len_utf8(),
-                });
-            }
+/// The byte offset in `text` of a `sqlparser` location, or its end past
+/// it. Lines and columns count from 1, and columns count characters.
+fn offset(text: &str, location: Location) -> usize {
+    let mut start = 0;
+    let mut line = 1;
+    for part in text.split_inclusive('\n') {
+        if line >= location.line {
+            break;
         }
-        Offsets {
-            line_starts,
-            steps,
-            end: text.len(),
+        start += part.len();
+        line += 1;
+    }
+    let mut column = 1;
+    for (at, _) in text[start..].char_indices() {
+        if column >= location.column {
+            return start + at;
         }
+        column += 1;
     }
-
-    /// Where `location` is, as a byte offset; the end of the text for a
-    /// location past it.
-    pub(super) fn offset(&self, location: Location) -> usize {
-        let line = usize::try_from(location.line.saturating_sub(1)).unwrap_or(usize::MAX);
-        let Some(&line_start) = self.line_starts.get(line) else {
-            return self.end;
-        };
-        let column = usize::try_from(location.column.saturating_sub(1)).unwrap_or(usize::MAX);
-        let characters = line_start.saturating_add(column);
-        // The first step is at character 0, so one step is at or before.
-        let after = self
-            .steps
-            .partition_point(|step| step.characters <= characters);
-        let step = self.steps[after - 1];
-        let ascii = characters - step.characters;
-        step.offset.saturating_add(ascii).min(self.end)
-    }
-}
-
-/// The text from `start` to `end`, located as sqlparser does.
-// The lifetime says that the text comes from `text`, not from `offsets`.
-pub(super) fn written_between<'text>(
-    text: &'text str,
-    offsets: &Offsets,
-    start: Location,
-    end: Location,
-) -> &'text str {
-    let start = offsets.offset(start);
-    // An end before the start is no text, never a panic.
-    let end = offsets.offset(end).max(start);
-    &text[start..end]
+    text.len()
 }
 
 /// The items printed and joined by `, `.

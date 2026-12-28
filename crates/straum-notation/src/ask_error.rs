@@ -174,21 +174,15 @@ fn write_not_kept(formatter: &mut fmt::Formatter<'_>, width: Width, kept: &[Widt
 }
 
 /// [`AskError::RangeUnaligned`], with the edges on either side, so the
-/// next try needn't work out the grid. Past the last edge `i64` holds,
-/// only the one before; before the first, only the one after.
+/// next try needn't work out the grid.
 fn write_unaligned(formatter: &mut fmt::Formatter<'_>, at: i64, width: Width) -> fmt::Result {
-    write!(formatter, "bound {at} is not on a {width} bucket edge")?;
     let seconds = i64::from(width.seconds);
-    let Some(before) = width.bucket_start(at) else {
-        // Off the grid, `at` is short of the next edge by less than a
-        // width, and that edge is past the earliest `i64`.
-        let after = at + (seconds - at.rem_euclid(seconds));
-        return write!(formatter, "; the nearest after it is {after}");
-    };
-    match before.checked_add(seconds) {
-        Some(after) => write!(formatter, "; the nearest are {before} and {after}"),
-        None => write!(formatter, "; the nearest before it is {before}"),
-    }
+    let before = at.saturating_sub(at.rem_euclid(seconds));
+    let after = before.saturating_add(seconds);
+    write!(
+        formatter,
+        "bound {at} is not on a {width} bucket edge; the nearest are {before} and {after}"
+    )
 }
 
 /// A Unix second as an ask writes a time, RFC 3339 in UTC; as its Unix

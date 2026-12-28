@@ -73,7 +73,7 @@ What the synopsis can't show:
 | Names | The view, the time, a key or a measure needs a name an ask can say, so not a word SQL reserves, such as `user`, `all` or `from`. |
 
 ```text
-line 3: user is a word SQL reserves, so no ask could name it; name it otherwise
+line 3: user is a word SQL reserves in an ask; name it otherwise
 ```
 
 A view over `events` and their `accounts`, with a null-ness key and

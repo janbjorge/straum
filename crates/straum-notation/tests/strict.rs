@@ -672,7 +672,7 @@ fn an_operator_has_one_spelling() {
         (
             "count(*) AS orders",
             "count(*) AS notnull",
-            "line 7: notnull is a word SQL reserves, so no ask could name it; name it otherwise",
+            "line 7: notnull is a word SQL reserves in an ask; name it otherwise",
         ),
     ] {
         assert_eq!(error_lines(&canon(from, to)), [error], "{to}");

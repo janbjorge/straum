@@ -18,8 +18,8 @@ use straum_domain::{
 
 use super::calls::{BUCKETS, is_call, other_bucket_call};
 use super::{
-    Clause, Names, NullTest, Offsets, Reported, SqlError, Walker, and_parts, comma_list, line,
-    statements, without_leading_zeros, written_between, written_digits,
+    Clause, Names, NullTest, Reported, SqlError, Walker, and_parts, comma_list, line, offset,
+    statements, tokenize, without_leading_zeros, written_digits,
 };
 
 mod columns;
@@ -35,8 +35,7 @@ pub(crate) struct Views {
 
 /// Walks a spec's text into its views and their dims.
 pub(crate) fn parse(text: &str) -> Result<Views, Vec<SqlError>> {
-    let statements = statements(text)?;
-    let offsets = Offsets::of(text);
+    let statements = statements(tokenize(text)?)?;
     let mut walker = Walker::default();
     let mut dims = Vec::new();
     let mut facts = Vec::new();
@@ -51,7 +50,7 @@ pub(crate) fn parse(text: &str) -> Result<Views, Vec<SqlError>> {
             walker.refuse(line(statement), "statement", statement);
             continue;
         };
-        if let Ok(fact) = walker.view(view, &mut dims, text, &offsets) {
+        if let Ok(fact) = walker.view(view, &mut dims, text) {
             facts.push(fact);
         }
     }
@@ -143,13 +142,12 @@ impl Walker {
         view: &sql::CreateView,
         dims: &mut Vec<Dim>,
         text: &str,
-        offsets: &Offsets,
     ) -> Result<Fact, Reported> {
         let before = self.met();
         let at = self.view_clauses(view);
         let fact_name = self.bare_name(&view.name, "view");
-        let fact_name = fact_name.and_then(|name| self.askable_view_name(view, name));
-        let body = self.view_body(&view.query, text, offsets);
+        let fact_name = fact_name.and_then(|name| self.askable(line(&view.name), name));
+        let body = self.view_body(&view.query, text);
         let name = fact_name?;
         let body = body?;
         if self.met() > before {
@@ -177,14 +175,9 @@ impl Walker {
         })
     }
 
-    fn view_body(
-        &mut self,
-        query: &sql::Query,
-        text: &str,
-        offsets: &Offsets,
-    ) -> Result<Body, Reported> {
+    fn view_body(&mut self, query: &sql::Query, text: &str) -> Result<Body, Reported> {
         let select = self.one_select(query, "view body")?;
-        self.select(select, text, offsets)
+        self.select(select, text)
     }
 
     fn view_clauses(&mut self, view: &sql::CreateView) -> u64 {
@@ -229,12 +222,7 @@ impl Walker {
         at
     }
 
-    fn select(
-        &mut self,
-        select: &sql::Select,
-        text: &str,
-        offsets: &Offsets,
-    ) -> Result<Body, Reported> {
+    fn select(&mut self, select: &sql::Select, text: &str) -> Result<Body, Reported> {
         let at = self.view_select_clauses(select);
         let [from] = select.from.as_slice() else {
             self.error(
@@ -248,7 +236,7 @@ impl Walker {
             mut scope,
             conditions,
         } = self.from(from, select.selection.as_ref())?;
-        let named = self.named_items(&select.projection, text, offsets);
+        let named = self.named_items(&select.projection, text);
         let SelectedKeys {
             positions,
             buckets,
@@ -338,15 +326,14 @@ impl Walker {
         &mut self,
         projection: &'tree [sql::SelectItem],
         text: &str,
-        offsets: &Offsets,
     ) -> Vec<NamedItem<'tree>> {
         let mut named = Vec::new();
         for item in projection {
             match item {
                 sql::SelectItem::ExprWithAlias { expr, alias } => {
                     let before_name =
-                        written_between(text, offsets, expr.span().end, alias.span.start);
-                    if !ends_in_as(before_name) {
+                        text.get(offset(text, expr.span().end)..offset(text, alias.span.start));
+                    if !before_name.is_some_and(ends_in_as) {
                         self.error(
                             line(item),
                             format!("write {expr} AS {alias}, not {expr} {alias}"),
@@ -465,9 +452,6 @@ impl Walker {
 /// Whether the last token of `text` is `AS`, comments and blanks left
 /// out.
 fn ends_in_as(text: &str) -> bool {
-    if text.trim().eq_ignore_ascii_case("as") {
-        return true;
-    }
     let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize() else {
         return false;
     };
