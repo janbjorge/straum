@@ -6,7 +6,7 @@
 # [tool.uv]
 # exclude-newer = "2026-11-01T00:00:00Z"
 # ///
-"""Writes the usage events of the guide as a copy and runs Straum on it.
+"""Writes the usage events of the guide and runs Straum on them.
 
 The events come from the Azure Functions trace of 2019 (Shahrad et al.,
 "Serverless in the Wild", USENIX ATC 2020, CC-BY 4.0). The trace counts
@@ -31,10 +31,9 @@ time axis, the spread of calls over accounts and the mix of kinds stay
 as in the trace. The script compares them with the trace for each day,
 and stops if one is not in its limit.
 
---out gets `schema.sql`, `public.events.csv` and `public.accounts.csv`.
-Then the script runs bench/try_your_data.py on them with --plan-copy.
-The image writes `load.sql` beside them with `straum plan --copy`, and
-the same image runs Straum and opens `straum shell`.
+The events and the accounts go to bench/data/usage-events as CSV. Then
+bench/usage.yaml loads them into PostgreSQL, starts Straum on them and
+opens `straum shell`.
 """
 
 import argparse
@@ -43,6 +42,7 @@ import datetime
 import hashlib
 import os
 import pathlib
+import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -62,8 +62,9 @@ TRACE_FILE = "azurefunctions-dataset2019.tar.xz"
 TRACE_SHA256 = "aff8b3ca7240a41a109e4ee598e0a96e45fcb92e7b8395ac19cb3748cd260d89"
 DAYS = 14
 BENCH = pathlib.Path(__file__).resolve().parent
-SPEC = BENCH / "usage.sql"
-TRY = BENCH / "try_your_data.py"
+DATA = BENCH / "data"
+OUT = DATA / "usage-events"
+COMPOSE = ["docker", "compose", "-f", str(BENCH / "usage.yaml")]
 
 # Day 6, 7, 13 and 14 have fewer calls than the other days, so day 1 is
 # taken as a Monday. The trace does not give its dates.
@@ -108,12 +109,6 @@ EVENTS = pyarrow.schema(
     ]
 )
 
-SCHEMA = """\
-CREATE SCHEMA IF NOT EXISTS public;
-CREATE TABLE public.events (at timestamptz, kind text, account_id uuid, device_id bigint, amount numeric(12, 2));
-CREATE TABLE public.accounts (id uuid, region text);
-"""
-
 
 class TraceDay:
     """The counts of one day of the trace, one row for each function."""
@@ -133,51 +128,30 @@ class TraceDay:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        epilog="Each other flag goes to bench/try_your_data.py, as"
-        " --reload-every, --image or --port.",
-    )
-    parser.add_argument(
-        "--out", type=pathlib.Path, required=True, help="the copy directory"
-    )
-    parser.add_argument(
-        "--data",
-        type=pathlib.Path,
-        default=pathlib.Path("bench/data"),
-        help="downloads",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--days", type=int, default=DAYS, help=f"from day 1, at most {DAYS}"
     )
-    args, try_flags = parser.parse_known_args()
+    args = parser.parse_args()
     if not 1 <= args.days <= DAYS:
         raise SystemExit(f"--days is {args.days}; give 1 to {DAYS}")
-    args.data.mkdir(parents=True, exist_ok=True)
-    args.out.mkdir(parents=True, exist_ok=True)
-    trace = download(args.data)
+    OUT.mkdir(parents=True, exist_ok=True)
+    trace = download(DATA)
     random = numpy.random.default_rng(SEED)
     regions: dict[str, str] = {}
-    events_path = args.out / "public.events.csv"
     with (
         tarfile.open(trace) as archive,
-        pyarrow.csv.CSVWriter(events_path, EVENTS) as writer,
+        pyarrow.csv.CSVWriter(OUT / "events.csv", EVENTS) as writer,
     ):
         for day in range(1, args.days + 1):
             sampled = sample_day(read_day(archive, day), day, random, regions)
             writer.write_table(sampled)
             log(f"day {day}: {sampled.num_rows} events")
-    write_accounts(args.out / "public.accounts.csv", regions)
-    (args.out / "schema.sql").write_text(SCHEMA)
+    write_accounts(OUT / "accounts.csv", regions)
     log(f"{len(regions)} accounts")
-    command = try_arguments(args.out, try_flags)
-    os.execv(command[0], command)
-
-
-def try_arguments(out: pathlib.Path, try_flags: list[str]) -> list[str]:
-    """The command that runs Straum on the copy in `out`: the image
-    writes its load.sql, so that one build plans and runs."""
-    return [str(TRY), str(SPEC), "--data", str(out), "--plan-copy", *try_flags]
+    # The PostgreSQL of an earlier run holds the events of that run.
+    subprocess.run([*COMPOSE, "down", "--volumes"], check=True)
+    os.execvp(COMPOSE[0], [*COMPOSE, "run", "--rm", "shell"])
 
 
 def download(data: pathlib.Path) -> pathlib.Path:

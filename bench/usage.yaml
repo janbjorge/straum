@@ -1,0 +1,73 @@
+# PostgreSQL with the usage events, and Straum on them.
+# bench/load_usage_events.py writes the events to bench/data/usage-events
+# and runs this file, as just usage-events does. STRAUM_IMAGE names another
+# image. The project name is straum-usage.
+name: straum-usage
+
+services:
+  postgres:
+    image: postgres:${STRAUM_TEST_POSTGRES:-18}
+    command: postgres -c wal_level=logical -c max_wal_size=8GB
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./data/usage-events:/events:ro
+    configs:
+      - source: setup
+        target: /docker-entrypoint-initdb.d/setup.sql
+    # Over TCP: the server that runs the setup listens on the socket alone.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      retries: 600
+
+  straum:
+    image: ${STRAUM_IMAGE:-ghcr.io/janbjorge/straum}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Only these Host names, so a page rebound to 127.0.0.1 can't ask.
+    command:
+      - run
+      - /usage.sql
+      - --listen
+      - 0.0.0.0:8080
+      - --allow-hosts
+      - localhost:8080,127.0.0.1:8080,straum:8080
+    environment:
+      STRAUM_DSN: postgres://straum:straum@postgres:5432/postgres?sslmode=disable
+    volumes:
+      - ./usage.sql:/usage.sql:ro
+    ports:
+      - 127.0.0.1:8080:8080
+    healthcheck:
+      test: ["CMD", "/straum", "status"]
+      interval: 1s
+      timeout: 15s
+      retries: 600
+
+  # `run` starts this after Straum is healthy and attaches the terminal.
+  shell:
+    image: ${STRAUM_IMAGE:-ghcr.io/janbjorge/straum}
+    profiles: ["shell"]
+    depends_on:
+      straum:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+    command: ["shell", "--url", "http://straum:8080"]
+
+configs:
+  setup:
+    content: |
+      CREATE TABLE events (at timestamptz, kind text, account_id uuid, device_id bigint, amount numeric(12, 2));
+      CREATE TABLE accounts (id uuid, region text);
+      COPY events FROM '/events/events.csv' WITH (FORMAT csv, HEADER);
+      COPY accounts FROM '/events/accounts.csv' WITH (FORMAT csv, HEADER);
+      -- As straum plan bench/usage.sql prints it, with the replication role.
+      CREATE ROLE straum LOGIN REPLICATION PASSWORD 'straum';
+      GRANT USAGE ON SCHEMA public TO straum;
+      GRANT SELECT ON accounts, events TO straum;
+      ALTER TABLE events REPLICA IDENTITY FULL;
+      ALTER TABLE accounts REPLICA IDENTITY FULL;
+      CREATE PUBLICATION straum FOR TABLE accounts, events;

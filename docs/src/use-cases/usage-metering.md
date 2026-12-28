@@ -14,11 +14,14 @@ The events start on 2026-11-02 and cover 14 days. The script keeps one
 call in 1000, so each sum is near 1/1000 of the usage in the trace.
 
 Run this command in the repository to make the events and open Straum
-on them. `--port 8080` gives the port of the examples below.
+on them, on port 8080:
 
 ```sh
-just usage-events --port 8080
+just usage-events
 ```
+
+`\q` leaves the shell, and Straum keeps running for the examples below.
+`docker compose -p straum-usage down --volumes` removes it.
 
 ## The bill for a month
 
@@ -117,8 +120,8 @@ WHERE account_id = '49d849c7-58f4-ae2d-7ce7-b13ad4e65694'
 (1 row)
 ```
 
-`just usage-events` prints the `psql` command for the PostgreSQL that
-holds the events. [Try it on your data](../your-data.md) compares an
-ask with your own SQL.
+`docker compose -p straum-usage exec postgres psql -U postgres` opens the
+PostgreSQL that holds the events. [Try it on your data](../your-data.md)
+compares an ask with your own SQL.
 
 Next: [Asks and endpoints](../asks.md) gives each part of an ask.

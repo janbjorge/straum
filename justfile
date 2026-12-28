@@ -72,7 +72,7 @@ scripts:
     scripts/check-openapi.py
     scripts/check-rust-pin.py
     scripts/test-checks.py
-    bench/test-stack.py
+    bench/test-bench.py
     docs/k8s/test-k8s.py
 
 # Test the logical stream and reload mode on random workloads; STRAUM_TEST_SEEDS=50 runs 50
@@ -119,16 +119,10 @@ build *args:
     STRAUM_VERSION={{ quote(env("STRAUM_VERSION", git_version)) }} \
       cargo build --release --locked -p straum "$@"
 
-# Run Straum on a copy from straum plan --copy: just try SPEC --data DIR
-[group('try')]
-[no-cd]
-try *args:
-    {{ quote(justfile_directory() / "bench/try_your_data.py") }} "$@"
-
 # Make the usage events from the Azure Functions trace and run Straum on them; --days 1 is quicker
 [group('try')]
 usage-events *args:
-    bench/load_usage_events.py --out bench/data/usage-events "$@"
+    bench/load_usage_events.py "$@"
 
 # Start PostgreSQL, load taxi trips, and install Straum on a local cluster; --help lists the flags
 [group('try')]

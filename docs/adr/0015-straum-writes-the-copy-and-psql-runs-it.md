@@ -1,6 +1,6 @@
 # ADR-0015: Straum writes the copy and psql runs it
 
-Status: Accepted 2026-11-19; revised 2026-12-01
+Status: Accepted 2026-11-19; revised 2026-12-28
 
 ## Context
 
@@ -18,7 +18,7 @@ each sequence the table owns. A role with `SELECT` on the tables alone
 fails, and no flag skips it (`--exclude-table-data`, a `--filter` file
 and `--data-only` were tried on PostgreSQL 18). `pg_dump -t` also
 leaves out the enums and extensions a table uses, so the restore fails
-on its first `CREATE TABLE`. `bench/try_your_data.py` then copied with
+on its first `CREATE TABLE`. A script in `bench/` then copied with
 `pg_dump --schema-only` and one `psql` session per table: no shared
 snapshot, every column of every table, and the whole schema's
 definitions, whose errors buried the one that mattered.
@@ -43,8 +43,7 @@ CSVs in one transaction. Both stop at the first error, fix `DateStyle`,
 
 Several specs merge by table: a table comes once, with every column any
 of them reads. The setup SQL still takes one spec, since one
-`straum run` serves one. `bench/try_your_data.py`
-loads such a directory.
+`straum run` serves one.
 
 Rejected: a copy through Straum's client, a second task for it; and
 `pg_dump`, which fails for a read-only role. DuckDB and `pgcopydb` were
