@@ -1,5 +1,4 @@
-//! The tests of `line.rs`: a shell line's parameters split into words,
-//! and a quote told open or closed.
+//! The tests of `line.rs`: a shell line's parameters split into words.
 
 use super::*;
 
@@ -23,10 +22,4 @@ fn a_quoted_parameter_word_holds_its_spaces() {
 fn a_quote_that_never_closes_is_a_word_like_any_other() {
     assert_eq!(parameter_words("'Staten Island"), ["'Staten", "Island"]);
     assert_eq!(parameter_words("'a'b c"), ["'a'b", "c"]);
-    for open in ["'", "x 'Staten", "'Staten Is", "'a'b"] {
-        assert!(has_open_quote(open), "{open}");
-    }
-    for closed in ["", "x", "it's", "'Staten Island'", "'' y", "'a' 'b'"] {
-        assert!(!has_open_quote(closed), "{closed}");
-    }
 }

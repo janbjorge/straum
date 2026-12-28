@@ -254,8 +254,8 @@ of its own for at most 1000 rows of the window the view holds.
 On the other side, `main.rs` reads the command line and wires the crates
 together. `straum views`, `ask`, `status` and `shell` talk to a running
 Straum through `client.rs`. `shell.rs` is the prompt and the only code that
-touches the terminal. It knows no Straum SQL. `complete.rs` completes
-names from the views as JSON.
+touches the terminal. It knows no Straum SQL. Tab completes the names that
+`GET /views` gives as JSON.
 
 ## A subscription
 

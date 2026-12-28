@@ -32,13 +32,6 @@ fn text(result: Result<Timed, ClientError>) -> Result<String, ClientError> {
     Ok(result?.text)
 }
 
-fn phase_of(name: &str, took_us: u64) -> Phase {
-    Phase {
-        name: name.to_owned(),
-        took: Duration::from_micros(took_us),
-    }
-}
-
 #[test]
 fn asks_for_the_status() {
     let reply = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nstraum-ready: true\r\n\r\nready: yes\n";
@@ -94,38 +87,6 @@ fn hold_silent(stream: TcpStream) {
     drop(stream);
 }
 
-/// The wait between the bytes `trickle` sends: shorter than the timeout.
-const TRICKLE_GAP: Duration = Duration::from_millis(250);
-
-/// Reads the request, then sends twelve bytes and closes. At one byte
-/// per gap the total is well past the timeout, and each gap is shorter
-/// than it.
-fn trickle(mut stream: TcpStream) {
-    stream.set_nodelay(true).unwrap();
-    let mut buf = [0u8; 1024];
-    let _ = stream.read(&mut buf);
-    for byte in b"HTTP/1.1 200" {
-        if stream.write_all(&[*byte]).is_err() {
-            return;
-        }
-        thread::sleep(TRICKLE_GAP);
-    }
-}
-
-/// The wait halfway through the reply `pause_mid_reply` sends.
-const PAUSE: Duration = Duration::from_millis(200);
-
-/// Reads the request, then sends half a reply, waits, and sends the rest.
-fn pause_mid_reply(mut stream: TcpStream) {
-    let mut buf = [0u8; 1024];
-    let _ = stream.read(&mut buf);
-    let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nstraum-ready: true\r\n\r\nok\n";
-    let mid = reply.len() / 2;
-    stream.write_all(&reply[..mid]).unwrap();
-    thread::sleep(PAUSE);
-    stream.write_all(&reply[mid..]).unwrap();
-}
-
 /// Reads the request, then answers with a body that is not UTF-8.
 fn reply_not_utf8(mut stream: TcpStream) {
     let mut buf = [0u8; 1024];
@@ -158,145 +119,13 @@ fn a_silent_server_is_given_the_timeout() {
     holder.thread.join().unwrap();
 }
 
-/// A name lookup can pass the deadline, as it takes no timeout. Then the
-/// client says that the timeout passed, not that the connection failed.
 #[test]
-fn a_deadline_past_after_the_lookup_is_the_timeout() {
-    let past = exchange("localhost:1", "", Duration::ZERO);
-    assert!(matches!(past, Err(Exchange::Silent)));
-    // Nothing listens on port 1: that is a failed connection.
-    let refused = exchange("127.0.0.1:1", "", SHORT_TIMEOUT);
-    assert!(matches!(refused, Err(Exchange::Failed(_))));
-}
-
-/// Gaps shorter than the timeout, over a reply that takes longer, are
-/// still cut off: the timeout bounds the whole reply, not each read.
-#[test]
-fn a_trickling_reply_is_cut_off_at_the_timeout() {
-    let timeout = SHORT_TIMEOUT;
-    let holder = serving(trickle);
-    let url = holder.url.clone();
-    let slow = Server {
-        url: url.clone(),
-        timeout,
-    };
-    let (send, recv) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let started = Instant::now();
-        let result = said_status(status(&slow, Output::Text));
-        let _ = send.send((started.elapsed(), result));
-    });
-    let (elapsed, result) = recv
-        .recv_timeout(timeout * 4)
-        .expect("the client did not return");
-    assert!(elapsed >= timeout, "{elapsed:?}");
-    assert!(
-        elapsed < timeout * 2,
-        "waited {elapsed:?}, past {timeout:?}: {result:?}"
-    );
-    assert_eq!(
-        result,
-        Said::Error(format!(
-            "asking {url} for its status: no reply came within 1 s"
-        ))
-    );
-    holder.thread.join().unwrap();
-}
-
-/// A reply that arrives slowly, but whole before the timeout, is read.
-#[test]
-fn a_slow_reply_within_the_timeout_is_read() {
-    let timeout = SHORT_TIMEOUT;
-    let holder = serving(pause_mid_reply);
-    let url = holder.url.clone();
-    let started = Instant::now();
-    let body = status(&Server { url, timeout }, Output::Text).unwrap().text;
-    assert!(started.elapsed() < timeout, "{:?}", started.elapsed());
-    assert_eq!(body, "ok\n");
-    holder.thread.join().unwrap();
-}
-
-/// No time left is the deadline, not a zero socket timeout, which the
-/// platform refuses.
-#[test]
-fn a_deadline_already_past_is_silent() {
-    let deadline = Instant::now()
-        .checked_sub(Duration::from_millis(1))
-        .unwrap();
-    assert!(matches!(time_left(deadline), Err(Exchange::Silent)));
-    assert!(matches!(
-        connect("127.0.0.1:9", deadline),
-        Err(Exchange::Silent)
-    ));
-}
-
-/// A peer that never reads, and a deadline already past, end the write.
-#[test]
-fn a_write_that_cannot_finish_ends_the_exchange() {
-    let holder = serving(hold_silent);
-    let mut stream = TcpStream::connect(holder.address).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(300);
-    let big = vec![0u8; 8 * 1024 * 1024];
-    let started = Instant::now();
-    let error = write_within(&mut stream, &big, deadline).unwrap_err();
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(matches!(error, Exchange::Silent));
-    let past = Instant::now()
-        .checked_sub(Duration::from_millis(1))
-        .unwrap();
-    assert!(matches!(
-        write_within(&mut stream, b"x", past),
-        Err(Exchange::Silent)
-    ));
-    holder.thread.join().unwrap();
-}
-
-/// Reads the request, then sends twenty bytes and closes.
-fn reply_twenty_bytes(mut stream: TcpStream) {
-    let mut buf = [0u8; 1024];
-    let _ = stream.read(&mut buf);
-    let _ = stream.write_all(&[b'x'; 20]);
-}
-
-/// A reply of no more than the limit is read whole.
-#[test]
-fn a_reply_within_the_limit_is_read() {
-    let holder = serving(reply_twenty_bytes);
-    let mut stream = TcpStream::connect(holder.address).unwrap();
-    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    let deadline = Instant::now() + SHORT_TIMEOUT;
-    let reply = read_within(&mut stream, deadline, 20).ok().unwrap();
-    assert_eq!(reply.len(), 20);
-    holder.thread.join().unwrap();
-}
-
-/// A reply of more than the limit is cut off, not held.
-#[test]
-fn a_reply_past_the_limit_is_too_large() {
-    let holder = serving(reply_twenty_bytes);
-    let mut stream = TcpStream::connect(holder.address).unwrap();
-    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    let deadline = Instant::now() + SHORT_TIMEOUT;
-    let error = read_within(&mut stream, deadline, 19).err().unwrap();
-    assert!(matches!(error, Exchange::TooLarge));
-    holder.thread.join().unwrap();
-}
-
-/// A reply whose bytes are not UTF-8 is named as such, not as a server
-/// that cannot be reached.
-#[test]
-fn a_reply_that_is_not_utf8_is_not_text() {
+fn a_reply_that_is_not_utf8_is_an_error() {
     let holder = serving(reply_not_utf8);
     let url = holder.url.clone();
     let said = status(&server(&url), Output::Text).unwrap_err().to_string();
-    assert_eq!(
-        said,
-        format!("asking {url} for its status: the reply is not UTF-8 text")
-    );
+    let not_text = format!("asking {url} for its status: stream did not contain valid UTF-8\n");
+    assert!(said.starts_with(&not_text), "{said}");
     holder.thread.join().unwrap();
 }
 
@@ -445,9 +274,7 @@ fn json_asks_straum_for_json_and_passes_it_through() {
 
 #[test]
 fn an_answer_comes_with_how_long_it_took() {
-    let reply = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
-        Server-Timing: parse;dur=0.031, answer;dur=2.480, text;dur=0.401, total;dur=2.950\r\n\
-        \r\n    1\n";
+    let reply = "HTTP/1.1 200 OK\r\nServer-Timing: parse;dur=0.031, total;dur=2.950\r\n\r\n    1\n";
     let url = answering(POST_ASK, reply);
     let sent = Instant::now();
     let answered = ask(
@@ -459,60 +286,28 @@ fn an_answer_comes_with_how_long_it_took() {
     .unwrap();
     let waited = sent.elapsed();
     assert_eq!(answered.text, "    1\n");
-    let phases = [
-        phase_of("parse", 31),
-        phase_of("answer", 2480),
-        phase_of("text", 401),
-        phase_of("total", 2950),
-    ];
-    assert_eq!(answered.timing.phases, phases);
-    let round_trip = answered.timing.round_trip;
+    let Timing {
+        round_trip,
+        in_straum,
+    } = answered.timing;
+    assert_eq!(in_straum, "parse;dur=0.031, total;dur=2.950");
     assert!(round_trip > Duration::ZERO && round_trip <= waited);
-    // A view's rows are an ask the app builds, timed the same.
-    let reply = "HTTP/1.1 200 OK\r\nserver-timing: total;dur=1.000\r\n\r\ntrips\n";
-    let url = answering(GET_ROWS, reply);
-    let answered = rows(&server(&url), "trips", RowWindow::default()).unwrap();
-    assert_eq!(answered.timing.phases, [phase_of("total", 1000)]);
-}
-
-#[test]
-fn a_reply_without_phases_is_timed_at_this_end_alone() {
-    let url = answering(POST_ASK, "HTTP/1.1 200 OK\r\n\r\n    1\n");
-    let answered = ask(
-        &server(&url),
-        "SELECT \"x\"",
-        &args("7 paid true"),
-        Output::Text,
-    )
-    .unwrap();
-    assert_eq!(answered.timing.phases, []);
-    assert!(answered.timing.round_trip > Duration::ZERO);
-    // Only Server-Timing is read, and only entries that say a time.
-    let head = "HTTP/1.1 200 OK\r\nx-timing: parse;dur=1\r\n\
-        server-timing: total, cache;desc=hit, parse;dur=x, answer;dur=-1, \
-        text;dur=inf, json;dur=NaN, db;dur=1e400, miss;dur=, total;dur=2";
-    assert_eq!(phases(head), [phase_of("total", 2000)]);
 }
 
 #[test]
 fn a_timing_is_written_as_a_line() {
-    let timing = Timing {
-        round_trip: Duration::from_micros(3412),
-        phases: vec![
-            phase_of("parse", 31),
-            phase_of("answer", 2480),
-            phase_of("total", 2950),
-        ],
+    let line = |in_straum: &str| {
+        let timing = Timing {
+            round_trip: Duration::from_micros(3412),
+            in_straum: in_straum.to_owned(),
+        };
+        timing.to_string()
     };
     assert_eq!(
-        timing.to_string(),
+        line("parse;dur=0.031, answer;dur=2.480, total;dur=2.950"),
         "Time: 3.412 ms (in Straum: parse 0.031, answer 2.480, total 2.950)"
     );
-    let timing = Timing {
-        round_trip: Duration::from_millis(1500),
-        phases: Vec::new(),
-    };
-    assert_eq!(timing.to_string(), "Time: 1500.000 ms");
+    assert_eq!(line(""), "Time: 3.412 ms");
 }
 
 #[test]
@@ -669,12 +464,4 @@ fn status_errors() {
             .to_string()
             .contains("STRAUM_URL")
     );
-}
-
-#[test]
-fn the_reply_limit_takes_the_largest_answer_straum_sends() {
-    // Straum sends an answer of up to u32::MAX bytes, then a head.
-    let largest_answer = usize::try_from(u32::MAX).unwrap();
-    assert!(MAX_REPLY_BYTES > largest_answer + 4096);
-    assert!(MAX_REPLY_BYTES < largest_answer + (1 << 20));
 }

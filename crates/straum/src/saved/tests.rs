@@ -62,8 +62,8 @@ fn read_save(saved: &mut SaveDirectory, spec: &Spec) -> Result<Option<(Save, Sto
     }
 }
 
-/// A write reads back as the same save and the same store, and `straum
-/// inspect` finds the file whole.
+/// A write reads back as the same save and the same store, and again once
+/// the file is put back.
 #[test]
 fn a_written_file_reads_back() {
     let path = Scratch::new("saved-round-trip");
@@ -75,11 +75,8 @@ fn a_written_file_reads_back() {
     let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
     assert_eq!(read, save());
     assert_eq!(bytes(&decoded), expected);
-    // Put the file back to inspect it.
     saved.keep().unwrap();
-    let file = fs::File::open(path.join(NAME)).unwrap();
-    let report = straum_disk::inspect(file);
-    assert!(report.problem.is_none(), "{:?}", report.problem);
+    assert!(read_save(&mut saved, &spec).unwrap().is_some());
 }
 
 /// A damaged file, a file of another spec and an empty file each give an

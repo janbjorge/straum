@@ -1,11 +1,11 @@
 //! Reading a command line into a `Command`. `command` takes the words
 //! after `straum`: the first names the command. `run`, `plan` and
-//! `check` take the spec as the word that is not a flag, `plan --copy` and `plan
-//! --tables` several; `inspect` takes a save file there; `ask` takes its query
-//! and parameters after the flags. `Flags::read` checks the flags
-//! against the ones that command takes, and each `*_command` function
-//! builds the command from them, filling in defaults. A line Straum
-//! can't run becomes a `Usage` error that `main.rs` prints.
+//! `check` take the spec as the word that is not a flag, `plan --copy`
+//! and `plan --tables` several; `ask` takes its query and parameters
+//! after the flags. `Flags::read` checks the flags against the ones that
+//! command takes, and each `*_command` function builds the command from
+//! them, filling in defaults. A line Straum can't run becomes a `Usage`
+//! error that `main.rs` prints.
 
 use std::fmt::{self, Display};
 use std::time::Duration;
@@ -16,8 +16,7 @@ use straum_pg::Replication;
 
 use crate::client::{Output, Server, TIMEOUT, address_of};
 use crate::help::{
-    ASK_HELP, CHECK_HELP, HELP, INSPECT_HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP,
-    VIEWS_HELP,
+    ASK_HELP, CHECK_HELP, HELP, PLAN_HELP, RUN_HELP, SHELL_HELP, STATUS_HELP, VIEWS_HELP,
 };
 
 /// Where `straum run` listens unless told: this host only, as Straum
@@ -99,8 +98,9 @@ const MEMORY_LIMIT_TAKES: &str = "bytes above 0, as 1073741824 or 1Gi";
 /// Rows one dim may hold. Straum holds every row of a dim in memory, so a
 /// dim past this stops the load before it fills the memory of the process.
 const MAX_DIM_ROWS: usize = 5_000_000;
-/// The longest `--timeout`: a day. A timeout is added to the clock, and
-/// one near `u64::MAX` seconds would overflow it.
+/// The longest `--timeout` and `--reload-every`: a day. The writer adds
+/// the interval to the clock, and one near `u64::MAX` seconds would
+/// overflow it.
 const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 /// The shortest `--max-lag`. Straum reads the WAL a second after the last
 /// reading ends, so an idle Straum lags a second plus the reading.
@@ -129,7 +129,6 @@ pub(crate) enum Name {
     Views,
     Ask,
     Shell,
-    Inspect,
 }
 
 /// What a command takes as the words that are not flags.
@@ -142,21 +141,6 @@ enum Operand {
     Spec,
     /// `plan` takes several, and `plan_command` says when.
     Specs,
-    SaveFile,
-}
-
-impl Operand {
-    /// Whether `Flags::read` takes the words that are not flags as specs.
-    fn is_read_as_specs(self) -> bool {
-        matches!(self, Operand::Spec | Operand::Specs | Operand::SaveFile)
-    }
-
-    fn noun(self) -> &'static str {
-        match self {
-            Operand::SaveFile => "save file",
-            Operand::None | Operand::Query | Operand::Spec | Operand::Specs => "spec",
-        }
-    }
 }
 
 /// Everything the command line knows about one command, in one place.
@@ -248,16 +232,8 @@ const SHELL: Facts = Facts {
     operand: Operand::None,
 };
 
-const INSPECT: Facts = Facts {
-    word: "inspect",
-    help: INSPECT_HELP,
-    flags: &[],
-    switches: &[],
-    operand: Operand::SaveFile,
-};
-
 impl Name {
-    const ALL: [Name; 8] = [
+    const ALL: [Name; 7] = [
         Name::Run,
         Name::Plan,
         Name::Check,
@@ -265,7 +241,6 @@ impl Name {
         Name::Views,
         Name::Ask,
         Name::Shell,
-        Name::Inspect,
     ];
 
     fn facts(self) -> &'static Facts {
@@ -277,7 +252,6 @@ impl Name {
             Name::Views => &VIEWS,
             Name::Ask => &ASK,
             Name::Shell => &SHELL,
-            Name::Inspect => &INSPECT,
         }
     }
 
@@ -336,10 +310,6 @@ pub(crate) enum Command {
     },
     Shell {
         server: Server,
-    },
-    /// `straum inspect`, with the path of the save file.
-    Inspect {
-        path: String,
     },
     Help(Option<Name>),
     Version,
@@ -493,12 +463,10 @@ impl Display for UsageError {
                 write!(formatter, "{flag} takes {takes}, not {value:?}")
             }
             UsageError::NeedsSpec(command) => {
-                let (name, operand) = (command.as_str(), command.operand().noun());
-                write!(formatter, "straum {name} needs a {operand}")
+                write!(formatter, "straum {} needs a spec", command.as_str())
             }
             UsageError::OneSpec(command) => {
-                let (name, operand) = (command.as_str(), command.operand().noun());
-                write!(formatter, "straum {name} takes one {operand}")
+                write!(formatter, "straum {} takes one spec", command.as_str())
             }
             UsageError::SetupTakesOneSpec => {
                 formatter.write_str("straum plan takes one spec; --copy and --tables take several")
@@ -669,13 +637,6 @@ fn flags(name: Name, rest: &[String], environment: &Environment) -> Result<Comma
         }
         Name::Plan => plan_command(&Flags::read(name, rest)?),
         Name::Check => check_command(&Flags::read(name, rest)?),
-        Name::Inspect => {
-            let flags = Flags::read(name, rest)?;
-            let Some(path) = flags.specs.first().cloned() else {
-                return Err(UsageError::NeedsSpec(name));
-            };
-            Ok(Command::Inspect { path })
-        }
         Name::Run => {
             let mut flags = Flags::read(name, rest)?;
             flags.add_variables(environment);
@@ -894,10 +855,11 @@ struct Flags {
 
 impl Flags {
     /// A flag takes the next word, so for `run`, `plan` and `check` the
-    /// spec is whichever word is left, and for `inspect` the save file. Only `plan` takes several, and
+    /// spec is whichever word is left. Only `plan` takes several, and
     /// `plan_command` says when.
     fn read(name: Name, rest: &[String]) -> Result<Flags, UsageError> {
         let operand = name.operand();
+        let takes_specs = matches!(operand, Operand::Spec | Operand::Specs);
         let mut flags = Flags {
             given: Vec::new(),
             switches: Vec::new(),
@@ -910,7 +872,7 @@ impl Flags {
                 flags_ended = true;
                 continue;
             }
-            if operand.is_read_as_specs() && (flags_ended || !word.starts_with('-')) {
+            if takes_specs && (flags_ended || !word.starts_with('-')) {
                 if !flags.specs.is_empty() && operand != Operand::Specs {
                     return Err(UsageError::OneSpec(name));
                 }
@@ -1074,8 +1036,6 @@ impl Flags {
 
     /// The reload mode with `--reload-every`, else the logical stream.
     fn replication(&self) -> Result<Replication, UsageError> {
-        // The writer adds the interval to the clock, as a client adds its
-        // timeout, so the two take the same range.
         match self.parsed_if_given(RELOAD_EVERY_FLAG, timeout, TIMEOUT_TAKES)? {
             Some(every) => Ok(Replication::Reload { every }),
             None => Ok(Replication::Logical),

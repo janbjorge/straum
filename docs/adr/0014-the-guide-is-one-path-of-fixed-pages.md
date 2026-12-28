@@ -1,6 +1,6 @@
 # ADR-0014: The guide is one path of fixed pages
 
-Status: Accepted 2026-11-16; revised 2026-12-25
+Status: Accepted 2026-11-16; revised 2026-12-27
 
 ## Context
 
@@ -67,9 +67,7 @@ Off the path, looked up rather than read:
   owns the file of `straum run`: the origin, the steps of a start that
   serves the file, and when Straum saves. ADR-0026 holds the offsets, the
   encoding of the store and its decode checks. ADR-0026 and ADR-0027 own
-  the decisions and the
-  reasons; `cli.md` owns the command, its
-  flags, its exit codes and the example of `straum inspect`.
+  the decisions and the reasons.
 
 Rules for every page:
 

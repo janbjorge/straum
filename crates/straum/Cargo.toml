@@ -10,8 +10,8 @@ license.workspace = true
 # file and Tab completion, which std lacks and which needs unsafe to write
 # by hand.
 rustyline = { version = "19.0.0", default-features = false, features = ["with-file-history"] }
-# Reads the views `straum shell` completes from; straum-http already
-# builds it.
+# Reads the names `straum shell` completes; straum-http already builds
+# it.
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 straum-app = { path = "../straum-app" }
 straum-disk = { path = "../straum-disk" }

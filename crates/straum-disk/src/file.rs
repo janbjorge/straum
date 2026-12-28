@@ -182,48 +182,30 @@ pub fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>, ReadError> {
     Ok(Some(frame))
 }
 
-/// What the reader found in a file, up to the first problem.
-#[derive(Debug, Default)]
-pub struct Report {
-    pub version: Option<u32>,
-    /// With a problem, the check did not prove the header.
-    pub header: Option<Header>,
-    /// The first problem; `None` if the file is whole.
-    pub problem: Option<ReadError>,
-}
-
-/// Reads `input` whole and compares its check.
-pub fn inspect(mut input: impl Read) -> Report {
-    let mut report = Report::default();
-    report.problem = read_through(&mut input, &mut report).err();
-    report
-}
-
-/// The version comes before the check, so a file of another version is
+/// Reads `input` whole, compares its check and gives its header. The
+/// version comes before the check, so a file of another version is
 /// unsupported, not damaged.
-fn read_through(input: &mut impl Read, report: &mut Report) -> Result<(), ReadError> {
-    if array(input)? != MAGIC {
+pub fn verify(mut input: impl Read) -> Result<Header, ReadError> {
+    if array(&mut input)? != MAGIC {
         return Err(ReadError::Corrupt("the magic is not Straum's"));
     }
-    let version = u32::from_le_bytes(array(input)?);
-    report.version = Some(version);
+    let version = u32::from_le_bytes(array(&mut input)?);
     if version != VERSION {
         return Err(ReadError::Unsupported(version));
     }
-    let header: [u8; HEADER_LENGTH] = array(input)?;
-    report.header = Some(Header::decode(&header)?);
+    let header: [u8; HEADER_LENGTH] = array(&mut input)?;
     let mut check = Check(0);
     check.update(&header);
-    while let Some(frame) = read_frame(input)? {
+    while let Some(frame) = read_frame(&mut input)? {
         check.update(&frame);
     }
-    if u64::from_le_bytes(array(input)?) != check.0 {
+    if u64::from_le_bytes(array(&mut input)?) != check.0 {
         return Err(ReadError::Corrupt("the check does not match"));
     }
     if input.take(1).read_to_end(&mut Vec::new())? != 0 {
         return Err(ReadError::Corrupt("bytes follow the end"));
     }
-    Ok(())
+    Ok(Header::decode(&header)?)
 }
 
 fn array<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {

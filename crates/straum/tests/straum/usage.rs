@@ -10,7 +10,7 @@ use crate::{SPEC, Scratch, output, straum};
 
 #[test]
 fn refuses_an_argument_that_is_not_utf8() {
-    let mut command = straum(&["inspect"]);
+    let mut command = straum(&["check"]);
     command.arg(OsStr::from_bytes(b"bad\xff"));
     let (code, _, stderr) = output(&mut command);
     assert_eq!(code, Some(2));

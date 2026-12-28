@@ -1,8 +1,6 @@
 //! How `straum shell` splits a line into its ask and its parameters, and
 //! the parameters into words. `shell.rs` sends the words as an ask's
-//! parameters; `complete.rs` counts them to tell which parameter comes
-//! next, and asks whether a quote is still open, which means the user is
-//! still typing a value. A word in single quotes may hold spaces.
+//! parameters. A word in single quotes may hold spaces.
 
 /// The ask and its parameters, split at the first semicolon outside a
 /// single-quoted string literal. A doubled quote inside a literal
@@ -38,17 +36,6 @@ pub(crate) fn parameter_words(text: &str) -> Vec<&str> {
         rest = rest[length..].trim_start();
     }
     words
-}
-
-/// Whether `text` opens a quote it doesn't close: the user is still
-/// typing a value. No later quote can close it, or it would be closed.
-pub(crate) fn has_open_quote(text: &str) -> bool {
-    for word in parameter_words(text) {
-        if word.starts_with('\'') && quoted_length(word).is_none() {
-            return true;
-        }
-    }
-    false
 }
 
 /// The bytes of the quoted word `text` starts with, quotes included, if

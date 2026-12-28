@@ -5,9 +5,8 @@
 //! and the body comes back as text. The status comes back with whether
 //! Straum is ready, from its `straum-ready` header. An ask and a view's
 //! rows come back with a `Timing` too: how long the request took at this
-//! end, and the phases the reply's `Server-Timing` header names, which
-//! the shell prints. A plain socket, since Straum's image holds nothing
-//! else to ask with.
+//! end, and the reply's `Server-Timing` header, which the shell prints. A
+//! plain socket, since Straum's image holds nothing else to ask with.
 
 use std::fmt::{self, Display, Write as _};
 use std::io::{self, Read, Write};
@@ -17,8 +16,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use straum_domain::{Identifier, is_digits_nonempty};
 
-/// How long a request waits for the whole exchange, connect and the
-/// reply together, when `--timeout` doesn't say.
+/// How long a request waits to connect, and then for each part of the
+/// reply, when `--timeout` doesn't say.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The header in which Straum says where an answer's time went.
@@ -28,17 +27,12 @@ const SERVER_TIMING: &str = "server-timing";
 /// ready: `true` or `false`.
 const READY: &str = "straum-ready";
 
-/// What follows a phase's name in `Server-Timing`, before its milliseconds.
-const PHASE_TOOK: &str = ";dur=";
-
-const MILLISECONDS_PER_SECOND: f64 = 1e3;
-
 /// Where a running Straum serves HTTP, and how long a request to it
 /// waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Server {
     pub(crate) url: String,
-    /// How long the whole exchange may take: connect, send and the reply.
+    /// How long to wait to connect, and then for each part of the reply.
     pub(crate) timeout: Duration,
 }
 
@@ -65,16 +59,11 @@ pub(crate) enum ClientError {
     NoReply {
         url: String,
     },
-    /// Connected, but no reply came within `timeout`.
+    /// Connected, but no part of the reply came within `timeout`.
     Silent {
         url: String,
         wanted: Wanted,
         timeout: Duration,
-    },
-    /// A reply whose bytes are not UTF-8, which Straum never sends.
-    NotText {
-        url: String,
-        wanted: Wanted,
     },
     /// A chunked reply, which Straum never sends: something stands
     /// between.
@@ -86,11 +75,6 @@ pub(crate) enum ClientError {
         url: String,
         expected: usize,
         got: usize,
-    },
-    /// A reply of more than `MAX_REPLY_BYTES` bytes, which Straum never sends.
-    TooLarge {
-        url: String,
-        wanted: Wanted,
     },
     /// A `/status` reply that does not say whether Straum is ready.
     NoReadiness {
@@ -138,11 +122,6 @@ impl Display for ClientError {
                 wanted.as_str(),
                 timeout.as_secs()
             ),
-            ClientError::NotText { url, wanted } => write!(
-                formatter,
-                "asking {url} for {}: the reply is not UTF-8 text",
-                wanted.as_str()
-            ),
             ClientError::Chunked { url } => write!(
                 formatter,
                 "{url} sent a chunked reply, which Straum never sends; give the URL Straum \
@@ -151,12 +130,6 @@ impl Display for ClientError {
             ClientError::CutShort { url, expected, got } => write!(
                 formatter,
                 "{url} sent {got} of the {expected} bytes its reply said it would"
-            ),
-            ClientError::TooLarge { url, wanted } => write!(
-                formatter,
-                "asking {url} for {}: the reply is more than {MAX_REPLY_BYTES} bytes, which Straum \
-                 never sends",
-                wanted.as_str()
             ),
             ClientError::NoReadiness { url } => write!(
                 formatter,
@@ -279,44 +252,27 @@ pub(crate) struct Timed {
 }
 
 /// How long a request took: all of it as this end measured, from
-/// connecting until Straum closed the connection, and the phases of it
-/// in Straum as the reply's `Server-Timing` header names them.
+/// connecting until Straum closed the connection, and the reply's
+/// `Server-Timing` header, empty for a reply without one.
 #[derive(Debug)]
 pub(crate) struct Timing {
     pub(crate) round_trip: Duration,
-    pub(crate) phases: Vec<Phase>,
-}
-
-/// A part of answering in Straum, and how long it took.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Phase {
-    pub(crate) name: String,
-    pub(crate) took: Duration,
+    pub(crate) in_straum: String,
 }
 
 /// `Time: 3.412 ms (in Straum: parse 0.031, answer 2.480, total 2.950)`,
-/// the first as psql writes it; the request alone for a reply that names
-/// no phase.
+/// the first as psql writes it. `Server-Timing` writes a phase as
+/// `parse;dur=0.031`, in milliseconds.
 impl Display for Timing {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        write!(formatter, "Time: {} ms", milliseconds(self.round_trip))?;
-        let mut opening = " (in Straum: ";
-        for phase in &self.phases {
-            let took = milliseconds(phase.took);
-            write!(formatter, "{opening}{} {took}", phase.name)?;
-            opening = ", ";
-        }
-        if self.phases.is_empty() {
+        let milliseconds = self.round_trip.as_secs_f64() * 1e3;
+        write!(formatter, "Time: {milliseconds:.3} ms")?;
+        if self.in_straum.is_empty() {
             return Ok(());
         }
-        formatter.write_str(")")
+        let phases = self.in_straum.replace(";dur=", " ");
+        write!(formatter, " (in Straum: {phases})")
     }
-}
-
-/// Milliseconds to three places, as `Server-Timing` writes them: an ask
-/// takes microseconds.
-fn milliseconds(took: Duration) -> String {
-    format!("{:.3}", took.as_secs_f64() * MILLISECONDS_PER_SECOND)
 }
 
 /// The views a running Straum holds, as `GET /views` says them.
@@ -469,7 +425,9 @@ fn fetch_timed(server: &Server, request: &Request) -> Result<Timed, ClientError>
     let reply = fetch_reply(server, request)?;
     let timing = Timing {
         round_trip: reply.round_trip,
-        phases: phases(&reply.head),
+        in_straum: header(&reply.head, SERVER_TIMING)
+            .unwrap_or_default()
+            .to_owned(),
     };
     Ok(Timed {
         text: reply.body,
@@ -492,24 +450,23 @@ fn fetch_reply(server: &Server, request: &Request) -> Result<Reply, ClientError>
     let sent = Instant::now();
     let reply = match exchange(address, &request_text(address, request), server.timeout) {
         Ok(reply) => reply,
-        Err(unanswered) => return Err(unanswered_error(unanswered, server, request.wanted)),
+        // What a read or a write that waited its timeout gives.
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(ClientError::Silent {
+                url: url.to_owned(),
+                wanted: request.wanted,
+                timeout: server.timeout,
+            });
+        }
+        Err(error) => {
+            return Err(ClientError::Unreachable {
+                url: url.to_owned(),
+                wanted: request.wanted,
+                error,
+            });
+        }
     };
     read_reply(url, &reply, sent.elapsed())
-}
-
-/// What the user is told of an exchange that got no reply to read.
-fn unanswered_error(unanswered: Exchange, server: &Server, wanted: Wanted) -> ClientError {
-    let url = server.url.clone();
-    match unanswered {
-        Exchange::Failed(error) => ClientError::Unreachable { url, wanted, error },
-        Exchange::Silent => ClientError::Silent {
-            url,
-            wanted,
-            timeout: server.timeout,
-        },
-        Exchange::NotText => ClientError::NotText { url, wanted },
-        Exchange::TooLarge => ClientError::TooLarge { url, wanted },
-    }
 }
 
 /// A whole reply from `url` and how long it took, or why it is no
@@ -559,24 +516,15 @@ fn content_length(head: &str) -> Option<usize> {
 /// The value of the first header `name`, in any case, in a reply's head.
 // 'a: the value lies inside `head`.
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    header_values(head, name).first().copied()
-}
-
-/// The value of each header `name` in a reply's head, in the order
-/// written.
-// 'a: the values lie inside `head`.
-fn header_values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
-    let mut values = Vec::new();
     for line in head.lines().skip(1) {
-        let Some((written, value)) = line.split_once(':') else {
-            continue;
-        };
         // A header's name is in any case; a proxy may write its own.
-        if written.eq_ignore_ascii_case(name) {
-            values.push(value.trim());
+        if let Some((written, value)) = line.split_once(':')
+            && written.eq_ignore_ascii_case(name)
+        {
+            return Some(value.trim());
         }
     }
-    values
+    None
 }
 
 /// Whether a `transfer-encoding` ends in chunks.
@@ -590,34 +538,6 @@ fn status_code(status_line: &str) -> Option<u16> {
     let (_minor, rest) = rest.split_once(' ')?;
     let code = rest.split(' ').next()?;
     code.parse().ok()
-}
-
-/// The phases `Server-Timing` names in a reply's head, in the order
-/// written: `parse;dur=0.031, answer;dur=2.480` and on, in milliseconds.
-/// None for a reply without the header. An entry written another way is
-/// left out, since its time can't be told.
-fn phases(head: &str) -> Vec<Phase> {
-    let mut phases = Vec::new();
-    for entries in header_values(head, SERVER_TIMING) {
-        for entry in entries.split(',') {
-            if let Some(phase) = phase(entry.trim()) {
-                phases.push(phase);
-            }
-        }
-    }
-    phases
-}
-
-/// One entry of `Server-Timing`, `name;dur=milliseconds`, if it is one.
-fn phase(entry: &str) -> Option<Phase> {
-    let (name, took_ms) = entry.split_once(PHASE_TOOK)?;
-    let took_ms = took_ms.parse::<f64>().ok()?;
-    // Refuses a time below zero and one that is no number.
-    let took = Duration::try_from_secs_f64(took_ms / MILLISECONDS_PER_SECOND).ok()?;
-    Some(Phase {
-        name: name.to_owned(),
-        took,
-    })
 }
 
 /// The request as HTTP/1.1 text, sent to `address`.
@@ -640,108 +560,28 @@ fn request_text(address: &str, request: &Request) -> String {
     text
 }
 
-/// The most bytes of a reply that the client keeps: the `u32::MAX` bytes
-/// of the largest answer that Straum sends, and 64 KiB for the head. A
-/// server that sends more is no Straum.
-const MAX_REPLY_BYTES: usize = (4 << 30) + (64 << 10);
-
-/// Bytes one read takes from the socket.
-const READ_AT_ONCE: usize = 8192;
-
 /// Sends `request` to `address` and reads the reply until the server
-/// closes the connection. One deadline covers the exchange: a timeout
-/// on each read would let a byte at a time run forever.
-fn exchange(address: &str, request: &str, timeout: Duration) -> Result<String, Exchange> {
-    let deadline = Instant::now() + timeout;
-    let mut stream = connect(address, deadline)?;
-    write_within(&mut stream, request.as_bytes(), deadline)?;
-    let bytes = read_within(&mut stream, deadline, MAX_REPLY_BYTES)?;
-    String::from_utf8(bytes).map_err(|_| Exchange::NotText)
+/// closes the connection. `timeout` bounds each wait, not their sum.
+fn exchange(address: &str, request: &str, timeout: Duration) -> io::Result<String> {
+    let mut stream = connect(address, timeout)?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.write_all(request.as_bytes())?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    Ok(reply)
 }
 
-/// Writes `bytes`, waiting at most the time left. A request is a few
-/// kilobytes, which the socket buffer takes in one write, so one
-/// timeout over `write_all` keeps to the deadline.
-fn write_within(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> Result<(), Exchange> {
-    stream
-        .set_write_timeout(Some(time_left(deadline)?))
-        .map_err(Exchange::Failed)?;
-    match stream.write_all(bytes) {
-        Ok(()) => Ok(()),
-        Err(error) if gave_up(&error) => Err(Exchange::Silent),
-        Err(error) => Err(Exchange::Failed(error)),
-    }
-}
-
-/// Reads until the server closes the connection, or past `limit` bytes. Each
-/// read waits only for the time left, so a slow trickle cannot outlast the
-/// deadline.
-fn read_within(
-    stream: &mut TcpStream,
-    deadline: Instant,
-    limit: usize,
-) -> Result<Vec<u8>, Exchange> {
-    let mut reply = Vec::new();
-    let mut buf = [0u8; READ_AT_ONCE];
-    loop {
-        stream
-            .set_read_timeout(Some(time_left(deadline)?))
-            .map_err(Exchange::Failed)?;
-        match stream.read(&mut buf) {
-            Ok(0) => return Ok(reply),
-            Ok(read) if reply.len() + read > limit => return Err(Exchange::TooLarge),
-            Ok(read) => reply.extend_from_slice(&buf[..read]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if gave_up(&error) => return Err(Exchange::Silent),
-            Err(error) => return Err(Exchange::Failed(error)),
-        }
-    }
-}
-
-/// The time left until `deadline`. A zero timeout is refused by the
-/// socket, so none left is the deadline itself, not a zero wait.
-fn time_left(deadline: Instant) -> Result<Duration, Exchange> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(Exchange::Silent);
-    }
-    Ok(left)
-}
-
-/// A read or write that gave up at its timeout. Platforms say so as
-/// either `WouldBlock` or `TimedOut`.
-fn gave_up(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
-}
-
-/// Why an exchange got no reply to read as text.
-enum Exchange {
-    /// No connection, or it broke.
-    Failed(io::Error),
-    /// The deadline passed before a whole reply arrived.
-    Silent,
-    /// More than `MAX_REPLY_BYTES` bytes came, with no end in sight.
-    TooLarge,
-    /// A whole reply came, but its bytes are not UTF-8.
-    NotText,
-}
-
-/// A connection to `address`. Every address shares `deadline`, so a
-/// host that drops packets cannot hold `connect` for minutes, and
-/// several addresses cannot each take a full timeout. The name lookup
-/// takes no timeout, so a deadline that it passes is the timeout too.
-fn connect(address: &str, deadline: Instant) -> Result<TcpStream, Exchange> {
+/// A connection to the first address of `address` that takes one.
+fn connect(address: &str, timeout: Duration) -> io::Result<TcpStream> {
     let mut failure = io::Error::new(io::ErrorKind::NotFound, "no address");
-    for socket_address in address.to_socket_addrs().map_err(Exchange::Failed)? {
-        match TcpStream::connect_timeout(&socket_address, time_left(deadline)?) {
+    for socket_address in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&socket_address, timeout) {
             Ok(stream) => return Ok(stream),
             Err(error) => failure = error,
         }
     }
-    Err(Exchange::Failed(failure))
+    Err(failure)
 }
 
 #[cfg(test)]

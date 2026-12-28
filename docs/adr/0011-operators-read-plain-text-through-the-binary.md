@@ -1,6 +1,6 @@
 # ADR-0011: Operators read plain text through the binary
 
-Status: Accepted 2026-11-10; revised 2026-12-07
+Status: Accepted 2026-11-10; revised 2026-12-27
 
 ## Context
 
@@ -41,9 +41,8 @@ README's spec. An argument error prints the error and `try: straum
 2. A command exits with 0 when done, 1 when it failed, 2 when misused
 and 3 when Straum is not ready, as `systemctl is-active` says 3 for a
 unit not running; `straum status` too, after printing the status. A
-script waits on 3 and gives up on 1. `straum inspect FILE` prints each
-part of a save file. It exits with 4 for a damaged file and with 5 for
-an unsupported file (ADR-0026). Prose lives in the guide.
+script waits on 3 and gives up on 1. No command reads a save file: the
+log of a start says why it cannot use one. Prose lives in the guide.
 
 No metrics and no OTLP. Straum writes what people read, as plain text:
 `GET /status` (ready or why not, lag, apply rate, WAL held against the
@@ -83,11 +82,11 @@ works: it ends at the line that holds the semicolon, or at a blank
 line or the end of input, with no parameters. The semicolon can't end
 the query itself, as Straum refuses one there (ADR-0004), and the
 shell tells an unfinished ask by those two marks alone, without
-parsing it. It completes from `/views` by cursor position, over every
-line of the ask: views after `FROM`, names after `SELECT`, a condition
-with the next `$n` after `WHERE`, keys after `GROUP BY`, the bucket
-range held for a bound. At a terminal an ask and `\rows` end in how
-long they took: the request as the shell measured it, then the reply's
+parsing it. Tab completes a keyword or a name from `/views`, wherever
+the cursor stands. Completion by cursor position, with whole conditions
+and bounds, was a second reader of Straum SQL to keep correct, and it
+is gone. At a terminal an ask and `\rows` end in how long they took:
+the request as the shell measured it, then the reply's
 `Server-Timing`. On a pipe they don't, so a script's output stays the
 same from run to run. The terminal is `rustyline`, since raw mode and
 line editing take `unsafe` that `std` lacks; its `Validator` asks the
@@ -110,8 +109,7 @@ its input and counts the commands that failed.
 - `/views` is 503 until every table is loaded: only a load knows the
   types. `\rows` reads every cell of the view to print up to 1000.
 - `straum ask` infers types; the HTTP ask infers nothing (ADR-0005).
-- The terminal glue is untested; the completion under it is plain
-  functions with tests.
+- The terminal glue is untested; what it calls has tests.
 - A container or pod passes `--listen 0.0.0.0:8080`; the chart does.
   Exposed that way, anyone who reaches the port can ask and read every
   view.

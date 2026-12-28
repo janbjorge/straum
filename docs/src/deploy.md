@@ -352,10 +352,6 @@ strategy. The old pod stops first, and asks get no answer until the new pod is
 ready. `replicaCount` is 1 at most. A lost claim or a new spec costs one full
 load. Each start checks the file against the server.
 
-To examine a save file in the pod, run
-`kubectl exec POD -- /straum inspect PATH` ([straum
-inspect](cli.md#straum-inspect)).
-
 ## Docker Compose
 
 [`deploy/compose/compose.yaml`](https://github.com/janbjorge/straum/blob/main/deploy/compose/compose.yaml)

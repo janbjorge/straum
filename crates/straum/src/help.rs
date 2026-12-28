@@ -15,13 +15,11 @@ usage: straum <command> [flags]
   views   print the views a running Straum holds, and how much of each
   ask     ask a running Straum and print the answer as a table
   shell   a prompt at a running Straum: its views, their rows, asks
-  inspect print each part of a save file and the first problem in it
   version print Straum's version
   help    print this; straum help <command> prints its flags
 
 exit status: 0 done, 1 failed, 2 a command line misused, 3 Straum not
-ready yet, so ask again later, 4 a damaged save file, 5 a save file of
-a layout that this build does not read
+ready yet, so ask again later
 
 Guide: https://janbjorge.github.io/straum/
 ";
@@ -146,7 +144,7 @@ kubectl exec deployment/straum -- /straum status
 
   --url URL  where Straum serves HTTP (STRAUM_URL, else http://127.0.0.1:8080)
   --timeout SECONDS
-             how long connect, send and the reply may take (10)
+             how long to wait to connect, and for each part of the reply (10)
   --json     print the same facts as one JSON object, null where unknown
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-status
@@ -162,7 +160,7 @@ Then each dim, its rows and the view keys that read it.
 
   --url URL  where Straum serves HTTP (STRAUM_URL, else http://127.0.0.1:8080)
   --timeout SECONDS
-             how long connect, send and the reply may take (10)
+             how long to wait to connect, and for each part of the reply (10)
   --json     print each view's keys with their types, its measures and the
              range of buckets it holds, as JSON
 
@@ -197,26 +195,10 @@ examples:
 
   --url URL  where Straum serves HTTP (STRAUM_URL, else http://127.0.0.1:8080)
   --timeout SECONDS
-             how long connect, send and the reply may take (10)
+             how long to wait to connect, and for each part of the reply (10)
   --json     print the answer as JSON: as_of and a row object per group
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-ask
-";
-
-/// What `straum inspect --help` prints.
-pub(crate) const INSPECT_HELP: &str = "\
-usage: straum inspect FILE
-
-Reads the save file FILE whole and prints its version, each field of its
-header and the first problem. It only reads FILE: it does not lock or
-change it, so it works on a file that a running Straum holds. It reads
-no variable and opens no connection. In a pod:
-kubectl exec deployment/straum -- /straum inspect PATH
-
-Exits with 0 for a whole file, 4 for a damaged file, 5 for a layout that
-this build does not read, and 1 when it cannot read FILE.
-
-Guide: https://janbjorge.github.io/straum/cli.html#straum-inspect
 ";
 
 /// What `straum shell --help` prints; its indented lines are the shell's
@@ -228,9 +210,9 @@ Reads commands for the Straum at URL until \\q or the end of input. A
 command that starts with \\ is one line. An ask may take several: it
 ends at the line that holds its semicolon, so its parameters go on that
 line, or at a blank line or the end of input, with no parameters.
-At a terminal Tab completes views, keys, measures, conditions
-and the bounds of the buckets held, and the right arrow takes the line
-entered before that is shown dimmed past the cursor. An ask and \\rows
+At a terminal Tab completes keywords, views, keys and measures, and the
+right arrow takes the line entered before that is shown dimmed past the
+cursor. An ask and \\rows
 then end in how long they took: the request, then each part of it in
 Straum, in milliseconds.
 
@@ -250,7 +232,7 @@ Straum, in milliseconds.
 
   --url URL  where Straum serves HTTP (STRAUM_URL, else http://127.0.0.1:8080)
   --timeout SECONDS
-             how long connect, send and the reply may take (10)
+             how long to wait to connect, and for each part of the reply (10)
 
 Guide: https://janbjorge.github.io/straum/cli.html#straum-shell
 ";
@@ -454,7 +436,6 @@ mod tests {
             VIEWS_HELP,
             ASK_HELP,
             SHELL_HELP,
-            INSPECT_HELP,
         ];
         for help in helps {
             assert_eq!(broken_links(help), Vec::<String>::new());

@@ -3,7 +3,7 @@
 
 use std::io::{self, ErrorKind, Read};
 
-use straum_disk::{FRAME_MAX, FileWriter, Header, ReadError, VERSION, inspect};
+use straum_disk::{FRAME_MAX, FileWriter, Header, ReadError, VERSION, verify};
 
 use crate::{header, read, write};
 
@@ -117,11 +117,9 @@ fn each_kind_of_damage_has_its_words() {
 /// damaged, and the reader stops before the header.
 #[test]
 fn a_file_of_v0_30_0_is_unsupported() {
-    let report = inspect(&include_bytes!("../golden/header-only-v2.straum")[..]);
-    assert_eq!(report.version, Some(2));
-    assert_eq!(report.header, None);
+    let unsupported = verify(&include_bytes!("../golden/header-only-v2.straum")[..]);
     assert_eq!(
-        report.problem.unwrap().to_string(),
+        unsupported.unwrap_err().to_string(),
         "unsupported file layout, not damage: the file has version 2, and this build reads 3"
     );
 }
@@ -137,7 +135,7 @@ fn a_disk_error_is_not_damage() {
     }
     let whole = sample();
     for length in [0, FRAME_0, FRAME_0 + 6, whole.len()] {
-        let problem = inspect(whole[..length].chain(Broken)).problem.unwrap();
+        let problem = verify(whole[..length].chain(Broken)).unwrap_err();
         assert!(matches!(problem, ReadError::Io(_)), "{length}: {problem}");
         assert_eq!(problem.to_string(), "cannot read the file: planted failure");
     }

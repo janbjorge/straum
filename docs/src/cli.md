@@ -12,7 +12,6 @@ the [quick start](quick-start.md)'s trips.
 | [`views`](#straum-views) | Prints the views a running Straum holds, and how much of each. |
 | [`ask`](#straum-ask) | Asks a running Straum and prints the answer. |
 | [`shell`](#straum-shell) | A prompt at a running Straum: its views, their rows, asks. |
-| [`inspect`](#straum-inspect) | Prints each part of a save file and the first problem in it. |
 | [`version`](#straum-version) | Prints Straum's version. |
 | [`help`](#straum-help) | Prints the commands, or one command's flags. |
 
@@ -45,12 +44,12 @@ without `--reload-every`. `straum plan` and `straum check` read only
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--url URL` | `STRAUM_URL`, else `http://127.0.0.1:8080` | Where Straum serves HTTP, as `http://HOST:PORT`. The port is required and a user name is not allowed. An empty `STRAUM_URL` counts as unset. |
-| `--timeout SECONDS` | `10` | How long each request may take, from 1 to 86400. |
+| `--timeout SECONDS` | `10` | How long to wait to connect, and then for each part of the reply, from 1 to 86400. |
 
 The URL reaches Straum directly: plain HTTP, no TLS, and no proxy that
 rewrites the reply into chunks. When nothing answers, the error ends
-with `try: --url URL, or set STRAUM_URL`. One `--timeout` covers
-connecting, sending and reading.
+with `try: --url URL, or set STRAUM_URL`. The wait starts again at each
+part of a reply, so a slow reply can take longer than `--timeout`.
 
 ## Exit status
 
@@ -60,8 +59,6 @@ connecting, sending and reading.
 | 1 | Failed. |
 | 2 | The command line is wrong; `straum` alone prints the help and exits with 2 too. |
 | 3 | Straum is not ready yet, or busy. |
-| 4 | `straum inspect` found a damaged save file. |
-| 5 | `straum inspect` found a save file of a layout that this build does not read. |
 
 `status` exits with 3 while `/status` says not ready. `views` and `ask`
 exit with 3 only while Straum loads or is busy ([Errors](asks.md#errors)).
@@ -389,10 +386,10 @@ the whole request, then in parentheses the
 Straum. `\rows` reads every cell of the view, so on a large view it takes as
 long as an ask over all its buckets.
 
-Tab completes keys, measures and views, by the position of the cursor. It also
-completes a whole condition with the next free parameter, a `HAVING`
-comparison, and the start or end of the buckets held. The right arrow takes
-the dimmed hint and Ctrl-R searches the history. The shell keeps the history
+Tab completes keywords, views, keys and measures. It does not look at the
+position of the cursor, so it can offer a name that does not fit there. The
+right arrow takes the dimmed end of an earlier line, and Ctrl-R searches the
+history. The shell keeps the history
 in `$XDG_STATE_HOME/straum/history` when that variable holds an absolute path,
 else in `~/.local/state/straum/history`. Without a home directory, as in the
 image, it keeps none. `NO_COLOR` turns off the dimming.
@@ -410,39 +407,6 @@ An ask takes lines as at a terminal, and the end of input ends one.
 Answers go to stdout. A failed command says why on stderr and the shell
 reads the next, as psql does. If any failed, it exits with 1 after the
 last.
-
-## straum inspect
-
-```text
-straum inspect FILE
-```
-
-It reads the [save file](glossary.md#saved-state) `FILE` whole and prints its
-version, each field of its header and the first problem (ADR-0026). It takes no
-flag, reads no variable and opens no connection. It does not lock or change
-`FILE`, so it can read a file that a running Straum holds.
-
-```text
-$ straum inspect /data/straum.save
-file:               /data/straum.save, 138 bytes
-version:            3
-LSN:                1/6B374800
-timeline:           3
-system identifier:  7312345678901234567
-spec hash:          abababababababababababababababababababababababababababababababab
-schema hash:        cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
-format fingerprint: 0123456789abcdef
-snapshot time:      1782864000, in Unix seconds
-problem:            none, the file is whole
-```
-
-[The parts of a file](save-file.md#the-parts-of-a-file) gives the meaning of
-each field. With a problem, the check did not prove the fields. For a file that
-ends before the header or has another version, one line says
-`header: not read`.
-
-The problem also goes to stderr, after the path. The exit code tells
-the types of problem apart ([Exit status](#exit-status)).
 
 ## straum version
 

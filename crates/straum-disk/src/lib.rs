@@ -7,7 +7,5 @@
 mod file;
 mod save;
 
-pub use file::{
-    FRAME_MAX, FRAMES_AT, FileWriter, Header, ReadError, Report, VERSION, inspect, read_frame,
-};
+pub use file::{FRAME_MAX, FRAMES_AT, FileWriter, Header, ReadError, VERSION, read_frame, verify};
 pub use save::{Directory, LOCK_NAME, LockError, SYNC_STEP, TempFile};

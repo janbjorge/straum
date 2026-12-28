@@ -5,7 +5,7 @@
 mod file;
 mod save;
 
-use straum_disk::{FileWriter, Header, ReadError, inspect, read_frame};
+use straum_disk::{FileWriter, Header, ReadError, read_frame, verify};
 
 /// A header whose fields all differ, so that a field in the wrong place
 /// shows.
@@ -32,15 +32,12 @@ pub(crate) fn write(header: &Header, frames: &[&[u8]]) -> Vec<u8> {
 
 /// The header and the frames of `bytes`, once the check matched.
 pub(crate) fn read(bytes: &[u8]) -> Result<(Header, Vec<Vec<u8>>), ReadError> {
-    let report = inspect(bytes);
-    if let Some(problem) = report.problem {
-        return Err(problem);
-    }
+    let header = verify(bytes)?;
     let start = usize::try_from(straum_disk::FRAMES_AT).unwrap();
     let mut rest = &bytes[start..];
     let mut frames = Vec::new();
     while let Some(frame) = read_frame(&mut rest)? {
         frames.push(frame);
     }
-    Ok((report.header.unwrap(), frames))
+    Ok((header, frames))
 }

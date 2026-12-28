@@ -14,7 +14,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use straum_app::{HeaderError, Lsn, Origin, Save, SaveError, Saved};
 use straum_disk::{
-    Directory, FRAME_MAX, FRAMES_AT, FileWriter, Header, LockError, inspect, read_frame,
+    Directory, FRAME_MAX, FRAMES_AT, FileWriter, Header, LockError, read_frame, verify,
 };
 use straum_domain::{Spec, Store};
 
@@ -113,11 +113,7 @@ impl Saved for SaveDirectory {
 /// The file at `path`, once its check matched, and the save of its header.
 fn checked(path: &Path) -> Result<(File, Save), String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    let report = inspect(&file);
-    if let Some(problem) = report.problem {
-        return Err(problem.to_string());
-    }
-    let header = report.header.ok_or("the file has no header")?;
+    let header = verify(&file).map_err(|error| error.to_string())?;
     Ok((file, save_of(&header)?))
 }
 

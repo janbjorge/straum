@@ -1,6 +1,8 @@
 //! The tests of `shell.rs`: lines answered on a pipe and at a terminal
-//! against a fake Straum, and what rustyline is given to complete, hint
-//! and keep.
+//! against a fake Straum, and what rustyline is given to complete,
+//! suggest and keep.
+
+use rustyline::history::History;
 
 use super::*;
 use crate::testing::{GET_ROWS, GET_VIEWS, POST_ASK, POST_ASK_SPACED, answering, server};
@@ -10,55 +12,53 @@ use crate::testing::{GET_ROWS, GET_VIEWS, POST_ASK, POST_ASK_SPACED, answering, 
 const LOGINS: &str = r#"{"views":[{"name":"logins","time":"bucket","measures":["logins"],
     "keys":[{"name":"bucket","type":"timestamp"}]}]}"#;
 
-#[test]
-fn rustyline_is_given_the_candidates_and_the_hint() {
+/// What Tab offers at the end of `line`, at that Straum.
+fn tab(line: &str) -> (usize, Vec<String>) {
     let names = Names {
-        views: read_views(LOGINS).unwrap(),
+        words: words(LOGINS),
     };
     let history = DefaultHistory::new();
-    let context = Context::new(&history);
-    let (start, candidates) = names.complete("\\rows lo", 8, &context).unwrap();
-    assert_eq!((start, candidates), (6, vec!["logins ".to_owned()]));
-    let line = "SELECT logins FROM logins WHERE bucket >= $1; ";
-    let note = Hinter::hint(&names, line, line.len(), &context).unwrap();
-    assert_eq!(note.display(), "(the timestamp for bucket >= $1)");
-    assert_eq!(note.completion(), None);
-    assert_eq!(names.highlight_hint("$1"), "\x1b[2m$1\x1b[0m");
-    assert!(Hinter::hint(&names, line, 0, &context).is_none());
+    names
+        .complete(line, line.len(), &Context::new(&history))
+        .unwrap()
 }
 
 #[test]
-fn a_line_entered_before_is_suggested_and_the_arrow_takes_it() {
-    let names = Names {
-        views: read_views(LOGINS).unwrap(),
-    };
+fn tab_completes_the_word_before_the_cursor() {
+    let logins = vec!["logins ".to_owned()];
+    assert_eq!(tab("\\rows lo"), (6, logins.clone()));
+    assert_eq!(tab("SELECT bucket,LO"), (14, logins.clone()));
+    assert_eq!(tab("SELECT logins\nFROM lo"), (19, logins));
+    assert_eq!(tab("sel"), (0, vec!["SELECT ".to_owned()]));
+    assert_eq!(tab("\\r"), (0, vec!["\\rows ".to_owned()]));
+    assert_eq!(tab("blå"), (0, Vec::new()));
+    // With no word yet, every keyword and name: `logins` once, though
+    // a view and its measure have that name.
+    let (start, all) = tab("SELECT ");
+    assert_eq!((start, all.len()), (7, KEYWORDS.len() + 2));
+}
+
+#[test]
+fn tab_offers_no_name_that_is_no_identifier() {
+    let named = r#"{"views":[{"name":"a\u001b[2J","keys":[{"name":"b c"}],"measures":[7,"ok"]}]}"#;
+    assert_eq!(words(named).len(), KEYWORDS.len() + 1);
+    // Not the views: a Straum that is still loading, or no Straum.
+    for reply in ["", "not ready", "[]", "{\"views\":7}"] {
+        assert_eq!(words(reply).len(), KEYWORDS.len(), "{reply}");
+    }
+}
+
+#[test]
+fn a_line_entered_before_is_suggested() {
+    let names = Names { words: words("") };
     let mut history = DefaultHistory::new();
     let asked = "SELECT logins FROM logins WHERE bucket >= $1; 0";
     history.add(asked).unwrap();
     history.add("\\d").unwrap();
     let context = Context::new(&history);
-    let note = Hinter::hint(&names, "SELECT l", 8, &context).unwrap();
-    assert_eq!(note.display(), &asked[8..]);
-    assert_eq!(note.completion(), Some(&asked[8..]));
-    // It goes before the note on the next parameter.
-    let line = "SELECT logins FROM logins WHERE bucket >= $1; ";
-    let note = Hinter::hint(&names, line, line.len(), &context).unwrap();
-    assert_eq!(note.completion(), Some("0"));
-}
-
-#[test]
-fn nothing_is_suggested_without_a_line_that_starts_the_same() {
-    let names = Names { views: Vec::new() };
-    let mut history = DefaultHistory::new();
-    history.add("\\d").unwrap();
-    let context = Context::new(&history);
-    // No such line, the whole line, an empty line, the cursor mid-line.
-    for (line, cursor) in [("SELECT", 6), ("\\d", 2), ("", 0), ("\\", 0)] {
-        assert!(
-            Hinter::hint(&names, line, cursor, &context).is_none(),
-            "{line}"
-        );
-    }
+    let rest = names.hint("SELECT l", 8, &context);
+    assert_eq!(rest.as_deref(), Some(&asked[8..]));
+    assert_eq!(names.highlight_hint("$1"), "\x1b[2m$1\x1b[0m");
 }
 
 #[test]
@@ -206,36 +206,6 @@ fn history_is_kept_under_the_xdg_state_directory() {
     assert_eq!(history(None, None), None);
 }
 
-/// The lines a history file holds, read as the next session reads it.
-fn saved(file: &Path) -> Vec<String> {
-    let mut loaded = DefaultHistory::new();
-    loaded.load(file).unwrap();
-    let mut lines = Vec::new();
-    for line in loaded.iter() {
-        lines.push(line.clone());
-    }
-    lines
-}
-
-#[test]
-fn each_line_entered_is_saved_at_once() {
-    let file = std::env::temp_dir().join(format!("straum-history-{}", std::process::id()));
-    fs::remove_file(&file).ok();
-    let mut history = DefaultHistory::new();
-    keep_entered(&mut history, "\\d", Some(&file)).unwrap();
-    assert_eq!(saved(&file), ["\\d"]);
-    keep_entered(&mut history, "SELECT trips FROM trips;", Some(&file)).unwrap();
-    assert_eq!(saved(&file), ["\\d", "SELECT trips FROM trips;"]);
-    fs::remove_file(&file).unwrap();
-    // With no file the line is kept for this session alone, and a
-    // file that can't be written loses the line and nothing else.
-    keep_entered(&mut history, "\\q", None).unwrap();
-    let unwritable = file.join("history");
-    keep_entered(&mut history, "\\rows trips", Some(&unwritable)).unwrap();
-    assert!(!file.exists());
-    assert_eq!(history.len(), 4);
-}
-
 #[test]
 fn the_shell_answers_a_line_at_a_time() {
     let written = shelled(
@@ -364,26 +334,6 @@ fn a_command_runs_at_once_without_a_blank_line() {
     let reply = "HTTP/1.1 200 OK\r\n\r\nview trips\n";
     let written = shelled(GET_VIEWS, reply, "\\d\n\\q\nSELECT\n");
     assert_eq!(written, ("view trips\n".to_owned(), String::new(), 0));
-}
-
-#[test]
-fn completion_reads_the_lines_before_the_cursor() {
-    let names = Names {
-        views: read_views(LOGINS).unwrap(),
-    };
-    let history = DefaultHistory::new();
-    let context = Context::new(&history);
-    let entered = "SELECT logins\nFROM lo";
-    let (start, candidates) = names.complete(entered, entered.len(), &context).unwrap();
-    assert_eq!((start, candidates), (19, vec!["logins ".to_owned()]));
-    // A measure goes after a SELECT on the line before.
-    let entered = "SELECT\nlo";
-    let (_, candidates) = names.complete(entered, entered.len(), &context).unwrap();
-    assert_eq!(candidates, vec!["logins ".to_owned()]);
-    // And a view at the start of the line after FROM.
-    let entered = "SELECT logins FROM\n";
-    let (start, candidates) = names.complete(entered, entered.len(), &context).unwrap();
-    assert_eq!((start, candidates), (19, vec!["logins ".to_owned()]));
 }
 
 #[test]

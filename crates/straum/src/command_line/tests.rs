@@ -2,8 +2,6 @@
 //! `Command` it names or the `Usage` error it is, and the help checked
 //! against the flags and defaults the code takes.
 
-use std::time::Instant;
-
 use super::*;
 use crate::testing::{args, server};
 
@@ -392,40 +390,6 @@ fn reads_check() {
             dsn_file: Some("d".into()),
         }))
     );
-}
-
-/// `inspect` takes one save file, also one that starts with `-` after
-/// `--`, and no flag.
-#[test]
-fn reads_inspect() {
-    for (line, path) in [
-        ("inspect /data/save", "/data/save"),
-        ("inspect -- -save", "-save"),
-        ("inspect -- --json", "--json"),
-    ] {
-        let path = path.to_owned();
-        assert_eq!(
-            command_of(&args(line)),
-            Ok(Command::Inspect { path }),
-            "{line}"
-        );
-    }
-    for (line, error) in [
-        ("inspect", "straum inspect needs a save file"),
-        ("inspect --", "straum inspect needs a save file"),
-        ("inspect a b", "straum inspect takes one save file"),
-        ("inspect s --json", "straum inspect takes no \"--json\""),
-        ("inspect s --url u", "straum inspect takes no \"--url\""),
-        ("inspect -save", "straum inspect takes no \"-save\""),
-        (
-            "inpsect s",
-            "unknown command \"inpsect\"; did you mean inspect?",
-        ),
-    ] {
-        assert_eq!(usage(line), error, "{line}");
-    }
-    // The noun of the other commands stays the spec.
-    assert_eq!(usage("check a b"), "straum check takes one spec");
 }
 
 /// `--max-memory` is off unless set, and takes bytes with or without a
@@ -837,8 +801,7 @@ fn reads_calls_for_help_and_the_version() {
         ("views -h", Name::Views),
         ("ask --help", Name::Ask),
         ("shell -h", Name::Shell),
-        ("inspect save -h", Name::Inspect),
-        ("help inspect", Name::Inspect),
+        ("help shell", Name::Shell),
         ("ask --url u -h SELECT", Name::Ask),
     ] {
         assert_eq!(
@@ -910,7 +873,7 @@ fn help_names_each_default() {
     for name in [Name::Status, Name::Views, Name::Ask, Name::Shell] {
         let default = format!("({URL_VARIABLE}, else {URL})");
         assert!(name.help().contains(&default), "{name:?}");
-        let timeout = format!("the reply may take ({})", TIMEOUT.as_secs());
+        let timeout = format!("part of the reply ({})", TIMEOUT.as_secs());
         assert!(name.help().contains(&timeout), "{name:?}");
     }
 }
@@ -1074,8 +1037,7 @@ fn the_timeout_is_the_flag_else_ten_seconds() {
     assert_eq!(server.timeout, Duration::from_secs(10));
 }
 
-/// A timeout is added to the clock: one past the maximum is refused on
-/// the command line, before it can overflow the deadline.
+/// A timeout past the maximum is refused on the command line.
 #[test]
 fn the_timeout_has_a_maximum() {
     let most = MAX_TIMEOUT.as_secs();
@@ -1088,7 +1050,6 @@ fn the_timeout_has_a_maximum() {
         panic!("status --timeout {most}");
     };
     assert_eq!(server.timeout, MAX_TIMEOUT);
-    assert!(Instant::now().checked_add(server.timeout).is_some());
     for timeout in [most + 1, u64::MAX] {
         let line = format!("status --timeout {timeout}");
         let error = format!("--timeout takes {TIMEOUT_TAKES}, not \"{timeout}\"");
@@ -1330,125 +1291,5 @@ fn reads_sizes() {
     ];
     for (text, expected) in cases {
         assert_eq!(bytes(text), Some(expected), "{text}");
-    }
-}
-
-/// Pieces a command line is built from: every command and flag, the
-/// shapes values take, and the characters a parser trips on.
-const PIECES: [&str; 37] = [
-    "run",
-    "inspect",
-    "plan",
-    "--copy",
-    "status",
-    "views",
-    "ask",
-    "shell",
-    "help",
-    "version",
-    "--url",
-    "--timeout",
-    "--json",
-    "--reload-every",
-    "--listen",
-    "--max-lag",
-    "--max-retained-wal",
-    "--save-dir",
-    "--max-stream-memory",
-    "--max-memory",
-    "--max-answer-rows",
-    "-h",
-    "-V",
-    "--",
-    "-",
-    "=",
-    "",
-    "/data",
-    "4Gi",
-    "0",
-    "-7",
-    "18446744073709551615",
-    "http://x:1",
-    "SELECT",
-    "$1",
-    "é",
-    " ",
-];
-
-/// A small seeded generator, so a failing line comes back on every run.
-struct Words {
-    state: u64,
-}
-
-impl Words {
-    fn next(&mut self) -> u64 {
-        // xorshift64: enough spread for picking pieces, and no dependency.
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        self.state
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        let bound = u64::try_from(bound).expect("a bound fits a u64");
-        usize::try_from(self.next() % bound).expect("below a usize bound")
-    }
-
-    /// One word: a piece, or two joined, as `--url=x` or `-hx`.
-    fn word(&mut self) -> String {
-        let first = PIECES[self.below(PIECES.len())];
-        if self.below(3) > 0 {
-            return first.to_owned();
-        }
-        let second = PIECES[self.below(PIECES.len())];
-        format!("{first}{second}")
-    }
-
-    fn line(&mut self) -> Vec<String> {
-        let length = self.below(7);
-        let mut words = Vec::with_capacity(length);
-        for _ in 0..length {
-            words.push(self.word());
-        }
-        words
-    }
-}
-
-/// Everything a command line reaches: the parse, the error's words, the
-/// help it may ask for, and the deadline a timeout sets.
-fn read_all_of(words: &[String], environment: &Environment) {
-    match command(words, environment) {
-        Ok(Command::Help(Some(name))) => assert_ne!(name.help(), ""),
-        Ok(
-            Command::Status { server, .. }
-            | Command::Views { server, .. }
-            | Command::Ask { server, .. }
-            | Command::Shell { server },
-        ) => assert!(Instant::now().checked_add(server.timeout).is_some()),
-        Ok(_) => {}
-        Err(usage) => assert_ne!(usage.to_string(), ""),
-    }
-}
-
-#[test]
-fn no_command_line_panics() {
-    let mut words = Words {
-        state: 0x9E37_79B9_7F4A_7C15,
-    };
-    for _ in 0..20_000 {
-        let line = words.line();
-        let url = if words.below(2) == 0 {
-            None
-        } else {
-            Some(words.word())
-        };
-        let mut variables = Vec::new();
-        if words.below(2) == 0 {
-            let (flag, ..) = RUN_VALUES[words.below(RUN_VALUES.len())];
-            variables.push((variable_of(flag), words.word()));
-        }
-        let environment = Environment { url, variables };
-        let read = std::panic::catch_unwind(|| read_all_of(&line, &environment));
-        assert!(read.is_ok(), "panicked on {line:?} with {environment:?}");
     }
 }

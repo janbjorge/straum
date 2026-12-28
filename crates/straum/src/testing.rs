@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
@@ -77,7 +77,6 @@ pub(crate) fn answering(request: &str, reply: &'static str) -> String {
 /// A server on a thread, which hands the one connection it takes to a
 /// handler.
 pub(crate) struct Serving {
-    pub(crate) address: SocketAddr,
     pub(crate) url: String,
     /// Ends when the handler returns.
     pub(crate) thread: JoinHandle<()>,
@@ -92,7 +91,6 @@ pub(crate) fn serving(handler: fn(TcpStream)) -> Serving {
         handler(stream);
     });
     Serving {
-        address,
         url: format!("http://{address}"),
         thread,
     }

@@ -13,14 +13,13 @@ can have another layout. A full load is always correct, so the reader
 refuses each file that it cannot prove whole. The format is in
 `crates/straum-disk`.
 [ADR-0026](https://github.com/janbjorge/straum/blob/main/docs/adr/0026-the-save-file-is-a-container-of-checked-sections.md)
-gives the rules, the alternatives and the reasons.
-[`straum inspect`](cli.md#straum-inspect) reads a file for a person,
-and the [glossary](glossary.md#saved-state) gives each term.
+gives the rules, the alternatives and the reasons. The
+[glossary](glossary.md#saved-state) gives each term.
 
 ## The parts of a file
 
 A save file is one stream. `FileWriter` in `file.rs` writes it, and
-`inspect` in the same file reads it in the same order:
+`verify` in the same file reads it in the same order:
 
 ```text
 +---------+---------+-----------+--------------+-----+-------+
@@ -71,11 +70,7 @@ The reader gives one of four results. A file is whole when the check
 matches and no byte follows it. A `ReadError::Corrupt` gives the problem
 of a damaged file. A `ReadError::Unsupported` gives another version. A
 `ReadError::Io` comes from the disk. After each outcome except a whole
-file, the caller loads in full.
-
-`straum inspect` prints the header and the first problem, and its exit
-code tells the outcomes apart. [Command line](cli.md#straum-inspect)
-gives an example.
+file, the caller loads in full, and the log gives the reason.
 
 ## A durable save
 

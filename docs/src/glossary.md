@@ -344,11 +344,9 @@ over the guide and this glossary.
   `straum run`, which one process at a time holds
   ([The file of straum run](save-file.md#the-file-of-straum-run)).
 - **Damaged file**: a save file that breaks a rule of its layout, such
-  as a check that does not match. `straum inspect` exits with 4
-  ([straum inspect](cli.md#straum-inspect)).
+  as a check that does not match.
 - **Unsupported file**: a save file of another version. It is not
-  damage. `straum inspect` exits with 5
-  ([straum inspect](cli.md#straum-inspect)).
+  damage.
 - **Origin** (`Origin`): what the cells come from. It holds the system
   identifier, the timeline, the spec hash, the format fingerprint and a
   hash of each spec table, column and type (ADR-0027).

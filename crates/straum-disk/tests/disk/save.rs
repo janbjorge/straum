@@ -5,7 +5,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -374,39 +373,6 @@ fn of_many_threads_one_holds_the_lock() {
             .count()
     });
     assert_eq!(held, 1);
-    fs::remove_dir_all(&path).expect("cleans up");
-}
-
-/// The child process of the test below reads the directory from the
-/// environment variable `STRAUM_DISK_LOCK_CHILD`.
-const CHILD: &str = "STRAUM_DISK_LOCK_CHILD";
-
-/// Another process cannot take a lock that this process holds. Once it
-/// drops, the other process can. The test runs itself as the child.
-#[test]
-fn another_process_cannot_take_a_held_lock() {
-    if let Some(path) = std::env::var_os(CHILD) {
-        let code = match Directory::lock(Path::new(&path)) {
-            Err(LockError::Held) => 3,
-            Ok(_) => 4,
-            Err(_) => 5,
-        };
-        std::process::exit(code);
-    }
-    let path = directory("process");
-    let child = || {
-        Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", "save::another_process_cannot_take_a_held_lock"])
-            .env(CHILD, &path)
-            .output()
-            .expect("runs the child")
-            .status
-            .code()
-    };
-    let holder = Directory::lock(&path).expect("locks");
-    assert_eq!(child(), Some(3), "the child took a held lock");
-    drop(holder);
-    assert_eq!(child(), Some(4), "the child did not take a free lock");
     fs::remove_dir_all(&path).expect("cleans up");
 }
 

@@ -7,8 +7,8 @@
 //! is one line; an ask may take several, and `entry` says when it is
 //! whole: at the line that holds its semicolon, or at a blank line. At a
 //! terminal, `interactive` edits the command with rustyline, which asks
-//! `entry` at each Enter, Tab completes from the views the Straum serves
-//! (see `complete.rs`), the command entered last that starts as this one
+//! `entry` at each Enter, Tab completes a keyword or a name of the views
+//! the Straum serves, the command entered last that starts as this one
 //! does is suggested past the cursor, the commands entered are kept
 //! between sessions, and an ask or a view's rows end in a line that says
 //! how long they took, as `client.rs` timed them. On a pipe, `piped`
@@ -16,6 +16,7 @@
 //! and prints the answers alone.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fmt::{self, Display};
@@ -26,13 +27,14 @@ use std::path::{Path, PathBuf};
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
-use rustyline::hint::{Hint, Hinter, HistoryHinter};
-use rustyline::history::{DefaultHistory, History};
+use rustyline::hint::{Hinter, HistoryHinter};
+use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{CompletionType, Config, Context, Editor};
+use serde_json::Value;
+use straum_domain::Identifier;
 
 use crate::client::{ClientError, Output, RowWindow, Server, Timed, ask, rows, spec, views};
-use crate::complete::{Completion, View, complete, hint, read_views};
 use crate::help::SHELL_HELP;
 use crate::line::{parameter_words, split_ask};
 use crate::{for_stream, write_logged};
@@ -41,6 +43,10 @@ const PROMPT: &str = "straum> ";
 // ANSI escapes that dim a hint and end the dimming, so it reads as a note.
 const DIM: &str = "\x1b[2m";
 const UNDIM: &str = "\x1b[0m";
+/// What Tab completes besides the names of the views.
+const KEYWORDS: [&str; 8] = [
+    "SELECT", "FROM", "WHERE", "AND", "IN", "GROUP BY", "HAVING", "\\rows",
+];
 
 /// A line the shell could not answer.
 #[derive(Debug)]
@@ -310,7 +316,7 @@ fn editor_config() -> Config {
 /// The prompt at a terminal, with line editing, history and completion.
 pub(crate) fn interactive(server: &Server) -> Result<(), ReadlineError> {
     let mut editor: Editor<Names, DefaultHistory> = Editor::with_config(editor_config())?;
-    editor.set_helper(Some(Names { views: Vec::new() }));
+    editor.set_helper(Some(Names { words: words("") }));
     let history = history_file(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"));
     if let Some(file) = &history {
         // There is none before the first session, nor its directory.
@@ -323,35 +329,18 @@ pub(crate) fn interactive(server: &Server) -> Result<(), ReadlineError> {
     prompt_until_leaving(server, &mut editor, history.as_deref())
 }
 
-/// Adds a line entered to the history and saves the history at once:
-/// Ctrl-C while an ask runs ends the process, and with it every line
-/// not yet saved.
-fn keep_entered(
-    history: &mut DefaultHistory,
-    line: &str,
-    file: Option<&Path>,
-) -> Result<(), ReadlineError> {
-    history.add(line)?;
-    if let Some(file) = file {
-        // A history that can't be kept, as on a read-only disk, is lost
-        // and nothing else.
-        history.save(file).ok();
-    }
-    Ok(())
-}
-
 fn prompt_until_leaving(
     server: &Server,
     editor: &mut Editor<Names, DefaultHistory>,
     history: Option<&Path>,
 ) -> Result<(), ReadlineError> {
     loop {
-        // Read again before each line: a view's buckets move on.
+        // Read again before each line: Straum may have been loading, or
+        // have started again with another spec.
         if let Ok(json) = views(server, Output::Json)
-            && let Some(held) = read_views(&json)
             && let Some(names) = editor.helper_mut()
         {
-            names.views = held;
+            names.words = words(&json);
         }
         let line = match editor.readline(PROMPT) {
             Ok(line) => line,
@@ -360,7 +349,12 @@ fn prompt_until_leaving(
             Err(ReadlineError::Eof) => return Ok(()),
             Err(error) => return Err(error),
         };
-        keep_entered(editor.history_mut(), line.trim(), history)?;
+        editor.add_history_entry(line.trim())?;
+        // Saved at once: Ctrl-C while an ask runs ends the process. A history
+        // that can't be kept, as on a read-only disk, is lost and nothing else.
+        if let Some(file) = history {
+            editor.save_history(file).ok();
+        }
         match answer(server, line.trim(), Timings::Shown) {
             Outcome::Leave => return Ok(()),
             Outcome::Print(text) => print!("{}", for_stream(&io::stdout(), &text)),
@@ -373,60 +367,67 @@ fn prompt_until_leaving(
     }
 }
 
-/// What rustyline asks while a line is edited: the views to complete from.
+/// What rustyline asks while a line is edited: the words Tab completes.
 struct Names {
-    views: Vec<View>,
+    words: BTreeSet<String>,
 }
 
-/// What is shown dimmed past the cursor, and what the right arrow takes
-/// into the line: the rest of a line entered before, or nothing for a
-/// note on the next parameter, which describes what to type and isn't it.
-struct Note {
-    text: String,
-    completion: Option<String>,
-}
-
-impl Hint for Note {
-    fn display(&self) -> &str {
-        &self.text
+/// The keywords, and the name of each view, key and measure in
+/// `views_json`, the reply of `GET /views`.
+fn words(views_json: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::from(KEYWORDS.map(str::to_owned));
+    let json: Value = serde_json::from_str(views_json).unwrap_or_default();
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    for view in list(&json["views"]) {
+        let mut names = vec![view["name"].clone()];
+        for key in list(&view["keys"]) {
+            names.push(key["name"].clone());
+        }
+        names.extend(list(&view["measures"]));
+        for name in names {
+            // A name that is no identifier could carry a control character
+            // to the terminal.
+            if let Some(name) = name.as_str()
+                && Identifier::new(name).is_some()
+            {
+                words.insert(name.to_owned());
+            }
+        }
     }
-
-    fn completion(&self) -> Option<&str> {
-        self.completion.as_deref()
-    }
+    words
 }
 
 impl Completer for Names {
     type Candidate = String;
 
+    /// Every word that starts as the one before the cursor does, in any
+    /// case. Where the word stands is not looked at: Straum checks the ask.
     fn complete(
         &self,
         line: &str,
         cursor: usize,
         _: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
-        let Completion { start, candidates } = complete(&self.views, line, cursor);
-        Ok((start, candidates))
+        let before = &line[..cursor];
+        let is_break = |character: char| character.is_whitespace() || ",();".contains(character);
+        let typed = before.rsplit(is_break).next().unwrap_or(before);
+        let mut candidates = Vec::new();
+        for word in &self.words {
+            let head = word.get(..typed.len());
+            if head.is_some_and(|head| head.eq_ignore_ascii_case(typed)) {
+                candidates.push(format!("{word} "));
+            }
+        }
+        Ok((before.len() - typed.len(), candidates))
     }
 }
 
 impl Hinter for Names {
-    type Hint = Note;
+    type Hint = String;
 
-    fn hint(&self, line: &str, cursor: usize, context: &Context<'_>) -> Option<Note> {
-        // A line entered before comes first: it is what the user typed, so
-        // it is right more often than a guess, and taking it saves the most.
-        if let Some(rest) = HistoryHinter::new().hint(line, cursor, context) {
-            return Some(Note {
-                text: rest.clone(),
-                completion: Some(rest),
-            });
-        }
-        let text = hint(&self.views, line, cursor)?;
-        Some(Note {
-            text,
-            completion: None,
-        })
+    /// The rest of the line entered last that starts as this one does.
+    fn hint(&self, line: &str, cursor: usize, context: &Context<'_>) -> Option<String> {
+        HistoryHinter::new().hint(line, cursor, context)
     }
 }
 
