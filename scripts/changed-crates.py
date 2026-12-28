@@ -15,7 +15,6 @@ changed prints an empty line, which the justfile refuses.
 
 import pathlib
 import subprocess
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CRATES = "crates"
@@ -48,33 +47,19 @@ def crate_names(paths: list[str]) -> list[str]:
 def changed_paths() -> list[str]:
     """The paths under crates/ and the root build files that differ from
     HEAD or are untracked."""
-    commands = [
-        ["git", "diff", "--name-only", "HEAD", "--", CRATES, *ROOT_FILES],
-        [
-            *["git", "ls-files", "--others", "--exclude-standard"],
-            *["--", CRATES, *ROOT_FILES],
-        ],
-    ]
-    paths = []
-    for command in commands:
-        # Outside a git checkout nothing counts as changed, so a recipe
-        # asks for a crate by name rather than failing here.
-        listed = subprocess.run(
-            command, cwd=ROOT, check=False, text=True, capture_output=True
-        )
-        paths.extend(listed.stdout.splitlines())
-    return paths
-
-
-def main(arguments: list[str]) -> int:
-    match arguments:
-        case []:
-            print(" ".join(crate_names(changed_paths())))
-            return 0
-        case _:
-            print("usage: changed-crates.py", file=sys.stderr)
-            return 2
+    command = ["git", "status", "--porcelain", "--no-renames", "--untracked-files=all"]
+    # Outside a git checkout nothing counts as changed, so a recipe asks for
+    # a crate by name rather than failing here.
+    listed = subprocess.run(
+        [*command, "--", CRATES, *ROOT_FILES],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    # Each line is two letters of state, a space and the path.
+    return [line[3:] for line in listed.stdout.splitlines()]
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    print(" ".join(crate_names(changed_paths())))

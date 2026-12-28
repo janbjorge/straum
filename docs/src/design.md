@@ -34,7 +34,7 @@ no crate of Straum's.*
 | --- | --- |
 | `straum-domain` | What a view is and how its cells add up. Plain types, no dependency, no I/O. Errors are data. |
 | `straum-app` | The use cases: `App` answers asks, `Writer` keeps the store in step. It declares the ports `Source` (PostgreSQL) and `Saved` (the save file). It does no I/O except to read the clock. |
-| `straum-notation` | Reads and words Straum SQL: `describe_ask_error` words the errors of the domain. `scripts/check-domain-syntax.py` keeps its words out of the domain. |
+| `straum-notation` | Reads and words Straum SQL: `describe_ask_error` words the errors of the domain. `scripts/check-layers.py` keeps its words out of the domain. |
 | `straum-pg` | Implements `Source` on libpq through `straum-libpq`. |
 | `straum-libpq` | The driver. It holds every `unsafe` block of the client and no rule of Straum's. |
 | `straum-http` | Serves the endpoints. It is the only crate that runs tokio. The binary hands it `AskSyntax`: a reader and the words for `AskError`. |

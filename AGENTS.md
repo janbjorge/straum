@@ -49,9 +49,9 @@ Rules for the justfile:
 - Keep one recipe for each tool. Put it in a `[group]` and give it a
   short one-line comment. `just` lists the recipes in file order.
 - Keep recipes thin. Put the logic in the script or the test.
-- A recipe that runs a cargo test calls `test`. Each test filter names
-  a test in the form that `cargo test -- --list` shows. Give
-  `--ignored` only to a recipe that runs ignored tests.
+- A recipe that runs a cargo test calls `test`. Each test filter is the
+  name of a test function, with no module. Give `--ignored` only to a
+  recipe that runs ignored tests.
 - A recipe that runs a script gives it all its arguments with `"$@"`.
   Then `just RECIPE --help` shows the flags of the script.
 - When you remove a tool, remove its recipe. Then fix each doc that
@@ -101,9 +101,8 @@ document describes the change, say so.
   - Do not use plain `docker` commands or testcontainers. The only
     exception is `docker login`, because Compose does not have it.
 - We use clean architecture: crates depend inward only. See ADR-0002
-  for the layers. `scripts/check-layers.py` and
-  `scripts/check-domain-syntax.py` enforce them. Ask before you change
-  `ALLOWED`, `PURE` or `RUNTIMES`.
+  for the layers. `scripts/check-layers.py` enforces them. Ask before
+  you change `ALLOWED`, `PURE` or `RUNTIMES`.
 - Write code as `docs/src/reading-the-code.md` and ADR-0013 tell. When
   you change a rule, change that page too.
 - The Straum SQL walker rejects each construct that it does not list,

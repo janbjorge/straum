@@ -1,6 +1,6 @@
 # ADR-0002: Crates depend inward around a synchronous core
 
-Status: Accepted 2026-11-10; revised 2026-12-25
+Status: Accepted 2026-11-10; revised 2026-12-28
 
 ## Context
 
@@ -22,21 +22,19 @@ ports. The adapters are `straum-notation`, `straum-pg` and
 PostgreSQL's own C client, with no rule of Straum's and no port.
 `straum-disk` is a driver under the binary. It holds the save file and
 the durable save, with no rule of Straum's (ADR-0026). Crates depend
-inward only,
-enforced by `scripts/check-layers.py` over Cargo's whole resolved graph
-and the files a crate pulls in by path: the domain and the use cases
-reach no outside crate and name no `std` I/O, and only `straum-http`
-reaches an async runtime. The domain holds what a spec and
-an ask mean, never Straum SQL's syntax: no keyword, function or
-operator of it in a domain string, enforced by
-`scripts/check-domain-syntax.py`. An `AskError` is data; straum-notation
-words it, and the binary hands those words to straum-http beside the
-ask reader (`AskSyntax`). A dependency check alone let ask syntax
-collect in the domain's error text: 13 strings at e4e18d1.
-Traits exist only at the ports (`Source`, `Saved`), and
-`scripts/check-layers.py` refuses a trait defined outside
-`straum-app`; the per-row path is concrete structs, enums and
-functions.
+inward only. The domain and the use cases take no outside crate and name
+no `std` I/O, and only `straum-http` reaches an async runtime. The
+domain holds what a spec and an ask mean, never Straum SQL's syntax: a
+string of the domain has no keyword, function or operator of it. An
+`AskError` is data; straum-notation words it, and the binary hands those
+words to straum-http beside the ask reader (`AskSyntax`).
+Traits exist only at the ports (`Source`, `Saved`) in `straum-app`;
+the per-row path is concrete structs, enums and functions.
+
+`scripts/check-layers.py` enforces these rules. It reads Cargo's
+resolved graph, and it searches the source with simple patterns. It
+finds a mistake. It does not find a break that someone hides, as in a
+macro.
 
 Straum is synchronous. `App` is a core that never waits, driven by a
 `Writer` loop that does the I/O and applies commits in order.

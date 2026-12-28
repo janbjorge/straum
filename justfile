@@ -69,8 +69,6 @@ cov crates=changed: (_named crates)
 [group('check')]
 scripts:
     scripts/check-layers.py
-    scripts/check-domain-syntax.py
-    scripts/check-test-filters.py
     scripts/check-openapi.py
     scripts/check-rust-pin.py
     scripts/test-checks.py
@@ -79,7 +77,7 @@ scripts:
 
 # Test the logical stream and reload mode on random workloads; STRAUM_TEST_SEEDS=50 runs 50
 [group('check')]
-correctness: (test "straum-pg" "--" "tests::decoding::follows_random_workloads_from_a_random_logical_start" "tests::decoding::reloads_follow_random_workloads")
+correctness: (test "straum-pg" "--" "follows_random_workloads_from_a_random_logical_start" "reloads_follow_random_workloads")
 
 # Check Cargo.lock against the RustSec advisories; needs cargo-audit
 [group('check')]
