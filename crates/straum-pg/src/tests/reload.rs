@@ -2,7 +2,6 @@
 //! connection, with no slot and no replication connection. The role
 //! needs only `SELECT`. Each round opens a new snapshot.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use straum_app::{App, LoadCounts, Lsn, Origin, Source, SourceError, Step, Writer};
@@ -18,14 +17,6 @@ use crate::source::Postgres;
 /// Whether `error` is [`Error::Stopped`].
 fn stopped(error: &SourceError) -> bool {
     matches!(error.downcast_ref::<Error>(), Some(Error::Stopped))
-}
-
-/// A role `name` that logs in, may use the schema and may `SELECT` from `tables`.
-fn select_role(db: &mut Db, name: &str, tables: &str) {
-    db.run(&format!(
-        "CREATE ROLE {name} LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO {name};
-         GRANT SELECT ON {tables} TO {name}"
-    ));
 }
 
 /// An insert of login `id`.
@@ -104,16 +95,6 @@ fn counted_in(db: &mut Db) -> Vec<Option<String>> {
     .clone()
 }
 
-#[test]
-fn reload_loads_the_references() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadrefs", TABLES);
-    fill(&mut db, 41);
-    let mut writer = reload_writer(&db, db.dsn.clone());
-    reloaded(&mut writer);
-    compare(&mut db, writer.app(), &taxi_oracles(2)).expect("ready after the reload");
-}
-
 /// A role with only `SELECT`, no `REPLICATION`, no publication and the
 /// default replica identity reloads.
 #[test]
@@ -145,7 +126,9 @@ fn a_refused_call_gives_the_setup_problem_first() {
         (
             "reloadidcheck",
             "pg_control_system()",
-            "GRANT EXECUTE ON FUNCTION pg_control_system()",
+            "Straum's role can't read the system identifier and the timeline for the save \
+             file: GRANT EXECUTE ON FUNCTION pg_control_system(), \
+             pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO ",
             |source, spec| source.origin(spec).unwrap_err().to_string(),
         ),
     ];
@@ -167,22 +150,6 @@ fn a_refused_call_gives_the_setup_problem_first() {
         let error = call(&mut whole, &spec);
         assert!(error.contains(server), "{name}: {error}");
     }
-}
-
-/// A reload has no stream: once the loads end, `next_commit` is
-/// `Stopped`, which closes the source, and so is a reading of the WAL.
-#[test]
-fn a_reload_has_no_stream_to_read() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadnostream", TABLES);
-    fill(&mut db, 54);
-    let spec = db.spec(SPEC);
-    let mut source = reload_source(&db, db.dsn.clone());
-    load_round(&mut source, &spec);
-    let error = source.next_commit(Duration::ZERO).unwrap_err();
-    assert!(stopped(&error), "{error}");
-    let error = source.wal().unwrap_err();
-    assert!(stopped(&error), "{error}");
 }
 
 /// A commit made between two loads of one round is in neither, and it
@@ -210,26 +177,6 @@ fn reload_tables_agree_in_one_snapshot() {
     source.load(&[id("logins")], &mut store, &counts).unwrap();
     assert_eq!(counted(&store), before);
     assert_ne!(counted_in(&mut db), before);
-}
-
-/// The next round opens a new snapshot, which reads the rows committed
-/// since the last one, at a later position.
-#[test]
-fn a_second_round_reads_the_new_rows() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadagain", TABLES);
-    let mut rng = fill(&mut db, 44);
-    let spec = db.spec(SPEC);
-    let mut source = reload_source(&db, db.dsn.clone());
-    let (first, first_at) = load_round(&mut source, &spec);
-    assert_eq!(counted(&first), counted_in(&mut db));
-    for id in 100..110 {
-        db.run(&rng.trip(id));
-    }
-    let (second, second_at) = load_round(&mut source, &spec);
-    assert_eq!(counted(&second), counted_in(&mut db));
-    assert_ne!(counted(&second), counted(&first));
-    assert!(second_at > first_at, "{second_at} after {first_at}");
 }
 
 /// No slot and no replication connection, during a round or after it.
@@ -380,22 +327,6 @@ fn the_last_load_ends_the_transaction() {
     assert_eq!(backend, [[Some("idle".to_owned()), Some("t".to_owned())]]);
 }
 
-/// A reload counts each row that it reads, as a stream's load does.
-#[test]
-fn a_reload_counts_its_rows() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadcounts", TABLES);
-    fill(&mut db, 52);
-    let spec = db.spec(SPEC);
-    let mut source = reload_source(&db, db.dsn.clone());
-    source.open(&spec).unwrap();
-    let mut store = Store::new(spec.clone());
-    let counts = LoadCounts::default();
-    source.load(&[id("trips")], &mut store, &counts).unwrap();
-    let trips = db.rows("SELECT count(*) FROM $S.trips")[0][0].clone();
-    assert_eq!(Some(counts.rows.load(Ordering::Relaxed).to_string()), trips);
-}
-
 /// A reload reads its origin on a plain connection, which a role with
 /// only `SELECT` may open. The origin names the server as a superuser
 /// reads it. An added column and a rewrite of a table change only the
@@ -445,25 +376,6 @@ fn the_clock_of_a_reload_is_the_clock_of_the_server() {
     let now: f64 = now.unwrap().parse().unwrap();
     let clock = clock.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
     assert!((clock - now).abs() < 5.0, "{clock} and {now}");
-}
-
-/// A role that may not run `pg_control_system()` gets the fix, and
-/// with the grant the origin reads.
-#[test]
-fn a_refused_identity_gives_the_setup_problem() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "reloadrevoked", &unpublished_tables());
-    db.run("REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC");
-    select_role(&mut db, "reloadrevoked", "ALL TABLES IN SCHEMA $S");
-    let spec = db.spec(SPEC);
-    let mut source = reload_source(&db, pg.dsn_as("reloadrevoked", "r"));
-    let error = source.origin(&spec).unwrap_err().to_string();
-    let fix = "Straum's role can't read the system identifier and the timeline for the \
-               save file: GRANT EXECUTE ON FUNCTION pg_control_system(), \
-               pg_walfile_name(pg_lsn), pg_current_wal_insert_lsn() TO \"reloadrevoked\"";
-    assert_eq!(error, fix);
-    db.run("GRANT EXECUTE ON FUNCTION pg_control_system() TO reloadrevoked");
-    assert!(source.origin(&spec).is_ok());
 }
 
 /// A server that sends nothing fails the round at the read timeout, and

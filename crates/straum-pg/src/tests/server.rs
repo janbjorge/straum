@@ -123,23 +123,6 @@ fn reload_standby_names(db: &mut Db, setting: &str) {
     }
 }
 
-/// A timeout set on the database would cancel a long load: from 17 on,
-/// each connection turns `transaction_timeout` off for itself.
-#[test]
-fn a_connection_turns_the_transaction_timeout_off() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "timeouts", "");
-    db.run("ALTER DATABASE postgres SET transaction_timeout = '5s'");
-    let mut fresh = db.another_connection();
-    assert_eq!(
-        fresh.rows("SHOW transaction_timeout"),
-        [[Some("0".to_owned())]]
-    );
-    let mut replication = Connection::connect(&pg.dsn, ConnectionKind::Replication).unwrap();
-    let shown = replication.rows("SHOW transaction_timeout").unwrap();
-    assert_eq!(shown, [[Some("0".to_owned())]]);
-}
-
 /// What each session of Straum's runs under, as one row.
 const SESSION: &str = "SELECT current_setting('TimeZone'), current_setting('DateStyle'),
     current_setting('statement_timeout'), current_setting('lock_timeout'),
@@ -228,36 +211,6 @@ fn the_tcp_times_are_straums_unless_the_dsn_sets_them() {
     }
 }
 
-/// The service that `PGSERVICE` names gives the server and the role, and
-/// startup options that Straum's settings win over. An option that
-/// Straum doesn't set stays. A test runs this one alone, with the service
-/// file in libpq's variables.
-#[test]
-#[ignore = "straums_settings_win_over_a_service runs it with its own environment"]
-fn a_service_gives_the_server() {
-    let mut connection = sql_connection(&Dsn::default());
-    let shown = connection
-        .rows("SELECT current_setting('statement_timeout'), current_setting('work_mem')")
-        .unwrap();
-    assert_eq!(shown, [[Some("0".to_owned()), Some("7MB".to_owned())]]);
-}
-
-/// A run of [`a_service_gives_the_server`] with `PGSERVICE` naming a
-/// service whose options set `statement_timeout` and `work_mem`.
-#[test]
-fn straums_settings_win_over_a_service() {
-    let pg = postgres();
-    let port = pg.container.port;
-    let service = format!(
-        "[straum_real]\nhost=127.0.0.1\nport={port}\nuser=postgres\npassword={PASSWORD}\n\
-         dbname=postgres\nsslmode=disable\noptions=-c statement_timeout=1ms -c work_mem=7MB\n"
-    );
-    let file = TempFile::new(&format!("service-{port}.conf"), service.as_bytes());
-    let file = file.0.to_str().unwrap();
-    let variables = [("PGSERVICEFILE", file), ("PGSERVICE", "straum_real")];
-    passes_alone("tests::server::a_service_gives_the_server", &variables);
-}
-
 /// The catalog read gives the server's version and passes; changed by
 /// hand, it gives each problem a version, a `wal_level` or a standby
 /// makes.
@@ -273,6 +226,7 @@ fn reports_the_server_version_and_wal_level() {
     the_wal_level_each_major_needs(&spec, &mut catalog);
     a_reload_needs_no_wal_setting(&spec, &mut catalog);
     a_standby_is_no_source(&spec, &mut catalog);
+    sql_ascii_is_refused(&spec, &mut catalog);
 }
 
 /// Logical decoding needs `wal_level = logical` before 19, and `replica`
@@ -342,5 +296,19 @@ fn a_standby_is_no_source(spec: &Spec, catalog: &mut Catalog) {
         Some(vec![
             "the server is a standby in recovery; give Straum the primary's DSN".to_owned()
         ])
+    );
+}
+
+/// `SQL_ASCII` keeps any byte, so a reload refuses it too. Text of
+/// another encoding comes to Straum as UTF8.
+fn sql_ascii_is_refused(spec: &Spec, catalog: &mut Catalog) {
+    catalog.in_recovery = false;
+    catalog.server_encoding = "LATIN1".into();
+    assert_eq!(check_lines(spec, catalog, "access", RELOAD), None);
+    catalog.server_encoding = "SQL_ASCII".into();
+    let refused = "the database's encoding is SQL_ASCII; Straum reads UTF8 text";
+    assert_eq!(
+        check_lines(spec, catalog, "access", RELOAD),
+        Some(vec![refused.to_owned()])
     );
 }

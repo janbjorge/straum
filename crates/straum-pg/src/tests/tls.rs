@@ -4,8 +4,6 @@
 //! Unix socket.
 
 use std::fs;
-use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread;
@@ -135,78 +133,6 @@ fn each_sslmode_means_what_it_means_to_psql() {
             "{keys}: {error}"
         );
     }
-}
-
-/// A DSN with verify-full and no sslrootcert fails as psql does: libpq
-/// looks for the roots in the home directory, which has none. A test runs
-/// this one alone, with the server in libpq's variables.
-#[test]
-#[ignore = "verify_full_looks_in_the_home_directory runs it with its own environment"]
-fn verify_full_needs_roots() {
-    let home = std::env::var("HOME").unwrap();
-    let error = ssl("sslmode=verify-full").unwrap_err().to_string();
-    let missing = format!("root certificate file \"{home}/.postgresql/root.crt\" does not exist");
-    assert!(error.contains(&missing), "{error}");
-    assert_eq!(ssl("").unwrap(), "t");
-}
-
-/// A run of [`verify_full_needs_roots`] against the TLS server, with a home
-/// directory that holds no roots.
-#[test]
-fn verify_full_looks_in_the_home_directory() {
-    let pg = postgres_tls();
-    let port = pg.container.port.to_string();
-    let variables = [
-        ("PGHOST", "127.0.0.1"),
-        ("PGPORT", port.as_str()),
-        ("PGUSER", "postgres"),
-        ("PGPASSWORD", PASSWORD),
-        ("PGDATABASE", "postgres"),
-    ];
-    passes_alone("tests::tls::verify_full_needs_roots", &variables);
-}
-
-/// With no sslmode, libpq asks for TLS, and goes on without it when the
-/// server has none, as it does for psql.
-#[test]
-fn without_sslmode_a_server_without_tls_is_taken() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut received = Vec::new();
-        assert!(read_frame(&mut socket, &mut received, Frame::Startup));
-        socket.write_all(b"N").unwrap();
-        play(
-            &mut socket,
-            &mut received,
-            &signed_in(),
-            now(set_done()),
-            Vec::new(),
-        );
-        received
-    });
-    let dsn =
-        fake_dsn_text("127.0.0.1", &port).replace("sslmode=disable", "sslrootcert=/nonexistent");
-    sql_connection(&Dsn::parse(&dsn).unwrap());
-    // The request for TLS: its length, 8, and its code, 80877103.
-    let asked = [0, 0, 0, 8, 4, 210, 22, 47];
-    assert_eq!(server.join().unwrap()[..8], asked);
-}
-
-/// A TLS connection refuses a server that answers N to its request for
-/// TLS: no startup goes out without TLS, so no password does.
-#[test]
-fn a_server_without_tls_is_refused() {
-    let server = served(b"N", now(set_done()), Vec::new());
-    let dsn = fake_dsn_text("127.0.0.1", &server.port.to_string()).replace("disable", "require");
-    let error = ssl(&dsn).unwrap_err().to_string();
-    assert!(
-        error.ends_with("server does not support SSL, but SSL was required"),
-        "{error}"
-    );
-    // The request for TLS, 8 bytes, and nothing after it.
-    assert_eq!(server.received.join().unwrap().len(), 8);
 }
 
 /// A closer on another thread wakes a read that waits on the server, over

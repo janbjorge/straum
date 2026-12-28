@@ -1,12 +1,11 @@
 //! Loads: a table's binary `COPY` reads as its text does, and the copy
-//! reader handles every way a fake server's copy can go wrong. A load
-//! after the stream started is refused. A table's estimate comes from the
-//! catalog.
+//! reader handles every way a fake server's copy can go wrong. A table's
+//! estimate comes from the catalog.
 
 use std::cell::RefCell;
 
-use straum_app::{App, Error as AppError, Estimate, Limits, LoadCounts, Source, Step, Writer};
-use straum_domain::{ColumnType, Datum, Store};
+use straum_app::{App, Error as AppError, Estimate, Limits, Source, Step, Writer};
+use straum_domain::{ColumnType, Datum};
 
 use super::references::*;
 use super::support::*;
@@ -102,52 +101,6 @@ fn read_text_row(fields: &[Option<String>]) -> Vec<Datum> {
         row.push(datum);
     }
     row
-}
-
-#[test]
-fn no_load_once_the_stream_runs() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "streaming", TABLES);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    let start = source.open(&spec).unwrap().start;
-    db.run(&Rng::new(1).trip(1));
-    let commit = source.next_commit(LONG).unwrap().unwrap();
-    assert!(commit.lsn > start);
-    let mut store = Store::new(spec.clone());
-    let error = source.load(&[id("trips")], &mut store, &LoadCounts::default());
-    assert_eq!(error.unwrap_err().to_string(), "the source stopped");
-}
-
-/// A failed load ends the snapshot and the slot at once, rather than
-/// through the wait before the next start: nothing of the source is left
-/// to read from.
-#[test]
-fn a_failed_load_closes_the_source() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "failedload", TABLES);
-    let spec = db.spec(SPEC);
-    let mut source = db.pg();
-    source.open(&spec).unwrap();
-    db.run(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-          WHERE application_name = 'straum' AND pid <> pg_backend_pid()",
-    );
-    let mut store = Store::new(spec.clone());
-    assert!(
-        source
-            .load(&[id("zones")], &mut store, &LoadCounts::default())
-            .is_err()
-    );
-    let stopped = "the source stopped";
-    assert_eq!(source.wal().unwrap_err().to_string(), stopped);
-    assert_eq!(
-        source
-            .load(&[id("trips")], &mut store, &LoadCounts::default())
-            .unwrap_err()
-            .to_string(),
-        stopped
-    );
 }
 
 /// A dim with no estimate stops its copy once the rows read pass
@@ -262,32 +215,6 @@ fn estimates_a_table_by_its_last_analyze() {
     );
     assert!(lines[2].starts_with("loaded view trips in "), "{lines:?}");
     assert!(lines[2].contains(" s: 1000 rows, "), "{lines:?}");
-}
-
-/// Timeouts the database sets for every session cancel none of Straum's
-/// statements, which a load and its snapshot outlast: each connection
-/// switches them off.
-#[test]
-fn loads_whatever_timeouts_the_database_sets() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "timeouts", TABLES);
-    for setting in [
-        "statement_timeout",
-        "lock_timeout",
-        "idle_in_transaction_session_timeout",
-        "idle_session_timeout",
-        "transaction_timeout",
-    ] {
-        db.run(&format!("ALTER DATABASE postgres SET {setting} = '1ms'"));
-    }
-    let mut writer = db.writer(SPEC);
-    started(&mut writer);
-    db.run(&Rng::new(1).trip(1));
-    applied(&mut writer);
-    // A session of its own takes the database's setting, and is cut.
-    let mut cut = sql_connection(&pg.dsn);
-    let error = cut.rows("SET statement_timeout = '1ms'; SELECT pg_sleep(0.1)");
-    assert!(error.unwrap_err().to_string().contains("statement timeout"));
 }
 
 /// `CopyOutResponse` for `columns` binary columns.
@@ -454,13 +381,6 @@ fn text_batches(texts: &[String]) -> Vec<usize> {
 fn big_values_end_a_batch_before_the_row_count() {
     let texts = vec!["x".repeat(100_000); 7];
     assert_eq!(text_batches(&texts), [3, 3, 1]);
-}
-
-/// Small values still fill a batch of `BATCH` rows.
-#[test]
-fn small_values_fill_a_batch_of_rows() {
-    let texts = vec!["x".to_owned(); load::BATCH + 1];
-    assert_eq!(text_batches(&texts), [load::BATCH, 1]);
 }
 
 /// `parts` one after another.

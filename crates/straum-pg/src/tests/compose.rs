@@ -1,13 +1,11 @@
 //! PostgreSQL in Docker for the tests. Each server is one Docker Compose
 //! project with its own network and container name, so tests running side
 //! by side, and other runs on the same host, never share one. A `Service`
-//! says how the server runs; `Stack::start` writes it as a Compose file in
-//! JSON, which Compose reads as YAML, pipes it to `docker compose up` and
-//! waits for the health check. Every Docker command goes through
+//! says how the server runs; `Stack::start` pipes its Compose file to
+//! `docker compose up` and waits for the health check. Every Docker command goes through
 //! `docker compose`, which finds the project by its name. Dropping the
 //! `Stack` takes the project down.
 
-use std::fmt::Write as _;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,31 +33,23 @@ pub(crate) fn tag() -> String {
 /// Compose starts it with.
 pub(crate) struct Service {
     tag: String,
+    password: String,
     entrypoint: Vec<String>,
     command: Vec<String>,
-    environment: Vec<(String, String)>,
-    sysctls: Vec<(String, String)>,
-    shm_size_bytes: Option<u64>,
+    shm_size_bytes: u64,
 }
 
 impl Service {
-    /// The postgres image at `tag`, run as the image runs it.
-    pub(crate) fn new(tag: &str) -> Service {
+    /// The postgres image at `tag`, run as the image runs it. The
+    /// superuser has `password`, which the server asks for over TCP.
+    pub(crate) fn new(tag: &str, password: &str) -> Service {
         Service {
             tag: tag.to_owned(),
+            password: password.to_owned(),
             entrypoint: Vec::new(),
             command: Vec::new(),
-            environment: Vec::new(),
-            sysctls: Vec::new(),
-            shm_size_bytes: None,
+            shm_size_bytes: 64 << 20,
         }
-    }
-
-    /// Gives the superuser `password`, which the server asks for over TCP
-    /// with SCRAM.
-    pub(crate) fn with_password(self, password: &str) -> Service {
-        self.with_env_var("POSTGRES_PASSWORD", password)
-            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
     }
 
     /// Runs `arguments` as the container's command.
@@ -77,55 +67,49 @@ impl Service {
         self
     }
 
-    /// Sets the environment variable `name` to `value`.
-    pub(crate) fn with_env_var(mut self, name: &str, value: &str) -> Service {
-        self.environment.push((name.to_owned(), value.to_owned()));
-        self
-    }
-
-    /// Sets the kernel parameter `name` in the container's namespaces.
-    pub(crate) fn with_sysctl(mut self, name: &str, value: &str) -> Service {
-        self.sysctls.push((name.to_owned(), value.to_owned()));
-        self
-    }
-
     /// Gives the container `bytes` of shared memory, where Docker's
     /// default is 64 MiB.
     pub(crate) fn with_shm_size(mut self, bytes: u64) -> Service {
-        self.shm_size_bytes = Some(bytes);
+        self.shm_size_bytes = bytes;
         self
     }
 
-    /// The Compose file of project `project`, in JSON.
-    fn compose_file(&self, project: &str) -> String {
-        let mut fields = vec![
-            field("image", &quoted(&format!("postgres:{}", self.tag))),
-            field("environment", &object(&self.environment)),
-            // Published on loopback alone, at a port Docker picks.
-            field(
-                "ports",
-                &format!("[{{\"target\":{POSTGRES_PORT},\"host_ip\":\"127.0.0.1\"}}]"),
-            ),
-            field("healthcheck", &health_check()),
-        ];
-        if !self.entrypoint.is_empty() {
-            fields.push(field("entrypoint", &list(&self.entrypoint)));
-        }
-        if !self.command.is_empty() {
-            fields.push(field("command", &list(&self.command)));
-        }
-        if !self.sysctls.is_empty() {
-            fields.push(field("sysctls", &object(&self.sysctls)));
-        }
-        if let Some(bytes) = self.shm_size_bytes {
-            fields.push(field("shm_size", &bytes.to_string()));
-        }
-        let service = format!("{{{}}}", fields.join(","));
+    /// The Compose file. Docker publishes the port on loopback alone, and
+    /// picks its number. The health check goes over TCP: while the image
+    /// makes the database, its server listens on the socket alone.
+    fn compose_file(&self) -> String {
         format!(
-            "{{\"name\":{},\"services\":{{\"{SERVICE}\":{service}}}}}",
-            quoted(project)
+            r#"
+services:
+  {SERVICE}:
+    image: postgres:{tag}
+    entrypoint: {entrypoint}
+    command: {command}
+    environment:
+      POSTGRES_PASSWORD: {password}
+    shm_size: {shm_size}
+    ports: ["127.0.0.1::{POSTGRES_PORT}"]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 1s
+      retries: {HEALTH_RETRIES}
+"#,
+            tag = self.tag,
+            password = self.password,
+            entrypoint = list(&self.entrypoint),
+            command = list(&self.command),
+            shm_size = self.shm_size_bytes,
         )
     }
+}
+
+/// `items` as a YAML list. An empty list is null, so the image's own value
+/// stays. Compose reads `$NAME` as a variable, and `$$` as a `$`.
+fn list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "null".to_owned();
+    }
+    format!("{items:?}").replace('$', "$$")
 }
 
 /// One Compose project running one PostgreSQL, and its port on the host;
@@ -141,8 +125,7 @@ impl Stack {
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let project = format!("straum-test-{}-{number}", std::process::id());
         let mut stack = Stack { project, port: 0 };
-        let compose = service.compose_file(&stack.project);
-        let started = up(&stack.project, &compose);
+        let started = up(&stack.project, &service.compose_file());
         // A failed start leaves the project behind until `stack` drops.
         assert!(
             started.status.success(),
@@ -215,72 +198,4 @@ fn published_port(project: &str) -> u16 {
         panic!("docker compose port in {project}: {line}");
     };
     port.parse().unwrap()
-}
-
-/// Healthy once PostgreSQL takes connections over TCP: while the image
-/// initialises the database its server listens on the socket alone, so a
-/// check there would pass before the real server starts.
-fn health_check() -> String {
-    let test = ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"].map(str::to_owned);
-    format!(
-        "{{\"test\":{},\"interval\":\"1s\",\"retries\":{HEALTH_RETRIES}}}",
-        list(&test)
-    )
-}
-
-/// `"name":value`, a JSON object's field.
-fn field(name: &str, value: &str) -> String {
-    format!("{}:{value}", quoted(name))
-}
-
-/// A JSON object of string fields.
-fn object(fields: &[(String, String)]) -> String {
-    let mut written = Vec::new();
-    for (name, value) in fields {
-        written.push(field(name, &quoted(value)));
-    }
-    format!("{{{}}}", written.join(","))
-}
-
-/// A JSON list of strings.
-fn list(items: &[String]) -> String {
-    let mut written = Vec::new();
-    for item in items {
-        written.push(quoted(item));
-    }
-    format!("[{}]", written.join(","))
-}
-
-/// `text` as a JSON string Compose takes as it is.
-fn quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            // Compose reads `$NAME` as a variable; `$$` is a `$`.
-            '$' => out.push_str("$$"),
-            character if u32::from(character) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(character));
-            }
-            character => out.push(character),
-        }
-    }
-    out.push('"');
-    out
-}
-
-mod quoting {
-    use super::quoted;
-
-    #[test]
-    fn escapes_what_json_and_compose_read_specially() {
-        assert_eq!(quoted("a\"b\\c\nd\te$@"), "\"a\\\"b\\\\c\\nd\\u0009e$$@\"");
-    }
-
-    #[test]
-    fn keeps_plain_text() {
-        assert_eq!(quoted("wal_level=logical"), "\"wal_level=logical\"");
-    }
 }

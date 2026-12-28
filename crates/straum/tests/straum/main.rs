@@ -31,10 +31,7 @@ use std::time::{Duration, Instant};
 
 // straum-pg's tests start PostgreSQL the same way; the file uses std alone.
 #[path = "../../../straum-pg/src/tests/compose.rs"]
-#[expect(
-    dead_code,
-    reason = "these tests set no entrypoint, sysctl or shared memory"
-)]
+#[expect(dead_code, reason = "these tests set no entrypoint or shared memory")]
 mod compose;
 
 use compose::{Service, Stack, tag};
@@ -98,9 +95,7 @@ struct PostgresContainer {
 /// PostgreSQL at `wal_level = level`. Below 19, logical decoding does
 /// not run at `replica`.
 fn postgres_at(level: &str) -> PostgresContainer {
-    let service = Service::new(&tag())
-        .with_password("postgres")
-        .with_cmd(&["-c", &format!("wal_level={level}")]);
+    let service = Service::new(&tag(), "postgres").with_cmd(&["-c", &format!("wal_level={level}")]);
     PostgresContainer {
         container: Stack::start(&service),
     }

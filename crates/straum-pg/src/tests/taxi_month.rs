@@ -84,7 +84,7 @@ const SHARED_MEMORY_BYTES: u64 = 1 << 30;
 /// month, which `bench/load_taxi_trips.py` puts there.
 fn taxi_month_postgres(root: &Path) -> PostgresContainer {
     let pg = plain(
-        image(&tag())
+        &image(&tag())
             .with_shm_size(SHARED_MEMORY_BYTES)
             .with_cmd(&["-c", "wal_level=logical"]),
     );

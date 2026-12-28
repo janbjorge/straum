@@ -182,20 +182,29 @@ pub(super) fn check_lines(
     Some(crate::problem::lines(&problems))
 }
 
+/// A role `name` that logs in, may use the schema and may `SELECT` from
+/// `tables`.
+pub(super) fn select_role(db: &mut Db, name: &str, tables: &str) {
+    db.run(&format!(
+        "CREATE ROLE {name} LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO {name};
+         GRANT SELECT ON {tables} TO {name}"
+    ));
+}
+
 /// PostgreSQL with logical decoding.
 pub(super) fn postgres() -> PostgresContainer {
-    plain(image(&tag()).with_cmd(&FLAGS))
+    plain(&image(&tag()).with_cmd(&FLAGS))
 }
 
 /// PostgreSQL `tag` at `wal_level = replica`, which logs no logical
 /// decoding.
 pub(super) fn postgres_at_replica(tag: &str) -> PostgresContainer {
-    plain(image(tag).with_cmd(&["-c", "wal_level=replica"]))
+    plain(&image(tag).with_cmd(&["-c", "wal_level=replica"]))
 }
 
 /// PostgreSQL as `service` runs it, without TLS.
-pub(crate) fn plain(service: Service) -> PostgresContainer {
-    let container = start(service);
+pub(crate) fn plain(service: &Service) -> PostgresContainer {
+    let container = Stack::start(service);
     let dsn = server_dsn(container.port, None, "postgres", PASSWORD);
     PostgresContainer {
         container,
@@ -226,7 +235,8 @@ pub(super) fn postgres_tls() -> PostgresContainer {
         next_setting,
         timeout,
     ];
-    let container = start(image(&tag()).with_entrypoint("sh").with_cmd(&arguments));
+    let service = image(&tag()).with_entrypoint("sh").with_cmd(&arguments);
+    let container = Stack::start(&service);
     let port = container.port;
     let printed = container.exec(&["cat", "/tmp/ca.pem"]);
     let ca = TempFile::new(&format!("ca-{port}.pem"), &printed.stdout);
@@ -238,9 +248,9 @@ pub(super) fn postgres_tls() -> PostgresContainer {
     }
 }
 
-/// The postgres image at `tag`.
+/// The postgres image at `tag`, with the tests' password.
 pub(crate) fn image(tag: &str) -> Service {
-    Service::new(tag)
+    Service::new(tag, PASSWORD)
 }
 
 /// Loads January's taxi trips into the PostgreSQL in `container`:
@@ -261,13 +271,6 @@ pub(crate) fn load_taxi_month(root: &Path, container: &Stack) {
     assert!(psql.success(), "psql: {psql}");
     let exit = loader.wait().unwrap();
     assert!(exit.success(), "bench/load_taxi_trips.py: {exit}");
-}
-
-/// Runs `service` with the tests' password and waits until PostgreSQL
-/// takes connections.
-pub(super) fn start(service: Service) -> Stack {
-    let service = service.with_password(PASSWORD);
-    Stack::start(&service)
 }
 
 /// A plain SQL connection, plus the test's schema and publication, both

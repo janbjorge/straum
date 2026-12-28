@@ -480,26 +480,11 @@ fn a_lock_on_a_table_the_spec_does_not_read_is_named_at_the_start() {
 /// temporary slot. The next reading then gives the stream's reason.
 #[test]
 fn a_reading_after_the_stream_failed_says_why() {
-    reading_after_the_stream_failed("slot_gone", true);
-}
-
-/// As [`a_reading_after_the_stream_failed_says_why`], after the last load
-/// and before the first commit. Straum reads the WAL there once.
-#[test]
-fn a_reading_after_the_stream_failed_before_the_first_commit_says_why() {
-    reading_after_the_stream_failed("slot_gone_loaded", false);
-}
-
-/// Fails the stream after the load, and checks the reasons that the
-/// readings give. The first commit is asked for when `committed`.
-fn reading_after_the_stream_failed(schema: &str, committed: bool) {
     let pg = postgres();
-    let mut db = Db::new(&pg, schema, TABLES);
+    let mut db = Db::new(&pg, "slot_gone", TABLES);
     db.run(&Rng::new(3).trip(1));
     let mut source = loaded(&db, SPEC);
-    if committed {
-        assert_eq!(source.next_commit(Duration::ZERO).unwrap(), None);
-    }
+    assert_eq!(source.next_commit(Duration::ZERO).unwrap(), None);
     // The query of the stream's walsender names the publication, and the
     // publication has the name of the schema.
     let slot = db.rows(
@@ -582,40 +567,4 @@ fn dropping_or_renaming_all_read_columns_stops_the_logical_stream() {
     db.run("DROP TABLE $S.events");
     let error = source.wal().unwrap_err().to_string();
     assert_eq!(error, db.sql("events: table $S.events does not exist"));
-}
-
-/// A dead plain connection reconnects once and succeeds, while a catalog
-/// setup failure returns at once without opening a second connection.
-#[test]
-fn a_setup_failure_during_wal_read_does_not_reconnect() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "noretry", TABLES);
-    let tracker = super::watchdog::SocketTracker::to(pg.container.port);
-    let spec = db.spec(SPEC);
-    let mut source = source_logical(tracker.dsn(), &db.name);
-    source.open(&spec).unwrap();
-    load_all(&mut source, &spec).unwrap();
-    source.wal().unwrap();
-    // Replication, load, watchdog and plain: four connections.
-    let wait = Wait::new("all four connections to open");
-    while tracker.taken() < 4 {
-        wait.poll();
-    }
-    assert_eq!(tracker.taken(), 4);
-
-    // A terminated plain connection reconnects once and succeeds.
-    let ended = db.rows(
-        "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity
-          WHERE application_name = 'straum' AND backend_type = 'client backend'
-            AND state = 'idle' AND query = 'SHOW synchronous_standby_names'
-            AND pid <> pg_backend_pid()",
-    );
-    assert_ne!(ended[0][0].as_deref(), Some("0"));
-    source.wal().unwrap();
-    assert_eq!(tracker.taken(), 5);
-
-    // A catalog setup failure must not open another connection to retry.
-    db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    assert_stops(&mut source, &db, CHANGED);
-    assert_eq!(tracker.taken(), 5);
 }

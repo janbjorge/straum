@@ -26,7 +26,7 @@ use crate::load;
 use crate::origin;
 use crate::problem::{Problem, TableProblem, WaitProblem};
 use crate::stream::Stream;
-use crate::watchdog::{Closers, SlotGuard, UNWATCHED, Watching};
+use crate::watchdog::{SlotGuard, UNWATCHED, Watching};
 use crate::wire::{Connection, ConnectionKind, first_row_value, plain_connection};
 
 /// How Straum follows PostgreSQL: logical decoding's changes through a
@@ -264,10 +264,7 @@ fn snapshot(
     let exported = first_row_value(&created, 2)
         .ok_or_else(|| Error::Protocol("a slot without its snapshot".into()))?;
     let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
-    let closers = Closers {
-        stream: vec![replication.closer()?],
-        load: Some(connection.closer()?),
-    };
+    let closers = vec![replication.closer()?, connection.closer()?];
     guard.watch(dsn, &slot, closers)?;
     begin_in_snapshot(&mut connection, exported)?;
     let taken = snapshot_time(&mut connection)?;
@@ -439,28 +436,23 @@ pub fn check(
 
 /// Reads the catalog, and holds the tables when `after` says so, waiting
 /// at most `LOCK_WAIT` for each lock: `pg_publication_tables` locks each
-/// table it reads. Later statements wait on no lock timeout.
+/// table it reads. Later statements wait on no lock timeout. After an
+/// error the connection keeps the timeout, so drop it.
 pub(crate) fn read_in_time(
     connection: &mut Connection,
     spec: &Spec,
     settings: &Settings,
     after: AfterRead,
 ) -> Result<Tables, Error> {
-    connection.with_lock_timeout(LOCK_WAIT, |connection| {
-        let read = catalog::read(
-            connection,
-            spec,
-            &settings.publication,
-            settings.replication,
-        )
-        .and_then(|tables| {
-            if after == AfterRead::HoldTables {
-                hold_tables(connection, &tables)?;
-            }
-            Ok(tables)
-        });
-        read.map_err(|error| name_locked(error, connection, spec, &settings.publication))
-    })
+    let publication = &settings.publication;
+    connection.execute(&format!("SET lock_timeout = '{}ms'", LOCK_WAIT.as_millis()))?;
+    let mut read = catalog::read(connection, spec, publication, settings.replication);
+    if after == AfterRead::HoldTables {
+        read = read.and_then(|tables| hold_tables(connection, &tables).map(|()| tables));
+    }
+    let tables = read.map_err(|error| name_locked(error, connection, spec, publication))?;
+    connection.execute("SET lock_timeout = 0")?;
+    Ok(tables)
 }
 
 /// `error`, or, when it gave up at the lock timeout, the spec tables and
@@ -692,15 +684,10 @@ impl Source for Postgres {
         }
         // A reading's connection may die on its own, terminated or cut,
         // while the stream is whole: one more try, on a new connection,
-        // before Straum stops for it. A setup failure comes from a live
-        // connection and needs no retry.
-        let error = match self.read_wal_once() {
+        // before Straum stops for it.
+        let error = match self.read_wal_once().or_else(|_| self.read_wal_once()) {
             Ok(wal) => return Ok(wal),
-            Err(error @ Error::Setup(_)) => error,
-            Err(_) => match self.read_wal_once() {
-                Ok(wal) => return Ok(wal),
-                Err(error) => error,
-            },
+            Err(error) => error,
         };
         // A stream thread that fails closes its connection, and PostgreSQL
         // then drops the temporary slot. A reading fails after that, and
@@ -761,9 +748,9 @@ impl Postgres {
             .unwrap_or_else(|| self.settings.dsn.clone())
     }
 
-    /// Ends the snapshot or the stream after `error`, which starts Straum
-    /// over: kept through the backoff, a snapshot would hold its tables'
-    /// locks and the vacuum horizon, and the slot its WAL, up to a minute.
+    /// Ends the snapshot or the stream after `error`. A reload tries again
+    /// at its next round. A snapshot kept until then would hold the locks of
+    /// its tables and the vacuum horizon.
     fn failed(&mut self, error: Error) -> SourceError {
         let error = self.guard.blame(error);
         self.guard.stop();
@@ -827,11 +814,7 @@ impl Postgres {
     /// The next commit, streaming once the last table is loaded.
     fn next(&mut self, wait: Duration) -> Result<Option<Commit>, Error> {
         self.state = match mem::replace(&mut self.state, State::Closed) {
-            State::Loading(snapshot) => {
-                let stream = stream(*snapshot)?;
-                self.guard.loaded();
-                State::Streaming(stream)
-            }
+            State::Loading(snapshot) => State::Streaming(stream(*snapshot)?),
             other => other,
         };
         let State::Streaming(stream) = &mut self.state else {

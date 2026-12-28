@@ -14,7 +14,7 @@
 //! slot's connection busy, still leaves a watched slot.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -72,22 +72,10 @@ pub(crate) struct Watchdog {
     clock: Option<JoinHandle<()>>,
 }
 
-/// The sockets that the watchdog shuts when it ends a stream.
-#[derive(Default)]
-pub(crate) struct Closers {
-    /// The stream's own sessions, kept for the life of the stream.
-    pub(crate) stream: Vec<Closer>,
-    /// The load's session, dropped once the load ends.
-    pub(crate) load: Option<Closer>,
-}
-
 /// What the threads and their owner all read and write.
 struct Shared {
     stop: AtomicBool,
     verdict: Mutex<Option<Verdict>>,
-    /// Shuts the load's session while the tables load. Dropped once
-    /// loading ends so its socket descriptor does not stay open.
-    load: Mutex<Option<Closer>>,
     /// When the watchdog started; `read_at_ms` counts from here.
     started: Instant,
     /// When the reader last read the slot, in milliseconds from `started`.
@@ -99,7 +87,8 @@ struct Watch {
     dsn: Dsn,
     slot: String,
     watching: Watching,
-    /// Shut the sockets of the stream's sessions.
+    /// Shut the sockets of the stream's sessions and of the load's. The
+    /// load's descriptor stays open until the stream ends.
     closers: Vec<Closer>,
 }
 
@@ -121,17 +110,15 @@ impl SlotGuard {
 
     /// Watches `slot` in place of any slot watched before; `closers` shut
     /// the stream's sessions when the watchdog ends it.
-    pub(crate) fn watch(&mut self, dsn: &Dsn, slot: &str, closers: Closers) -> Result<(), Error> {
+    pub(crate) fn watch(
+        &mut self,
+        dsn: &Dsn,
+        slot: &str,
+        closers: Vec<Closer>,
+    ) -> Result<(), Error> {
         self.watchdog = None;
         self.watchdog = Some(Watchdog::start(dsn, slot, self.watching, closers)?);
         Ok(())
-    }
-
-    /// Drops the load's closer once the load's connection ends.
-    pub(crate) fn loaded(&self) {
-        if let Some(watchdog) = &self.watchdog {
-            watchdog.loaded();
-        }
     }
 
     /// Stops watching: the slot is gone with its stream.
@@ -158,12 +145,11 @@ impl Watchdog {
         dsn: &Dsn,
         slot: &str,
         watching: Watching,
-        closers: Closers,
+        closers: Vec<Closer>,
     ) -> Result<Watchdog, Error> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             verdict: Mutex::new(None),
-            load: Mutex::new(closers.load),
             started: Instant::now(),
             read_at_ms: AtomicU64::new(0),
         });
@@ -171,7 +157,7 @@ impl Watchdog {
             dsn: dsn.clone(),
             slot: slot.to_owned(),
             watching,
-            closers: closers.stream,
+            closers,
         });
         let reader_watch = Arc::clone(&watch);
         let reader_shared = Arc::clone(&shared);
@@ -192,11 +178,6 @@ impl Watchdog {
                 Err(error.into())
             }
         }
-    }
-
-    /// Drops the load's closer so its socket descriptor closes.
-    pub(crate) fn loaded(&self) {
-        *lock_load(&self.shared) = None;
     }
 
     /// Why the watchdog ended the stream, if it did.
@@ -248,7 +229,7 @@ fn read_rounds(watch: &Watch, shared: &Shared) {
                     // Recorded first, so the error the stream's end causes
                     // finds it.
                     if record(shared, verdict) {
-                        close_all(watch, shared);
+                        close_all(watch);
                     }
                 }
                 None => mark_read(shared),
@@ -272,7 +253,7 @@ fn keep_time(watch: &Watch, shared: &Shared) {
             // since no replies get through either. A reader that reads
             // the slot again from here ends its session too.
             if record(shared, Verdict::Unwatched { unwatched }) {
-                close_all(watch, shared);
+                close_all(watch);
             }
             return;
         }
@@ -321,19 +302,12 @@ fn end_owner(connection: &mut Option<Connection>, owner: Option<i32>) {
     let _ = connection.execute(&format!("SELECT pg_terminate_backend({owner})"));
 }
 
-/// Shuts every session of the stream, and the load's while it lives, so
-/// a load stops too and lets go of its locks.
-fn close_all(watch: &Watch, shared: &Shared) {
+/// Shuts every session of the stream, and the load's, so a load stops too
+/// and lets go of its locks.
+fn close_all(watch: &Watch) {
     for closer in &watch.closers {
         closer.close();
     }
-    if let Some(load) = lock_load(shared).as_ref() {
-        load.close();
-    }
-}
-
-fn lock_load(shared: &Shared) -> MutexGuard<'_, Option<Closer>> {
-    shared.load.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Records `verdict` unless the stream already has one or the watchdog

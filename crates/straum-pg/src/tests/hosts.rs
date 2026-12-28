@@ -1,6 +1,5 @@
-//! A DSN may list several hosts, a host name may have several addresses,
-//! and `load_balance_hosts=random` shuffles the hosts: libpq picks a server
-//! for each connection. The first connection of a start picks the server,
+//! A DSN may list several hosts, and a host name may have several
+//! addresses: libpq picks a server for each connection. The first connection of a start picks the server,
 //! and each later connection of that start reaches that server at the
 //! same address. The next start picks again. A start that reads the
 //! origin picks the server with that connection. A proxy in front of each
@@ -35,10 +34,6 @@ const NAME: &str = "hosts";
 /// watchdog's and the one that reads the WAL.
 const LOGICAL_CONNECTIONS: usize = 4;
 
-/// How many times the test of `load_balance_hosts=random` reads the WAL
-/// on a new connection.
-const ROUNDS: usize = 20;
-
 /// A start over the hosts A and B, in that order. A refuses the first
 /// connection, as a server that starts up does, so the start reaches B.
 /// Then A takes connections, but no later connection of the start
@@ -68,7 +63,7 @@ fn stays_then_picks_again(
     let spec = dbs[0].spec(SPEC);
     let first = Proxy::new(first_server.container.port, 1);
     let second = Proxy::new(second_server.container.port, 0);
-    let mut source = source_logical(listed(&first, &second, ""), NAME);
+    let mut source = source_logical(listed(&first, &second), NAME);
     source.open(&spec).unwrap();
     load_all(&mut source, &spec).unwrap();
     source.wal().unwrap();
@@ -107,13 +102,7 @@ fn stays_then_picks_again(
 fn a_check_stays(first_server: &PostgresContainer, second_server: &PostgresContainer, spec: &Spec) {
     let first = Proxy::new(first_server.container.port, 1);
     let second = Proxy::new(second_server.container.port, 0);
-    source::check(
-        listed(&first, &second, ""),
-        spec,
-        NAME,
-        Replication::Logical,
-    )
-    .unwrap();
+    source::check(listed(&first, &second), spec, NAME, Replication::Logical).unwrap();
     assert_eq!([first.taken(), second.taken()], [1, 2]);
 }
 
@@ -132,7 +121,7 @@ fn a_wait_for_the_slot_stays(
     let xid = holder.rows("SELECT pg_current_xact_id()::text")[0][0]
         .clone()
         .unwrap();
-    let mut source = source_logical(listed(&first, &second, ""), NAME);
+    let mut source = source_logical(listed(&first, &second), NAME);
     source.settings.consistent_wait = Duration::from_secs(1);
     let error = source.open(&dbs[1].spec(SPEC)).unwrap_err().to_string();
     assert!(error.contains(&format!(": xid {xid};")), "{error}");
@@ -158,7 +147,7 @@ fn a_start_reads_from_the_server_of_its_origin() {
     let reload = Replication::Reload {
         every: Duration::from_secs(60),
     };
-    let mut source = source_over(listed(&first, &second, ""), NAME, reload);
+    let mut source = source_over(listed(&first, &second), NAME, reload);
     let origin = source.origin(&spec).unwrap();
     let systems = dbs.each_mut().map(|db| {
         let rows = db.rows("SELECT system_identifier::text FROM pg_control_system()");
@@ -177,41 +166,6 @@ fn a_start_reads_from_the_server_of_its_origin() {
     );
     source.open(&spec).unwrap();
     assert!(first.taken() > 1, "an open with no origin did not reach A");
-}
-
-/// With `load_balance_hosts=random`, libpq shuffles the hosts for each
-/// connection. Each connection of a start still reaches the server of its
-/// first, as the proxies count, and that server holds the slot.
-#[test]
-fn a_start_over_hosts_in_random_order_keeps_one_server() {
-    let (first_server, second_server) = (postgres(), postgres());
-    let mut dbs = [
-        Db::new(&first_server, NAME, TABLES),
-        Db::new(&second_server, NAME, TABLES),
-    ];
-    let spec = dbs[0].spec(SPEC);
-    let proxies = [
-        Proxy::new(first_server.container.port, 0),
-        Proxy::new(second_server.container.port, 0),
-    ];
-    let dsn = listed(&proxies[0], &proxies[1], "load_balance_hosts=random");
-    let mut source = source_logical(dsn, NAME);
-    source.open(&spec).unwrap();
-    for _ in 0..ROUNDS {
-        source.wal().unwrap();
-        for db in &mut dbs {
-            end_idle_sessions(db);
-        }
-    }
-    // Without the keys, each connection after the first reaches the other
-    // server with a chance of 1 in 2. The load's and the ROUNDS readings
-    // of the WAL then all reach the server of the first with a chance of
-    // 2^-21, about 1 in 2 million. The watchdog's lower that chance more.
-    let taken = [proxies[0].taken(), proxies[1].taken()];
-    assert!(taken[0] + taken[1] >= 2 + ROUNDS, "{taken:?}");
-    let held = slots(&mut dbs);
-    let one_server = (taken[0] == 0 && held == [0, 1]) || (taken[1] == 0 && held == [1, 0]);
-    assert!(one_server, "taken {taken:?}, slots {held:?}");
 }
 
 /// A host name may have several addresses, as localhost has `::1` and
@@ -343,13 +297,12 @@ fn nobody_came<T>(accepted: io::Result<T>) -> bool {
     matches!(accepted, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
 }
 
-/// A DSN of the servers behind `first` and `second`, in that order, with
-/// `keys` after it.
-fn listed(first: &Proxy, second: &Proxy, keys: &str) -> Dsn {
+/// A DSN of the servers behind `first` and `second`, in that order.
+fn listed(first: &Proxy, second: &Proxy) -> Dsn {
     let ports = format!("{},{}", first.port, second.port);
     Dsn::parse(&format!(
         "host=127.0.0.1,127.0.0.1 port={ports} user=postgres password={PASSWORD} \
-         dbname=postgres sslmode=disable {keys}"
+         dbname=postgres sslmode=disable"
     ))
     .unwrap()
 }

@@ -3,15 +3,13 @@
 //! days back from it answer only by the day. The trips run ten days back
 //! from the server's `now()`, so the horizon falls among them. Allowed
 //! asks equal the view body run in PostgreSQL; an ask by the hour from
-//! before the horizon is refused, naming it. Both streams read the
-//! snapshot's time, so the test runs over each.
+//! before the horizon is refused, naming it.
 
-use straum_app::{AnswerError, App, Writer};
+use straum_app::{AnswerError, App};
 use straum_domain::{Ask, AskError, AskKey, Width};
 
 use super::references::*;
 use super::support::*;
-use crate::Postgres;
 
 /// Trips by kind, hours kept two days, days for good. `$S` is the
 /// test's schema.
@@ -80,24 +78,15 @@ fn from_on(ask: Ask, from: Option<i64>) -> Ask {
     }
 }
 
+/// The hours' horizon lies two days back from the server's clock as the
+/// load ran. The asks on each side of it answer or are refused.
 #[test]
 fn a_kept_width_loads_with_its_horizon_at_the_snapshot() {
     let pg = postgres();
-    loads_with_its_horizon(&pg, "retention", Db::writer);
-}
-
-/// Loads the trips through the writer `writer_of` makes, then checks the
-/// hours' horizon lies two days back from the server's clock as the load
-/// ran, and that the asks either side of it answer or are refused.
-fn loads_with_its_horizon(
-    pg: &PostgresContainer,
-    name: &str,
-    writer_of: fn(&Db, &str) -> Writer<Postgres>,
-) {
-    let mut db = Db::new(pg, name, KEEP_TABLES);
+    let mut db = Db::new(&pg, "retention", KEEP_TABLES);
     db.run(TRIPS);
     let before = server_now(&mut db);
-    let mut writer = writer_of(&db, KEEP_SPEC);
+    let mut writer = db.writer(KEEP_SPEC);
     started(&mut writer);
     let after = server_now(&mut db) + 1;
     let app = writer.app();

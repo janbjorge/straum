@@ -5,33 +5,22 @@
 
 use std::cell::RefCell;
 
-use straum_app::Writer;
-
 use super::references::*;
 use super::streams::*;
 use super::support::*;
-use crate::source::Postgres;
 
 thread_local! {
     /// The connection the writer's report writes on, until it has.
     static BETWEEN_LOADS: RefCell<Option<Db>> = const { RefCell::new(None) };
 }
 
-/// On the logical stream, inserts, an update and a delete on the fact
-/// table and a change to a dim row, committed after the dims load and
-/// before the views do, each reach the views once.
+/// Inserts, an update and a delete on the fact table and a change to a dim
+/// row, committed after the dims load and before the views do, each reach
+/// the views once.
 #[test]
 fn applies_writes_between_loads_once() {
-    follow_writes_between_loads(&postgres(), Db::writer);
-}
-
-/// Starts the writer `writer_for` makes over the taxi tables on `pg`,
-/// with writes run between its loads, then checks its views equal SQL's.
-fn follow_writes_between_loads(
-    pg: &PostgresContainer,
-    writer_for: fn(&Db, &str) -> Writer<Postgres>,
-) {
-    let mut db = Db::new(pg, "between", TABLES);
+    let pg = postgres();
+    let mut db = Db::new(&pg, "between", TABLES);
     let mut rng = Rng::new(51);
     insert_zones(&mut db, &mut rng);
     for id in 0..40 {
@@ -41,7 +30,7 @@ fn follow_writes_between_loads(
         "INSERT INTO $S.logins VALUES (1, to_timestamp({START}), 1), (2, to_timestamp({START}), 3)"
     ));
     BETWEEN_LOADS.set(Some(db.another_connection()));
-    let mut writer = writer_for(&db, SPEC).reporting(write_after_dims);
+    let mut writer = db.writer(SPEC).reporting(write_after_dims);
     started(&mut writer);
     let written = BETWEEN_LOADS.with_borrow(Option::is_none);
     assert!(written, "no write ran between the loads");

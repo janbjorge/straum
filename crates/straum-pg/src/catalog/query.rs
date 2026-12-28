@@ -22,12 +22,6 @@ pub(crate) fn query(
     let publication = escape_literal(publication);
     let tables = table_list(spec);
     let mut catalog = settings(connection, &publication)?;
-    // In a SQL_ASCII database a name can hold bytes that are not UTF-8,
-    // which fail the queries below. The check says that the encoding is
-    // the problem, and no more.
-    if catalog.is_sql_ascii() {
-        return Ok(catalog);
-    }
     catalog.classes = classes(connection, &publication, &tables)?;
     read_columns(connection, &publication, &tables, &mut catalog.classes)?;
     catalog.labels = labels(connection, &tables)?;

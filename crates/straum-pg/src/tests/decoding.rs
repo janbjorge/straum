@@ -10,7 +10,6 @@ use straum_app::{App, Step, Writer};
 use super::references::*;
 use super::streams::*;
 use super::support::*;
-use crate::source::Postgres;
 
 /// Random workloads, a seed each, over sessions whose transactions
 /// interleave: inserts, HOT and other updates, keys changing, deletes,
@@ -21,7 +20,7 @@ use crate::source::Postgres;
 /// once, so its views equal SQL's. `STRAUM_TEST_SEEDS` sets how many.
 #[test]
 fn follows_random_workloads_from_a_random_logical_start() {
-    let pg = plain(image(&tag()).with_cmd(&[
+    let pg = plain(&image(&tag()).with_cmd(&[
         "-c",
         "wal_level=logical",
         "-c",
@@ -30,7 +29,7 @@ fn follows_random_workloads_from_a_random_logical_start() {
     let mut done = Done::default();
     for seed in seeds() {
         let name = format!("logical{seed}");
-        done.add(follow_from_a_random_start(&pg, &name, seed, Db::writer));
+        done.add(follow_from_a_random_start(&pg, &name, seed));
     }
     assert!(done.all_ran(), "seeds {:?}: {done:?}", seeds());
 }
@@ -41,7 +40,7 @@ fn follows_random_workloads_from_a_random_logical_start() {
 /// above the server's position before the round.
 #[test]
 fn reloads_follow_random_workloads() {
-    let pg = plain(image(&tag()).with_cmd(&["-c", "max_prepared_transactions=8"]));
+    let pg = plain(&image(&tag()).with_cmd(&["-c", "max_prepared_transactions=8"]));
     let mut done = Done::default();
     for seed in seeds() {
         let mut rng = Rng::new(5_000 + seed);
@@ -79,15 +78,9 @@ fn reloads_follow_random_workloads() {
 const ROUNDS: u64 = 8;
 
 /// Runs the workload of `seed` over schema `name` on another thread,
-/// starts the writer `writer_for` makes at a random step of it, goes on
-/// while it streams, and checks its views equal SQL's at the end. Gives
-/// the steps that ran.
-fn follow_from_a_random_start(
-    pg: &PostgresContainer,
-    name: &str,
-    seed: u64,
-    writer_for: fn(&Db, &str) -> Writer<Postgres>,
-) -> Done {
+/// starts a writer at a random step of it, goes on while it streams, and
+/// checks its views equal SQL's at the end. Gives the steps that ran.
+fn follow_from_a_random_start(pg: &PostgresContainer, name: &str, seed: u64) -> Done {
     let mut rng = Rng::new(2_000 + seed);
     let mut db = random_db(pg, name, &mut rng);
     let start_at = rng.below(STEPS);
@@ -114,7 +107,7 @@ fn follow_from_a_random_start(
         workload.done
     });
     start.recv().unwrap();
-    let mut writer = writer_for(&db, SPEC);
+    let mut writer = db.writer(SPEC);
     let step = writer.step();
     assert!(
         matches!(step, Ok(Step::Started(_))),

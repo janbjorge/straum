@@ -319,10 +319,6 @@ pub(crate) fn check(
             setting: catalog.synchronous_standby_names.clone(),
         }));
     }
-    // Its tables weren't read: the server's problems are all there is.
-    if catalog.is_sql_ascii() {
-        return Err(problems);
-    }
     let mut tables = Tables {
         facts: Vec::new(),
         dims: Vec::new(),
@@ -425,7 +421,7 @@ fn check_server(
     }
     // A connection is sent text in the database's encoding. SQL_ASCII
     // keeps any byte, so Straum refuses it.
-    if catalog.is_sql_ascii() {
+    if catalog.server_encoding == "SQL_ASCII" {
         problems.push(Problem::Server(ServerProblem::Encoding {
             encoding: catalog.server_encoding.clone(),
         }));
@@ -869,12 +865,6 @@ impl Catalog {
     /// The server's major.
     pub(crate) fn major(&self) -> Major {
         Major::of_version_num(self.server_version)
-    }
-
-    /// Whether the database keeps any byte, also bytes that are not UTF-8.
-    /// The catalog query then leaves the spec's tables unread.
-    pub(crate) fn is_sql_ascii(&self) -> bool {
-        self.server_encoding == "SQL_ASCII"
     }
 
     /// An enum column's type name and labels; `None` for any other column.

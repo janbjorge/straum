@@ -221,7 +221,7 @@ fn a_transaction_past_the_limit_stops_the_writer() {
     for id in 0..20 {
         db.run(&rng.trip(id));
     }
-    let mut writer = capped_writer(&db);
+    let mut writer = writer_of(&db, capped(&db, CAP, STREAM_MEMORY));
     started(&mut writer);
     db.run(&batch(&mut rng, 100, CAP));
     applied(&mut writer);
@@ -249,7 +249,7 @@ fn a_transaction_past_the_limit_stops_the_writer() {
         "transaction {named} is past the server at {lsn}"
     );
     assert!(!writer.app().status().ready);
-    let mut writer = capped_writer(&db);
+    let mut writer = writer_of(&db, capped(&db, CAP, STREAM_MEMORY));
     started(&mut writer);
     compare(&mut db, writer.app(), &taxi_oracles(2)).expect("ready after the new load");
     db.run(&rng.trip(300));
@@ -257,36 +257,26 @@ fn a_transaction_past_the_limit_stops_the_writer() {
     compare(&mut db, writer.app(), &taxi_oracles(2)).expect("ready");
 }
 
-/// A writer that refuses a transaction of more than `CAP` rows.
-fn capped_writer(db: &Db) -> Writer<Postgres> {
-    let source = Postgres::new(
+/// A source that refuses a transaction of more than `rows` rows or
+/// `bytes` bytes.
+fn capped(db: &Db, rows: usize, bytes: usize) -> Postgres {
+    Postgres::new(
         db.dsn.clone(),
         &db.name,
-        CAP,
+        rows,
         MAX_RETAINED_WAL_BYTES,
         Replication::Logical,
-        STREAM_MEMORY,
-    );
+        bytes,
+    )
+}
+
+/// A writer of the taxi views over `source`.
+fn writer_of(db: &Db, source: Postgres) -> Writer<Postgres> {
     Writer::new(App::new(db.spec(SPEC), LIMITS), source)
 }
 
-/// `--max-stream-memory` of the writers that a wide transaction stops:
-/// 1 MiB.
+/// The `--max-stream-memory` that a wide transaction passes: 1 MiB.
 const STREAM_LIMIT: usize = 1 << 20;
-
-/// A writer by `replication` that refuses a transaction of more than
-/// `STREAM_LIMIT` bytes.
-pub(super) fn stream_capped_writer(db: &Db, replication: Replication) -> Writer<Postgres> {
-    let source = Postgres::new(
-        db.dsn.clone(),
-        &db.name,
-        ROW_LIMIT,
-        MAX_RETAINED_WAL_BYTES,
-        replication,
-        STREAM_LIMIT,
-    );
-    Writer::new(App::new(db.spec(SPEC), LIMITS), source)
-}
 
 /// One transaction of 200 trips from id `from`, each rider `characters`
 /// long, a multiple of 32.
@@ -299,12 +289,16 @@ fn trips_of_text(from: u64, characters: usize) -> String {
 }
 
 /// 200 trips of 1,024 characters each apply under `STREAM_LIMIT`. 200
-/// trips of 20,000 characters, about 4 MB, stop `writer` before it
+/// trips of 20,000 characters, about 4 MB, stop the writer before it
 /// applies them.
-pub(super) fn a_wide_transaction_stops(db: &mut Db, writer: &mut Writer<Postgres>) {
-    started(writer);
+#[test]
+fn a_transaction_past_the_stream_memory_stops_the_writer() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "wide_logical", TABLES);
+    let mut writer = writer_of(&db, capped(&db, ROW_LIMIT, STREAM_LIMIT));
+    started(&mut writer);
     let written = db.run_committed(&trips_of_text(0, 1_024));
-    apply_through(writer, written, &Wait::new("the narrow transaction"));
+    apply_through(&mut writer, written, &Wait::new("the narrow transaction"));
     let written = db.run_committed(&trips_of_text(1_000, 20_000));
     let wait = Wait::new("the writer to stop");
     let error = loop {
@@ -327,28 +321,13 @@ pub(super) fn a_wide_transaction_stops(db: &mut Db, writer: &mut Writer<Postgres
     );
 }
 
-#[test]
-fn a_transaction_past_the_stream_memory_stops_the_logical_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "wide_logical", TABLES);
-    let mut writer = stream_capped_writer(&db, Replication::Logical);
-    a_wide_transaction_stops(&mut db, &mut writer);
-}
-
 /// A stream that fails while the tables load gives its own error to the
 /// reading of the WAL, not the loss of its slot.
 #[test]
 fn a_stream_that_fails_in_the_load_names_its_cause() {
     let pg = postgres();
     let mut db = Db::new(&pg, "failinload", TABLES);
-    let mut source = Postgres::new(
-        db.dsn.clone(),
-        &db.name,
-        ROW_LIMIT,
-        MAX_RETAINED_WAL_BYTES,
-        Replication::Logical,
-        STREAM_LIMIT,
-    );
+    let mut source = capped(&db, ROW_LIMIT, STREAM_LIMIT);
     source.open(&db.spec(SPEC)).unwrap();
     db.run(&trips_of_text(1_000, 20_000));
     let wait = Wait::new("the stream to fail");
@@ -934,7 +913,7 @@ fn a_start_says_which_transactions_hold_it_back() {
 /// WAL senders, a third start that waits too long still gives the wait.
 #[test]
 fn starts_that_wait_too_long_leave_no_session() {
-    let pg = plain(image(&tag()).with_cmd(&[
+    let pg = plain(&image(&tag()).with_cmd(&[
         "-c",
         "wal_level=logical",
         "-c",

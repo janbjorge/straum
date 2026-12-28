@@ -40,13 +40,16 @@ picks the server. libpq picks it from a list of hosts, the addresses of
 a host name or `load_balance_hosts=random`. Each later connection of
 the start gets keys after the DSN that keep it on that server.
 
-The keys are `host`, `port`, `hostaddr` and
-`load_balance_hosts=disable`. `host` is the name or the socket
-directory that the DSN gives, so TLS and the password file check that
-name. `hostaddr` is the IP address that the first connection reached.
-A Unix socket has none. libpq gives an IPv6 link-local address without
-its zone, and a connection to it needs the zone. So Straum does not
-reach a server at such an address.
+The keys are `host`, `port` and `hostaddr`. `host` is the name or the
+socket directory that the DSN gives, so TLS and the password file check
+that name. `hostaddr` is the IP address that the first connection
+reached. A Unix socket has none. One host with one address leaves
+`load_balance_hosts=random` nothing to shuffle. The other keys of the
+DSN stay, `target_session_attrs` among them.
+
+libpq gives an IPv6 link-local address without its zone, and a
+connection to it needs the zone. So Straum does not reach a server at
+such an address.
 
 The snapshot, the slot, the watchdog and each reading of the WAL thus
 see one server. The keys hold for one start, so a second open, as in
@@ -147,11 +150,8 @@ parser for the physical stream (ADR-0008).
   Straum.
 - A benchmark of Straum alone loads the trips into PostgreSQL first,
   about a minute.
-- Start details that the design page once held. After the DSN, Straum
-  adds the `host` and `port` of the first connection, and
-  `load_balance_hosts=disable`. It adds the address as `hostaddr` too.
-  With `--save-dir` the first connection is that of `Source::origin`,
-  else that of `Source::open`.
+- With `--save-dir` the first connection of a start is that of
+  `Source::origin`, else that of `Source::open`.
 - When PostgreSQL makes no slot within the wait of the start,
   `slot_wait` names the open transactions and ends the session of the
   slot. `hold_tables` waits at most 5 s for each lock and names the
@@ -172,14 +172,6 @@ parser for the physical stream (ADR-0008).
   holds at most 64 MiB, or `--max-stream-memory` if that is less, and an
   empty queue takes one commit of any size. The thread confirms what it read every second, so the server does
   not end the stream at `wal_sender_timeout`.
-- A DSN may list hosts, give a host name with several addresses or set
-  `load_balance_hosts=random`. Straum keeps all connections of a start
-  on the server that the first one reaches. After the DSN, each later
-  connection gets the `host` and `port` of that server, its IP address
-  as `hostaddr`, and `load_balance_hosts=disable`. `host` keeps the name
-  that the DSN gives, so `verify-full` and the password file check that
-  name. The other keys of the DSN stay, `target_session_attrs` among
-  them, and Straum's four keys come last.
 - libpq writes the warning about a password file that others can read
   to stderr. Straum reads the keys through libpq before each connection,
   so the warning comes twice for each connection.

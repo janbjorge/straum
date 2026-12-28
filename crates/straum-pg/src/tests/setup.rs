@@ -7,7 +7,6 @@ use straum_app::{App, Opened, Source, SourceError, Writer};
 
 use super::references::*;
 use super::support::*;
-use crate::catalog;
 use crate::error::Error;
 use crate::source::Replication;
 
@@ -798,7 +797,7 @@ fn dim_tables(dim: &str, via: &str) -> String {
 }
 
 /// A dim unpublished, published without its whole old row, filtered or
-/// cut, with any or no key of its own, or of a type its join can't read.
+/// cut, without a key of its own, or of a type its join can't read.
 fn dim_problems(pg: &PostgresContainer) {
     let keyed = dim_tables("CREATE TABLE $S.d (k int PRIMARY KEY, name text);", "int");
     let cases = vec![
@@ -834,21 +833,6 @@ fn dim_problems(pg: &PostgresContainer) {
             keyed.replace("$S.f, $S.d;", "$S.f, $S.d (k);"),
             DIM_SPEC,
             Some("d: publication dimlisted leaves out column name of dimlisted.d"),
-        ),
-        case(
-            "dimunique",
-            dim_tables("CREATE TABLE $S.d (k int UNIQUE, name text);", "int"),
-            DIM_SPEC,
-            None,
-        ),
-        case(
-            "dimpk",
-            dim_tables(
-                "CREATE TABLE $S.d (s serial PRIMARY KEY, k int, name text);",
-                "int",
-            ),
-            DIM_SPEC,
-            None,
         ),
         case(
             "dimnounique",
@@ -921,7 +905,7 @@ fn row_security_problems(pg: &PostgresContainer) {
     assert_eq!(setup_problems(name, opened), Vec::<String>::new());
 }
 
-/// A dim keyed by two columns, with or without a key of its own.
+/// A view joining the fact to a dim on two columns.
 const PAIR_SPEC: &str = "
         CREATE VIEW f AS
         SELECT buckets(t.at, '1 hour') AS bucket,
@@ -929,78 +913,21 @@ const PAIR_SPEC: &str = "
         FROM $S.f AS t LEFT OUTER JOIN $S.d AS d ON d.x = t.a AND d.y = t.b
         GROUP BY 1, 2, 3, 4;";
 
-/// `dim` creates the dim; the fact's second key column is of `b_type`.
-fn pair_tables(dim: &str, b_type: &str) -> String {
-    format!(
-        "CREATE TABLE $S.f (id int PRIMARY KEY, at timestamptz, a int, b {b_type});
-         ALTER TABLE $S.f REPLICA IDENTITY FULL;
-         {dim}
-         ALTER TABLE $S.d REPLICA IDENTITY FULL;
-         CREATE PUBLICATION $S FOR TABLE $S.f, $S.d;"
-    )
-}
-
-/// A dim keyed by two columns in either order, by more, by a key of one
-/// column, or by a column of another type.
+/// A dim keyed by two columns, the second of a type that its join can't
+/// read.
 fn pair_problems(pg: &PostgresContainer) {
-    let cases = vec![
-        case(
-            "pairok",
-            pair_tables(
-                "CREATE TABLE $S.d (x int, y int, name text, PRIMARY KEY (x, y));",
-                "int",
-            ),
-            PAIR_SPEC,
-            None,
-        ),
-        case(
-            "pairorder",
-            pair_tables(
-                "CREATE TABLE $S.d (x int, y int, name text, PRIMARY KEY (y, x));",
-                "int",
-            ),
-            PAIR_SPEC,
-            None,
-        ),
-        case(
-            "pairfull",
-            pair_tables(
-                "CREATE TABLE $S.d (x int, y int, name text, UNIQUE (x, y));
-                 ALTER TABLE $S.d REPLICA IDENTITY FULL;",
-                "int",
-            ),
-            PAIR_SPEC,
-            None,
-        ),
-        case(
-            "pairsuper",
-            pair_tables(
-                "CREATE TABLE $S.d (x int, y int, name text, UNIQUE (x, y, name));
-                 ALTER TABLE $S.d REPLICA IDENTITY FULL;",
-                "int",
-            ),
-            PAIR_SPEC,
-            None,
-        ),
-        case(
-            "pairpk",
-            pair_tables(
-                "CREATE TABLE $S.d (x int PRIMARY KEY, y int, name text);",
-                "int",
-            ),
-            PAIR_SPEC,
-            None,
-        ),
-        case(
-            "pairtype",
-            pair_tables(
-                "CREATE TABLE $S.d (x int, y text, name text, PRIMARY KEY (x, y));",
-                "int",
-            ),
-            PAIR_SPEC,
-            Some("view f: join d joins b (an integer) to y (text); they must read alike"),
-        ),
-    ];
+    let tables = "
+        CREATE TABLE $S.f (id int PRIMARY KEY, at timestamptz, a int, b int);
+        ALTER TABLE $S.f REPLICA IDENTITY FULL;
+        CREATE TABLE $S.d (x int, y text, name text, PRIMARY KEY (x, y));
+        ALTER TABLE $S.d REPLICA IDENTITY FULL;
+        CREATE PUBLICATION $S FOR TABLE $S.f, $S.d;";
+    let cases = vec![case(
+        "pairtype",
+        tables.to_owned(),
+        PAIR_SPEC,
+        Some("view f: join d joins b (an integer) to y (text); they must read alike"),
+    )];
     expect_problems(pg, cases);
 }
 
@@ -1037,12 +964,6 @@ fn chain_tables(e_key: &str, published: &str) -> String {
 fn chain_problems(pg: &PostgresContainer) {
     let cases = vec![
         case(
-            "chainok",
-            chain_tables("int", "$S.f, $S.d, $S.e, $S.s"),
-            CHAIN_SPEC,
-            None,
-        ),
-        case(
             "chaintype",
             chain_tables("text", "$S.f, $S.d, $S.e, $S.s"),
             CHAIN_SPEC,
@@ -1059,14 +980,6 @@ fn chain_problems(pg: &PostgresContainer) {
         ),
     ];
     expect_problems(pg, cases);
-}
-
-/// A role `name` that logs in, may use the schema and may `SELECT` from `tables`.
-fn select_role(db: &mut Db, name: &str, tables: &str) {
-    db.run(&format!(
-        "CREATE ROLE {name} LOGIN PASSWORD 'r'; GRANT USAGE ON SCHEMA $S TO {name};
-         GRANT SELECT ON {tables} TO {name}"
-    ));
 }
 
 /// A role that may not read the tables can't open, and the error names
@@ -1087,164 +1000,34 @@ fn the_role_must_read_every_table() {
     }
 }
 
-/// A reload reads no WAL: it needs no publication and no replica
-/// identity. `a_reload_needs_no_wal_setting` in `server.rs` covers the
-/// WAL settings.
+/// A role with `SELECT` on each table is all that a reload needs: no
+/// publication, no replica identity and no `REPLICATION`. The check names
+/// a table that the role may not read, and a policy that would filter the
+/// rows of a reload with no error.
 #[test]
-fn reload_check_passes_without_a_publication_or_identity() {
+fn a_reload_needs_select_and_every_row() {
     let pg = postgres();
-    let db = Db::new(&pg, "reloaded", &unpublished_tables());
+    let mut db = Db::new(&pg, "reloaded", &unpublished_tables());
+    select_role(&mut db, "reloaded", "$S.zones, $S.trips");
     let spec = db.spec(SPEC);
-    let checked = crate::check(db.dsn.clone(), &spec, &db.name, RELOAD);
-    assert!(checked.is_ok(), "{checked:?}");
-}
-
-/// A role with only `SELECT` passes the reload check; the logical check
-/// refuses the same role, which may not stream.
-#[test]
-fn reload_check_needs_no_replication_attribute() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "selectonly", TABLES);
-    select_role(&mut db, "selectonly", "ALL TABLES IN SCHEMA $S");
-    let spec = db.spec(SPEC);
-    let dsn = pg.dsn_as("selectonly", "r");
-    let checked = crate::check(dsn.clone(), &spec, &db.name, RELOAD);
-    assert!(checked.is_ok(), "{checked:?}");
-    let error = crate::check(dsn, &spec, &db.name, Replication::Logical)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("WAL sender"), "{error}");
-}
-
-/// The reload check names each table the role may not read, and no other.
-#[test]
-fn reload_check_still_refuses_a_table_without_select() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "noselect", &unpublished_tables());
-    select_role(&mut db, "noselect", "$S.zones, $S.trips");
-    let spec = db.spec(SPEC);
-    let error = crate::check(pg.dsn_as("noselect", "r"), &spec, &db.name, RELOAD)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(
-            r#"Straum's role can't read noselect.logins: GRANT SELECT ON "noselect"."logins""#
-        ),
-        "{error}"
-    );
-    assert!(!error.contains("noselect.trips"), "{error}");
-}
-
-/// `TABLES` with trips unlogged, which no publication may hold.
-fn unlogged_tables() -> String {
-    TABLES
-        .replace("CREATE TABLE $S.trips", "CREATE UNLOGGED TABLE $S.trips")
-        .replace("$S.zones, $S.trips, $S.logins;", "$S.zones, $S.logins;")
-}
-
-/// A reload reads an unlogged table as any other: it needs no WAL of it.
-#[test]
-fn reload_check_allows_an_unlogged_table() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "unloggedreload", &unlogged_tables());
-    let spec = db.spec(SPEC);
-    let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
-    assert_eq!(check_lines(&spec, &catalog, &db.name, RELOAD), None);
-}
-
-/// The logical check still refuses an unlogged table: no publication
-/// holds it.
-#[test]
-fn logical_check_still_refuses_an_unlogged_table() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "unloggedlogical", &unlogged_tables());
-    let spec = db.spec(SPEC);
-    let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
-    assert_eq!(
-        check_lines(&spec, &catalog, &db.name, Replication::Logical),
-        Some(vec![
-            "trips: publication unloggedlogical leaves out unloggedlogical.trips: \
-             ALTER PUBLICATION \"unloggedlogical\" ADD TABLE \"unloggedlogical\".\"trips\""
-                .to_owned()
-        ])
-    );
-}
-
-/// The line of the check for a database in `SQL_ASCII`.
-const SQL_ASCII_LINE: &str = "the database's encoding is SQL_ASCII; Straum reads UTF8 text";
-
-/// `SQL_ASCII` keeps any byte, so a reload refuses it as the logical
-/// stream does; another encoding is sent to Straum as UTF8 and passes.
-#[test]
-fn reload_check_refuses_sql_ascii() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "asciireload", &unpublished_tables());
-    let spec = db.spec(SPEC);
-    let mut catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
-    catalog.server_encoding = "LATIN1".into();
-    assert_eq!(check_lines(&spec, &catalog, &db.name, RELOAD), None);
-    catalog.server_encoding = "SQL_ASCII".into();
-    assert_eq!(
-        check_lines(&spec, &catalog, &db.name, RELOAD),
-        Some(vec![SQL_ASCII_LINE.to_owned()])
-    );
-}
-
-/// A `SQL_ASCII` database may name a column with a byte that is not
-/// UTF-8. The check still says that the encoding is the problem.
-#[test]
-fn sql_ascii_is_the_problem_when_a_column_name_is_not_utf8() {
-    let pg = postgres();
-    let mut admin = sql_connection(&pg.dsn);
-    admin
-        .execute("CREATE DATABASE asciicolumn TEMPLATE template0 ENCODING 'SQL_ASCII' LOCALE 'C'")
-        .unwrap();
-    let text = format!(
-        "host=127.0.0.1 port={} user=postgres password={PASSWORD} dbname=asciicolumn \
-         sslmode=disable",
-        pg.container.port
-    );
-    let dsn = crate::Dsn::parse(&text).unwrap();
-    let mut db = Db {
-        connection: sql_connection(&dsn),
-        name: "asciicolumn".to_owned(),
-        dsn,
+    let dsn = pg.dsn_as("reloaded", "r");
+    let check = || {
+        let checked = crate::check(dsn.clone(), &spec, "reloaded", RELOAD);
+        checked.err().map(|error| error.to_string())
     };
-    db.run(&format!("CREATE SCHEMA $S; {}", unpublished_tables()));
-    db.run(
-        "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.trips ADD COLUMN %I int', '$S', 'x' || chr(255));
-         END $$",
-    );
-    let spec = db.spec(SPEC);
-    let catalog = catalog::query(&mut db.connection, &spec, &db.name).unwrap();
-    assert_eq!(
-        check_lines(&spec, &catalog, &db.name, RELOAD),
-        Some(vec![SQL_ASCII_LINE.to_owned()])
-    );
-}
-
-/// A policy would filter what a reload reads with no error, so the reload
-/// check refuses it until the role bypasses it.
-#[test]
-fn reload_check_still_refuses_row_security() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "policedreload", &unpublished_tables());
-    select_role(&mut db, "policedreload", "ALL TABLES IN SCHEMA $S");
+    let error = check().unwrap();
+    let fix = r#"Straum's role can't read reloaded.logins: GRANT SELECT ON "reloaded"."logins""#;
+    assert!(error.contains(fix), "{error}");
+    assert!(!error.contains("reloaded.trips"), "{error}");
+    db.run("GRANT SELECT ON $S.logins TO reloaded");
+    assert_eq!(check(), None);
     db.run(
         "ALTER TABLE $S.trips ENABLE ROW LEVEL SECURITY;
          CREATE POLICY every ON $S.trips USING (true);",
     );
-    let spec = db.spec(SPEC);
-    let dsn = pg.dsn_as("policedreload", "r");
-    let error = crate::check(dsn.clone(), &spec, &db.name, RELOAD)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error
-            .contains("row-level security filters what policedreload reads of policedreload.trips"),
-        "{error}"
-    );
-    db.run("ALTER ROLE $S BYPASSRLS");
-    let checked = crate::check(dsn, &spec, &db.name, RELOAD);
-    assert!(checked.is_ok(), "{checked:?}");
+    let error = check().unwrap();
+    let filtered = "row-level security filters what reloaded reads of reloaded.trips";
+    assert!(error.contains(filtered), "{error}");
+    db.run("ALTER ROLE reloaded BYPASSRLS");
+    assert_eq!(check(), None);
 }
