@@ -84,10 +84,11 @@ sets `Following` at L. Straum is ready.
 
 The stream thread has run since
 `open`. It queues commits for the writer, answers keepalives and confirms
-what it read, so the server can recycle write-ahead log (WAL). Its queue
-has a bound in commits, changes and bytes (`--max-stream-memory`). While
-the queue is full, the thread still confirms every second, so the server
-does not end the stream.
+what it read, so the server can recycle write-ahead log (WAL). While the
+tables load, `--max-stream-memory` bounds its queue. After the load the
+bound is 64 MiB, or `--max-stream-memory` if that is less. While the queue
+is full, the thread still confirms every second, so the server does not
+end the stream.
 
 Any error on the way is a `Failure`, and Straum
 exits. Whatever runs Straum starts it again, and the new process loads

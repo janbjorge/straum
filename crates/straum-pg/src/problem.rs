@@ -74,9 +74,7 @@ pub(crate) enum ServerProblem {
     /// A standby in recovery, not the primary.
     Standby,
     /// Older than `Major::OLDEST` (ADR-0007).
-    TooOld {
-        major: Major,
-    },
+    TooOld,
     /// Below what the replication needs; `enough` lists what would do.
     WalLevel {
         wal_level: String,
@@ -279,9 +277,9 @@ impl fmt::Display for ServerProblem {
         match self {
             ServerProblem::Standby => formatter
                 .write_str("the server is a standby in recovery; give Straum the primary's DSN"),
-            ServerProblem::TooOld { major } => write!(
+            ServerProblem::TooOld => write!(
                 formatter,
-                "PostgreSQL {major} is too old; Straum needs {} or newer",
+                "PostgreSQL is too old; Straum needs {} or newer",
                 Major::OLDEST
             ),
             ServerProblem::WalLevel { wal_level, enough } => write!(

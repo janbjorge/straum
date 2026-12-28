@@ -20,11 +20,6 @@ impl Major {
         Major(version_num / VERSION_NUM_PER_MAJOR)
     }
 
-    /// Whether Straum does not read this major at all.
-    pub(crate) fn is_too_old(self) -> bool {
-        self < Major::OLDEST
-    }
-
     /// Whether a logical slot turns logical decoding on under
     /// `wal_level = replica`: from 19.
     pub(crate) fn slot_turns_decoding_on(self) -> bool {

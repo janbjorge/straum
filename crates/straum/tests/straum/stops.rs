@@ -41,7 +41,7 @@ fn a_failure_ends_straum_with_exit_1() {
     pg.psql("ALTER PUBLICATION straum DROP TABLE shop.trips");
     let (code, log) = straum.exited();
     assert_eq!(code, Some(1), "{log}");
-    assert!(log.contains("leaves out shop.trips"), "{log}");
+    assert!(log.contains("publication straum was altered"), "{log}");
     no_slot_left(&pg);
 }
 

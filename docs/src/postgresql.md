@@ -150,7 +150,8 @@ Straum costs the server](#what-straum-costs-the-server)).
 A DSN can list hosts. Straum keeps all connections of a start on the
 server that the first one reaches. The next start picks again, so after a
 failover it can reach another host. Leave `hostaddr` out of a DSN that
-lists a Unix socket or an IPv6 link-local address
+lists a Unix socket. Straum does not reach a server at an IPv6 link-local
+address
 ([ADR-0007](https://github.com/janbjorge/straum/blob/main/docs/adr/0007-postgresql-is-the-only-source.md)).
 
 A connection that does not start within 10 s fails, unless `connect_timeout`

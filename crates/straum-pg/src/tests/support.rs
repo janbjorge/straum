@@ -266,7 +266,6 @@ pub(crate) fn load_taxi_month(root: &Path, container: &Stack) {
 /// Runs `service` with the tests' password and waits until PostgreSQL
 /// takes connections.
 pub(super) fn start(service: Service) -> Stack {
-    environment_is_overridden();
     let service = service.with_password(PASSWORD);
     Stack::start(&service)
 }
@@ -882,73 +881,27 @@ pub(super) fn fake_dsn(listener: &TcpListener) -> Dsn {
 /// The text of a DSN for a fake server at `host` and `port`, as
 /// [`fake_dsn`] gives it. Each may be a list.
 pub(super) fn fake_dsn_text(host: &str, port: &str) -> String {
-    environment_is_overridden();
     format!(
         "host={host} port={port} user=straum password={PASSWORD} dbname=straum \
          sslmode=disable"
     )
 }
 
-/// The variables of libpq's that the tests give values of their own. Each
-/// DSN names the host, port, user, database and password, and the roots
-/// with TLS. Some tests leave `sslmode` out, so `PGSSLMODE` must be unset.
-/// Straum fixes the application name and the encoding, and sets the dates
-/// after the start.
-const OVERRIDDEN: [&str; 11] = [
-    "PGHOST",
-    "PGPORT",
-    "PGUSER",
-    "PGDATABASE",
-    "PGPASSWORD",
-    "PGPASSFILE",
-    "PGSSLROOTCERT",
-    "PGAPPNAME",
-    "PGCLIENTENCODING",
-    "PGTZ",
-    "PGDATESTYLE",
-];
-
-/// Set in a run of the test binary that a test of its own starts, with the
-/// environment that the test chose.
-const CHILD: &str = "STRAUM_PG_TEST_CHILD";
-
-/// Fails at once, naming the variable, when the environment sets a
-/// variable that libpq reads and the tests do not override. libpq would
-/// take it for each connection.
-pub(super) fn environment_is_overridden() {
-    if std::env::var_os(CHILD).is_some() {
-        return;
-    }
-    for name in straum_libpq::environment_variables() {
-        assert!(
-            std::env::var_os(&name).is_none() || OVERRIDDEN.contains(&name.as_str()),
-            "{name} is set, and the tests do not override it; unset it"
-        );
-    }
-}
-
-/// A run of `test` alone in this test binary, with no variable that
-/// starts with PG but `variables`. Its home directory does not exist, so
-/// libpq finds no file of the tester's there.
-pub(super) fn run_alone(test: &str, variables: &[(&str, &str)]) -> std::process::Command {
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+/// Runs `test` alone in this test binary, ignored or not, with no variable
+/// that starts with PG but `variables`. Its home directory does not exist,
+/// so libpq finds no file of the tester's there. Fails unless it passed.
+pub(super) fn passes_alone(test: &str, variables: &[(&str, &str)]) {
+    let mut command = process::Command::new(std::env::current_exe().unwrap());
     let home = std::env::temp_dir().join(format!("straum-{}-no-home", process::id()));
-    command.args(["--exact", test]).env("HOME", home);
+    command
+        .args(["--exact", test, "--include-ignored"])
+        .env("HOME", home);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("PG") {
             command.env_remove(name);
         }
     }
-    command.envs(variables.iter().copied());
-    command
-}
-
-/// Runs `test` alone as [`run_alone`] does, as a child that may be
-/// ignored, and fails unless it passed.
-pub(super) fn passes_alone(test: &str, variables: &[(&str, &str)]) {
-    let mut command = run_alone(test, variables);
-    let output = command.env(CHILD, "1").arg("--include-ignored").output();
-    let output = output.unwrap();
+    let output = command.envs(variables.iter().copied()).output().unwrap();
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{variables:?}: {printed}");
     assert!(printed.contains("1 passed"), "{variables:?}: {printed}");

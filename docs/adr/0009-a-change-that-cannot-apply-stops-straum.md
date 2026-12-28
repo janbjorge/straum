@@ -1,6 +1,6 @@
 # ADR-0009: A change that can't apply stops Straum
 
-Status: Accepted 2026-11-10; revised 2026-12-25
+Status: Accepted 2026-11-10; revised 2026-12-28
 
 ## Context
 
@@ -73,12 +73,11 @@ Rejected:
   lines say why Straum stopped.
 - Apply details that the design page once held. Each turn of the writer
   reads the WAL position when a second has passed since the last reading
-  ended. The reading runs under a 200 ms `lock_timeout`, because
-  `pg_publication_tables` locks each published table. At that timeout it
-  skips only the check of the publication's tables. A setup problem stops
-  Straum at once. On any other failure the reading tries once on a new
-  connection, then gives the error of the stream thread, or else the
-  verdict of the watchdog.
+  ended. Then it checks the spec tables in the system catalog, where the
+  read waits for no lock on a table. A setup problem stops Straum at
+  once. On any other failure the reading tries once on a new connection,
+  then gives the error of the stream thread, or else the verdict of the
+  watchdog.
 - The writer applies the queued commits of a batch under one lock. The
   batch ends when the queue is empty, when an ask waits, or after 10 ms.
   The wait for the lock does not count. A reading of the WAL never runs

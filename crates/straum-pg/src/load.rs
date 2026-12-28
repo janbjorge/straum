@@ -14,12 +14,11 @@ use std::{mem, panic, thread};
 
 use postgres_protocol::escape::escape_identifier;
 use straum_app::{Estimate, LoadCounts};
-use straum_domain::{ColumnType, Datum, Identifier, Store};
+use straum_domain::{Datum, Identifier, Store};
 
-use crate::catalog::{Checked, escaped};
+use crate::catalog::{Checked, escaped, shape};
 use crate::error::Error;
 use crate::stream::Stream;
-use crate::unexpected::{BinaryCopy, Unexpected};
 use crate::value::read_binary;
 use crate::wire::{Connection, first_row_value};
 
@@ -47,12 +46,11 @@ pub(crate) fn estimate(connection: &mut Connection, table: &Checked) -> Result<E
         "SELECT reltuples::bigint, pg_relation_size(oid) FROM pg_class WHERE oid = {}",
         table.oid
     ))?;
-    let shape = Error::Protocol(Unexpected::CatalogShape("estimate"));
     let (Some(read), Some(bytes)) = (first_row_value(&rows, 0), first_row_value(&rows, 1)) else {
-        return Err(shape);
+        return Err(shape("estimate"));
     };
     let (Ok(read), Ok(bytes)) = (read.parse::<i64>(), bytes.parse::<u64>()) else {
-        return Err(shape);
+        return Err(shape("estimate"));
     };
     Ok(Estimate {
         rows: u64::try_from(read).ok(),
@@ -71,7 +69,7 @@ pub(crate) fn tables(
     connection: &mut Connection,
     tables: &[&Checked],
     store: &mut Store,
-    mut stream: Option<&mut Stream>,
+    stream: Option<&Stream>,
     counts: &LoadCounts,
     max_stream_memory: usize,
 ) -> Result<(), Error> {
@@ -97,7 +95,7 @@ pub(crate) fn tables(
         for reader in &readers {
             reader.add(batch, width, &mut rows, store)?;
         }
-        let Some(stream) = stream.as_deref_mut() else {
+        let Some(stream) = stream else {
             return Ok(());
         };
         (counts.held_bytes).store(stream.held_bytes(), Ordering::Relaxed);
@@ -118,23 +116,13 @@ fn copy_of(tables: &[&Checked]) -> Option<Checked> {
     for table in tables {
         debug_assert_eq!(table.qualified(), copied.qualified());
         for (column, column_type) in table.columns.iter().zip(&table.types) {
-            if position(&copied, column, *column_type).is_none() {
+            if !copied.columns.contains(column) {
                 copied.columns.push(column.clone());
                 copied.types.push(*column_type);
             }
         }
     }
     Some(copied)
-}
-
-/// Where the rows of `copied` hold `column` read as `column_type`.
-fn position(copied: &Checked, column: &Identifier, column_type: ColumnType) -> Option<usize> {
-    for (at, (name, read_as)) in copied.columns.iter().zip(&copied.types).enumerate() {
-        if name == column && *read_as == column_type {
-            return Some(at);
-        }
-    }
-    None
 }
 
 /// A spec table of a copy, and where its columns sit in the copy's rows.
@@ -149,8 +137,8 @@ impl Reader {
     /// `table` reading from `copied`, which holds each of its columns.
     fn of(table: &Checked, copied: &Checked) -> Reader {
         let mut positions = Vec::new();
-        for (column, column_type) in table.columns.iter().zip(&table.types) {
-            let at = position(copied, column, *column_type);
+        for column in &table.columns {
+            let at = copied.columns.iter().position(|copied| copied == column);
             positions.push(at.expect("the copy reads every column of its tables"));
         }
         Reader {
@@ -268,7 +256,7 @@ fn read(
         // the first. A row split across two messages fails as cut short.
         while !data.is_empty() {
             if ended {
-                return Err(Error::Protocol(Unexpected::Copy(BinaryCopy::DataAfterEnd)));
+                return Err(Error::Protocol("data after the end of a copy".into()));
             }
             let fields = i16::from_be_bytes(take(&mut data)?);
             if fields == -1 {
@@ -276,10 +264,10 @@ fn read(
                 continue;
             }
             if usize::try_from(fields).ok() != Some(types.len()) {
-                return Err(Error::Protocol(Unexpected::Copy(BinaryCopy::RowWidth {
-                    fields,
-                    columns: types.len(),
-                })));
+                return Err(Error::Protocol(format!(
+                    "a copy row of {fields} columns, not {}",
+                    types.len()
+                )));
             }
             for (name, column_type) in table.columns.iter().zip(types) {
                 let length = i32::from_be_bytes(take(&mut data)?);
@@ -287,15 +275,11 @@ fn read(
                     // -1 is null.
                     Err(_) if length == -1 => Datum::Null,
                     Err(_) => {
-                        return Err(Error::Protocol(Unexpected::Copy(BinaryCopy::ValueLength(
-                            length,
-                        ))));
+                        return Err(Error::Protocol(format!("a copy value of length {length}")));
                     }
                     Ok(length) => {
                         let Some((value, rest)) = data.split_at_checked(length) else {
-                            return Err(Error::Protocol(Unexpected::Copy(
-                                BinaryCopy::ValueCutShort,
-                            )));
+                            return Err(Error::Protocol("a copy value cut short".into()));
                         };
                         data = rest;
                         bytes += length;
@@ -312,7 +296,7 @@ fn read(
         Ok(())
     })?;
     if !ended {
-        return Err(Error::Protocol(Unexpected::Copy(BinaryCopy::WithoutEnd)));
+        return Err(Error::Protocol("a copy without its end".into()));
     }
     if batch.is_empty() {
         Ok(())
@@ -324,16 +308,14 @@ fn read(
 /// The data after the signature, flags and header extension.
 fn header(data: &[u8]) -> Result<&[u8], Error> {
     let Some(mut data) = data.strip_prefix(SIGNATURE) else {
-        return Err(Error::Protocol(Unexpected::Copy(BinaryCopy::NotBinary)));
+        return Err(Error::Protocol("a copy that isn't binary".into()));
     };
     let _flags: [u8; 4] = take(&mut data)?;
     let extension = u32::from_be_bytes(take(&mut data)?);
     // An extension past `usize` is past the data too.
     let extension = usize::try_from(extension).unwrap_or(usize::MAX);
     let Some(rest) = data.get(extension..) else {
-        return Err(Error::Protocol(Unexpected::Copy(
-            BinaryCopy::HeaderCutShort,
-        )));
+        return Err(Error::Protocol("a copy header cut short".into()));
     };
     Ok(rest)
 }
@@ -341,7 +323,7 @@ fn header(data: &[u8]) -> Result<&[u8], Error> {
 /// The next `N` bytes.
 fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N], Error> {
     let Some((head, rest)) = data.split_first_chunk() else {
-        return Err(Error::Protocol(Unexpected::Copy(BinaryCopy::RowCutShort)));
+        return Err(Error::Protocol("a copy row cut short".into()));
     };
     *data = rest;
     Ok(*head)
@@ -394,22 +376,5 @@ mod tests {
         assert_eq!(Reader::of(&trips, &copied).positions, [0, 1, 2]);
         assert_eq!(Reader::of(&dropoffs, &copied).positions, [0, 3, 2]);
         assert!(copy_of(&[]).is_none());
-    }
-
-    /// A column two spec tables read as different types is sent for each,
-    /// so neither reads the other's value.
-    #[test]
-    fn a_column_read_as_two_types_is_copied_for_each() {
-        let numbers = rides("numbers", &["at", "kind"]);
-        let mut words = rides("words", &["at", "kind"]);
-        words.types[1] = ColumnType::Text;
-        let copied = copy_of(&[&numbers, &words]).unwrap();
-        assert_eq!(copied.columns.len(), 3);
-        assert_eq!(
-            copied.types,
-            [ColumnType::Int, ColumnType::Int, ColumnType::Text]
-        );
-        assert_eq!(Reader::of(&numbers, &copied).positions, [0, 1]);
-        assert_eq!(Reader::of(&words, &copied).positions, [0, 2]);
     }
 }

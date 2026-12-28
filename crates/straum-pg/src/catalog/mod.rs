@@ -20,7 +20,6 @@ use crate::problem::{
     ViewProblem,
 };
 use crate::source::Replication;
-use crate::unexpected::Unexpected;
 use crate::value::{BPCHAR, FLOAT4, FLOAT8, Oid, type_of};
 use crate::wire::{APPLICATION_NAME, Connection};
 
@@ -28,9 +27,7 @@ mod followed;
 mod query;
 mod standby;
 
-pub(crate) use followed::{
-    Followed, Logical, column_versions, publication_version, still_followed,
-};
+pub(crate) use followed::{Followed, column_versions, publication_version, still_followed};
 pub(crate) use query::{locked_tables, query};
 
 /// A spec table as PostgreSQL has it, ready to read.
@@ -51,9 +48,6 @@ pub(crate) struct Checked {
     /// its own, so the stream can't know one from a type Straum doesn't
     /// read without this list.
     pub(crate) enums: Vec<Oid>,
-    /// Every column the publication sends, read or not, in the order a
-    /// Relation lists them. Empty on a reload, which decodes none.
-    pub(crate) layout: Vec<String>,
 }
 
 impl Checked {
@@ -97,7 +91,6 @@ impl Checked {
             columns: identifiers(columns),
             types,
             enums: Vec::new(),
-            layout: Vec::new(),
         }
     }
 }
@@ -205,11 +198,6 @@ pub(crate) struct EnumLabel {
     pub(crate) oid: Oid,
     pub(crate) type_oid: Oid,
     pub(crate) label: String,
-    /// The transaction that last wrote its catalog row: a rename writes
-    /// it, so a label renamed and renamed back shows.
-    pub(crate) xmin: String,
-    /// `enumsortorder`, its place among the labels.
-    pub(crate) order: String,
 }
 
 /// A spec table as `pg_class` (PostgreSQL's list of tables) has it, with
@@ -280,8 +268,10 @@ fn is_true(text: &str) -> bool {
     text == "t"
 }
 
-fn shape(query: &'static str) -> Error {
-    Error::Protocol(Unexpected::CatalogShape(query))
+/// The error of a catalog query, named, whose rows don't read as Straum
+/// asked.
+pub(crate) fn shape(query: &str) -> Error {
+    Error::Protocol(format!("a catalog {query} result of an unexpected shape"))
 }
 
 /// What a column is for, which decides the types it may have.
@@ -330,7 +320,7 @@ pub(crate) fn check(
         }));
     }
     // Its tables weren't read: the server's problems are all there is.
-    if catalog.tables_unread() {
+    if catalog.is_sql_ascii() {
         return Err(problems);
     }
     let mut tables = Tables {
@@ -395,12 +385,6 @@ fn check_server(
 ) {
     if catalog.in_recovery {
         problems.push(Problem::Server(ServerProblem::Standby));
-    }
-    // ADR-0007.
-    if catalog.major().is_too_old() {
-        problems.push(Problem::Server(ServerProblem::TooOld {
-            major: catalog.major(),
-        }));
     }
     match replication {
         Replication::Logical => {
@@ -601,7 +585,6 @@ fn check_table(
         columns: read.columns,
         types: read.types,
         enums: read.enums,
-        layout: class.published.clone().unwrap_or_default(),
     })
 }
 
@@ -889,14 +872,9 @@ impl Catalog {
     }
 
     /// Whether the database keeps any byte, also bytes that are not UTF-8.
-    fn is_sql_ascii(&self) -> bool {
+    /// The catalog query then leaves the spec's tables unread.
+    pub(crate) fn is_sql_ascii(&self) -> bool {
         self.server_encoding == "SQL_ASCII"
-    }
-
-    /// Whether the catalog query leaves the spec's tables unread: the
-    /// server is too old, or the database is `SQL_ASCII`.
-    pub(crate) fn tables_unread(&self) -> bool {
-        self.major().is_too_old() || self.is_sql_ascii()
     }
 
     /// An enum column's type name and labels; `None` for any other column.

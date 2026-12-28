@@ -10,7 +10,8 @@ use std::str;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use straum_domain::{
-    ColumnType, Datum, Era, Identifier, MAX_SCALE, parse_calendar_day, parse_date, parse_uuid,
+    ColumnType, Datum, Era, Identifier, MAX_SCALE, is_digits_nonempty, parse_calendar_day,
+    parse_date, parse_uuid,
 };
 
 /// An object id: how PostgreSQL names a row of its catalog, such as a
@@ -63,28 +64,7 @@ const NUMERIC_HEADER: usize = 8;
 /// `DEC_DIGITS`: the decimal digits in one base-10000 digit.
 const DECIMAL_DIGITS: i32 = 4;
 /// `NBASE`: a numeric digit holds four decimal ones.
-const NUMERIC_BASE_U64: u64 = 10_000;
 const NUMERIC_BASE: u128 = 10_000;
-/// Powers of ten that fit in `u64` (`10^0`..=`10^19`).
-const POW10_U64: [u64; 20] = {
-    let mut table = [1_u64; 20];
-    let mut index = 1;
-    while index < 20 {
-        table[index] = table[index - 1] * 10;
-        index += 1;
-    }
-    table
-};
-/// Powers of ten that fit in `u128` (`10^0`..=`10^38`).
-const POW10_U128: [u128; 39] = {
-    let mut table = [1_u128; 39];
-    let mut index = 1;
-    while index < 39 {
-        table[index] = table[index - 1] * 10;
-        index += 1;
-    }
-    table
-};
 
 /// How Straum reads a column of this type: `int2`, `int4` and `int8` as
 /// integers, `numeric(p, s)` with `p` at most 18 and `s` at most 38 as an integer in units of
@@ -127,10 +107,7 @@ pub(crate) fn type_of(type_oid: Oid, typmod: i32) -> Option<ColumnType> {
 pub(crate) fn read(column_type: ColumnType, text: &str) -> Result<Datum, ValueError> {
     let datum = match column_type {
         ColumnType::Int => text.parse().ok().map(Datum::Int),
-        ColumnType::Numeric { scale } => match decimal(text, scale).map(i64::try_from) {
-            Some(Ok(value)) => Some(Datum::Int(value)),
-            _ => None,
-        },
+        ColumnType::Numeric { scale } => decimal(text, scale).map(Datum::Int),
         ColumnType::Bool => match text {
             "t" => Some(Datum::Bool(true)),
             "f" => Some(Datum::Bool(false)),
@@ -249,357 +226,111 @@ fn binary_decimal(bytes: &[u8], scale: u32) -> Option<i64> {
 /// Base-10000 digits, the first worth `10000^weight`, in units of
 /// `10^-scale`, as [`decimal`] scales text. `None` for a digit below the
 /// scale, or past an `i64`.
-// `impl Iterator`: the load and the WAL read digits from different byte
-// layouts, and neither collects them first.
-pub(crate) fn scaled(
+// `impl Iterator`: a load reads the digits where the message holds them.
+fn scaled(
     digits: impl Iterator<Item = u16>,
     weight: i32,
     negative: bool,
     scale: u32,
 ) -> Option<i64> {
-    let scale = i32::try_from(scale).ok()?;
-    // Horner's rule in u64, widening to u128 only if the unscaled digits
-    // exceed u64::MAX (for example, trailing zeros divided away below).
-    let mut small: u64 = 0;
-    let mut wide: u128 = 0;
-    let mut is_wide = false;
-    let mut count: i32 = 0;
+    let mut value: u128 = 0;
+    let mut last_place = weight + 1;
     for digit in digits {
-        count = count.checked_add(1)?;
-        if !is_wide {
-            if let Some(next) = small
-                .checked_mul(NUMERIC_BASE_U64)
-                .and_then(|shifted| shifted.checked_add(u64::from(digit)))
-            {
-                small = next;
-                continue;
-            }
-            wide = u128::from(small);
-            is_wide = true;
-        }
-        wide = wide
-            .checked_mul(NUMERIC_BASE)?
-            .checked_add(u128::from(digit))?;
+        value = (value.checked_mul(NUMERIC_BASE)?).checked_add(digit.into())?;
+        last_place -= 1;
     }
     // Zero has no digits and any weight, so no place to scale.
-    if !is_wide && small == 0 {
+    if value == 0 {
         return Some(0);
     }
-    let last_place = weight.checked_sub(count)?.checked_add(1)?;
-    let exponent = DECIMAL_DIGITS.checked_mul(last_place)?.checked_add(scale)?;
-    let value = if is_wide { wide } else { u128::from(small) };
-    scale_u128(value, exponent, negative)
-}
-
-/// Scales a mantissa by `10^exponent` into a signed `i64`.
-fn scale_u128(value: u128, exponent: i32, negative: bool) -> Option<i64> {
-    let index = usize::try_from(exponent.unsigned_abs()).ok()?;
-    let power = *POW10_U128.get(index)?;
-    let magnitude = if exponent < 0 {
-        exact_div_u128(value, power)?
-    } else {
+    let exponent = DECIMAL_DIGITS * last_place + i32::try_from(scale).ok()?;
+    let power = 10_u128.checked_pow(exponent.unsigned_abs())?;
+    let units = if exponent >= 0 {
         value.checked_mul(power)?
-    };
-    signed_i64_u64(u64::try_from(magnitude).ok()?, negative)
-}
-
-fn exact_div_u128(value: u128, unit: u128) -> Option<u128> {
-    value.is_multiple_of(unit).then_some(value / unit)
-}
-
-fn signed_i64_u64(magnitude: u64, negative: bool) -> Option<i64> {
-    if negative {
-        if magnitude == i64::MIN.unsigned_abs() {
-            return Some(i64::MIN);
-        }
-        i64::try_from(magnitude).ok().map(|signed| -signed)
+    } else if value.is_multiple_of(power) {
+        value / power
     } else {
-        i64::try_from(magnitude).ok()
-    }
+        return None;
+    };
+    signed(i128::try_from(units).ok()?, negative)
 }
 
 /// `-123.45` at scale 2 is -12345. More fraction digits than the scale, or
 /// anything else (`NaN`, `Infinity`, an exponent), is `None`.
-fn decimal(text: &str, scale: u32) -> Option<i128> {
-    let bytes = text.as_bytes();
-    let (negative, bytes) = match bytes.first() {
-        Some(b'-') => (true, &bytes[1..]),
-        _ => (false, bytes),
+fn decimal(text: &str, scale: u32) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
     };
-    if bytes.is_empty() {
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() {
         return None;
     }
-    let mut small: u64 = 0;
-    let mut wide: i128 = 0;
-    let mut is_wide = false;
-    let mut whole_digits = 0_usize;
-    let mut fraction_digits = 0_u32;
-    let mut saw_dot = false;
-    for &byte in bytes {
-        if byte == b'.' {
-            if saw_dot {
-                return None;
-            }
-            saw_dot = true;
-            continue;
-        }
-        let digit = byte.wrapping_sub(b'0');
-        if digit > 9 {
-            return None;
-        }
-        if saw_dot {
-            fraction_digits = fraction_digits.checked_add(1)?;
-        } else {
-            whole_digits += 1;
-        }
-        if !is_wide {
-            if let Some(next) = small
-                .checked_mul(10)
-                .and_then(|shifted| shifted.checked_add(u64::from(digit)))
-            {
-                small = next;
-                continue;
-            }
-            wide = i128::from(small);
-            is_wide = true;
-        }
-        wide = wide.checked_mul(10)?.checked_add(i128::from(digit))?;
+    let mut units: i128 = 0;
+    for byte in whole.bytes().chain(fraction.bytes()) {
+        units = (units.checked_mul(10)?).checked_add(digit(byte)?.into())?;
     }
-    if whole_digits == 0 {
-        return None;
-    }
-    let pad = scale.checked_sub(fraction_digits)?;
-    if !is_wide {
-        if pad == 0 {
-            let value = i128::from(small);
-            return Some(if negative { -value } else { value });
-        }
-        if let Some(&factor) = usize::try_from(pad).ok().and_then(|idx| POW10_U64.get(idx))
-            && let Some(scaled) = small.checked_mul(factor)
-        {
-            let value = i128::from(scaled);
-            return Some(if negative { -value } else { value });
-        }
-        wide = i128::from(small);
-    }
-    if pad > 0 {
-        let index = usize::try_from(pad).ok()?;
-        let factor = i128::try_from(*POW10_U128.get(index)?).ok()?;
-        wide = wide.checked_mul(factor)?;
-    }
-    Some(if negative { -wide } else { wide })
+    let missing = scale.checked_sub(u32::try_from(fraction.len()).ok()?)?;
+    signed(units.checked_mul(10_i128.checked_pow(missing)?)?, negative)
 }
 
-/// `2024-01-15 10:30:00.5+00` is 1705314600. Offsets other than `+00` are
-/// read, though Straum always asks for UTC. A `timestamp` has no offset,
-/// and its text must have none. A ` BC` at the end counts years back from
-/// 1 BC, the year before 1 AD, as the binary form does. The date part
-/// reads by the same rules as a `date`.
+/// `units`, or less than zero by it, if an `i64` holds it.
+fn signed(units: i128, negative: bool) -> Option<i64> {
+    i64::try_from(if negative { -units } else { units }).ok()
+}
+
+/// `2024-01-15 10:30:00.5+00` is 1705314600. A `timestamptz` ends in
+/// `+00`, since Straum asks for UTC, and a `timestamp` has no offset. A
+/// ` BC` at the end counts years back from 1 BC, the year before 1 AD, as
+/// the binary form does. The date part reads by the same rules as a
+/// `date`.
 fn timestamp(text: &str, zoned: bool) -> Option<i64> {
-    match timestamp_iso_fast(text, zoned) {
-        IsoFast::Value(seconds) => Some(seconds),
-        IsoFast::Invalid => None,
-        IsoFast::Fallback => timestamp_general(text, zoned),
-    }
-}
-
-enum IsoFast {
-    Value(i64),
-    Invalid,
-    Fallback,
-}
-
-/// Fixed-position parser for 4-digit AD ISO timestamps (`YYYY-MM-DD HH:MM:SS...`).
-/// Returns [`IsoFast::Fallback`] when the text does not have that fixed shape
-/// so the caller falls back to [`timestamp_general`].
-fn timestamp_iso_fast(text: &str, zoned: bool) -> IsoFast {
-    let bytes = text.as_bytes();
-    if bytes.len() < 19
-        || bytes.ends_with(b" BC")
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b' '
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return IsoFast::Fallback;
-    }
-    let rest = &bytes[19..];
-    let offset = match rest.first() {
-        None => {
-            if zoned {
-                return IsoFast::Invalid;
-            }
-            0
-        }
-        Some(b'+' | b'-') => {
-            if !zoned {
-                return IsoFast::Invalid;
-            }
-            if rest == b"+00" {
-                0
-            } else {
-                let Some(seconds) = offset_seconds(&text[19..]) else {
-                    return IsoFast::Invalid;
-                };
-                seconds
-            }
-        }
-        Some(b'.') => {
-            let mut offset_pos = None;
-            for (index, &byte) in rest[1..].iter().enumerate() {
-                if byte == b'+' || byte == b'-' {
-                    offset_pos = Some(index);
-                    break;
-                }
-            }
-            match offset_pos {
-                Some(pos) if zoned => {
-                    let offset_bytes = &rest[1 + pos..];
-                    if offset_bytes == b"+00" {
-                        0
-                    } else {
-                        let Some(seconds) = offset_seconds(&text[20 + pos..]) else {
-                            return IsoFast::Invalid;
-                        };
-                        seconds
-                    }
-                }
-                None if !zoned => 0,
-                _ => return IsoFast::Invalid,
-            }
-        }
-        Some(_) => return IsoFast::Fallback,
-    };
-    match parse_iso_ymd_hms(bytes, offset) {
-        Some(seconds) => IsoFast::Value(seconds),
-        None => IsoFast::Invalid,
-    }
-}
-
-/// Parses the fixed 19-byte `YYYY-MM-DD HH:MM:SS` prefix and subtracts `offset`.
-fn parse_iso_ymd_hms(bytes: &[u8], offset: i64) -> Option<i64> {
-    let year = two_digits(bytes[0], bytes[1])? * 100 + two_digits(bytes[2], bytes[3])?;
-    let month = two_digits(bytes[5], bytes[6])?;
-    let day = two_digits(bytes[8], bytes[9])?;
-    let hour = two_digits(bytes[11], bytes[12])?;
-    let minute = two_digits(bytes[14], bytes[15])?;
-    let second = two_digits(bytes[17], bytes[18])?;
-    if hour > MAX_HOUR || minute > MAX_MINUTE || second > MAX_SECOND {
-        return None;
-    }
-    let days = days_from_ad_date(year, month, day)?;
-    let seconds =
-        days * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second;
-    seconds.checked_sub(offset)
-}
-
-/// Days since 1970-01-01 for a 4-digit AD proleptic Gregorian date.
-fn days_from_ad_date(year: i64, month: i64, day: i64) -> Option<i64> {
-    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    if day > 28 {
-        let max_day = match month {
-            4 | 6 | 9 | 11 => 30,
-            2 => {
-                let leap = (year.trailing_zeros() >= 2 && year % 100 != 0) || year % 400 == 0;
-                if leap { 29 } else { 28 }
-            }
-            _ => 31,
-        };
-        if day > max_day {
-            return None;
-        }
-    }
-    let adjusted = if month <= 2 { year - 1 } else { year };
-    let era = adjusted / 400;
-    let year_of_era = adjusted - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
-}
-
-/// General timestamp parser for BC dates, years past 9999, or irregular clocks.
-fn timestamp_general(text: &str, zoned: bool) -> Option<i64> {
     let (text, era) = match text.strip_suffix(" BC") {
         Some(text) => (text, Era::BeforeChrist),
         None => (text, Era::AnnoDomini),
     };
-    let (date, rest) = text.split_once(' ')?;
-    let (clock, offset) = match rest.find(['+', '-']) {
-        Some(at) if zoned => rest.split_at(at),
-        None if !zoned => (rest, ""),
-        _ => return None,
+    let text = if zoned {
+        text.strip_suffix("+00")?
+    } else {
+        text
     };
-    let (clock, _fraction) = clock.split_once('.').unwrap_or((clock, ""));
-    let mut clock = clock.split(':');
-    let hour = clock_field(clock.next(), MAX_HOUR)?;
-    let minute = clock_field(clock.next(), MAX_MINUTE)?;
-    let second = clock_field(clock.next(), MAX_SECOND)?;
-    if clock.next().is_some() {
+    let (date, clock) = text.split_once(' ')?;
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    let &[
+        hour_tens,
+        hour,
+        b':',
+        minute_tens,
+        minute,
+        b':',
+        second_tens,
+        second,
+    ] = clock.as_bytes()
+    else {
+        return None;
+    };
+    let hour = two_digits(hour_tens, hour)?;
+    let minute = two_digits(minute_tens, minute)?;
+    let second = two_digits(second_tens, second)?;
+    if hour > MAX_HOUR || minute > MAX_MINUTE || second > MAX_SECOND {
+        return None;
+    }
+    if !is_digits_nonempty(fraction) {
         return None;
     }
     // A date part's year has at most seven digits, so these seconds stay
-    // far inside an `i64`; only the offset needs a checked step.
+    // far inside an `i64`.
     let days = parse_calendar_day(date, era)?;
-    let seconds =
-        days * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second;
-    let offset = if zoned { offset_seconds(offset)? } else { 0 };
-    seconds.checked_sub(offset)
+    Some(days * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second)
 }
 
-/// An hour, minute or second of a clock, at most `max`.
-fn clock_field(text: Option<&str>, max: i64) -> Option<i64> {
-    let value = number(text?)?;
-    if value > max {
-        return None;
-    }
-    Some(value)
-}
-
-/// `+05:30` is 19800 seconds. `None` for an offset past an `i64` of
-/// seconds, which PostgreSQL never prints.
-fn offset_seconds(text: &str) -> Option<i64> {
-    let sign = if text.starts_with('-') { -1 } else { 1 };
-    let mut parts = text[1..].split(':');
-    let hours: i64 = number(parts.next()?)?;
-    let minutes: i64 = parts.next().map_or(Some(0), number)?;
-    let seconds: i64 = parts.next().map_or(Some(0), number)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let total = hours
-        .checked_mul(SECONDS_PER_HOUR)?
-        .checked_add(minutes.checked_mul(SECONDS_PER_MINUTE)?)?
-        .checked_add(seconds)?;
-    Some(sign * total)
-}
-
-fn digit_byte(byte: u8) -> Option<i64> {
+fn digit(byte: u8) -> Option<i64> {
     let digit = byte.wrapping_sub(b'0');
-    if digit <= 9 {
-        Some(i64::from(digit))
-    } else {
-        None
-    }
+    if digit <= 9 { Some(digit.into()) } else { None }
 }
 
 fn two_digits(tens: u8, ones: u8) -> Option<i64> {
-    Some(digit_byte(tens)? * 10 + digit_byte(ones)?)
-}
-
-/// Digits only; no sign.
-fn number(text: &str) -> Option<i64> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut value: i64 = 0;
-    for byte in text.bytes() {
-        let digit = digit_byte(byte)?;
-        value = value.checked_mul(10)?.checked_add(digit)?;
-    }
-    Some(value)
+    Some(digit(tens)? * 10 + digit(ones)?)
 }
 
 /// A value PostgreSQL sent that doesn't read as its column's type.
@@ -671,58 +402,6 @@ mod tests {
     use super::*;
     use crate::test_rng::Rng;
 
-    /// `scaled` as written first, a power of ten per digit: the reference
-    /// the one-pass rule must match.
-    fn scaled_digit_by_digit(
-        digits: &[u16],
-        weight: i32,
-        negative: bool,
-        scale: u32,
-    ) -> Option<i64> {
-        let scale = i32::try_from(scale).ok()?;
-        let mut value: i128 = 0;
-        for (position, &digit) in digits.iter().enumerate() {
-            let exponent = DECIMAL_DIGITS * (weight - i32::try_from(position).ok()?) + scale;
-            let scaled = match u32::try_from(exponent) {
-                Ok(exponent) => i128::from(digit).checked_mul(10_i128.checked_pow(exponent)?)?,
-                Err(_) => match 10_u16.checked_pow(exponent.unsigned_abs()) {
-                    Some(unit) if digit % unit == 0 => (digit / unit).into(),
-                    _ if digit == 0 => 0,
-                    _ => return None,
-                },
-            };
-            value = value.checked_add(scaled)?;
-        }
-        i64::try_from(if negative { -value } else { value }).ok()
-    }
-
-    #[test]
-    fn scales_numerics_as_the_reference_does() {
-        let mut rng = Rng::new(7);
-        let mut read = 0;
-        for _ in 0..200_000 {
-            let mut digits = Vec::new();
-            for _ in 0..rng.below(8) {
-                // Mostly whole digits, often ones with zeros at the end.
-                let digit = match rng.below(3) {
-                    0 => rng.below(10) * 1000,
-                    1 => rng.below(100) * 100,
-                    _ => rng.below(10_000),
-                };
-                digits.push(u16::try_from(digit).unwrap());
-            }
-            let weight = i32::try_from(rng.below(12)).unwrap() - 6;
-            let negative = rng.below(2) == 0;
-            let scale = u32::try_from(rng.below(10)).unwrap();
-            let ours = scaled(digits.iter().copied(), weight, negative, scale);
-            let reference = scaled_digit_by_digit(&digits, weight, negative, scale);
-            assert_eq!(ours, reference, "{digits:?} weight {weight} scale {scale}");
-            read += usize::from(ours.is_some());
-        }
-        // Both answers, so neither side is vacuous.
-        assert!(read > 20_000, "{read}");
-    }
-
     /// The exact decimal text of base-10000 `digits` at `weight`.
     fn numeric_text(digits: &[u16], weight: i32, negative: bool) -> String {
         let count = i32::try_from(digits.len()).unwrap();
@@ -759,7 +438,7 @@ mod tests {
     fn binary_numerics_scale_as_their_text_does() {
         let agree = |digits: &[u16], weight: i32, negative: bool, scale: u32| {
             let text = numeric_text(digits, weight, negative);
-            let from_text = decimal(&text, scale).and_then(|units| i64::try_from(units).ok());
+            let from_text = decimal(&text, scale);
             let from_bytes = scaled(digits.iter().copied(), weight, negative, scale);
             assert_eq!(from_bytes, from_text, "{text} at scale {scale}");
             from_bytes
@@ -810,29 +489,6 @@ mod tests {
         }
         // Both answers, so neither side is vacuous.
         assert!(read > 10_000, "{read}");
-    }
-
-    /// Text numerics read whole up to an `i128`, and none past it.
-    #[test]
-    fn decimals_up_to_the_i128_boundary() {
-        let max = i128::MAX.to_string();
-        let past = (u128::try_from(i128::MAX).unwrap() + 1).to_string();
-        let (head, last) = max.split_at(max.len() - 1);
-        let cases = [
-            (max.clone(), 0, Some(i128::MAX)),
-            (format!("-{max}"), 0, Some(-i128::MAX)),
-            (format!("0000{max}"), 0, Some(i128::MAX)),
-            (format!("{head}.{last}"), 1, Some(i128::MAX)),
-            (head.to_owned(), 1, Some(i128::MAX - 7)),
-            (past.clone(), 0, None),
-            (format!("-{past}"), 0, None),
-            (format!("{max}0"), 0, None),
-            // Whole, but past an `i128` once scaled.
-            (max, 1, None),
-        ];
-        for (text, scale, expected) in cases {
-            assert_eq!(decimal(&text, scale), expected, "{text} at scale {scale}");
-        }
     }
 
     fn numeric(precision: i32, scale: i32) -> i32 {
@@ -910,6 +566,17 @@ mod tests {
             (ColumnType::Numeric { scale: 2 }, "-0.05", Datum::Int(-5)),
             (ColumnType::Numeric { scale: 2 }, "7", Datum::Int(700)),
             (ColumnType::Numeric { scale: 0 }, "7", Datum::Int(7)),
+            (ColumnType::Numeric { scale: 18 }, "0", Datum::Int(0)),
+            (
+                ColumnType::Numeric { scale: 0 },
+                "-9223372036854775808",
+                Datum::Int(i64::MIN),
+            ),
+            (
+                ColumnType::Numeric { scale: 0 },
+                "9223372036854775807",
+                Datum::Int(i64::MAX),
+            ),
             (ColumnType::Bool, "t", Datum::Bool(true)),
             (ColumnType::Bool, "f", Datum::Bool(false)),
             (
@@ -925,12 +592,6 @@ mod tests {
                 "2024-02-29 13:47:05.999+00",
                 Datum::Int(1_709_214_425),
             ),
-            (
-                zoned,
-                "2024-01-15 16:00:00+05:30",
-                Datum::Int(1_705_314_600),
-            ),
-            (zoned, "2024-01-15 05:30:00-05", Datum::Int(1_705_314_600)),
             (zoned, "1970-01-01 00:00:00+00", Datum::Int(0)),
             (zoned, "1969-12-31 23:59:59.5+00", Datum::Int(-1)),
             (zoned, "1900-03-01 00:00:00+00", Datum::Int(-2_203_891_200)),
@@ -938,11 +599,6 @@ mod tests {
                 zoned,
                 "12345-06-07 00:00:00+00",
                 Datum::Int(327_416_947_200),
-            ),
-            (
-                zoned,
-                "1901-12-13 20:45:52+00:00:08",
-                Datum::Int(-2_147_483_656),
             ),
             // A timestamp reads as the wall clock in UTC, whatever zone the
             // session has.
@@ -1039,6 +695,12 @@ mod tests {
             (ColumnType::Numeric { scale: 2 }, "1e5"),
             (ColumnType::Numeric { scale: 2 }, ".5"),
             (ColumnType::Numeric { scale: 2 }, "1.-5"),
+            (ColumnType::Numeric { scale: 2 }, ""),
+            (ColumnType::Numeric { scale: 2 }, "-"),
+            (ColumnType::Numeric { scale: 2 }, "+1"),
+            (ColumnType::Numeric { scale: 2 }, "1.2.3"),
+            (ColumnType::Numeric { scale: 2 }, "1.2b"),
+            (ColumnType::Numeric { scale: 0 }, "-9223372036854775809"),
             (ColumnType::Numeric { scale: 0 }, "92233720368547758070"),
             (ColumnType::Numeric { scale: 0 }, "9223372036854775808"),
             (ColumnType::Bool, "true"),
@@ -1068,21 +730,14 @@ mod tests {
             (zoned, "2024-01-01T00:00:00+00"),
             (zoned, "2024-01 00:00:00+00"),
             (zoned, "2024-01-01 0a:00:00+00"),
+            (zoned, "2024-01-01 00:00:00.5a+00"),
+            // Each connection asks for UTC, so another offset is a fault.
             (zoned, "2024-01-01 00:00:00+0a"),
-            (zoned, "2024-01-01 00:00:00+00:0a"),
-            (zoned, "2024-01-01 00:00:00+00:00:0a"),
-            (zoned, "2024-01-01 00:00:00+00:00:00:00"),
-            (zoned, "2024-01-01 00:00:00+"),
-            // An offset past an `i64` of seconds, on its own or with the
-            // time it shifts.
-            (zoned, "2024-01-01 00:00:00+9999999999999999"),
-            (zoned, "2024-01-01 00:00:00+00:999999999999999999"),
-            (zoned, "2024-01-01 00:00:00-00:00:9223372036854775807"),
-            (zoned, "0044-03-15 12:00:00+00:00:9223372036854775807 BC"),
+            (zoned, "2024-01-15 16:00:00+05:30"),
+            (zoned, "2024-01-15 05:30:00-05"),
             // A timestamp never carries an offset; one that does was read
             // under the wrong type.
             (naive, "2024-01-01 00:00:00+00"),
-            (naive, "2024-01-01 00:00:00-05"),
             (naive, "0044-03-15 12:00:00+00 BC"),
             (naive, "2024-01-01 00:00"),
             (naive, "2024-01-01"),
@@ -1318,126 +973,5 @@ mod tests {
             placed.to_string(),
             r#"can't read "x" as an integer in column fare of public.trips"#
         );
-    }
-
-    #[test]
-    fn scaled_boundaries_and_exponents() {
-        // Exponents -4..=18, with a mantissa that fits u64.
-        for exponent in -4_i32..=18_i32 {
-            let (digits, weight, scale) = if exponent < 0 {
-                // Single digit 10_000 divisible by 10^1..=10^4? Use 10^4 via [1, 0].
-                let shift = exponent.unsigned_abs();
-                let digit = u16::try_from(10_u64.pow(shift)).unwrap();
-                (vec![digit], 0, 0_u32)
-            } else {
-                (vec![1], 0, u32::try_from(exponent).unwrap())
-            };
-            let actual = scaled(digits.iter().copied(), weight, false, scale);
-            let expected = scaled_digit_by_digit(&digits, weight, false, scale);
-            assert_eq!(actual, expected, "exponent {exponent}");
-        }
-        // Specialized negative exponents -1, -2, -3, -4 (exact and inexact).
-        for (scale, digit, expected) in [
-            (0, 1230, None),
-            (3, 1230, Some(123)),
-            (2, 1200, Some(12)),
-            (1, 1000, Some(1)),
-            (0, 0, Some(0)),
-        ] {
-            let digits = [digit];
-            let actual = scaled(digits.into_iter(), -1, false, scale);
-            assert_eq!(actual, expected, "scale {scale} digit {digit}");
-            assert_eq!(actual, scaled_digit_by_digit(&digits, -1, false, scale));
-        }
-        // Inexact negative exponents -1..-4 return None.
-        for scale in 0..=3 {
-            assert_eq!(scaled([1234].into_iter(), -1, false, scale), None);
-        }
-        // Exact i64::MAX and i64::MIN for a mantissa that fits u64 (5 digits).
-        let max_digits = [922, 3372, 368, 5477, 5807];
-        assert_eq!(scaled(max_digits.into_iter(), 4, false, 0), Some(i64::MAX));
-        let min_digits = [922, 3372, 368, 5477, 5808];
-        assert_eq!(scaled(min_digits.into_iter(), 4, true, 0), Some(i64::MIN));
-        assert_eq!(scaled(min_digits.into_iter(), 4, false, 0), None);
-        // u128 overflow path: 6 digits with trailing zero divides back into i64::MIN.
-        let wide_min = [922, 3372, 368, 5477, 5808, 0];
-        assert_eq!(scaled(wide_min.into_iter(), 4, true, 0), Some(i64::MIN));
-        assert_eq!(scaled(wide_min.into_iter(), 4, false, 0), None);
-        // Wide value with exponent >= 0 cannot fit in i64.
-        assert_eq!(scaled(wide_min.into_iter(), 5, false, 0), None);
-        // Wide value with negative exponent < -4 (exact and inexact).
-        let wide_div = [922, 3372, 368, 5477, 5807, 0, 0];
-        assert_eq!(scaled(wide_div.into_iter(), 4, false, 0), Some(i64::MAX));
-        let wide_inexact = [922, 3372, 368, 5477, 5807, 0, 1];
-        assert_eq!(scaled(wide_inexact.into_iter(), 4, false, 0), None);
-    }
-
-    #[test]
-    fn timestamp_iso_fast_path_and_general_edge_cases() {
-        // Fast path: 4-digit AD ISO, with/without fraction, +00 and non-UTC offsets.
-        let cases = [
-            ("1970-01-01 00:00:00", false, Some(0)),
-            ("1970-01-01 00:00:00+00", true, Some(0)),
-            ("1970-01-01 00:00:00.999999+00", true, Some(0)),
-            ("1970-01-01 00:00:00.5", false, Some(0)),
-            ("2024-02-29 23:59:59+00", true, Some(1_709_251_199)),
-            ("2024-02-29 23:59:60+00", true, Some(1_709_251_200)),
-            ("2024-01-15 12:30:00+02:00", true, Some(1_705_314_600)),
-            ("2024-01-15 08:30:00.25-02", true, Some(1_705_314_600)),
-            ("2024-01-15 10:30:01+00:00:01", true, Some(1_705_314_600)),
-            // General fallback: BC and >4-digit year.
-            ("0001-01-01 00:00:00+00 BC", true, Some(-62_167_219_200)),
-            ("10000-01-01 00:00:00+00", true, Some(253_402_300_800)),
-            ("10000-01-01 00:00:00", false, Some(253_402_300_800)),
-            // Invalid dates, times, and offset mismatches.
-            ("2023-02-29 00:00:00+00", true, None),
-            ("0000-01-01 00:00:00+00", true, None),
-            ("2024-13-01 00:00:00+00", true, None),
-            ("2024-04-31 00:00:00+00", true, None),
-            ("2024-01-15 24:00:00+00", true, None),
-            ("2024-01-15 10:60:00+00", true, None),
-            ("2024-01-15 10:30:61+00", true, None),
-            ("2024-01-15 10:30:00", true, None),
-            ("2024-01-15 10:30:00.5", true, None),
-            ("2024-01-15 10:30:00+00", false, None),
-            ("2024-01-15 10:30:00.5+00", false, None),
-            ("2024-01-15 10:30:00+02", false, None),
-            ("2024-01-15 10:30:00+xx", true, None),
-        ];
-        for (text, zoned, expected) in cases {
-            assert_eq!(timestamp(text, zoned), expected, "{text} (zoned={zoned})");
-        }
-    }
-
-    #[test]
-    fn decimal_pad_boundaries_i64_limits_and_invalid_inputs() {
-        // pad == 0 and pad > 0 on u64 fast path.
-        assert_eq!(decimal("123.45", 2), Some(12_345));
-        assert_eq!(decimal("-123.45", 2), Some(-12_345));
-        assert_eq!(decimal("123", 0), Some(123));
-        assert_eq!(decimal("123", 4), Some(1_230_000));
-        assert_eq!(decimal("123.4", 4), Some(1_234_000));
-        assert_eq!(decimal("0", 18), Some(0));
-        // i64::MIN and i64::MAX through read().
-        let scale0 = ColumnType::Numeric { scale: 0 };
-        assert_eq!(
-            read(scale0, &i64::MIN.to_string()),
-            Ok(Datum::Int(i64::MIN))
-        );
-        assert_eq!(
-            read(scale0, &i64::MAX.to_string()),
-            Ok(Datum::Int(i64::MAX))
-        );
-        assert!(read(scale0, "9223372036854775808").is_err());
-        assert!(read(scale0, "-9223372036854775809").is_err());
-        // pad > 0 pushing a u64-fitting mantissa into i128.
-        assert_eq!(
-            decimal("1", 30),
-            Some(1_000_000_000_000_000_000_000_000_000_000)
-        );
-        // Invalid shapes.
-        for bad in ["", "-", ".", ".5", "1.2.3", "1a", "1.2b", "+1", "1.234"] {
-            assert_eq!(decimal(bad, 2), None, "bad decimal {bad:?}");
-        }
     }
 }

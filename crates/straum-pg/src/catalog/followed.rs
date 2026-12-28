@@ -1,12 +1,7 @@
 //! What a running stream checks of its tables with each reading of the
-//! WAL: changes no message the stream reads says. A table is gone from
-//! under its name, another is there, a table inherits from it, the
-//! publication left it out, filters its rows, leaves out an action or
-//! was altered since the load, a label of an enum it reads was renamed,
-//! or a column it reads was altered. A `synchronous_standby_names`
-//! reloaded since the start names Straum's connection.
+//! WAL: the changes that no message of the stream tells.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use postgres_protocol::escape::escape_literal;
 
@@ -15,146 +10,53 @@ use super::{Checked, EnumLabel, is_true, shape};
 use crate::error::Error;
 use crate::problem::{Problem, ServerProblem, TableProblem};
 use crate::value::Oid;
-use crate::wire::{APPLICATION_NAME, Connection, Row};
+use crate::wire::{APPLICATION_NAME, Connection};
 
-/// What only a logical stream follows. A reload follows no stream.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Logical {
-    /// The versions of the columns read, as loaded.
-    pub(crate) versions: Vec<ColumnVersions>,
-    /// The version of the publication, as loaded.
-    pub(crate) publication: String,
-}
-
-/// The spec's tables a stream follows, as loaded.
-#[derive(Debug, Clone, Default)]
+/// The spec's tables a logical stream follows, as loaded.
+#[derive(Debug, Clone)]
 pub(crate) struct Followed {
     /// The facts, then the dims.
     pub(crate) tables: Vec<Checked>,
-    /// The labels of their enums, as loaded.
+    /// The labels of their enums.
     pub(crate) labels: Vec<EnumLabel>,
-    /// The facts of the logical stream.
-    pub(crate) logical: Logical,
+    /// The versions of the columns read.
+    pub(crate) versions: Vec<ColumnVersions>,
+    /// The version of the publication.
+    pub(crate) publication: String,
 }
 
-/// Fails once a table the stream follows is gone from under its name,
-/// another table is there, a table inherits from it, the publication left
-/// it out, filters its rows, leaves out an action or was altered since the
-/// load, or a label of an enum it reads was renamed or dropped: none of it
-/// sends a message the stream reads, and a renamed label leaves the rows
-/// loaded with the old one. It fails too once `synchronous_standby_names`
-/// names Straum's connection. The setup check of the next start says what
-/// is wrong.
+/// Fails once a change that sends no message the stream reads makes the
+/// rows loaded, or the changes to come, wrong. The setup check of the next
+/// start says what to do. No check here locks a table.
 pub(crate) fn still_followed(
     connection: &mut Connection,
     followed: &Followed,
     publication: &str,
 ) -> Result<(), Error> {
-    if followed.tables.is_empty() {
-        return Ok(());
-    }
-    // These checks read no table, so a lock on one holds none of them.
-    let mut later = Vec::new();
-    relabelled(connection, followed, &mut later)?;
-    altered(connection, followed, &mut later)?;
-    standby_named(connection, &mut later)?;
-    let changed = publication_changed(connection, followed, publication)?;
-    // `pg_publication_tables` locks each table it reads on logical streams:
-    // past the lock timeout, the problems found above still stop the stream.
-    let rows = match publication_rows(connection, followed, publication) {
-        Ok(rows) => rows,
-        Err(error) => {
-            let found: Vec<Problem> = changed.into_iter().chain(later).collect();
-            if found.is_empty() {
-                return Err(error);
-            }
-            return Err(Error::Setup(found));
-        }
-    };
-    if rows.len() != followed.tables.len() {
-        return Err(shape("followed tables"));
-    }
     let mut problems = Vec::new();
-    let mut some_actions = false;
-    for (table, row) in followed.tables.iter().zip(rows) {
-        let unpacked = unpack_followed_row(row)?;
-        if unpacked
-            .all_actions
-            .as_deref()
-            .is_some_and(|flag| !is_true(flag))
-        {
-            some_actions = true;
-        }
-        let names = table.names();
-        let Some(oid) = unpacked.oid else {
-            problems.push(names.table_problem(TableProblem::Missing));
-            continue;
-        };
-        let oid: Oid = oid.parse().map_err(|_| shape("followed tables"))?;
-        let publication = publication.to_owned();
-        let problem = match oid {
-            oid if oid != table.oid => TableProblem::Replaced,
-            // A query of the table counts a child's rows, but their changes
-            // come under the child's name.
-            _ if unpacked.children.as_deref().is_some_and(is_true) => TableProblem::Children,
-            _ if !unpacked.published.as_deref().is_some_and(is_true) => {
-                TableProblem::NotPublished { publication }
-            }
-            _ if unpacked.row_filter.as_deref().is_some_and(is_true) => {
-                TableProblem::RowFilter { publication }
-            }
-            _ => continue,
-        };
-        problems.push(names.table_problem(problem));
-    }
-    if some_actions {
-        problems.push(Problem::Server(ServerProblem::PublicationActions {
-            publication: publication.to_owned(),
-        }));
-    }
+    moved(connection, followed, &mut problems)?;
+    relabelled(connection, followed, &mut problems)?;
+    altered(connection, followed, &mut problems)?;
+    // A table that was dropped left the publication too.
     if problems.is_empty() {
-        problems.extend(changed);
+        publication_changed(connection, followed, publication, &mut problems)?;
     }
-    problems.extend(later);
+    standby_named(connection, &mut problems)?;
     if problems.is_empty() {
         return Ok(());
     }
     Err(Error::Setup(problems))
 }
 
-struct FollowedRow {
-    oid: Option<String>,
-    published: Option<String>,
-    row_filter: Option<String>,
-    all_actions: Option<String>,
-    children: Option<String>,
-}
-
-fn unpack_followed_row(row: Row) -> Result<FollowedRow, Error> {
-    let [oid, published, row_filter, all_actions, children] =
-        row.try_into().map_err(|_| shape("followed tables"))?;
-    Ok(FollowedRow {
-        oid,
-        published,
-        row_filter,
-        all_actions,
-        children,
-    })
-}
-
-/// Per table followed, in order: its oid, publication state and whether a
-/// table inherits from it.
-fn publication_rows(
+/// A problem for each table that is gone from under its name, that is
+/// another table now, or that another table inherits from. A query of the
+/// table counts a child's rows, but their changes come under the child's
+/// name.
+fn moved(
     connection: &mut Connection,
     followed: &Followed,
-    publication: &str,
-) -> Result<Vec<Row>, Error> {
-    let sql = publication_rows_sql(followed, publication);
-    connection.rows(&sql)
-}
-
-/// Builds the SQL query for [`publication_rows`].
-fn publication_rows_sql(followed: &Followed, publication: &str) -> String {
+    problems: &mut Vec<Problem>,
+) -> Result<(), Error> {
     let mut values = Vec::new();
     for (index, table) in followed.tables.iter().enumerate() {
         values.push(format!(
@@ -163,20 +65,24 @@ fn publication_rows_sql(followed: &Followed, publication: &str) -> String {
             escape_literal(table.table_name.as_str())
         ));
     }
-    let values = values.join(", ");
-    let publication = escape_literal(publication);
-    format!(
-        "SELECT c.oid, p.tablename IS NOT NULL, p.rowfilter IS NOT NULL,
-                pub.pubinsert AND pub.pubupdate AND pub.pubdelete AND pub.pubtruncate,
-                EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid)
-           FROM (VALUES {values}) AS t(at, schema, name)
+    let rows = connection.rows(&format!(
+        "SELECT c.oid, EXISTS (SELECT FROM pg_inherits i WHERE i.inhparent = c.oid)
+           FROM (VALUES {}) AS t(at, schema, name)
            LEFT JOIN pg_namespace n ON n.nspname = t.schema
            LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.name
-           LEFT JOIN pg_publication_tables p
-                  ON p.pubname = {publication} AND p.schemaname = t.schema AND p.tablename = t.name
-           LEFT JOIN pg_publication pub ON pub.pubname = {publication}
-          ORDER BY t.at"
-    )
+          ORDER BY t.at",
+        values.join(", ")
+    ))?;
+    for (table, row) in followed.tables.iter().zip(rows) {
+        let problem = match row.as_slice() {
+            [None, _] => TableProblem::Missing,
+            [Some(oid), _] if *oid != table.oid.to_string() => TableProblem::Replaced,
+            [_, Some(children)] if is_true(children) => TableProblem::Children,
+            _ => continue,
+        };
+        problems.push(table.names().table_problem(problem));
+    }
+    Ok(())
 }
 
 /// A problem when `publication` has another version than the one loaded:
@@ -185,14 +91,15 @@ fn publication_changed(
     connection: &mut Connection,
     followed: &Followed,
     publication: &str,
-) -> Result<Option<Problem>, Error> {
-    let loaded = &followed.logical.publication;
-    if loaded == &publication_version(connection, &followed.tables, publication)? {
-        return Ok(None);
+    problems: &mut Vec<Problem>,
+) -> Result<(), Error> {
+    let now = publication_version(connection, &followed.tables, publication)?;
+    if now != followed.publication {
+        problems.push(Problem::Server(ServerProblem::PublicationChanged {
+            publication: publication.to_owned(),
+        }));
     }
-    Ok(Some(Problem::Server(ServerProblem::PublicationChanged {
-        publication: publication.to_owned(),
-    })))
+    Ok(())
 }
 
 /// The version of `publication` for `tables`: the `oid` and `xmin` of its
@@ -211,9 +118,6 @@ pub(crate) fn publication_version(
     let mut oids = Vec::new();
     for table in tables {
         oids.push(table.oid.to_string());
-    }
-    if oids.is_empty() {
-        return Ok(String::new());
     }
     let rows = connection.rows(&format!(
         "SELECT string_agg(v, ',' ORDER BY v) FROM (
@@ -259,39 +163,25 @@ fn relabelled(
     if followed.labels.is_empty() {
         return Ok(());
     }
-    let mut types = Vec::new();
+    let mut oids = Vec::new();
     for label in &followed.labels {
-        types.push(label.type_oid.to_string());
+        oids.push(label.oid.to_string());
     }
     let rows = connection.rows(&format!(
-        "SELECT oid, enumlabel, xmin, enumsortorder FROM pg_enum WHERE enumtypid IN ({})",
-        types.join(", ")
+        "SELECT oid, enumlabel FROM pg_enum WHERE oid IN ({})",
+        oids.join(", ")
     ))?;
     let mut now = HashMap::new();
     for row in rows {
-        let [oid, label, xmin, order] = <[Option<String>; 4]>::try_from(row)
+        let [oid, label] = <[Option<String>; 2]>::try_from(row)
             .map_err(|_| shape("labels now"))?
             .map(Option::unwrap_or_default);
         let oid: Oid = oid.parse().map_err(|_| shape("labels now"))?;
-        now.insert(oid, (label, xmin, order));
-    }
-    // `ADD VALUE .. BEFORE` can renumber the other labels, which writes
-    // the rows whose order changes, in the transaction that adds the value.
-    // shortcut: a rename back in a transaction that also renumbers that
-    // label passes. Compare the labels of each row if that must stop.
-    let mut added = HashSet::new();
-    for (oid, (_, xmin, _)) in &now {
-        if followed.labels.iter().all(|label| label.oid != *oid) {
-            added.insert(xmin);
-        }
+        now.insert(oid, label);
     }
     let mut changed = Vec::new();
     for label in &followed.labels {
-        let same = now.get(&label.oid).is_some_and(|(name, xmin, order)| {
-            let renumbered = *order != label.order && added.contains(xmin);
-            *name == label.label && (*xmin == label.xmin || renumbered)
-        });
-        if !same && !changed.contains(&label.type_oid) {
+        if now.get(&label.oid) != Some(&label.label) && !changed.contains(&label.type_oid) {
             changed.push(label.type_oid);
         }
     }
@@ -353,9 +243,6 @@ pub(crate) fn column_versions(
             ));
         }
     }
-    if wanted.is_empty() {
-        return Ok(Vec::new());
-    }
     // A left join keeps a table whose read columns are all gone, so it
     // fails as altered. A dropped table leaves `pg_class` and fails as
     // missing.
@@ -397,13 +284,9 @@ fn altered(
     followed: &Followed,
     problems: &mut Vec<Problem>,
 ) -> Result<(), Error> {
-    let logical = &followed.logical;
-    if logical.versions.is_empty() {
-        return Ok(());
-    }
     let now = column_versions(connection, &followed.tables)?;
     for table in &followed.tables {
-        let loaded = versions_of(&logical.versions, table.oid);
+        let loaded = versions_of(&followed.versions, table.oid);
         let current = versions_of(&now, table.oid);
         if let (Some(loaded), Some(current)) = (loaded, current)
             && loaded.is_altered_in(current)
@@ -423,28 +306,4 @@ fn versions_of(all: &[ColumnVersions], oid: Oid) -> Option<&ColumnVersions> {
         }
     }
     found
-}
-
-#[cfg(test)]
-mod tests {
-    use straum_domain::ColumnType;
-
-    use super::*;
-
-    #[test]
-    fn publication_rows_sql_reads_the_publication() {
-        let followed = Followed {
-            tables: vec![Checked::public(
-                "orders",
-                "orders",
-                &["id"],
-                vec![ColumnType::Int],
-            )],
-            ..Followed::default()
-        };
-        let sql = publication_rows_sql(&followed, "my_pub");
-        assert!(sql.contains("pg_publication_tables"));
-        assert!(sql.contains("pg_inherits"));
-        assert!(sql.contains("'my_pub'"));
-    }
 }

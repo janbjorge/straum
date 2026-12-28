@@ -163,52 +163,34 @@ fn the_startup_turns_the_timeouts_off() {
 }
 
 /// PostgreSQL 16 lacks `transaction_timeout` and ends a startup that names
-/// it. Straum then starts again without it, so the setup check can say
-/// that the server is too old. Another unknown name fails the start.
+/// it. Straum then says that the server is too old. Another unknown name
+/// keeps the error of the server.
 #[test]
-fn a_server_without_the_transaction_timeout_gets_a_second_startup() {
-    let unknown = error_response(
-        "42704",
-        "unrecognized configuration parameter \"transaction_timeout\"",
+fn a_server_without_the_transaction_timeout_is_too_old() {
+    let refused = |setting: &str| {
+        let text = format!("unrecognized configuration parameter \"{setting}\"");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dsn = fake_dsn(&listener);
+        let served = thread::spawn(move || {
+            let start = error_response("42704", &text);
+            serve(&listener, &start, now(Vec::new()), Vec::new());
+        });
+        let error = Connection::connect(&dsn, ConnectionKind::Sql)
+            .err()
+            .unwrap();
+        served.join().unwrap();
+        error.to_string()
+    };
+    assert_eq!(
+        refused("transaction_timeout"),
+        "PostgreSQL is too old; Straum needs 17 or newer"
     );
-    let (dsn, received) = served_twice(&unknown);
-    drop(sql_connection(&dsn));
-    let [first, second] = received
-        .join()
-        .unwrap()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    assert!(first.contains("-c transaction_timeout=0"), "{first:?}");
-    assert!(!second.contains("transaction_timeout"), "{second:?}");
-    assert!(second.contains("-c statement_timeout=0"), "{second:?}");
-
-    // Another unknown setting fails the start, which no second start
-    // follows.
-    let other = error_response("42704", "unrecognized configuration parameter \"nope\"");
-    let (dsn, _) = served_twice(&other);
-    let error = Connection::connect(&dsn, ConnectionKind::Sql)
-        .err()
-        .unwrap()
-        .to_string();
+    let error = refused("nope");
     assert!(
         error.starts_with("connection to server at \"127.0.0.1\"")
             && error.ends_with("ERROR: unrecognized configuration parameter \"nope\""),
         "{error}"
     );
-}
-
-/// A fake server that answers its first client's startup with `start`
-/// and signs the next one in, and returns what each sent.
-fn served_twice(start: &[u8]) -> (Dsn, thread::JoinHandle<[Vec<u8>; 2]>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dsn = fake_dsn(&listener);
-    let start = start.to_vec();
-    let received = thread::spawn(move || {
-        [
-            serve(&listener, &start, now(set_done()), Vec::new()),
-            serve(&listener, &signed_in(), now(set_done()), Vec::new()),
-        ]
-    });
-    (dsn, received)
 }
 
 /// A server that takes the socket and then says nothing fails the start
@@ -270,8 +252,7 @@ fn a_server_silent_after_the_sign_in_fails_the_start() {
 /// The start takes `PGOPTIONS` after Straum's TCP times and before
 /// Straum's session settings, so Straum's settings win,
 /// and `PGCONNECT_TIMEOUT` instead of Straum's 10 s. A test starts this one
-/// with the variables set and unset. Run alone, it reads the tester's
-/// environment, which `environment_is_overridden` keeps free of them.
+/// with the variables set and unset.
 #[test]
 fn the_start_takes_the_environment() {
     let server = scripted(Vec::new());
@@ -396,32 +377,6 @@ fn a_list_of_hosts_reaches_the_first_that_answers() {
 fn closed_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
-}
-
-/// Run alone, passes when the environment sets no variable of libpq's
-/// that the tests do not override. A test starts it with others.
-#[test]
-fn the_environment_is_the_tests_own() {
-    environment_is_overridden();
-}
-
-/// A variable that libpq does not read, as PGDATA, leaves the tests
-/// alone. One that it reads and the tests do not override, as PGSERVICE,
-/// stops them, naming it.
-#[test]
-fn only_libpqs_variables_stop_the_tests() {
-    let test = "tests::protocol::the_environment_is_the_tests_own";
-    let output = run_alone(test, &[("PGDATA", "/nonexistent")])
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{printed}");
-    let output = run_alone(test, &[("PGSERVICE", "nonexistent")])
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(!output.status.success(), "{printed}");
-    assert!(printed.contains("PGSERVICE is set"), "{printed}");
 }
 
 /// Once started, a connection waits on a quiet server past the connect
@@ -587,10 +542,10 @@ fn stream_errors() {
 /// its error, one that is only quiet gives nothing.
 #[test]
 fn a_check_of_the_stream_gives_its_failure() {
-    let mut quiet = scripted_stream(vec![later(LONG, Vec::new())]);
+    let quiet = scripted_stream(vec![later(LONG, Vec::new())]);
     assert!(quiet.check().is_ok());
     let fatal = error_response("57P01", "terminating connection");
-    let mut failed = scripted_stream(vec![now(fatal)]);
+    let failed = scripted_stream(vec![now(fatal)]);
     let wait = Wait::new("the stream to fail");
     let error = loop {
         if let Err(error) = failed.check() {

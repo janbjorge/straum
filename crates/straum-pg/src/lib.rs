@@ -23,7 +23,6 @@ mod origin;
 mod pgoutput;
 mod plan;
 mod problem;
-mod report;
 mod source;
 mod stream;
 #[cfg(test)]
@@ -31,7 +30,6 @@ mod stream;
 mod test_rng;
 #[cfg(test)]
 mod tests;
-mod unexpected;
 mod value;
 mod watchdog;
 mod wire;

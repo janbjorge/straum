@@ -22,11 +22,10 @@ pub(crate) fn query(
     let publication = escape_literal(publication);
     let tables = table_list(spec);
     let mut catalog = settings(connection, &publication)?;
-    // Older servers lack columns the queries below read; the check says
-    // the server is too old, and no more. In a SQL_ASCII database a name
-    // can hold bytes that are not UTF-8, which fail the queries below;
-    // the check says the encoding is the problem, and no more.
-    if catalog.tables_unread() {
+    // In a SQL_ASCII database a name can hold bytes that are not UTF-8,
+    // which fail the queries below. The check says that the encoding is
+    // the problem, and no more.
+    if catalog.is_sql_ascii() {
         return Ok(catalog);
     }
     catalog.classes = classes(connection, &publication, &tables)?;
@@ -280,7 +279,7 @@ fn class_mut<'a>(classes: &'a mut [Class], schema: &str, table: &str) -> Option<
 /// `(schema, table)` pairs, has.
 pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<EnumLabel>, Error> {
     let rows = connection.rows(&format!(
-        "SELECT e.oid, e.enumtypid, e.enumlabel, e.xmin, e.enumsortorder
+        "SELECT e.oid, e.enumtypid, e.enumlabel
            FROM pg_enum e
           WHERE e.enumtypid IN (SELECT a.atttypid
                                   FROM pg_attribute a
@@ -291,15 +290,13 @@ pub(crate) fn labels(connection: &mut Connection, tables: &str) -> Result<Vec<En
     ))?;
     let mut labels = Vec::new();
     for row in rows {
-        let [oid, type_oid, label, xmin, order] = <[Option<String>; 5]>::try_from(row)
+        let [oid, type_oid, label] = <[Option<String>; 3]>::try_from(row)
             .map_err(|_| shape("labels"))?
             .map(Option::unwrap_or_default);
         labels.push(EnumLabel {
             oid: oid.parse().map_err(|_| shape("labels"))?,
             type_oid: type_oid.parse().map_err(|_| shape("labels"))?,
             label,
-            xmin,
-            order,
         });
     }
     Ok(labels)

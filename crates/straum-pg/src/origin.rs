@@ -11,10 +11,10 @@ use straum_app::Origin;
 use straum_domain::{Spec, Store};
 
 use crate::Dsn;
+use crate::catalog::shape;
 use crate::error::Error;
 use crate::plan::table_names;
 use crate::problem::{Problem, ServerProblem};
-use crate::unexpected::Unexpected;
 use crate::wire::{Connection, ConnectionKind, first_row_value};
 
 const HASHES: &str = "the hashes of the spec and its tables";
@@ -43,13 +43,13 @@ pub(crate) fn read_plain(
     let system = first_row_value(&identified, 0).and_then(|value| value.parse().ok());
     let timeline = first_row_value(&identified, 1).and_then(timeline_of);
     let (Some(system), Some(timeline)) = (system, timeline) else {
-        return Err(Error::Protocol(Unexpected::CatalogShape(IDENTITY)));
+        return Err(shape(IDENTITY));
     };
     let rows = connection.rows(&hashes(spec))?;
     let spec_hash = first_row_value(&rows, 0).and_then(digest);
     let schema = first_row_value(&rows, 1).and_then(digest);
     let (Some(spec_hash), Some(schema)) = (spec_hash, schema) else {
-        return Err(Error::Protocol(Unexpected::CatalogShape(HASHES)));
+        return Err(shape(HASHES));
     };
     let origin = Origin {
         system,

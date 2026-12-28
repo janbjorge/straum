@@ -19,14 +19,13 @@ use straum_app::{Commit, Estimate, LoadCounts, Lsn, Opened, Origin, Source, Sour
 use straum_domain::{Identifier, Spec, Store};
 
 use crate::Dsn;
-use crate::catalog::{self, Checked, Followed, Logical, Tables};
+use crate::catalog::{self, Checked, Followed, Tables};
 use crate::decode::Decoder;
 use crate::error::Error;
 use crate::load;
 use crate::origin;
 use crate::problem::{Problem, TableProblem, WaitProblem};
 use crate::stream::Stream;
-use crate::unexpected::Unexpected;
 use crate::watchdog::{Closers, SlotGuard, UNWATCHED, Watching};
 use crate::wire::{Connection, ConnectionKind, first_row_value, plain_connection};
 
@@ -71,11 +70,6 @@ const RELOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// catalog and holds the tables. A lock request queues behind a waiting
 /// `ALTER TABLE`, which may itself wait on a long transaction.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
-/// How long the check of each reading of the WAL waits for a lock:
-/// `pg_publication_tables` locks each table it reads, and an
-/// `ALTER TABLE` holds its lock until it commits. The writer reads the
-/// WAL each second.
-const CHECK_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// `XLOG_BLCKSZ`, the size of a WAL page.
 const WAL_PAGE_SIZE: u64 = 8192;
 /// `SizeOfXLogShortPHD`: the header of a WAL page, past the first page
@@ -116,8 +110,6 @@ pub struct Postgres {
     /// Reads the server's WAL, since the stream's connection is busy
     /// streaming. Connects again after an error.
     plain: Option<Connection>,
-    /// Cached `wal_segment_size` from the first WAL reading on this open.
-    wal_segment_size: Option<u64>,
     /// The DSN of the last [`Source::origin`], kept on the server that it
     /// reached. The next open takes it, so that the snapshot comes from
     /// the server of the origin (ADR-0027).
@@ -231,7 +223,6 @@ impl Postgres {
             followed: None,
             server: Dsn::default(),
             plain: None,
-            wal_segment_size: None,
             pinned: None,
         }
     }
@@ -269,9 +260,9 @@ fn snapshot(
         Err(error) => return Err(setup_check_or(&mut replication, spec, settings, |_| error)),
     };
     let at = (first_row_value(&created, 1).and_then(parse_lsn))
-        .ok_or(Error::Protocol(Unexpected::SlotWithoutConsistentPoint))?;
-    let exported =
-        first_row_value(&created, 2).ok_or(Error::Protocol(Unexpected::SlotWithoutSnapshot))?;
+        .ok_or_else(|| Error::Protocol("a slot without a consistent point".into()))?;
+    let exported = first_row_value(&created, 2)
+        .ok_or_else(|| Error::Protocol("a slot without its snapshot".into()))?;
     let mut connection = Connection::connect(dsn, ConnectionKind::Sql)?;
     let closers = Closers {
         stream: vec![replication.closer()?],
@@ -300,10 +291,8 @@ fn snapshot(
     let followed = Followed {
         tables: checked,
         labels: tables.labels.clone(),
-        logical: Logical {
-            versions,
-            publication,
-        },
+        versions,
+        publication,
     };
     let unloaded = unloaded(&tables);
     Ok(Snapshot {
@@ -346,8 +335,9 @@ fn snapshot_time(connection: &mut Connection) -> Result<SystemTime, Error> {
 /// The time in Unix seconds that `sql` reads on `connection`.
 fn server_time(connection: &mut Connection, sql: &str) -> Result<SystemTime, Error> {
     let rows = connection.rows(sql)?;
+    let unknown = || Error::Protocol("a snapshot of an unknown shape".into());
     let Some(Ok(seconds)) = first_row_value(&rows, 0).map(str::parse::<i64>) else {
-        return Err(Error::Protocol(Unexpected::SnapshotShape));
+        return Err(unknown());
     };
     let since = Duration::from_secs(seconds.unsigned_abs());
     let taken = if seconds < 0 {
@@ -355,7 +345,7 @@ fn server_time(connection: &mut Connection, sql: &str) -> Result<SystemTime, Err
     } else {
         UNIX_EPOCH.checked_add(since)
     };
-    taken.ok_or(Error::Protocol(Unexpected::SnapshotShape))
+    taken.ok_or_else(unknown)
 }
 
 /// Begins the load's transaction on `connection` in the snapshot a slot
@@ -403,7 +393,7 @@ fn reload_snapshot(settings: &Settings, dsn: &Dsn, spec: &Spec) -> Result<Snapsh
 fn insert_lsn(connection: &mut Connection) -> Result<Lsn, Error> {
     let rows = connection.rows("SELECT pg_current_wal_insert_lsn()")?;
     (first_row_value(&rows, 0).and_then(parse_lsn))
-        .ok_or(Error::Protocol(Unexpected::NoWalPosition))
+        .ok_or_else(|| Error::Protocol("no WAL position".into()))
 }
 
 /// Where the last record before `insert` ends, which is where a stream
@@ -620,7 +610,6 @@ impl Source for Postgres {
         self.guard.stop();
         self.state = State::Closed;
         self.plain = None;
-        self.wal_segment_size = None;
         let dsn = self.dsn();
         let settings = &self.settings;
         let opened = match settings.replication {
@@ -799,17 +788,11 @@ impl Postgres {
         let Some(followed) = &self.followed else {
             return Err(Error::Stopped);
         };
-        let wal = match plain(&mut self.plain, &self.server) {
-            Ok(connection) => read_wal_and_check(
-                connection,
-                &self.slot,
-                applied,
-                followed,
-                &self.settings,
-                &mut self.wal_segment_size,
-            ),
-            Err(error) => Err(error),
-        };
+        let wal = plain(&mut self.plain, &self.server).and_then(|connection| {
+            let wal = read_wal(connection, &self.slot, applied)?;
+            catalog::still_followed(connection, followed, &self.settings.publication)?;
+            Ok(wal)
+        });
         if wal.is_err() {
             self.plain = None;
         }
@@ -817,9 +800,9 @@ impl Postgres {
     }
 
     /// The stream's error, if the stream thread failed.
-    fn stream_error(&mut self) -> Option<Error> {
-        match &mut self.state {
-            State::Loading(snapshot) => snapshot.logical.as_mut()?.stream.check().err(),
+    fn stream_error(&self) -> Option<Error> {
+        match &self.state {
+            State::Loading(snapshot) => snapshot.logical.as_ref()?.stream.check().err(),
             State::Streaming(stream) => stream.check().err(),
             State::Closed => None,
         }
@@ -875,7 +858,7 @@ fn load_tables(
         &mut snapshot.connection,
         &checked,
         store,
-        snapshot.logical.as_mut().map(|logical| &mut logical.stream),
+        snapshot.logical.as_ref().map(|logical| &logical.stream),
         counts,
         max_stream_memory,
     )?;
@@ -894,94 +877,34 @@ fn loaded(snapshot: &mut Snapshot, tables: &[Identifier]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The server's WAL position, then a check that the spec's tables are
-/// still followed. A table lock held past `CHECK_LOCK_WAIT` skips the
-/// check of the publication's tables alone.
-fn read_wal_and_check(
-    connection: &mut Connection,
-    slot: &str,
-    applied: Lsn,
-    followed: &Followed,
-    settings: &Settings,
-    wal_segment_size: &mut Option<u64>,
-) -> Result<Wal, Error> {
-    let wal = read_wal_cached(connection, slot, applied, wal_segment_size)?;
-    connection.execute(&format!(
-        "BEGIN; SET LOCAL lock_timeout = '{}ms'",
-        CHECK_LOCK_WAIT.as_millis()
-    ))?;
-    match catalog::still_followed(connection, followed, &settings.publication) {
-        Ok(()) => connection.execute("COMMIT")?,
-        // A lock held on a published table stops the check of the
-        // publication's tables, never the reading: the next reading checks
-        // again. The checks that read no table found nothing.
-        Err(error) if error.is_lock_timeout() => {
-            connection.execute("ROLLBACK")?;
-        }
-        Err(error) => return Err(error),
-    }
-    Ok(wal)
-}
-
 /// The server's WAL position and the slot's restart point, beside
 /// `applied`, how far the stream has applied.
-#[cfg(test)]
 pub(crate) fn read_wal(
     connection: &mut Connection,
     slot: &str,
     applied: Lsn,
 ) -> Result<Wal, Error> {
-    read_wal_cached(connection, slot, applied, &mut None)
-}
-
-/// Builds the WAL position SQL query, omitting the `pg_settings` lookup
-/// once `wal_segment_size` is cached.
-fn read_wal_sql(slot: &str, cached_segment_size: bool) -> String {
-    let slot = escape_literal(slot);
-    if cached_segment_size {
-        format!(
-            "SELECT pg_current_wal_insert_lsn(), restart_lsn \
-             FROM pg_replication_slots WHERE slot_name = {slot}"
-        )
-    } else {
-        format!(
-            "SELECT pg_current_wal_insert_lsn(), restart_lsn, \
-                    (SELECT setting FROM pg_settings WHERE name = 'wal_segment_size') \
-             FROM pg_replication_slots WHERE slot_name = {slot}"
-        )
-    }
-}
-
-/// Reads the WAL position, caching `wal_segment_size` after the first query.
-fn read_wal_cached(
-    connection: &mut Connection,
-    slot: &str,
-    applied: Lsn,
-    wal_segment_size: &mut Option<u64>,
-) -> Result<Wal, Error> {
     // The insert position, not the write position: a commit is
     // acknowledged once inserted under synchronous_commit = off, and
     // as_of must not lead it (ADR-0005).
-    let sql = read_wal_sql(slot, wal_segment_size.is_some());
-    let rows = connection.rows(&sql)?;
+    let rows = connection.rows(&format!(
+        "SELECT pg_current_wal_insert_lsn(), restart_lsn,
+                pg_size_bytes(current_setting('wal_segment_size'))
+           FROM pg_replication_slots WHERE slot_name = {}",
+        escape_literal(slot)
+    ))?;
     let Some(row) = rows.first() else {
         return Err(Error::SlotGone(slot.to_owned()));
     };
-    let (inserted, restart, segment_bytes) = if let Some(cached) = *wal_segment_size {
-        let [inserted, restart] = row.as_slice() else {
-            return Err(no_wal_position(slot));
-        };
-        let (Some(inserted), Some(restart)) = (
-            inserted.as_deref().and_then(parse_lsn),
-            restart.as_deref().and_then(parse_lsn),
-        ) else {
-            return Err(no_wal_position(slot));
-        };
-        (inserted, restart, cached)
-    } else {
-        let (inserted, restart, segment_bytes) = uncached_wal_row(slot, row)?;
-        *wal_segment_size = Some(segment_bytes);
-        (inserted, restart, segment_bytes)
+    let [Some(inserted), Some(restart), Some(segment_bytes)] = row.as_slice() else {
+        return Err(no_wal_position(slot));
+    };
+    let (Some(inserted), Some(restart), Ok(segment_bytes)) = (
+        parse_lsn(inserted),
+        parse_lsn(restart),
+        segment_bytes.parse(),
+    ) else {
+        return Err(no_wal_position(slot));
     };
     Ok(Wal {
         written: record_end(inserted, segment_bytes),
@@ -998,34 +921,7 @@ fn replication_literal(text: &str) -> String {
 }
 
 fn no_wal_position(slot: &str) -> Error {
-    Error::Protocol(Unexpected::NoWalPositionForSlot(slot.to_owned()))
-}
-
-/// `wal_segment_size` from the server. The insert position check divides
-/// by it, and PostgreSQL allows only a power of two from 1 MiB to 1 GiB.
-fn wal_segment_size(setting: Option<&str>) -> Result<u64, Error> {
-    let size = (setting.map(str::parse::<u64>))
-        .and_then(Result::ok)
-        .ok_or(Error::Protocol(Unexpected::NoWalSegmentSize))?;
-    if !(1 << 20..=1 << 30).contains(&size) || !size.is_power_of_two() {
-        return Err(Error::Protocol(Unexpected::BadWalSegmentSize));
-    }
-    Ok(size)
-}
-
-/// The first reading of a slot's row: both positions and a checked `wal_segment_size`.
-fn uncached_wal_row(slot: &str, row: &[Option<String>]) -> Result<(Lsn, Lsn, u64), Error> {
-    let [inserted, restart, segment_bytes] = row else {
-        return Err(no_wal_position(slot));
-    };
-    let (Some(inserted), Some(restart)) = (
-        inserted.as_deref().and_then(parse_lsn),
-        restart.as_deref().and_then(parse_lsn),
-    ) else {
-        return Err(no_wal_position(slot));
-    };
-    let size = wal_segment_size(segment_bytes.as_deref())?;
-    Ok((inserted, restart, size))
+    Error::Protocol(format!("no WAL position for slot {slot}"))
 }
 
 /// The stream, its snapshot's transaction ended. Tables not loaded yet
@@ -1073,37 +969,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_wal_row_refuses_a_segment_size_that_is_not_a_power_of_two() {
-        let row = |size: &str| vec![Some("0/1000".into()), Some("0/0".into()), Some(size.into())];
-        assert!(matches!(
-            uncached_wal_row("s", &row("16777216")),
-            Ok((_, _, 16_777_216))
-        ));
-        for bad in ["0", "524288", "3145728", "2147483648"] {
-            assert!(matches!(
-                uncached_wal_row("s", &row(bad)),
-                Err(Error::Protocol(Unexpected::BadWalSegmentSize))
-            ));
-        }
-    }
-
-    #[test]
-    fn a_segment_size_that_is_not_a_power_of_two_from_1_mib_to_1_gib_is_refused() {
-        assert!(matches!(wal_segment_size(Some("16777216")), Ok(16_777_216)));
-        assert!(wal_segment_size(Some("1073741824")).is_ok());
-        assert!(matches!(
-            wal_segment_size(None),
-            Err(Error::Protocol(Unexpected::NoWalSegmentSize))
-        ));
-        for bad in ["0", "524288", "3145728", "2147483648"] {
-            assert!(matches!(
-                wal_segment_size(Some(bad)),
-                Err(Error::Protocol(Unexpected::BadWalSegmentSize))
-            ));
-        }
-    }
-
-    #[test]
     fn a_record_ends_before_the_next_page_header() {
         let segment = 16 << 20;
         for (insert, end) in [
@@ -1117,17 +982,5 @@ mod tests {
         ] {
             assert_eq!(record_end(Lsn(insert), segment), Lsn(end), "{insert:x}");
         }
-    }
-
-    #[test]
-    fn read_wal_sql_omits_pg_settings_when_segment_size_cached() {
-        let uncached = read_wal_sql("slot_a", false);
-        assert!(uncached.contains("pg_settings"));
-        assert!(uncached.contains("wal_segment_size"));
-        let cached = read_wal_sql("slot_a", true);
-        assert!(!cached.contains("pg_settings"));
-        assert!(!cached.contains("wal_segment_size"));
-        assert!(cached.contains("pg_current_wal_insert_lsn()"));
-        assert!(cached.contains("restart_lsn"));
     }
 }

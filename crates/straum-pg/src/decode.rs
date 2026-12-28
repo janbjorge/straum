@@ -14,7 +14,6 @@ use crate::catalog::Checked;
 use crate::error::Error;
 use crate::pgoutput::{self, Field, Message, Relation, RelationColumn, Tuple};
 use crate::problem::{ColumnProblem, Problem};
-use crate::unexpected::Unexpected;
 use crate::value::{Oid, read, type_of};
 
 /// Turns pgoutput messages into commits of rows, each as the stream brings
@@ -166,18 +165,9 @@ impl Decoder {
             // types equal, so changes after it apply until the next reading
             // of the WAL, 1 s at most. ADR-0004 accepts this window for an
             // enum rename. Stop here when an answer must never show it.
-            let moved = !table.layout.is_empty() && moved(table, relation, &positions);
-            if table.types != types || moved {
+            if table.types != types {
                 self.transaction.changes.push(unfit(table, Drift::Altered));
                 table.types = types;
-            }
-            // The next change is compared with these names, so a column not
-            // read that went away does not count again.
-            if !moved && !table.layout.is_empty() {
-                table.layout.clear();
-                for column in &relation.columns {
-                    table.layout.push(column.name.clone());
-                }
             }
             mappings.push(Mapping {
                 table: TableIndex(index),
@@ -188,43 +178,6 @@ impl Decoder {
         self.relations.insert(relation.id, mappings);
         Ok(())
     }
-}
-
-/// Whether a column read may now be another than the one loaded: a swap
-/// of two names, or another column under its name. A swap undone before
-/// the next reading of the WAL shows only here. A plain rename of a column
-/// not read keeps each column read in its place, and a drop of one only
-/// moves them forward.
-// shortcut: a Relation names no `attnum`, so a drop, a rename and an add
-// together in that window can pass. Compare `attnum` if pgoutput sends it.
-fn moved(table: &Checked, relation: &Relation, positions: &[usize]) -> bool {
-    for (column, &position) in table.columns.iter().zip(positions) {
-        let loaded = table.layout.iter().position(|name| name == column.as_str());
-        let Some(loaded) = loaded else {
-            return true;
-        };
-        if position > loaded {
-            return true;
-        }
-        for now in &relation.columns[..position] {
-            if table.layout[loaded..].contains(&now.name) {
-                return true;
-            }
-        }
-        for now in &relation.columns[position + 1..] {
-            if table.layout[..loaded].contains(&now.name) {
-                return true;
-            }
-        }
-        if position < loaded {
-            for now in &relation.columns {
-                if !table.layout.contains(&now.name) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 impl Transaction {
@@ -408,10 +361,11 @@ impl Mapping {
         if tuple.len() == self.width {
             return Ok(());
         }
-        Err(Error::Protocol(Unexpected::TupleWidth {
-            columns: tuple.len(),
-            relation_columns: self.width,
-        }))
+        Err(Error::Protocol(format!(
+            "a tuple of {} columns for a relation of {}",
+            tuple.len(),
+            self.width
+        )))
     }
 }
 
@@ -421,7 +375,6 @@ mod tests {
 
     use super::*;
     use crate::pgoutput::build::{self, insert};
-    use crate::test_rng::Rng;
 
     const INT4: u32 = 23;
     const TEXT: u32 = 25;
@@ -800,15 +753,6 @@ mod tests {
         );
     }
 
-    /// The zones relation, then an insert of each of `names`.
-    fn inserts_named(names: &[String]) -> Vec<Message<'_>> {
-        let mut messages = vec![zones()];
-        for name in names {
-            messages.push(insert(7, row(Field::Text("1"), Field::Text(name))));
-        }
-        messages
-    }
-
     /// The bytes `changes` hold, as the byte limit counts them.
     fn bytes_of(changes: &[Change]) -> usize {
         changes.iter().map(footprint).sum()
@@ -846,40 +790,6 @@ mod tests {
                  the --max-stream-memory limit"
             )
         );
-    }
-
-    /// Random transactions of random text through one decoder, against a
-    /// reference that sums each transaction's changes alone: each commits
-    /// when the sum is at the limit or under it, and stops the stream
-    /// past it.
-    #[test]
-    fn the_byte_limit_holds_each_transaction_alone() {
-        for seed in 0..200 {
-            let mut rng = Rng::new(seed);
-            let limit = 200 + rng.below_usize(2_000);
-            let mut decoder = zones_decoder();
-            decoder.transaction.byte_limit = limit;
-            let mut reference = zones_decoder();
-            for _ in 0..20 {
-                let mut names = Vec::new();
-                for _ in 0..rng.below_usize(4) {
-                    names.push("x".repeat(rng.below_usize(300)));
-                }
-                let expected = feed(&mut reference, inserts_named(&names)).unwrap();
-                let bytes = bytes_of(&expected);
-                match feed(&mut decoder, inserts_named(&names)) {
-                    Ok(changes) => {
-                        assert!(bytes <= limit, "seed {seed}: {bytes} of {limit} committed");
-                        assert_eq!(changes, expected, "seed {seed}");
-                    }
-                    Err(Error::TransactionMemory { .. }) => {
-                        assert!(bytes > limit, "seed {seed}: {bytes} of {limit} stopped");
-                        break;
-                    }
-                    Err(error) => panic!("seed {seed}: {error}"),
-                }
-            }
-        }
     }
 
     /// `pg_class.oid` of `public.boroughs`.

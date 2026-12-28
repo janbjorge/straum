@@ -99,12 +99,12 @@ A delete removes the old row.
 read. The writer takes the write lock once for all commits queued; asks
 take the read lock.*
 
-A long ask delays the writer, which shows as lag. The stream reads
-commits ahead of the writer, up to `--max-stream-memory` bytes. It
-confirms them, so PostgreSQL can recycle write-ahead log (WAL). While the
-tables load, the stream holds every commit in the same way. So the WAL
-that the server keeps does not grow with the load ([What Straum costs the
-server](postgresql.md)).
+A long ask delays the writer, which shows as lag. The stream reads at
+most 64 MiB of commits ahead of the writer, or `--max-stream-memory` if
+that is less. It confirms them, so PostgreSQL can recycle write-ahead log
+(WAL). While the tables load, the stream holds every commit up to
+`--max-stream-memory` bytes. So the WAL that the server keeps does not grow
+with the load ([What Straum costs the server](postgresql.md)).
 
 Straum stops with exit 1 when a change does not fit what it holds. An
 example is an update whose old row is missing. The next start loads from
@@ -114,10 +114,8 @@ brings those rows in through the bulk `COPY`
 ([benchmark](performance.md#transactions)). A lost connection and each
 limit in [States](deploy.md#states) stop Straum too.
 
-Straum checks the schema once a second. A check waits at most 200 ms for a
-lock on a published table. While another session holds a lock that blocks
-the read, as `ALTER TABLE` does until it commits, Straum skips that check.
-It then stops only once the lock goes.
+Straum checks the schema once a second. The check waits for no lock on a
+table.
 
 | A change to a spec table | Straum |
 | --- | --- |
@@ -133,6 +131,11 @@ Do not alter the publication while Straum runs. pgoutput does not send a
 change that a commit made while the publication left out a spec table,
 filtered its rows or left out an action. This holds also when you change
 the publication back before the check.
+
+Do not rename a column or an enum label that Straum reads and then rename
+it back while Straum runs. Straum does not see a rename that you undo
+before the next check. A row that you change between the two renames can
+then be wrong until the next start.
 
 ## The logical stream
 

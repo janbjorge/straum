@@ -3,6 +3,7 @@
 //! chooses and a home directory of its own.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -11,44 +12,14 @@ use std::thread;
 
 use super::*;
 
-/// The variables of libpq's that these tests give values of their own.
-const OVERRIDDEN: [&str; 7] = [
-    "PGHOST",
-    "PGPORT",
-    "PGUSER",
-    "PGDATABASE",
-    "PGPASSWORD",
-    "PGPASSFILE",
-    "PGSSLMODE",
-];
-
-/// Set in a run of this binary that a test of its own starts, with the
-/// environment that the test chose.
-const CHILD: &str = "STRAUM_LIBPQ_TEST_CHILD";
-
-/// The keys that these tests give for each variable in [`OVERRIDDEN`]:
-/// nothing reaches a server, and no file of the tester's is read. The
-/// empty password still makes libpq look in the password file.
+/// The keys that these tests give: nothing reaches a server, and no file
+/// of the tester's is read. The empty password still makes libpq look in
+/// the password file.
 const EXPLICIT: &str = "host=127.0.0.1 port=1 user=straum dbname=straum password='' \
                         passfile=/nonexistent sslmode=disable";
 
-/// Fails at once, naming the variable, when the environment sets a
-/// variable that libpq reads and that these tests do not override.
-fn environment_is_overridden() {
-    if std::env::var_os(CHILD).is_some() {
-        return;
-    }
-    for name in environment_variables() {
-        assert!(
-            std::env::var_os(&name).is_none() || OVERRIDDEN.contains(&name.as_str()),
-            "{name} is set, and these tests do not override it; unset it"
-        );
-    }
-}
-
-/// [`EXPLICIT`] with `keys` after it, once the environment is checked.
+/// [`EXPLICIT`] with `keys` after it.
 fn explicit(keys: &str) -> Conninfo {
-    environment_is_overridden();
     Conninfo::parse(&format!("{EXPLICIT} {keys}")).unwrap()
 }
 
@@ -78,9 +49,10 @@ impl Drop for Scratch {
     }
 }
 
-/// A run of `test` alone in this binary, with no variable that starts
-/// with PG but `variables`, and `home` as its home directory.
-fn run_alone(test: &str, home: &Scratch, variables: &[(&str, &str)]) -> Command {
+/// Runs `test` alone in this binary, with no variable that starts with PG
+/// but `variables`, and `home` as its home directory. Fails unless it
+/// passed.
+fn passes_alone(test: &str, home: &Scratch, variables: &[(&str, &str)]) {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", test]).env("HOME", &home.0);
     for (name, _) in std::env::vars_os() {
@@ -88,61 +60,10 @@ fn run_alone(test: &str, home: &Scratch, variables: &[(&str, &str)]) -> Command 
             command.env_remove(name);
         }
     }
-    command.envs(variables.iter().copied());
-    command
-}
-
-/// Runs `test` alone as [`run_alone`] does, and fails unless it passed.
-fn passes_alone(test: &str, home: &Scratch, variables: &[(&str, &str)]) {
-    let output = run_alone(test, home, variables).output().unwrap();
+    let output = command.envs(variables.iter().copied()).output().unwrap();
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{variables:?}: {printed}");
     assert!(printed.contains("1 passed"), "{variables:?}: {printed}");
-}
-
-/// libpq's variables are those of its keys and the few it reads apart
-/// from them; a variable of the server's is none of them. Each starts
-/// with PG, so a test that removes those removes them all.
-#[test]
-fn libpq_names_its_variables() {
-    let variables = environment_variables();
-    for read in [
-        "PGHOST",
-        "PGSERVICE",
-        "PGSSLCERT",
-        "PGSERVICEFILE",
-        "PGTZ",
-        "PGREQUIRESSL",
-    ] {
-        assert!(variables.iter().any(|name| name == read), "{read}");
-    }
-    assert!(!variables.iter().any(|name| name == "PGDATA"));
-    for name in &variables {
-        assert!(name.starts_with("PG"), "{name}");
-    }
-}
-
-/// Run alone, passes when the environment sets no variable of libpq's
-/// that these tests do not override. A test starts it with others.
-#[test]
-fn the_environment_is_the_tests_own() {
-    environment_is_overridden();
-}
-
-/// A variable that libpq does not read, as PGDATA, leaves the tests
-/// alone. One that it reads and these tests do not override, as
-/// PGSERVICE, stops them, naming it.
-#[test]
-fn only_libpqs_variables_stop_the_tests() {
-    let home = Scratch::new("stop");
-    let test = "tests::the_environment_is_the_tests_own";
-    passes_alone(test, &home, &[("PGDATA", "/nonexistent")]);
-    let output = run_alone(test, &home, &[("PGSERVICE", "nonexistent")])
-        .output()
-        .unwrap();
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(!output.status.success(), "{printed}");
-    assert!(printed.contains("PGSERVICE is set"), "{printed}");
 }
 
 #[test]
@@ -342,7 +263,6 @@ fn resolve_opens_no_connection() {
 /// the variables set and unset.
 #[test]
 fn resolve_follows_the_environment() {
-    environment_is_overridden();
     let variable = |name: &str| std::env::var(name).ok().filter(|text| !text.is_empty());
     let resolved = Conninfo::parse("passfile=/nonexistent")
         .unwrap()
@@ -363,7 +283,6 @@ fn resolve_follows_the_environment() {
 fn the_environment_reaches_the_resolve() {
     let home = Scratch::new("environment");
     let set = [
-        (CHILD, "1"),
         ("PGCONNECT_TIMEOUT", "7"),
         ("PGOPTIONS", "-c work_mem=7MB"),
         ("PGPASSWORD", "from-the-environment"),
@@ -371,7 +290,7 @@ fn the_environment_reaches_the_resolve() {
     ];
     let test = "tests::resolve_follows_the_environment";
     passes_alone(test, &home, &set);
-    passes_alone(test, &home, &set[..1]);
+    passes_alone(test, &home, &[]);
 }
 
 /// A TCP host that is not a loopback address can fall back to plain text
@@ -413,4 +332,72 @@ fn resolve_gives_sslmode_and_hosts() {
         .unwrap();
     assert_eq!(resolved.sslmode.as_deref(), Some("prefer"));
     assert_eq!(resolved.hosts.as_deref(), Some("127.0.0.1"));
+}
+
+/// One message of the server: its tag, its length and `body`.
+fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(body.len() + 4).unwrap();
+    [&[tag], &length.to_be_bytes()[..], body].concat()
+}
+
+/// Reads one message of the client after its tag, or its startup, which
+/// has none.
+fn skip_message(stream: &mut TcpStream) {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let length = usize::try_from(u32::from_be_bytes(length)).unwrap();
+    stream.read_exact(&mut vec![0; length - 4]).unwrap();
+}
+
+/// A connection to a server that answers the first query with `reply`,
+/// then hangs up.
+fn answered(reply: Vec<u8>) -> Connection {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        skip_message(&mut stream);
+        let signed_in = [message(b'R', &[0; 4]), message(b'Z', b"I")];
+        stream.write_all(&signed_in.concat()).unwrap();
+        stream.read_exact(&mut [0]).unwrap();
+        skip_message(&mut stream);
+        stream.write_all(&reply).unwrap();
+    });
+    connect(&explicit(&format!("port={port}"))).unwrap()
+}
+
+#[test]
+fn a_null_is_not_an_empty_text() {
+    let column = [b"a\0", &[0; 18][..]].concat();
+    let columns = [&[0, 2], &column[..], &column].concat();
+    let null_then_empty = [0, 2, 255, 255, 255, 255, 0, 0, 0, 0];
+    let reply = [
+        message(b'T', &columns),
+        message(b'D', &null_then_empty),
+        message(b'D', &[0, 2, 0, 0, 0, 1, b'x', 0, 0, 0, 1, b'y']),
+        message(b'C', b"SELECT 2\0"),
+        message(b'Z', b"I"),
+    ];
+    let rows = answered(reply.concat()).rows("SELECT 1").unwrap();
+    let text = |value: &str| Some(value.to_owned());
+    assert_eq!(rows, [[None, text("")], [text("x"), text("y")]]);
+}
+
+#[test]
+fn a_server_error_is_one_line() {
+    let fields = b"SERROR\0C42P01\0Mno\nrelation\0Dthe\ndetail\0\0";
+    let reply = [message(b'E', fields), message(b'Z', b"I")].concat();
+    let error = Error::Server {
+        code: "42P01".to_owned(),
+        message: "no relation: the detail".to_owned(),
+    };
+    assert_eq!(answered(reply).rows("SELECT 1"), Err(error));
+}
+
+#[test]
+fn a_failed_read_leaves_no_socket_to_use() {
+    let mut connection = answered(Vec::new());
+    assert!(connection.closer().is_ok());
+    assert!(connection.rows("SELECT 1").is_err());
+    assert!(connection.closer().is_err());
 }

@@ -7,13 +7,11 @@
 //! Every other module talks to PostgreSQL through `Connection`.
 
 use std::io;
-use std::net::Ipv6Addr;
 use std::time::Duration;
-
-use straum_libpq::Resolved;
 
 use crate::Dsn;
 use crate::error::Error;
+use crate::problem::{Problem, ServerProblem};
 
 pub(crate) use straum_libpq::{Closer, CopyData, Row};
 
@@ -37,7 +35,7 @@ pub(crate) const APPLICATION_NAME: &str = "straum";
 /// a timeout first.
 const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c lock_timeout=0 \
                                -c idle_in_transaction_session_timeout=0 \
-                               -c idle_session_timeout=0";
+                               -c idle_session_timeout=0 -c transaction_timeout=0";
 
 /// The TCP times of each session on the server, as startup options before
 /// the user's own, so that the user's options replace them. After a
@@ -47,9 +45,6 @@ const SESSION_OPTIONS: &str = "-c row_security=off -c statement_timeout=0 -c loc
 /// Its defaults kept both kinds for more than 7 minutes.
 pub(crate) const TCP_TIMES: &str = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 \
                                    -c tcp_keepalives_count=6 -c tcp_user_timeout=60000";
-
-/// `transaction_timeout` off, as one more startup option.
-const TRANSACTION_TIMEOUT_OFF: &str = "-c transaction_timeout=0";
 
 /// Dates as ISO in UTC, which `value` expects. A `SET`: `PGDATESTYLE` and
 /// `PGTZ` come after the startup options and win over them.
@@ -62,14 +57,6 @@ pub(crate) enum ConnectionKind {
     Replication,
 }
 
-/// What a start does with `transaction_timeout`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransactionTimeout {
-    TurnedOff,
-    /// Left out: PostgreSQL 16 lacks it, and ends a start that names it.
-    LeftOut,
-}
-
 /// An open, signed-in connection to PostgreSQL.
 pub(crate) struct Connection(straum_libpq::Connection);
 
@@ -78,13 +65,11 @@ impl Connection {
     /// commands as well as SQL. The user's own startup options come from
     /// the DSN, a service file or `PGOPTIONS`, as libpq finds them.
     pub(crate) fn connect(dsn: &Dsn, kind: ConnectionKind) -> Result<Connection, Error> {
-        let resolved = dsn.resolve()?;
-        match Connection::open(dsn, &resolved, kind, TransactionTimeout::TurnedOff) {
+        match Connection::open(dsn, kind) {
             // PostgreSQL 16 lacks the setting. libpq keeps no SQLSTATE of a
-            // failed start, so the setting's name tells. Without it, the
-            // setup check can say that the server is too old.
+            // failed start, so the setting's name tells.
             Err(Error::Libpq(text)) if text.contains("transaction_timeout") => {
-                Connection::open(dsn, &resolved, kind, TransactionTimeout::LeftOut)
+                Err(Error::Setup(vec![Problem::Server(ServerProblem::TooOld)]))
             }
             other => other,
         }
@@ -93,18 +78,14 @@ impl Connection {
     /// Connects once, then sets the dates. The keys that Straum fixes go
     /// after the DSN, so they win. Straum's `connect_timeout` goes with
     /// them when nothing else sets one.
-    fn open(
-        dsn: &Dsn,
-        resolved: &Resolved,
-        kind: ConnectionKind,
-        transaction_timeout: TransactionTimeout,
-    ) -> Result<Connection, Error> {
+    fn open(dsn: &Dsn, kind: ConnectionKind) -> Result<Connection, Error> {
+        let resolved = dsn.resolve()?;
         let seconds = CONNECT_TIMEOUT.as_secs().to_string();
         let replication = match kind {
             ConnectionKind::Sql => "false",
             ConnectionKind::Replication => "database",
         };
-        let options = startup_options(resolved.options.as_deref(), transaction_timeout);
+        let options = startup_options(resolved.options.as_deref());
         let mut keys = vec![
             ("application_name", APPLICATION_NAME),
             ("client_encoding", "UTF8"),
@@ -140,16 +121,22 @@ impl Connection {
         place_of(&self.0.host(), &self.0.port())
     }
 
-    /// `dsn` with the keys of [`Reached::keys`], which reach the server
-    /// that this connection reached. They go after the keys of `dsn`, and
-    /// before the keys that Straum fixes. The other keys of `dsn` stay.
+    /// `dsn` with keys that keep a later connection on the server that this
+    /// one reached. They go after the keys of `dsn`, and before the keys
+    /// that Straum fixes. `host` keeps the name that the DSN gives, so that
+    /// TLS and the password file check that name. `hostaddr` is the address
+    /// reached; a Unix socket has none.
     pub(crate) fn same_server(&self, dsn: &Dsn) -> Dsn {
-        let reached = Reached {
-            host: self.0.host(),
-            port: self.0.port(),
-            address: self.0.hostaddr(),
-        };
-        dsn.with(&reached.keys())
+        let (host, port, address) = (self.0.host(), self.0.port(), self.0.hostaddr());
+        let mut keys = vec![
+            ("host", host.as_str()),
+            ("port", port.as_str()),
+            ("load_balance_hosts", "disable"),
+        ];
+        if !address.is_empty() {
+            keys.push(("hostaddr", address.as_str()));
+        }
+        dsn.with(&keys)
     }
 
     /// Runs one simple query and returns every row of its result, owned,
@@ -225,58 +212,13 @@ impl Connection {
     }
 }
 
-/// Where a connection reached its server, as libpq gives it.
-struct Reached {
-    /// The host as the DSN names it, or the directory of a Unix socket.
-    host: String,
-    port: String,
-    /// The IP address, without the zone of an IPv6 address; empty for a
-    /// Unix socket.
-    address: String,
-}
-
-impl Reached {
-    /// The keys that keep a later connection on this server. `host` keeps
-    /// the name, so that TLS and the password file check that name.
-    /// `hostaddr` keeps the address, but not an IPv6 link-local address:
-    /// libpq gives it without its zone, and a connection to it without the
-    /// zone fails. Without `hostaddr`, the host may have several
-    /// addresses, and `load_balance_hosts=disable` keeps their order.
-    fn keys(&self) -> Vec<(&str, &str)> {
-        let mut keys = vec![
-            ("host", self.host.as_str()),
-            ("port", self.port.as_str()),
-            ("load_balance_hosts", "disable"),
-        ];
-        if !self.address.is_empty() && !link_local(&self.address) {
-            keys.push(("hostaddr", self.address.as_str()));
-        }
-        keys
-    }
-}
-
-/// Whether `address` is an IPv6 link-local address, in `fe80::/10`.
-fn link_local(address: &str) -> bool {
-    let Ok(address) = address.parse::<Ipv6Addr>() else {
-        return false;
-    };
-    address.is_unicast_link_local()
-}
-
 /// The startup options: Straum's TCP times, the user's own, then Straum's
 /// session settings. A later option replaces an earlier one.
-fn startup_options(user: Option<&str>, transaction_timeout: TransactionTimeout) -> String {
-    let mut options = format!("{TCP_TIMES} ");
-    if let Some(user) = user {
-        options.push_str(user);
-        options.push(' ');
+fn startup_options(user: Option<&str>) -> String {
+    match user {
+        Some(user) => format!("{TCP_TIMES} {user} {SESSION_OPTIONS}"),
+        None => format!("{TCP_TIMES} {SESSION_OPTIONS}"),
     }
-    options.push_str(SESSION_OPTIONS);
-    if transaction_timeout == TransactionTimeout::TurnedOff {
-        options.push(' ');
-        options.push_str(TRANSACTION_TIMEOUT_OFF);
-    }
-    options
 }
 
 /// Where a connection to `host` and `port` reaches PostgreSQL, with no
@@ -324,12 +266,14 @@ mod tests {
     /// Straum's session settings. A later option replaces an earlier one.
     #[test]
     fn the_users_options_come_between_straums() {
-        let options = startup_options(Some("endpoint=ep-1"), TransactionTimeout::TurnedOff);
         assert_eq!(
-            options,
-            format!("{TCP_TIMES} endpoint=ep-1 {SESSION_OPTIONS} -c transaction_timeout=0")
+            startup_options(Some("endpoint=ep-1")),
+            format!("{TCP_TIMES} endpoint=ep-1 {SESSION_OPTIONS}")
         );
-        assert!(options.contains("tcp_user_timeout=60000 endpoint=ep-1 -c row_security=off "));
+        assert_eq!(
+            startup_options(None),
+            format!("{TCP_TIMES} {SESSION_OPTIONS}")
+        );
     }
 
     /// A place names a host and its port, an IPv6 address in brackets, or
@@ -343,49 +287,5 @@ mod tests {
             "/var/run/postgresql/.s.PGSQL.5432"
         );
         assert_eq!(place_of("@straum", "5432"), "@straum/.s.PGSQL.5432");
-    }
-
-    /// A later connection gets the host and the port that the first
-    /// reached, and no shuffle of addresses. An IPv4 or IPv6 address goes
-    /// in `hostaddr`, up to the edge of `fe80::/10`. An IPv6 link-local
-    /// address does not, since libpq gives it without its zone, and a Unix
-    /// socket has no address.
-    #[test]
-    fn the_keys_keep_the_address_unless_it_is_link_local() {
-        let cases = [
-            ("db.example", "10.0.0.2", Some("10.0.0.2")),
-            ("db.example", "2001:db8::2", Some("2001:db8::2")),
-            ("db.example", "fec0::2", Some("fec0::2")),
-            ("db.local", "fe80::2", None),
-            ("db.local", "febf::2", None),
-            ("/var/run/postgresql", "", None),
-        ];
-        for (host, address, kept) in cases {
-            let reached = Reached {
-                host: host.to_owned(),
-                port: "5432".to_owned(),
-                address: address.to_owned(),
-            };
-            let mut expected = vec![
-                ("host", host),
-                ("port", "5432"),
-                ("load_balance_hosts", "disable"),
-            ];
-            if let Some(kept) = kept {
-                expected.push(("hostaddr", kept));
-            }
-            assert_eq!(reached.keys(), expected, "{host} {address}");
-        }
-    }
-
-    /// With no options of the user's, Straum's stand alone; a start
-    /// for PostgreSQL 16 leaves `transaction_timeout` out.
-    #[test]
-    fn without_the_users_options_only_straums_go() {
-        assert_eq!(
-            startup_options(None, TransactionTimeout::LeftOut),
-            format!("{TCP_TIMES} {SESSION_OPTIONS}")
-        );
-        assert!(!SESSION_OPTIONS.contains("transaction_timeout"));
     }
 }

@@ -42,48 +42,6 @@ ALTER TABLE $S.trips REPLICA IDENTITY FULL;
 ALTER PUBLICATION $S ADD TABLE $S.trips;
 ";
 
-#[test]
-fn a_table_left_out_of_the_publication_stops_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "unpublished", TABLES);
-    let mut source = loaded(&db, SPEC);
-    assert!(source.wal().is_ok());
-    db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    assert_stops(
-        &mut source,
-        &db,
-        r#"trips: publication $S leaves out $S.trips: ALTER PUBLICATION "$S" ADD TABLE "$S"."trips""#,
-    );
-}
-
-/// A publication altered to leave out an action, or to filter a table's
-/// rows, sends nothing the stream reads, and the totals would drift: the
-/// reading of the WAL finds it. All four actions again stop the stream
-/// too: an update made between did not come.
-#[test]
-fn a_publication_narrowed_stops_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "narrowed", TABLES);
-    let mut source = loaded(&db, SPEC);
-    db.run("ALTER PUBLICATION $S SET (publish = 'insert')");
-    assert_stops(
-        &mut source,
-        &db,
-        "publication $S must publish insert, update, delete and truncate",
-    );
-    db.run("ALTER PUBLICATION $S SET (publish = 'insert, update, delete, truncate')");
-    assert_stops(&mut source, &db, CHANGED);
-    db.run(
-        "ALTER PUBLICATION $S DROP TABLE $S.trips;
-         ALTER PUBLICATION $S ADD TABLE $S.trips WHERE (fare > 0)",
-    );
-    assert_stops(
-        &mut source,
-        &db,
-        "trips: publication $S filters the rows of $S.trips; Straum needs every row",
-    );
-}
-
 /// The publication changes and changes back before the next reading of
 /// the WAL, with a change of `trips` between. pgoutput reads each change
 /// with the publication of its time and does not send that change. The
@@ -132,121 +90,6 @@ fn a_publication_changed_and_changed_back_stops_the_stream() {
     assert_eq!(readings, expected);
 }
 
-/// A rename of a column not read, and labels added before others until the
-/// enum is numbered again, change nothing Straum reads.
-#[test]
-fn an_unread_rename_and_a_renumbered_enum_keep_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "unreadrename", TABLES);
-    let mut source = loaded(&db, SPEC);
-    db.run("ALTER TABLE $S.trips RENAME id TO trip_id");
-    db.run("INSERT INTO $S.trips (trip_id, at, zone_id, tip) VALUES (1, now(), 1, 2)");
-    let commit = source.next_commit(LONG).unwrap().unwrap();
-    assert!(
-        matches!(commit.changes[0], Change::Insert { .. }),
-        "{:?}",
-        commit.changes
-    );
-
-    let mut db = Db::new(&pg, "renumbered", TASKS);
-    let mut source = loaded(&db, TASKS_SPEC);
-    for index in 0..40 {
-        db.run(&format!(
-            "ALTER TYPE $S.kind ADD VALUE 'v{index}' BEFORE 'shelf'"
-        ));
-        assert!(source.wal().is_ok(), "value {index}");
-    }
-}
-
-/// A column read that swaps names with an earlier one not read, and back.
-#[test]
-fn a_swap_with_an_unread_column_and_back_does_not_read_as_loaded() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "swapunread", TABLES);
-    db.run(
-        "ALTER TABLE $S.trips DROP tip; ALTER TABLE $S.trips ADD unused int;
-         ALTER TABLE $S.trips ADD tip int",
-    );
-    let mut source = loaded(&db, SPEC);
-    db.run("ALTER TABLE $S.trips RENAME tip TO t; ALTER TABLE $S.trips RENAME unused TO tip");
-    db.run("INSERT INTO $S.trips (id, at, tip, t) VALUES (1, now(), 777, 2)");
-    db.run("ALTER TABLE $S.trips RENAME tip TO unused; ALTER TABLE $S.trips RENAME t TO tip");
-    let commit = source.next_commit(LONG).unwrap().unwrap();
-    assert!(
-        matches!(commit.changes[0], Change::Unfit { .. }),
-        "{:?}",
-        commit.changes
-    );
-}
-
-/// The same, where the two swap in one reading, and back.
-#[test]
-fn a_full_swap_with_an_earlier_column_and_back_does_not_read_as_loaded() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "fullswap", TABLES);
-    db.run(
-        "ALTER TABLE $S.trips DROP tip; ALTER TABLE $S.trips ADD unused int;
-         ALTER TABLE $S.trips ADD tip int",
-    );
-    let mut source = loaded(&db, SPEC);
-    let swap = "ALTER TABLE $S.trips RENAME unused TO t; \
-                ALTER TABLE $S.trips RENAME tip TO unused; \
-                ALTER TABLE $S.trips RENAME t TO tip";
-    db.run(swap);
-    db.run("INSERT INTO $S.trips (id, at, unused, tip) VALUES (1, now(), 2, 777)");
-    db.run(swap);
-    let commit = source.next_commit(LONG).unwrap().unwrap();
-    assert!(
-        matches!(commit.changes[0], Change::Unfit { .. }),
-        "{:?}",
-        commit.changes
-    );
-}
-
-/// A drop of a column not read, a row, and then a column added change
-/// nothing Straum reads.
-#[test]
-fn an_unread_drop_and_a_later_add_keep_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "dropadd", TABLES);
-    db.run(
-        "ALTER TABLE $S.trips DROP tip; ALTER TABLE $S.trips ADD unused int;
-         ALTER TABLE $S.trips ADD tip int",
-    );
-    let mut source = loaded(&db, SPEC);
-    for (id, change) in [
-        (1, "ALTER TABLE $S.trips DROP unused"),
-        (2, "ALTER TABLE $S.trips ADD other int"),
-    ] {
-        db.run(change);
-        db.run(&format!(
-            "INSERT INTO $S.trips (id, at, tip) VALUES ({id}, now(), 2)"
-        ));
-    }
-    for _ in 0..2 {
-        let commit = source.next_commit(LONG).unwrap().unwrap();
-        assert!(
-            matches!(commit.changes[0], Change::Insert { .. }),
-            "{:?}",
-            commit.changes
-        );
-    }
-}
-
-/// A rename back in the transaction that adds a label still shows.
-#[test]
-fn a_label_renamed_back_with_an_add_stops_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "renameadd", TASKS);
-    let mut source = loaded(&db, TASKS_SPEC);
-    db.run("ALTER TYPE $S.kind RENAME VALUE 'shelf' TO 'rack'");
-    db.run(
-        "BEGIN; ALTER TYPE $S.kind RENAME VALUE 'rack' TO 'shelf';
-         ALTER TYPE $S.kind ADD VALUE 'zzz'; COMMIT",
-    );
-    assert!(source.wal().is_err());
-}
-
 /// A column that changes to a collation which compares unlike its bytes
 /// stops the stream.
 #[test]
@@ -259,38 +102,6 @@ fn a_changed_collation_stops_the_stream() {
                                  deterministic = false);
          ALTER TABLE $S.zones ALTER borough TYPE text COLLATE $S.ci",
     );
-    assert!(source.wal().is_err());
-}
-
-/// A change made and undone before the next reading of the WAL leaves the
-/// catalog as it was loaded. The stream still brings the change under the
-/// names of its time, and that stops Straum.
-#[test]
-fn columns_swapped_and_back_do_not_read_as_loaded() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "swapped", TABLES);
-    let mut source = loaded(&db, SPEC);
-    let swap = "ALTER TABLE $S.trips RENAME tip TO t; ALTER TABLE $S.trips RENAME zone_id TO tip;
-                ALTER TABLE $S.trips RENAME t TO zone_id;";
-    db.run(swap);
-    db.run("INSERT INTO $S.trips (id, at, zone_id, tip) VALUES (1, now(), 1, 99)");
-    db.run(swap);
-    let commit = source.next_commit(LONG).unwrap().unwrap();
-    assert!(
-        matches!(commit.changes[0], Change::Unfit { .. }),
-        "{:?}",
-        commit.changes
-    );
-}
-
-#[test]
-fn a_label_renamed_and_back_stops_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "relabelback", TASKS);
-    let mut source = loaded(&db, TASKS_SPEC);
-    assert!(source.wal().is_ok());
-    db.run("ALTER TYPE $S.kind RENAME VALUE 'shelf' TO 'rack'");
-    db.run("ALTER TYPE $S.kind RENAME VALUE 'rack' TO 'shelf'");
     assert!(source.wal().is_err());
 }
 
@@ -619,70 +430,21 @@ fn a_column_read_at_another_place_stops_the_logical_stream() {
     }
 }
 
-/// The tables of [`TABLES`], plus a published table the spec does not
-/// read.
-fn with_other(db: &mut Db) {
-    db.run("CREATE TABLE $S.other (id int); ALTER PUBLICATION $S ADD TABLE $S.other");
-}
-
-/// An `ALTER TABLE` that holds its lock on a spec table, or a lock on
-/// another published table, keeps the reading of the WAL: it skips the
-/// check of the publication's tables at the lock timeout and does not
-/// wait out the read timeout.
+/// An `ALTER TABLE` that holds its lock on a spec table does not hold the
+/// reading of the WAL, which still finds the change of another table.
 #[test]
-fn a_lock_on_a_published_table_keeps_the_reading_of_the_wal() {
+fn a_lock_on_a_spec_table_keeps_the_reading_of_the_wal() {
     let pg = postgres();
     let mut db = Db::new(&pg, "lockedreading", TABLES);
-    with_other(&mut db);
     let mut source = loaded(&db, SPEC);
     let mut locker = db.another_connection();
-    for lock in [
-        "ALTER TABLE $S.trips ADD COLUMN note text",
-        "LOCK TABLE $S.other IN ACCESS EXCLUSIVE MODE",
-    ] {
-        locker.run(&format!("BEGIN; {lock}"));
-        let clock = Instant::now();
-        source
-            .wal()
-            .unwrap_or_else(|error| panic!("{lock}: {error}"));
-        let waited = clock.elapsed();
-        assert!(waited < Duration::from_secs(2), "{lock}: waited {waited:?}");
-        locker.run("ROLLBACK");
-    }
-}
-
-/// A spec table left out of the publication while a lock holds the check
-/// of the publication's tables stops the stream all the same: the version
-/// of the publication changed.
-#[test]
-fn a_table_left_out_under_a_lock_stops_the_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "leftunderlock", TABLES);
-    with_other(&mut db);
-    let mut source = loaded(&db, SPEC);
-    let mut locker = db.another_connection();
-    locker.run("BEGIN; LOCK TABLE $S.other IN ACCESS EXCLUSIVE MODE");
-    db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    assert_stops(&mut source, &db, CHANGED);
-}
-
-/// A lock on one spec table holds the check of the publication. A column
-/// of another spec table altered under that lock stops the stream at the
-/// next reading of the WAL all the same: the check of the columns waits
-/// on no table lock.
-#[test]
-fn a_column_altered_while_another_table_is_locked_stops_the_logical_stream() {
-    let pg = postgres();
-    let mut db = Db::new(&pg, "alteredunderlock", TABLES);
-    db.run(&Rng::new(3).trip(1));
-    let mut source = loaded(&db, SPEC);
-    let mut locker = db.another_connection();
-    locker.run("BEGIN; LOCK TABLE $S.zones IN ACCESS EXCLUSIVE MODE");
+    locker.run("BEGIN; ALTER TABLE $S.zones ADD COLUMN note text");
+    source.wal().unwrap();
     db.run("ALTER TABLE $S.trips ALTER COLUMN fare TYPE numeric(10, 2) USING fare + 1");
-    let read = source.wal().map_err(|error| error.to_string());
-    assert_eq!(
-        read.err(),
-        Some(db.sql("trips: a column Straum reads of $S.trips was altered"))
+    assert_stops(
+        &mut source,
+        &db,
+        "trips: a column Straum reads of $S.trips was altered",
     );
 }
 
@@ -693,7 +455,7 @@ fn a_column_altered_while_another_table_is_locked_stops_the_logical_stream() {
 fn a_lock_on_a_table_the_spec_does_not_read_is_named_at_the_start() {
     let pg = postgres();
     let mut db = Db::new(&pg, "otherlocked", TABLES);
-    with_other(&mut db);
+    db.run("CREATE TABLE $S.other (id int); ALTER PUBLICATION $S ADD TABLE $S.other");
     let spec = db.spec(SPEC);
     let mut locker = db.another_connection();
     locker.run("BEGIN; LOCK TABLE $S.other IN ACCESS EXCLUSIVE MODE");
@@ -845,7 +607,8 @@ fn a_setup_failure_during_wal_read_does_not_reconnect() {
     let ended = db.rows(
         "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity
           WHERE application_name = 'straum' AND backend_type = 'client backend'
-            AND state = 'idle' AND query = 'COMMIT' AND pid <> pg_backend_pid()",
+            AND state = 'idle' AND query = 'SHOW synchronous_standby_names'
+            AND pid <> pg_backend_pid()",
     );
     assert_ne!(ended[0][0].as_deref(), Some("0"));
     source.wal().unwrap();
@@ -853,10 +616,6 @@ fn a_setup_failure_during_wal_read_does_not_reconnect() {
 
     // A catalog setup failure must not open another connection to retry.
     db.run("ALTER PUBLICATION $S DROP TABLE $S.trips");
-    assert_stops(
-        &mut source,
-        &db,
-        r#"trips: publication $S leaves out $S.trips: ALTER PUBLICATION "$S" ADD TABLE "$S"."trips""#,
-    );
+    assert_stops(&mut source, &db, CHANGED);
     assert_eq!(tracker.taken(), 5);
 }

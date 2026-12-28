@@ -11,7 +11,6 @@ use straum_domain::RowError;
 
 use crate::pgoutput::DecodeError;
 use crate::problem::Problem;
-use crate::unexpected::Unexpected;
 use crate::value::ValueError;
 use crate::watchdog::Verdict;
 
@@ -29,8 +28,9 @@ pub(crate) enum Error {
     /// An error of the client, libpq, in its own words: a connection that
     /// failed to start, TLS, or a connection lost.
     Libpq(String),
-    /// PostgreSQL sent something Straum didn't expect.
-    Protocol(Unexpected),
+    /// PostgreSQL sent something Straum didn't expect: the words that
+    /// finish the sentence "PostgreSQL sent ...".
+    Protocol(String),
     Decode(DecodeError),
     Value(ValueError),
     /// A loaded row that doesn't fit its table in straum.
@@ -91,7 +91,9 @@ impl From<straum_libpq::Error> for Error {
             straum_libpq::Error::Server { code, message } => Error::Server { code, message },
             straum_libpq::Error::Libpq(text) => Error::Libpq(text),
             straum_libpq::Error::TimedOut => Error::TimedOut,
-            straum_libpq::Error::CopyEnded => Error::Protocol(Unexpected::StreamEnded),
+            straum_libpq::Error::CopyEnded => {
+                Error::Protocol("a message that ended the stream".into())
+            }
         }
     }
 }
@@ -258,7 +260,7 @@ mod tests {
                 "PostgreSQL: relation \"x\" does not exist (42P01)",
             ),
             (
-                Error::Protocol(Unexpected::StreamEnded),
+                Error::Protocol("a message that ended the stream".into()),
                 "PostgreSQL sent a message that ended the stream",
             ),
             (

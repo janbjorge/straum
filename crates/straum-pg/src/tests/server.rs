@@ -31,16 +31,17 @@ fn says_to_set_wal_level_logical() {
 }
 
 /// PostgreSQL 16 lacks `transaction_timeout` and ends a startup that
-/// names it. Straum starts again without it, and the check says that the
-/// server is too old, not that a setting is unknown.
+/// names it. Straum says that the server is too old, not that a setting
+/// is unknown.
 #[test]
 fn says_postgresql_16_is_too_old() {
     let pg = postgres_at_replica("16");
-    let db = Db::new(&pg, "old", "");
-    let error = db.pg().open(&db.spec(SPEC)).unwrap_err().to_string();
-    assert!(
-        error.contains("PostgreSQL 16 is too old; Straum needs 17 or newer"),
-        "{error}"
+    let error = Connection::connect(&pg.dsn, ConnectionKind::Sql)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "PostgreSQL is too old; Straum needs 17 or newer"
     );
 }
 
@@ -271,7 +272,7 @@ fn reports_the_server_version_and_wal_level() {
     assert_eq!(catalog.server_version / 10_000, major());
     the_wal_level_each_major_needs(&spec, &mut catalog);
     a_reload_needs_no_wal_setting(&spec, &mut catalog);
-    too_old_and_standby_say_so_alone(&spec, &mut catalog);
+    a_standby_is_no_source(&spec, &mut catalog);
 }
 
 /// Logical decoding needs `wal_level = logical` before 19, and `replica`
@@ -325,26 +326,10 @@ fn a_reload_needs_no_wal_setting(spec: &Spec, catalog: &mut Catalog) {
     catalog.synchronous_standby_names = names;
 }
 
-/// A server too old, or a standby, is all the check says.
-fn too_old_and_standby_say_so_alone(spec: &Spec, catalog: &mut Catalog) {
-    catalog.server_version = 160_009;
-    catalog.wal_level = "logical".into();
-    assert_eq!(
-        check_lines(spec, catalog, "access", Replication::Logical),
-        Some(vec![
-            "PostgreSQL 16 is too old; Straum needs 17 or newer".to_owned()
-        ])
-    );
-    // A reload reads no WAL, but a server too old or a standby is no
-    // source for it either.
-    assert_eq!(
-        check_lines(spec, catalog, "access", RELOAD),
-        Some(vec![
-            "PostgreSQL 16 is too old; Straum needs 17 or newer".to_owned()
-        ])
-    );
-    // A standby is no source, whatever else it is.
+/// A standby is no source, for a reload either.
+fn a_standby_is_no_source(spec: &Spec, catalog: &mut Catalog) {
     catalog.server_version = 180_000;
+    catalog.wal_level = "logical".into();
     catalog.in_recovery = true;
     assert_eq!(
         check_lines(spec, catalog, "access", Replication::Logical),
@@ -358,15 +343,4 @@ fn too_old_and_standby_say_so_alone(spec: &Spec, catalog: &mut Catalog) {
             "the server is a standby in recovery; give Straum the primary's DSN".to_owned()
         ])
     );
-    catalog.in_recovery = false;
-    // A server too old has its tables left unread, whose columns its
-    // catalog may lack: the check names the version alone.
-    catalog.server_version = 160_009;
-    let tables = std::mem::take(&mut catalog.classes);
-    let too_old = catalog::check(spec, catalog, "access", Replication::Logical);
-    assert_eq!(too_old.unwrap_err().len(), 1);
-    catalog.server_version = 170_000;
-    let unread = catalog::check(spec, catalog, "access", Replication::Logical);
-    assert!(unread.unwrap_err().len() > 1);
-    catalog.classes = tables;
 }

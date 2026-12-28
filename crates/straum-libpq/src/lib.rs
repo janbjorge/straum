@@ -341,34 +341,9 @@ pub fn connect(info: &Conninfo) -> Result<Connection, Error> {
     Ok(connection)
 }
 
-/// The environment variables that libpq reads: one for each key that has
-/// one, and those it reads apart from the keys.
-pub fn environment_variables() -> Vec<String> {
-    let mut variables = Vec::new();
-    // SAFETY: no arguments; libpq allocates the array.
-    for option in options(unsafe { pq::PQconndefaults() }) {
-        if let Some(variable) = option.variable {
-            variables.push(variable);
-        }
-    }
-    for variable in [
-        "PGREQUIRESSL",
-        "PGSERVICEFILE",
-        "PGSYSCONFDIR",
-        "PGTZ",
-        "PGDATESTYLE",
-        "PGGEQO",
-    ] {
-        variables.push(variable.to_owned());
-    }
-    variables
-}
-
-/// One key of libpq's, as `PQconndefaults` or `PQconninfo` gives it.
+/// One key of libpq's, as `PQconninfo` gives it.
 struct KeyOption {
     key: String,
-    /// The environment variable that sets the key, if one does.
-    variable: Option<String>,
     value: Option<String>,
 }
 
@@ -387,7 +362,6 @@ fn options(array: *mut pq::PQconninfoOption) -> Vec<KeyOption> {
         };
         options.push(KeyOption {
             key,
-            variable: owned(entry.envvar),
             value: owned(entry.val),
         });
         // SAFETY: the option with the null keyword is still ahead.
@@ -501,13 +475,6 @@ impl Connection {
         unsafe { pq::PQsocket(self.raw.as_ptr()) }
     }
 
-    /// OpenSSL's SSL handle, or none once libpq freed it. libpq frees it
-    /// on a failed read, so each use asks again.
-    fn tls(&self) -> Option<NonNull<c_void>> {
-        // SAFETY: a live PGconn, and a name that ends in NUL.
-        NonNull::new(unsafe { pq::PQsslStruct(self.raw.as_ptr(), c"OpenSSL".as_ptr()) })
-    }
-
     /// A handle that can shut the socket from another thread.
     pub fn closer(&self) -> io::Result<Closer> {
         let socket = self.socket();
@@ -595,11 +562,10 @@ impl Connection {
         }
     }
 
-    /// Waits until the socket has bytes to read, or `end` passes.
+    /// Waits until the socket has bytes to read, or `end` passes. libpq
+    /// leaves none in OpenSSL, where a poll can't see them: each
+    /// `PQconsumeInput` takes them all (`pqDrainPending` of libpq 19).
     fn wait_until(&self, end: pq::pg_usec_time_t) -> Result<(), Error> {
-        if self.tls_pending() {
-            return Ok(());
-        }
         let socket = self.socket();
         if socket < 0 {
             return Err(self.libpq_error());
@@ -616,19 +582,6 @@ impl Connection {
             ready if ready > 0 => Ok(()),
             _ => Err(Error::Libpq(io::Error::last_os_error().to_string())),
         }
-    }
-
-    /// Whether OpenSSL holds bytes of a record that libpq has not taken:
-    /// a poll of the socket can't see them. libpq's own waits ask the same.
-    /// This is a guard only. In libpq 19.0, each `pqReadData` that returns
-    /// bytes moves all of them into libpq's buffer (fe-misc.c:634, 916).
-    fn tls_pending(&self) -> bool {
-        let Some(tls) = self.tls() else {
-            return false;
-        };
-        // SAFETY: libpq names it OpenSSL's SSL, which stays until the next
-        // call that can fail a read; none runs in this call.
-        unsafe { openssl_sys::SSL_pending(tls.as_ptr().cast()) > 0 }
     }
 
     /// The next result of the query sent, waiting for it; `None` once
@@ -893,209 +846,3 @@ unsafe extern "C" fn silent(_: *mut c_void, _: *const c_char) {}
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod wire_tests {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::thread;
-
-    use super::*;
-
-    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + 4 + body.len());
-        bytes.push(tag);
-        let length = u32::try_from(body.len() + 4).unwrap();
-        bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(body);
-        bytes
-    }
-
-    fn read_startup(stream: &mut TcpStream) {
-        let mut header = [0_u8; 4];
-        stream.read_exact(&mut header).unwrap();
-        let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
-        let mut rest = vec![0_u8; length - 4];
-        stream.read_exact(&mut rest).unwrap();
-    }
-
-    fn read_query(stream: &mut TcpStream) {
-        let mut tag = [0_u8; 1];
-        stream.read_exact(&mut tag).unwrap();
-        assert_eq!(tag[0], b'Q');
-        let mut header = [0_u8; 4];
-        stream.read_exact(&mut header).unwrap();
-        let length = usize::try_from(u32::from_be_bytes(header)).unwrap();
-        let mut rest = vec![0_u8; length - 4];
-        stream.read_exact(&mut rest).unwrap();
-    }
-
-    fn handshake(stream: &mut TcpStream) {
-        read_startup(stream);
-        stream
-            .write_all(&message(b'R', &0_u32.to_be_bytes()))
-            .unwrap();
-        stream.write_all(&message(b'Z', b"I")).unwrap();
-        stream.flush().unwrap();
-    }
-
-    fn row_description(columns: &[&str]) -> Vec<u8> {
-        let mut body = u16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
-        for name in columns {
-            body.extend_from_slice(name.as_bytes());
-            body.push(0);
-            body.extend_from_slice(&[0_u8; 18]);
-        }
-        message(b'T', &body)
-    }
-
-    fn data_row(values: &[Option<&str>]) -> Vec<u8> {
-        let mut body = u16::try_from(values.len()).unwrap().to_be_bytes().to_vec();
-        for value in values {
-            match value {
-                None => body.extend_from_slice(&(-1_i32).to_be_bytes()),
-                Some(text) => {
-                    let length = i32::try_from(text.len()).unwrap();
-                    body.extend_from_slice(&length.to_be_bytes());
-                    body.extend_from_slice(text.as_bytes());
-                }
-            }
-        }
-        message(b'D', &body)
-    }
-
-    fn connect_local(port: u16) -> Connection {
-        let dsn = format!(
-            "host=127.0.0.1 port={port} user=straum dbname=straum \
-             password='' passfile=/nonexistent sslmode=disable"
-        );
-        connect(&Conninfo::parse(&dsn).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn push_rows_presizes_and_reads_multiple_rows() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            handshake(&mut stream);
-            read_query(&mut stream);
-            stream
-                .write_all(&row_description(&["a", "b", "c"]))
-                .unwrap();
-            stream
-                .write_all(&data_row(&[Some("1"), None, Some("alpha")]))
-                .unwrap();
-            stream
-                .write_all(&data_row(&[Some("2"), Some("mid"), Some("beta")]))
-                .unwrap();
-            stream
-                .write_all(&data_row(&[None, Some(""), Some("gamma")]))
-                .unwrap();
-            stream
-                .write_all(&data_row(&[Some("4"), Some("ok"), None]))
-                .unwrap();
-            stream.write_all(&message(b'C', b"SELECT 4\0")).unwrap();
-            stream.write_all(&message(b'Z', b"I")).unwrap();
-            stream.flush().unwrap();
-        });
-        let mut connection = connect_local(port);
-        assert!(connection.socket() >= 0);
-        assert!(connection.tls().is_none());
-        let rows = connection.rows("SELECT 1").unwrap();
-        assert_eq!(rows.len(), 4);
-        assert!(rows.capacity() >= 4);
-        for row in &rows {
-            assert!(row.capacity() >= 3);
-        }
-        assert_eq!(
-            rows,
-            vec![
-                vec![Some("1".to_owned()), None, Some("alpha".to_owned())],
-                vec![
-                    Some("2".to_owned()),
-                    Some("mid".to_owned()),
-                    Some("beta".to_owned())
-                ],
-                vec![None, Some(String::new()), Some("gamma".to_owned())],
-                vec![Some("4".to_owned()), Some("ok".to_owned()), None],
-            ]
-        );
-        drop(connection);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn a_server_error_is_one_line() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            handshake(&mut stream);
-            read_query(&mut stream);
-            stream
-                .write_all(&message(
-                    b'E',
-                    b"SERROR\0C42P01\0Mno\nrelation\0Dthe\ndetail\0\0",
-                ))
-                .unwrap();
-            stream.write_all(&message(b'Z', b"I")).unwrap();
-            stream.flush().unwrap();
-        });
-        let mut connection = connect_local(port);
-        match connection.rows("SELECT 1") {
-            Err(Error::Server { code, message }) => {
-                assert_eq!(code, "42P01");
-                assert_eq!(message, "no relation: the detail");
-            }
-            other => panic!("{other:?}"),
-        }
-        drop(connection);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn a_failed_read_leaves_no_socket_to_use() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            handshake(&mut stream);
-        });
-        let mut connection = connect_local(port);
-        assert!(connection.socket() >= 0);
-        server.join().unwrap();
-        assert!(connection.rows("SELECT 1").is_err());
-        assert!(connection.socket() < 0);
-        assert!(!connection.tls_pending());
-    }
-
-    #[test]
-    fn copy_out_reads_buffered_and_streamed_chunks() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            handshake(&mut stream);
-            read_query(&mut stream);
-            stream.write_all(&message(b'H', &[0, 0, 0])).unwrap();
-            stream.write_all(&message(b'd', b"first\n")).unwrap();
-            stream.write_all(&message(b'd', b"second\n")).unwrap();
-            stream.write_all(&message(b'c', &[])).unwrap();
-            stream.write_all(&message(b'C', b"COPY 2\0")).unwrap();
-            stream.write_all(&message(b'Z', b"I")).unwrap();
-            stream.flush().unwrap();
-        });
-        let mut connection = connect_local(port);
-        let mut seen = Vec::new();
-        connection
-            .copy_out("COPY t TO STDOUT", |chunk| -> Result<(), Error> {
-                seen.push(chunk.to_vec());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(seen, vec![b"first\n".to_vec(), b"second\n".to_vec()]);
-        drop(connection);
-        server.join().unwrap();
-    }
-}

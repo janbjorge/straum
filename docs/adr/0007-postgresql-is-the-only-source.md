@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-22
+Status: Accepted 2026-11-10; revised 2026-12-28
 
 ## Context
 
@@ -44,9 +44,9 @@ The keys are `host`, `port`, `hostaddr` and
 `load_balance_hosts=disable`. `host` is the name or the socket
 directory that the DSN gives, so TLS and the password file check that
 name. `hostaddr` is the IP address that the first connection reached.
-An IPv6 link-local address gets no `hostaddr`: libpq gives it without
-its zone, and a connection to it needs the zone. `host` and
-`load_balance_hosts=disable` then keep the connection on its host.
+A Unix socket has none. libpq gives an IPv6 link-local address without
+its zone, and a connection to it needs the zone. So Straum does not
+reach a server at such an address.
 
 The snapshot, the slot, the watchdog and each reading of the WAL thus
 see one server. The keys hold for one start, so a second open, as in
@@ -98,8 +98,8 @@ parser for the physical stream (ADR-0008).
   `hostaddr` makes libpq name the address in the errors of a later
   connection, not the host name.
 - Straum can't clear a list of `hostaddr` values in the DSN. A start
-  whose first connection goes over a Unix socket or to a link-local
-  address then fails at its next connection.
+  whose first connection goes over a Unix socket then fails at its next
+  connection.
 - The build compiles libpq and OpenSSL from C, and stays static
   (ADR-0012). Straum owns only the protocol work on bytes: binary
   `COPY`, pgoutput and keepalives (ADR-0002). Each sign-in
@@ -116,11 +116,10 @@ parser for the physical stream (ADR-0008).
   code. `resolve_opens_no_connection` and
   `resolve_reads_the_string_then_the_password_file` fail when a release
   of libpq changes the order. Run them after each update of `pq-src`.
-- libpq keeps no SQLSTATE for a start that failed. So the retry for
-  PostgreSQL 16, without `transaction_timeout`, looks for the name of
-  that setting in libpq's error text (`crates/straum-pg/src/wire.rs`).
-  If the error text does not name the setting, Straum does not retry.
-  The error then does not say that the server is too old.
+- libpq keeps no SQLSTATE for a start that failed. PostgreSQL 16 has no
+  `transaction_timeout` and refuses a start that sets it. So Straum looks
+  for the name of that setting in libpq's error text, and says that the
+  server is too old (`crates/straum-pg/src/wire.rs`).
 - Each connection sends one `SET` of `DateStyle` and `TimeZone` after
   the start. That is one round trip more than Straum's own client,
   which sent them as startup settings. libpq sends `PGDATESTYLE` and
@@ -150,9 +149,9 @@ parser for the physical stream (ADR-0008).
   about a minute.
 - Start details that the design page once held. After the DSN, Straum
   adds the `host` and `port` of the first connection, and
-  `load_balance_hosts=disable`. It adds the address as `hostaddr` too,
-  unless that address is IPv6 link-local. With `--save-dir` the first
-  connection is that of `Source::origin`, else that of `Source::open`.
+  `load_balance_hosts=disable`. It adds the address as `hostaddr` too.
+  With `--save-dir` the first connection is that of `Source::origin`,
+  else that of `Source::open`.
 - When PostgreSQL makes no slot within the wait of the start,
   `slot_wait` names the open transactions and ends the session of the
   slot. `hold_tables` waits at most 5 s for each lock and names the
@@ -167,12 +166,11 @@ parser for the physical stream (ADR-0008).
   `--max-dim-rows`. A load hands rows over in batches of 8,192 rows or a
   quarter of `--max-stream-memory` bytes, and each width adds a batch on a
   thread of its own.
-- The stream thread counts the bytes and changes of a commit before it
-  queues it, and the writer subtracts them with no new scan. While the
-  tables load, only `--max-stream-memory` bounds the queue. From the first
-  `Stream::next` it holds at most 64 commits, 200,000 changes or
-  `--max-stream-memory` bytes, and an empty queue takes one commit of any
-  size. The thread confirms what it read every second, so the server does
+- The stream thread counts the bytes of a commit before it queues it,
+  and the writer subtracts them with no new scan. While the tables load,
+  `--max-stream-memory` bounds the queue. From the first `Stream::next` it
+  holds at most 64 MiB, or `--max-stream-memory` if that is less, and an
+  empty queue takes one commit of any size. The thread confirms what it read every second, so the server does
   not end the stream at `wal_sender_timeout`.
 - A DSN may list hosts, give a host name with several addresses or set
   `load_balance_hosts=random`. Straum keeps all connections of a start
@@ -182,10 +180,6 @@ parser for the physical stream (ADR-0008).
   that the DSN gives, so `verify-full` and the password file check that
   name. The other keys of the DSN stay, `target_session_attrs` among
   them, and Straum's four keys come last.
-- A Unix socket has no `hostaddr`, and an IPv6 link-local address gets
-  none, because libpq gives it without its zone. Such a connection stays
-  on its host and takes the first of its addresses that answers. Straum
-  cannot clear a list of `hostaddr` values in the DSN.
 - libpq writes the warning about a password file that others can read
   to stderr. Straum reads the keys through libpq before each connection,
   so the warning comes twice for each connection.
