@@ -115,11 +115,11 @@ fn an_answer_takes_its_bytes_while_they_are_free() {
 fn a_reservation_grows_with_its_body_and_is_trimmed_at_the_end() {
     let answer_bytes = Arc::new(Semaphore::new(10));
     let mut reservation = Reservation::new(&answer_bytes, 10);
-    assert!(reservation.hold(4, 0));
+    assert!(reservation.hold(4));
     assert_eq!(answer_bytes.available_permits(), 6);
-    assert!(reservation.hold(3, 0), "a smaller total takes no more");
+    assert!(reservation.hold(3), "a smaller total takes no more");
     assert_eq!(answer_bytes.available_permits(), 6);
-    assert!(reservation.hold(10, 0));
+    assert!(reservation.hold(10));
     assert_eq!(answer_bytes.available_permits(), 0);
     reservation.trim_to(2);
     assert_eq!(answer_bytes.available_permits(), 8);
@@ -136,14 +136,14 @@ fn a_reservation_refuses_bytes_that_others_hold() {
     let answer_bytes = Arc::new(Semaphore::new(10));
     let mut first = Reservation::new(&answer_bytes, 10);
     let mut second = Reservation::new(&answer_bytes, 10);
-    assert!(first.hold(6, 0));
-    assert!(!second.hold(5, 0));
-    assert!(second.hold(4, 0));
+    assert!(first.hold(6));
+    assert!(!second.hold(5));
+    assert!(second.hold(4));
     assert_eq!(answer_bytes.available_permits(), 0);
-    assert!(!first.hold(7, 0));
+    assert!(!first.hold(7));
     assert_eq!(answer_bytes.available_permits(), 0);
     drop(second);
-    assert!(first.hold(10, 0));
+    assert!(first.hold(10));
 }
 
 /// A body of many small values holds the bytes of its parse as well, and
@@ -180,9 +180,9 @@ fn two_having_asks_cannot_hold_more_than_the_budget() {
     let answer_bytes = Arc::new(Semaphore::new(1_000_000));
     let mut first = Reservation::new(&answer_bytes, 1_000_000);
     let mut second = Reservation::new(&answer_bytes, 1_000_000);
-    assert!(first.hold(600_000, RESERVATION_CHUNK));
-    assert!(!second.hold(600_000, RESERVATION_CHUNK));
-    assert!(second.hold(400_000, RESERVATION_CHUNK));
+    assert!(first.hold(600_000));
+    assert!(!second.hold(600_000));
+    assert!(second.hold(400_000));
     assert_eq!(answer_bytes.available_permits(), 0);
     let refused = |needs| AnswerError::Invalid(vec![AskError::GroupsPastBytes { needs }]);
     assert!(matches!(
@@ -245,12 +245,10 @@ fn answers_built_at_once_never_hold_more_than_the_budget() {
         builders.push(std::thread::spawn(move || {
             let mut reservation = Reservation::new(&answer_bytes, budget);
             start.wait();
-            let body = answer::write(&answered, budget, &mut |bytes| {
-                reservation.hold(bytes, RESERVATION_CHUNK)
-            });
+            let body = answer::write(&answered, budget, &mut |bytes| reservation.hold(bytes));
             // An answer that stops gives its bytes back at once, as
-            // the reply does; one that is built trims its chunk headroom
-            // and keeps its bytes till all are built.
+            // the reply does; one that is built keeps its bytes till all
+            // are built.
             if let Ok(written) = &body {
                 reservation.trim_to(written.len());
                 (body, Some(reservation))
@@ -343,82 +341,6 @@ fn an_answer_of_more_rows_is_refused_naming_them() {
         "the answer has 100001 rows, past the 100000 an ask may get; \
          narrow the ask: a shorter range, fewer keys or a filter"
     );
-}
-
-#[test]
-fn accept_picks_the_format_with_the_highest_weight() {
-    let cases = [
-        ("text/plain;q=0.1, application/json;q=0.9", JSON, JSON),
-        ("application/json;q=0.5, text/plain", TEXT, TEXT),
-        ("text/plain;q=0.8, application/json;q=0.8", TEXT, TEXT),
-        ("application/json;q=0.8, text/plain;q=0.8", JSON, JSON),
-        ("text/plain;q=nan, application/json", JSON, JSON),
-        ("text/plain;q=2, application/json", JSON, JSON),
-        ("text/plain;q=-1, application/json", JSON, JSON),
-        ("text/plain;q=bad, application/json", JSON, JSON),
-        ("text/plain;q=2", JSON, TEXT),
-        ("application/json;q=nan", JSON, TEXT),
-        ("text/plain;q=0, text/plain;q=0.5", TEXT, TEXT),
-    ];
-    for (accept, json_default, text_default) in cases {
-        let value = HeaderValue::from_static(accept);
-        assert_eq!(
-            Format::of(Some(&value), Format::Json).content_type(),
-            json_default,
-            "default json: {accept}"
-        );
-        assert_eq!(
-            Format::of(Some(&value), Format::Text).content_type(),
-            text_default,
-            "default text: {accept}"
-        );
-    }
-}
-
-#[test]
-fn reservation_hold_batches_chunks_caps_at_max_and_falls_back_on_tight_budget() {
-    let max_bytes = 2 * RESERVATION_CHUNK + 17;
-    let total_permits = max_bytes + 1_000;
-    let answer_bytes = Arc::new(Semaphore::new(total_permits));
-    let mut reservation = Reservation::new(&answer_bytes, max_bytes);
-    assert_eq!(answer_bytes.available_permits(), total_permits);
-    reservation.trim_to(10);
-    assert_eq!(answer_bytes.available_permits(), total_permits);
-
-    assert!(reservation.hold(1, RESERVATION_CHUNK));
-    assert_eq!(
-        answer_bytes.available_permits(),
-        total_permits - RESERVATION_CHUNK
-    );
-    assert!(reservation.hold(RESERVATION_CHUNK, RESERVATION_CHUNK));
-    assert_eq!(
-        answer_bytes.available_permits(),
-        total_permits - RESERVATION_CHUNK
-    );
-    assert!(reservation.hold(RESERVATION_CHUNK + 1, RESERVATION_CHUNK));
-    assert_eq!(
-        answer_bytes.available_permits(),
-        total_permits - 2 * RESERVATION_CHUNK
-    );
-    assert!(reservation.hold(max_bytes, RESERVATION_CHUNK));
-    assert_eq!(answer_bytes.available_permits(), 1_000);
-    assert!(!reservation.hold(max_bytes + 1, RESERVATION_CHUNK));
-    assert_eq!(answer_bytes.available_permits(), 1_000);
-
-    reservation.trim_to(100);
-    assert_eq!(answer_bytes.available_permits(), total_permits - 100);
-    reservation.trim_to(0);
-    assert_eq!(answer_bytes.available_permits(), total_permits);
-
-    let tight = Arc::new(Semaphore::new(1_000));
-    let mut exact = Reservation::new(&tight, 200_000);
-    assert!(exact.hold(600, RESERVATION_CHUNK));
-    assert_eq!(tight.available_permits(), 400);
-    assert!(exact.hold(1_000, RESERVATION_CHUNK));
-    assert_eq!(tight.available_permits(), 0);
-    assert!(!exact.hold(1_001, RESERVATION_CHUNK));
-    exact.trim_to(250);
-    assert_eq!(tight.available_permits(), 750);
 }
 
 struct FramedBody {

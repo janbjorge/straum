@@ -1,8 +1,9 @@
 //! The JSON around an ask: its query and the values for its `$n`
 //! parameters. `read` takes the bytes of a `POST /ask` body, parses them
-//! with `json.rs` and checks each field, collecting the errors it finds;
+//! with `serde_json` and checks each field, collecting the errors it finds;
 //! `routes.rs` then hands the query to the `ReadAsk` the binary gave.
-//! Fields Straum doesn't know are errors, never ignored.
+//! Fields Straum doesn't know are errors, never ignored. Of a field given
+//! twice, the last one counts.
 //!
 //! ```json
 //! {
@@ -18,9 +19,10 @@
 
 use std::fmt;
 
+use serde_json::Value;
 use straum_domain::{Literal, MAX_SCALE};
 
-use crate::json::{Json, JsonError, cut};
+use crate::json::cut;
 
 /// An ask as sent, before the `ReadAsk` reads its query.
 #[derive(Debug, PartialEq)]
@@ -37,7 +39,7 @@ pub(crate) struct ParameterIndex(pub(crate) usize);
 /// One thing wrong with an ask's body, naming the field it is in.
 #[derive(Debug)]
 pub(crate) enum BodyError {
-    Json(JsonError),
+    Json(serde_json::Error),
     NotAnObject {
         kind: &'static str,
     },
@@ -102,7 +104,7 @@ pub(crate) fn parse_bytes(body: &[u8]) -> usize {
         .iter()
         .filter(|byte| matches!(byte, b',' | b'[' | b'{'))
         .count();
-    values.saturating_mul(size_of::<Json>() + size_of::<Literal>())
+    values.saturating_mul(size_of::<Value>() + size_of::<Literal>())
 }
 
 /// The most errors a body keeps, and the most errors of the app that a
@@ -139,48 +141,58 @@ impl Errors {
 /// Reads an ask's body, or says its first [`MAX_ERRORS`] errors and how
 /// many more it has.
 pub(crate) fn read(body: &[u8]) -> Result<AskBody, Vec<BodyError>> {
-    let json = match Json::parse(body) {
+    let json = match serde_json::from_slice(body) {
         Ok(json) => json,
         Err(error) => return Err(vec![BodyError::Json(error)]),
     };
-    let Json::Object(fields) = json else {
-        let kind = json.kind();
+    let Value::Object(mut fields) = json else {
+        let kind = kind(&json);
         return Err(vec![BodyError::NotAnObject { kind }]);
     };
     let mut errors = Errors::default();
-    let mut query = None;
-    let mut parameters = Vec::new();
-    let mut saw_query = false;
-    for field in fields {
-        saw_query |= field.name == "query";
-        match (field.name.as_str(), field.value) {
-            ("query", Json::Text(text)) => query = Some(text),
-            ("query", other) => {
-                let kind = other.kind();
-                errors.push(BodyError::QueryNotText { kind });
-            }
-            ("parameters", Json::Array(items)) => {
-                parameters.reserve_exact(items.len());
-                read_parameters(&items, &mut parameters, &mut errors);
-            }
-            ("parameters", other) => {
-                let kind = other.kind();
-                errors.push(BodyError::ParametersNotArray { kind });
-            }
-            (other, _) => errors.push(BodyError::UnknownField(other.to_owned())),
+    let mut query = String::new();
+    match fields.remove("query") {
+        Some(Value::String(text)) => query = text,
+        Some(other) => {
+            let kind = kind(&other);
+            errors.push(BodyError::QueryNotText { kind });
         }
+        None => errors.push(BodyError::QueryMissing),
     }
-    if !saw_query {
-        errors.push(BodyError::QueryMissing);
+    let mut parameters = Vec::new();
+    match fields.remove("parameters") {
+        Some(Value::Array(items)) => read_parameters(items, &mut parameters, &mut errors),
+        Some(other) => {
+            let kind = kind(&other);
+            errors.push(BodyError::ParametersNotArray { kind });
+        }
+        None => {}
     }
-    match query {
-        Some(query) if errors.kept.is_empty() => Ok(AskBody { query, parameters }),
-        _ => Err(errors.into_list()),
+    for (name, _) in fields {
+        errors.push(BodyError::UnknownField(name));
+    }
+    if errors.kept.is_empty() {
+        Ok(AskBody { query, parameters })
+    } else {
+        Err(errors.into_list())
     }
 }
 
-fn read_parameters(items: &[Json], parameters: &mut Vec<Literal>, errors: &mut Errors) {
-    for (position, item) in items.iter().enumerate() {
+/// What the value is, for errors.
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn read_parameters(items: Vec<Value>, parameters: &mut Vec<Literal>, errors: &mut Errors) {
+    parameters.reserve_exact(items.len());
+    for (position, item) in items.into_iter().enumerate() {
         match literal(ParameterIndex(position), item) {
             Ok(literal) => parameters.push(literal),
             Err(error) => errors.push(error),
@@ -188,19 +200,18 @@ fn read_parameters(items: &[Json], parameters: &mut Vec<Literal>, errors: &mut E
     }
 }
 
-fn literal(index: ParameterIndex, value: &Json) -> Result<Literal, BodyError> {
+fn literal(index: ParameterIndex, value: Value) -> Result<Literal, BodyError> {
     match value {
-        Json::Int(integer) => Ok(Literal::Int(*integer)),
-        Json::Text(text) => Ok(Literal::Text(text.clone())),
-        Json::Bool(boolean) => Ok(Literal::Bool(*boolean)),
-        Json::Number(number) => exact(number).ok_or_else(|| BodyError::NumberTooLong {
+        Value::String(text) => Ok(Literal::Text(text)),
+        Value::Bool(boolean) => Ok(Literal::Bool(boolean)),
+        Value::Number(number) => exact(number.as_str()).ok_or_else(|| BodyError::NumberTooLong {
             index,
-            number: number.clone(),
+            number: number.to_string(),
         }),
         // `= NULL` matches nothing in SQL, so it can only be a mistake.
         other => Err(BodyError::ParameterType {
             index,
-            kind: other.kind(),
+            kind: kind(&other),
         }),
     }
 }
@@ -284,7 +295,7 @@ mod tests {
             }
         );
         assert_eq!(
-            read_str(r#"{"query": "SELECT"}"#),
+            read_str(r#"{"query": "FIRST", "query": "SELECT"}"#),
             AskBody {
                 query: "SELECT".to_owned(),
                 parameters: Vec::new()
@@ -360,7 +371,7 @@ mod tests {
     #[test]
     fn parse_bytes_grow_with_the_values() {
         let body = nulls(1000);
-        assert!(parse_bytes(body.as_bytes()) >= 1000 * size_of::<Json>());
+        assert!(parse_bytes(body.as_bytes()) >= 1000 * size_of::<Value>());
     }
 
     #[test]
@@ -406,7 +417,7 @@ mod tests {
             (
                 r#"{"query": 1, "parameters": {}, "fact": "trips"}"#,
                 vec![
-                    r#""query" must be a string, not an integer"#,
+                    r#""query" must be a string, not a number"#,
                     r#""parameters" must be an array, not an object"#,
                     r#"unknown field "fact""#,
                 ],

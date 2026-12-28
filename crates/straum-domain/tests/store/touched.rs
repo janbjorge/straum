@@ -138,7 +138,10 @@ fn check_since(store: &Store, kept: &VecDeque<Kept>, index: usize, ask: &Ask, se
         }
         // A feed has the rows of a whole answer, and runs the whole ask
         // when the part fails.
-        let (Ok(then), Ok(part)) = (then, store.ask_spans(ask, &spans, None)) else {
+        let (Ok(then), Ok(part)) = (
+            then,
+            store.ask_spans_within(ask, &spans, None, &mut |_| true),
+        ) else {
             continue;
         };
         let merged = merged(then, &part.answer, &spans);

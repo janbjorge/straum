@@ -209,8 +209,8 @@ An ask enters through `routes.rs` in `straum-http`. It reads at most 1 MiB
 of body, then takes a turn, one per core, or is 503 busy when none is
 free. It holds the turn until it writes its answer. So asks cannot queue
 on the read lock without end and keep the writer from it. `GET /views`,
-`GET /llms.txt` and `GET /` take one of 2 other turns. Subscriptions hold
-at most half of the turns ([A subscription](#a-subscription)).
+`GET /llms.txt` and `GET /` take a turn too. Subscriptions hold at most
+half of the turns ([A subscription](#a-subscription)).
 
 On a blocking thread the handler parses the query with its parameters.
 `App::ask_window_within` takes the read lock and checks the ask against
@@ -283,13 +283,9 @@ and sends each client a `patch`. The rows are unique and sorted by row key,
 so one pass over two lists finds each change.
 
 A client that did not read the last event keeps its state, and its next
-patch starts from there. A client may have no room for 30 s in a row
-(`STALL_LIMIT`) and read no part of an event in that time. Then it gets an
-`error` event and leaves. The body gives hyper each event in parts of
-64 KiB, so a
-slow reader of a long event stays. Every 15 s with no new commit the task
-sends an `as_of` event. An error of a later run ends each client with an
-`error` event.
+patch starts from there. Every 15 s with no new commit the task sends an
+`as_of` event. An error of a later run ends each client with an `error`
+event.
 
 Subscriptions may hold half of the turns, rounded down and at least one,
 and half of the bytes that answers may hold. Each state holds its bytes in

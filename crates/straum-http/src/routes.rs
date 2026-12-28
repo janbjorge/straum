@@ -140,7 +140,7 @@ pub(crate) async fn handle(
         definitions,
         hosts,
         max_answer_rows,
-        metadata_turns,
+        turns,
         health_only,
         ..
     } = &*served;
@@ -173,11 +173,11 @@ pub(crate) async fn handle(
             let writing = Writing::for_ask(accept, *max_answer_rows);
             subscribe::post(body, sent_as, &served, writing, ends).await
         }
-        (_, "/") => llms::root(method, accept, app, metadata_turns).await,
+        (_, "/") => llms::root(method, accept, app, turns).await,
         (&Method::GET, "/livez") => {
             respond_bytes(StatusCode::OK, TEXT, Bytes::from_static(b"live\n"))
         }
-        (&Method::GET, "/llms.txt") => llms::get(app, metadata_turns).await,
+        (&Method::GET, "/llms.txt") => llms::get(app, turns).await,
         (&Method::GET, "/openapi.json") => {
             respond_bytes(StatusCode::OK, JSON, Bytes::from_static(OPENAPI.as_bytes()))
         }
@@ -185,7 +185,7 @@ pub(crate) async fn handle(
         (&Method::GET, "/status") => get_status(app, Format::of(accept, Format::Text)),
         (&Method::GET, "/views") => {
             let format = Format::of(accept, Format::Text);
-            read_off_async(app, metadata_turns, format, get_views).await
+            read_off_async(app, turns, format, get_views).await
         }
         (_, "/ask" | "/subscribe") => not_allowed("POST"),
         (_, "/livez" | "/llms.txt" | "/openapi.json" | "/readyz" | "/status" | "/views") => {
@@ -218,12 +218,6 @@ fn busy(format: Format) -> Reply {
     format.errors(StatusCode::SERVICE_UNAVAILABLE, &[BUSY])
 }
 
-/// The reply when every turn to read the views is taken.
-fn busy_reading_views(format: Format) -> Reply {
-    let error = "busy: every turn to read the views is taken; read again shortly";
-    format.errors(StatusCode::SERVICE_UNAVAILABLE, &[error])
-}
-
 /// The most bytes one answer may hold: all of `budget`, but at most the
 /// `u32` that one take of permits counts.
 pub(crate) fn one_answer_bytes(budget: usize) -> usize {
@@ -240,12 +234,9 @@ fn take_bytes(answer_bytes: &Arc<Semaphore>, count: usize) -> Option<OwnedSemaph
     Arc::clone(answer_bytes).try_acquire_many_owned(count).ok()
 }
 
-/// How many bytes `Reservation::hold` takes at once to reduce semaphore ops.
-pub(crate) const RESERVATION_CHUNK: usize = 64 * 1024;
-
-/// The bytes of the budget that one answer holds: the writer takes more in
-/// chunks as the body grows, so no answer builds beyond the bytes it holds,
-/// and `trim_to` gives back what the finished body does not need.
+/// The bytes of the budget that one answer holds: the writer takes more as
+/// the body grows, so no answer builds beyond the bytes it holds, and
+/// `trim_to` gives back what the finished body does not need.
 struct Reservation {
     permit: Option<OwnedSemaphorePermit>,
     answer_bytes: Arc<Semaphore>,
@@ -275,11 +266,9 @@ impl Reservation {
         }
     }
 
-    /// Holds `total` bytes in all, taking in chunks of `chunk` bytes up to
-    /// `max_bytes` and falling back to the exact bytes needed; a `chunk` of 0
-    /// takes the exact bytes. `false` when they are not free or past
+    /// Holds `total` bytes in all. `false` when they are not free or past
     /// `max_bytes`. A reservation never gives back here.
-    fn hold(&mut self, total: usize, chunk: usize) -> bool {
+    fn hold(&mut self, total: usize) -> bool {
         let held = self.held();
         if total <= held {
             return true;
@@ -287,16 +276,7 @@ impl Reservation {
         if total > self.max_bytes {
             return false;
         }
-        let need = total - held;
-        let chunk = need.max(chunk.min(self.max_bytes - held));
-        let taken = take_bytes(&self.answer_bytes, chunk).or_else(|| {
-            if chunk > need {
-                take_bytes(&self.answer_bytes, need)
-            } else {
-                None
-            }
-        });
-        let Some(more) = taken else {
+        let Some(more) = take_bytes(&self.answer_bytes, total - held) else {
             return false;
         };
         self.merge(more);
@@ -336,7 +316,7 @@ impl AsRef<[u8]> for Unread {
 /// else the bytes that it needs in all.
 fn hold_parse(bytes: &mut Reservation, body: &[u8]) -> Result<(), usize> {
     let total = body.len().saturating_add(ask::parse_bytes(body));
-    if bytes.hold(total, 0) {
+    if bytes.hold(total) {
         Ok(())
     } else {
         Err(total)
@@ -361,16 +341,15 @@ fn no_ask_bytes(format: Format, count: usize, max_bytes: usize) -> Reply {
 }
 
 /// A route that reads the views, `GET /views` or the text of `llms.rs`, on a
-/// blocking thread, holding one of `metadata_turns` till it is done. These
-/// turns are not those of the asks, so neither starves the other.
+/// blocking thread, holding one of the `turns` of the asks till it is done.
 pub(crate) async fn read_off_async(
     app: &App,
-    metadata_turns: &Arc<Semaphore>,
+    turns: &Arc<Semaphore>,
     format: Format,
     read: fn(&App, Format) -> Reply,
 ) -> Reply {
-    let Some(turn) = take_turn(metadata_turns) else {
-        return busy_reading_views(format);
+    let Some(turn) = take_turn(turns) else {
+        return busy(format);
     };
     let app = app.clone();
     // The views are read under the store's lock, which a long ask or a
@@ -511,10 +490,6 @@ async fn read_ask<Done: Send + 'static>(
             lines,
         };
         let asked = parsed.map_err(bad_request)?;
-        let range_errors = answer::range_errors(&asked);
-        if !range_errors.is_empty() {
-            return Err(bad_request(lines(&range_errors)));
-        }
         run(&served, asked, parsing.elapsed())
     })
     .await;
@@ -557,7 +532,7 @@ where
         if total > MAX_ASK_BYTES {
             return Err(BodyStopped::TooBig);
         }
-        if !bytes.hold(total, 0) {
+        if !bytes.hold(total) {
             return Err(BodyStopped::NoBytes(total));
         }
         whole.extend_from_slice(&data);
@@ -802,7 +777,7 @@ fn every_row(
     let window = answer_window(max_rows);
     // The partials of an ask with HAVING take bytes of the budget as
     // they grow, and keep them till the answer is built.
-    let mut hold = |bytes: usize| taken.hold(bytes, RESERVATION_CHUNK);
+    let mut hold = |bytes: usize| taken.hold(bytes);
     let answered = (app.ask_window_within(asked, window, &mut hold))
         .map_err(|error| past_partials(error, max_bytes))?;
     within_answer_rows(answered.cut, max_rows)?;
@@ -849,13 +824,10 @@ fn answer_timed(
     let answered = read(&mut reservation)?;
     let written_from = Instant::now();
     let body = match format {
-        Format::Json => answer::write(&answered, max_bytes, &mut |bytes| {
-            reservation.hold(bytes, RESERVATION_CHUNK)
-        })?,
-        Format::Text => answer::table(&answered, max_bytes, &mut |bytes| {
-            reservation.hold(bytes, RESERVATION_CHUNK)
-        })?
-        .into_bytes(),
+        Format::Json => answer::write(&answered, max_bytes, &mut |bytes| reservation.hold(bytes))?,
+        Format::Text => {
+            answer::table(&answered, max_bytes, &mut |bytes| reservation.hold(bytes))?.into_bytes()
+        }
     };
     let write_time = written_from.elapsed();
     reservation.trim_to(body.len());

@@ -1,6 +1,6 @@
 # ADR-0022: A subscription pushes the changes of an answer
 
-Status: Accepted 2026-11-30; revised 2026-12-20
+Status: Accepted 2026-11-30; revised 2026-12-27
 
 ## Context
 
@@ -35,10 +35,9 @@ so a client uses `fetch`. There is no GET route.
 
 The route runs the first ask before it sends the 200. An error at that point
 has the status that `POST /ask` gives. Later errors are `error` events. The
-route refuses a range that jiff cannot write before it takes a turn of the
-subscriptions, as `POST /ask` does. The spec check is part of the ask, so it
-cannot come before that turn. While all of these turns are in use, an ask
-that the spec refuses receives 503 `busy`, and not 400.
+spec check is part of the ask, so it cannot come before the turn of the
+subscriptions. While all of these turns are in use, an ask that the spec
+refuses receives 503 `busy`, and not 400.
 
 A feed in `straum-http` serves all subscriptions with an equal ask. Its task
 keeps the subscription state of each client. It repeats these steps:
@@ -125,14 +124,9 @@ the run, and it keeps its state. Its next patch starts from that state. After
 a reconnect, the client receives a `rows` event. Straum does not use
 `Last-Event-ID`, because it has no log.
 
-A client that does not read holds the feed at its old state: each run reads
-from the oldest state of a client. So Straum ends a client that has had no
-room in its channel for 30 s in a row, and read no part of an event in that
-time. The task sends it an `error` event and drops it. Room again resets the
-time, and so does each part that the client reads. The body gives hyper an
-event in parts of 64 KiB. So a client that reads a long event slowly is not
-ended. The next run then reads from the oldest state of a client that reads.
-Until 2026-12-20 no limit ended such a client before its connection deadline.
+A client that does not read keeps its old state until its connection
+deadline, 5 minutes after the connection opened. From 2026-12-20 to
+2026-12-27 a limit of 30 s ended such a client earlier.
 
 The deadline of the connection and a stop both end a subscription. The service
 function gives the feed the stop signal and the deadline of each connection.

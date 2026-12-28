@@ -46,7 +46,7 @@ the ring, or after the applied LSN, also runs the ask in full.
 An ask by the time, `bucket` or `buckets()`, with both ends gives
 `Since::Part`. A span is the bucket of the rows of the ask around a
 touched bucket, in the range. `Store::spans` merges the spans that meet.
-`Store::ask_spans` runs the ask on each span, as `ask_window` does, and
+`Store::ask_spans_within` runs the ask on each span, as `ask_window` does, and
 sorts the rows by row key. An error, a window that cuts the rows, or more
 than 16 spans run the ask in full.
 

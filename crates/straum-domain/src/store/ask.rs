@@ -144,18 +144,8 @@ impl Store {
 
     /// The rows of the answer to `ask` whose time is in `spans`, as
     /// [`Store::spans`] gives them, sorted by row key: an ask of each
-    /// span, cut to `window`. The cut adds up the cuts of the spans.
-    pub fn ask_spans(
-        &self,
-        ask: &Ask,
-        spans: &[Range<i64>],
-        window: Option<Window>,
-    ) -> Result<WindowAnswer, Vec<AskError>> {
-        self.ask_spans_within(ask, spans, window, &mut |_| true)
-    }
-
-    /// As [`Store::ask_spans`], with the `hold` of [`Store::ask_window_within`]
-    /// for each span.
+    /// span, cut to `window`, with the `hold` of
+    /// [`Store::ask_window_within`]. The cut adds up the cuts of the spans.
     pub fn ask_spans_within(
         &self,
         ask: &Ask,

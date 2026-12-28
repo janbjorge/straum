@@ -358,19 +358,17 @@ impl<S: Source> Writer<S> {
         };
         // The store decodes only after `serve` accepts the header.
         let reason = match serve(&save, &origin, clock, *every) {
-            Ok(age) => {
-                if let Some(opened) = checked_at.checked_sub(age) {
-                    match saved.store(spec) {
-                        Ok(store) => return Ok(Some((store, save, opened))),
-                        Err(error) => {
-                            (self.report)(&format!("cannot use the save file: {error}"));
-                            Reason::NoFile
-                        }
-                    }
-                } else {
-                    Reason::Uptime
+            Ok(age) => match saved.store(spec) {
+                Ok(store) => {
+                    let opened = checked_at.checked_sub(age);
+                    let opened = opened.expect("an Instant can lie before the host started");
+                    return Ok(Some((store, save, opened)));
                 }
-            }
+                Err(error) => {
+                    (self.report)(&format!("cannot use the save file: {error}"));
+                    Reason::NoFile
+                }
+            },
             Err(reason) => reason,
         };
         (self.report)(&format!("loads each table in full: {reason}"));

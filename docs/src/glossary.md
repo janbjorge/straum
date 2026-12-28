@@ -202,8 +202,6 @@ over the guide and this glossary.
 - **Ask turn** (`turns`): a permit to read the store, one for each core.
   With none free, an ask gets 503 busy and a feed skips a run
   ([Answering an ask](design.md#answering-an-ask)). Also "turn".
-- **View turn** (`metadata_turns`): a permit to read the views, 2 in all;
-  `GET /views`, `GET /llms.txt` and `GET /` take one.
 - **Touched** (`Touched`): the buckets of a view that a commit changed, or
   all of it. A feed skips an ask that no commit touched
   ([The store](design.md#the-store)).

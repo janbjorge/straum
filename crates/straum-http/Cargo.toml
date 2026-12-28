@@ -14,9 +14,7 @@ hyper = { version = "1.12.0", default-features = false, features = ["server", "h
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server", "http1"] }
 # RFC 3339 formatting of as_of, which std lacks.
 jiff = { version = "1.0.2", default-features = false, features = ["std"] }
-# A Visitor that rejects duplicate keys in an ask.
-serde = { version = "1.0.229", default-features = false, features = ["std"] }
-# The JSON parser behind that Visitor; arbitrary_precision hands a number
+# The JSON parser of an ask; arbitrary_precision hands a number
 # over as written, so a HAVING value like 20.5 stays exact.
 serde_json = { version = "1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
 # The one async runtime (ADR-0002); sync for the Semaphore that bounds

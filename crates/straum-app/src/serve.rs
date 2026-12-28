@@ -46,8 +46,6 @@ pub enum Reason {
     Ahead,
     /// The save is as old as the reload interval, or older.
     Old,
-    /// The save is older than the monotonic clock of this host.
-    Uptime,
 }
 
 /// The first field of the five that is not the same in `was` and
@@ -100,7 +98,6 @@ impl fmt::Display for Reason {
             Reason::Schema => "a spec table, column or type is not as saved",
             Reason::Ahead => "the saved snapshot time is after the clock of the server",
             Reason::Old => "the saved snapshot is as old as the reload interval or older",
-            Reason::Uptime => "the saved snapshot is older than the time since this host started",
         })
     }
 }
@@ -218,7 +215,6 @@ mod tests {
             Reason::Schema,
             Reason::Ahead,
             Reason::Old,
-            Reason::Uptime,
         ];
         let texts: std::collections::BTreeSet<String> =
             reasons.iter().map(ToString::to_string).collect();

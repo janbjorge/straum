@@ -31,9 +31,8 @@ fn on_loopback_any_other_name_is_misdirected() {
     let reply = livez(server.address, "evil.example:{port}");
     let port = server.address.port();
     let body = format!(
-        "Straum on {} answers Host localhost:{port}, 127.0.0.1:{port} or \
-         [::1]:{port}, not \"evil.example:{port}\"\n",
-        server.address
+        "Straum answers Host localhost:{port}, 127.0.0.1:{port} or \
+         [::1]:{port}, not \"evil.example:{port}\"\n"
     );
     assert_eq!((reply.status, reply.body), (421, body));
     server.stop();

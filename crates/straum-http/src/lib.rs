@@ -8,7 +8,7 @@
 //! `events.rs` holds the body of a
 //! reply that does not end at once, and `routes/subscribe.rs` sends the
 //! events of a subscription through it. `ask.rs` reads an ask; `json.rs`
-//! parses JSON for it and writes the strings and nulls of every reply;
+//! writes the strings and nulls of every reply;
 //! `time.rs` writes times as RFC 3339.
 //!
 //! A request gets 421 when its `Host` is none of the names that `serve`
@@ -222,11 +222,6 @@ pub struct AskSyntax {
     pub describe: DescribeAskError,
 }
 
-/// How many reads of the views are in flight at most: `GET /views`, and the
-/// text of `GET /llms.txt` and `GET /`. They take turns of their own, so
-/// that they neither wait for the asks nor keep them waiting.
-const METADATA_TURNS: usize = 2;
-
 /// What every request is answered from: the app, the syntax its asks are
 /// read in, each view's definition, the hosts it answers to, the most
 /// rows an ask may get, and the turns to read the store.
@@ -241,9 +236,6 @@ struct Served {
     /// done, so asks without end can't keep the writer from the store's
     /// lock, which a waiting writer would hold every new reader behind.
     turns: Arc<Semaphore>,
-    /// `METADATA_TURNS`: the turns of the reads of the views, `GET /views`
-    /// and the text of `GET /llms.txt` and `GET /`. Asks do not use them.
-    metadata_turns: Arc<Semaphore>,
     /// One per byte of [`ServeLimits::max_answer_bytes`]: an answer takes
     /// one per byte of its body as the writer builds it, and holds them
     /// until hyper sends the last byte, and an ask one per byte of its
@@ -270,7 +262,6 @@ impl Served {
             hosts,
             max_answer_rows: self.max_answer_rows,
             turns: Arc::clone(&self.turns),
-            metadata_turns: Arc::clone(&self.metadata_turns),
             answer_bytes: Arc::clone(&self.answer_bytes),
             max_answer_bytes: self.max_answer_bytes,
             health_only: true,
@@ -310,7 +301,6 @@ pub async fn serve(
         hosts,
         max_answer_rows: limits.max_answer_rows,
         turns: Arc::new(Semaphore::new(cores)),
-        metadata_turns: Arc::new(Semaphore::new(METADATA_TURNS)),
         answer_bytes: Arc::new(Semaphore::new(max_answer_bytes)),
         max_answer_bytes: routes::one_answer_bytes(max_answer_bytes),
         health_only: false,
@@ -449,17 +439,11 @@ fn to_tokio(listener: net::TcpListener) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-/// What Straum exits with on a signal after the stop began: 0, as a
-/// clean stop. No save runs at a stop.
-const LATE_SIGNAL_EXIT: i32 = 0;
-
 /// Serves `app` on `listeners` on a tokio runtime of its own until SIGTERM,
 /// SIGINT or SIGHUP, then finishes the requests in flight, for at most
-/// [`DRAIN_DEADLINE`], and returns; a second signal returns at once. A
-/// signal after the return ends the process at once with
-/// [`LATE_SIGNAL_EXIT`]. The caller stays synchronous, since only
-/// this crate runs tokio (ADR-0002). `stopping` runs when the first signal
-/// arrives; `named_hosts` and `limits` as for [`serve`].
+/// [`DRAIN_DEADLINE`], and returns; a second signal returns at once. The
+/// caller stays synchronous, since only this crate runs tokio (ADR-0002).
+/// `stopping` runs when the first signal arrives; `named_hosts` and `limits` as for [`serve`].
 pub fn serve_until_signal(
     listeners: Listeners,
     app: App,
@@ -498,23 +482,8 @@ pub fn serve_until_signal(
         second.await;
         Ok(())
     }));
-    // The caller stops now, with no save. New streams hear only the
-    // signals that come from here on. The runtime stays on a thread of
-    // its own, to hear them.
-    let last = {
-        let _entered = runtime.enter();
-        stop_signals()
-    };
-    match last {
-        Ok(mut last) if result.is_ok() => {
-            thread::spawn(move || {
-                runtime.block_on(either_signal(&mut last));
-                std::process::exit(LATE_SIGNAL_EXIT);
-            });
-        }
-        // An answer still running on a blocking thread is not waited for.
-        _ => runtime.shutdown_background(),
-    }
+    // An answer still running on a blocking thread is not waited for.
+    runtime.shutdown_background();
     result
 }
 

@@ -30,9 +30,7 @@
 //! - `end`: `{}`, when Straum stops or the connection is at its deadline.
 //!   The body ends after it.
 
-use std::fmt::{self, Write};
 use std::future::{Future, poll_fn};
-use std::hash::{DefaultHasher, Hasher};
 use std::mem;
 use std::ops::Range;
 use std::panic;
@@ -51,8 +49,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::{
-    BUSY, RESERVATION_CHUNK, Refusal, Reply, Reservation, Unwritten, Writing, answer_window,
-    every_row, one_answer_bytes, past_partials, read_ask, refusal, take_turn, within_answer_rows,
+    BUSY, Refusal, Reply, Reservation, Unwritten, Writing, answer_window, every_row,
+    one_answer_bytes, past_partials, read_ask, refusal, take_turn, within_answer_rows,
 };
 use crate::answer::{self, RowWriter};
 use crate::events::{self, Events, Sender};
@@ -69,20 +67,6 @@ use patch::{
 /// How long the task waits before it reads the applied LSN again. A bench
 /// sets the final value.
 const GAP: Duration = Duration::from_millis(250);
-
-/// How long a client may have no room for an event, and read no part
-/// of an event, with no break, before the feed ends it. A client that
-/// does not read holds the feed at its old rows, which each run reads
-/// from. A test sets the time by the argument of `prune`.
-const STALL_LIMIT: Duration = Duration::from_secs(30);
-
-/// The data of the `error` event of a client that stalled, as JSON.
-fn stalled_error() -> String {
-    format!(
-        "\"the client did not read an event for {} s\"",
-        STALL_LIMIT.as_secs()
-    )
-}
 
 /// How often the task sends an `as_of` event.
 const AS_OF_EVERY: Duration = Duration::from_secs(15);
@@ -129,23 +113,16 @@ impl Shares {
 
     /// Whether a feed runs `ask`. A subscriber that joins it adds no run.
     fn runs(&self, ask: &Ask) -> bool {
-        let hash = ask_hash(ask);
-        for feed in lock(&self.feeds).iter() {
-            if feed.hash == hash && feed.ask == *ask {
-                return true;
-            }
-        }
-        false
+        lock(&self.feeds).iter().any(|feed| feed.ask == *ask)
     }
 
     /// Adds the client of `sender`, whose first ask gave `state`, to the
     /// feed of `ask`. With no such feed, it starts one, which the caller
     /// runs.
     fn join(&self, ask: Ask, state: State, sender: Sender, deadline: Instant) -> Joined {
-        let hash = ask_hash(&ask);
         let mut feeds = lock(&self.feeds);
         for feed in feeds.iter() {
-            if feed.hash != hash || feed.ask != ask {
+            if feed.ask != ask {
                 continue;
             }
             let mut joins = lock(&feed.joins);
@@ -160,7 +137,6 @@ impl Shares {
                 sender,
                 has,
                 deadline,
-                stalled_since: None,
             });
             return Joined::Feed;
         }
@@ -171,7 +147,6 @@ impl Shares {
         };
         let feed = Arc::new(Feed {
             ask,
-            hash,
             joins: Mutex::new(joins),
         });
         feeds.push(Arc::clone(&feed));
@@ -183,26 +158,9 @@ impl Shares {
             sender,
             has,
             deadline,
-            stalled_since: None,
         };
         Joined::New(listed, first)
     }
-}
-
-/// A hash of `ask`.
-fn ask_hash(ask: &Ask) -> u64 {
-    // The derived Debug text of equal asks is equal. It feeds the hasher
-    // straight, so the hash costs no copy.
-    struct Feeding(DefaultHasher);
-    impl fmt::Write for Feeding {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            self.0.write(text.as_bytes());
-            Ok(())
-        }
-    }
-    let mut feeding = Feeding(DefaultHasher::new());
-    let _ = write!(feeding, "{ask:?}");
-    feeding.0.finish()
 }
 
 /// The lock of `mutex`. No code panics while it holds one of these
@@ -234,8 +192,6 @@ fn take_turns(shares: &Shares, ask_turns: &Arc<Semaphore>) -> Option<Turns> {
 /// `Accept`, which only picks the form of a refusal before the 200.
 pub(crate) struct Feed {
     ask: Ask,
-    /// [`ask_hash`] of `ask`: unequal hashes make unequal asks.
-    hash: u64,
     joins: Mutex<Joins>,
 }
 
@@ -309,26 +265,9 @@ struct Subscriber {
     has: Arc<State>,
     /// The deadline of the connection.
     deadline: Instant,
-    /// When the client first had no room in a row, if it has none
-    /// now. Room again clears it.
-    stalled_since: Option<Instant>,
 }
 
 impl Subscriber {
-    /// Whether the client has had no room since [`STALL_LIMIT`] before
-    /// `now`, with no break, and read no part of an event in that time.
-    /// A call that finds room clears the time.
-    fn stalled(&mut self, now: Instant) -> bool {
-        if self.sender.has_room() {
-            self.stalled_since = None;
-            return false;
-        }
-        let since = *self.stalled_since.get_or_insert(now);
-        // A client that reads a long event slowly still reads.
-        let since = since.max(self.sender.read_at());
-        now.saturating_duration_since(since) >= STALL_LIMIT
-    }
-
     /// Sends the last event, `end` or `error`, from a task of its own,
     /// which waits for room in the channel. So a client that does not
     /// read holds up no other client.
@@ -562,7 +501,7 @@ fn run(
     let budget = Budget::new(&shares.bytes, &served.answer_bytes, shares.max_bytes);
     let mut taken = Reservation::new(&served.answer_bytes, shares.max_bytes);
     let window = answer_window(max_rows);
-    let mut hold = |bytes: usize| taken.hold(bytes, RESERVATION_CHUNK);
+    let mut hold = |bytes: usize| taken.hold(bytes);
     let read = (served.app)
         .ask_since_within(ask, window, since, &mut hold)
         .map_err(|error| past_partials(error, shares.max_bytes));
@@ -605,10 +544,8 @@ fn send_as_of(status: &Status, subscribers: &[Subscriber]) {
     }
 }
 
-/// Drops clients that hung up, ends clients at their connection
-/// deadline in place, and ends with an `error` event each client that
-/// has had no room for [`STALL_LIMIT`] in a row, so that it holds the
-/// feed at its old rows no longer.
+/// Drops clients that hung up, and ends clients at their connection
+/// deadline in place.
 fn prune(subscribers: &mut Vec<Subscriber>, now: Instant) {
     subscribers.retain(|subscriber| !subscriber.sender.is_closed());
     let mut index = 0;
@@ -616,9 +553,6 @@ fn prune(subscribers: &mut Vec<Subscriber>, now: Instant) {
         if now >= subscribers[index].deadline {
             let expired = subscribers.swap_remove(index);
             expired.finish(Event::End, "{}");
-        } else if subscribers[index].stalled(now) {
-            let stalled = subscribers.swap_remove(index);
-            stalled.finish(Event::Error, &stalled_error());
         } else {
             index += 1;
         }
@@ -636,9 +570,8 @@ pub(super) async fn post(
 ) -> Reply {
     let Writing { format, max_rows } = writing;
     let run = move |served: &Served, asked: Ask, _| {
-        // As in `POST /ask`, a range that jiff cannot write gets 400 before a
-        // full share gets 503. The spec check is part of the ask, which needs
-        // a turn of the share, so it cannot come first (ADR-0022).
+        // The spec check is part of the ask, which needs a turn of the share,
+        // so a full share refuses with 503 before it (ADR-0022).
         let shares = &served.subscriptions;
         // A client of the ask of a feed adds no run, so it takes no turn of
         // the share.

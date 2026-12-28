@@ -184,6 +184,7 @@ fn accept_picks_the_format_and_each_route_its_default() {
         (Some("text/plain"), text, text),
         (Some("text/plain;q=0.1, application/json;q=0.9"), json, json),
         (Some("text/html"), json, text),
+        (Some("*/*"), json, text),
         (None, json, text),
     ] {
         let got = content_type(server.address, "POST", "/ask", accept);
@@ -326,7 +327,7 @@ fn rows_off_the_day_grid_or_at_a_width_not_kept_are_refused() {
 }
 
 /// Asks the view can't answer, each with the errors its reply holds.
-fn unanswerable() -> [(String, &'static str); 6] {
+fn unanswerable() -> [(String, &'static str); 5] {
     [
         (
             ask(
@@ -374,10 +375,6 @@ fn unanswerable() -> [(String, &'static str); 6] {
         (
             first_hour().replace('}', r#", "limit": 1}"#),
             r#"{"errors":["unknown field \"limit\""]}"#,
-        ),
-        (
-            r#"{"query": "SELECT", "query": "SELECT"}"#.to_owned(),
-            r#"{"errors":["key \"query\" given twice at line 1 column 27"]}"#,
         ),
     ]
 }
@@ -475,18 +472,16 @@ fn a_body_of_many_errors_gets_a_short_reply() {
     server.stop();
 }
 
-/// A body may hold one token of almost 1 MiB: a number, a field name, or
-/// a key given twice. Each error said its token whole, so the reply was
-/// as large as the body, and no budget counted its bytes.
+/// A body may hold one token of almost 1 MiB: a number or a field name.
+/// Each error said its token whole, so the reply was as large as the
+/// body, and no budget counted its bytes.
 #[test]
 fn an_error_does_not_repeat_a_long_token() {
     let server = serve(writer().app().clone());
     let digits = "1".repeat((1 << 20) - 64);
-    let key = "k".repeat((1 << 19) - 64);
     let bodies = [
         format!(r#"{{"query": "SELECT", "parameters": [{digits}]}}"#),
         format!(r#"{{"query": "SELECT", "{digits}": 1}}"#),
-        format!(r#"{{"{key}": 1, "{key}": 1}}"#),
     ];
     let mut sizes = Vec::new();
     for body in &bodies {
@@ -656,11 +651,6 @@ fn read_every_trip(_: &str, _: &[Literal]) -> Result<Ask, Vec<QueryError>> {
     Ok(trips_from(JAN_1))
 }
 
-#[expect(clippy::unnecessary_wraps, reason = "a ReadAsk returns a Result")]
-fn read_past_jiff(_: &str, _: &[Literal]) -> Result<Ask, Vec<QueryError>> {
-    Ok(trips_from(i64::MIN))
-}
-
 /// Reads every ask as all trips, taking a second as a long ask does.
 #[expect(clippy::unnecessary_wraps, reason = "a ReadAsk returns a Result")]
 fn read_slowly(_: &str, _: &[Literal]) -> Result<Ask, Vec<QueryError>> {
@@ -694,8 +684,8 @@ fn reading_asks_leaves_the_health_routes_free() {
 }
 
 /// One ask read on each core takes every turn to read the store: one
-/// more ask, or a view's rows, is refused 503, and once a turn is free
-/// each is answered.
+/// more ask, a view's rows or the views are refused 503, and once a turn
+/// is free each is answered.
 #[test]
 fn an_ask_past_one_per_core_is_refused_until_a_turn_is_free() {
     let writer = loaded();
@@ -712,39 +702,17 @@ fn an_ask_past_one_per_core_is_refused_until_a_turn_is_free() {
     let refused = call(address, "POST", "/ask", ANY_QUERY);
     let busy = r#"{"errors":["busy: every core is answering an ask; ask again shortly"]}"#;
     assert_eq!((refused.status, refused.body.as_str()), (503, busy));
-    let rows = call(address, "GET", "/views/trips", "");
-    assert_eq!(rows.status, 503, "{}", rows.body);
+    let paths = ["/views/trips", "/views", "/llms.txt"];
+    for path in paths {
+        let reply = call(address, "GET", path, "");
+        assert_eq!(reply.status, 503, "{path}: {}", reply.body);
+    }
     for ask in asks {
         assert_eq!(ask.join().unwrap().status, 200);
     }
     assert_eq!(call(address, "POST", "/ask", ANY_QUERY).status, 200);
-    assert_eq!(call(address, "GET", "/views/trips", "").status, 200);
-    server.stop();
-}
-
-/// The views are read on turns of their own: with every turn to read an
-/// ask taken, `GET /views` and `GET /llms.txt` are answered, and an ask is
-/// refused.
-#[test]
-fn the_views_are_read_while_every_ask_turn_is_taken() {
-    let writer = loaded();
-    let server = serve_with(writer.app().clone(), read_slowly);
-    let address = server.address;
-    let cores = thread::available_parallelism().map_or(1, NonZero::get);
-    let mut asks = Vec::new();
-    for _ in 0..cores {
-        asks.push(thread::spawn(move || {
-            call(address, "POST", "/ask", ANY_QUERY)
-        }));
-    }
-    thread::sleep(Duration::from_millis(200));
-    assert_eq!(call(address, "POST", "/ask", ANY_QUERY).status, 503);
-    for path in ["/views", "/llms.txt"] {
-        let reply = call(address, "GET", path, "");
-        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
-    }
-    for ask in asks {
-        assert_eq!(ask.join().unwrap().status, 200);
+    for path in paths {
+        assert_eq!(call(address, "GET", path, "").status, 200, "{path}");
     }
     server.stop();
 }
@@ -839,24 +807,6 @@ fn a_readers_errors_are_the_replys() {
             400,
             r#"{"errors":["a \"quote\", a \\ and\na line in Zürich"]}"#
         )
-    );
-    server.stop();
-}
-
-/// A reader that lets through a range jiff can't print gets a 400, not a
-/// panic while the answer is written.
-#[test]
-fn a_range_past_jiff_from_a_reader_is_refused() {
-    let writer = loaded();
-    let server = serve_with(writer.app().clone(), read_past_jiff);
-    let reply = call(server.address, "POST", "/ask", ANY_QUERY);
-    assert_eq!(reply.status, 400, "{}", reply.body);
-    assert!(
-        reply
-            .body
-            .starts_with(r#"{"errors":["range start -9223372036854775808 is not between"#),
-        "{}",
-        reply.body
     );
     server.stop();
 }

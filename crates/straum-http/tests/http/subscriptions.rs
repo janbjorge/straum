@@ -270,8 +270,7 @@ const SETTLE: Duration = Duration::from_millis(200);
 
 /// While the writer holds the store's lock, each first ask waits for it
 /// and holds a turn of the subscriptions. One more subscription gets 503
-/// busy. An ask that `POST /ask` refuses before it reads the store gets
-/// the same refusal from `POST /subscribe`, and not 503.
+/// busy.
 #[test]
 fn a_subscription_past_the_turns_of_the_subscriptions_is_busy() {
     let fake = Fake {
@@ -293,17 +292,6 @@ fn a_subscription_past_the_turns_of_the_subscriptions_is_busy() {
     let refused = call(address, "POST", "/subscribe", &by_hour_and_kind());
     let busy = r#"{"errors":["busy: every core is answering an ask; ask again shortly"]}"#;
     assert_eq!((refused.status, refused.body.as_str()), (503, busy));
-    let past_jiff = ask(
-        "SELECT trips FROM trips WHERE bucket >= $1",
-        "[-9223372036854775808]",
-    );
-    let refused = call(address, "POST", "/subscribe", &past_jiff);
-    let asked = call(address, "POST", "/ask", &past_jiff);
-    assert_eq!(
-        (refused.status, refused.body),
-        (asked.status, asked.body),
-        "{cores} cores"
-    );
     for subscription in waiting {
         assert_eq!(subscription.join().unwrap(), 200);
     }

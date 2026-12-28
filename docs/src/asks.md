@@ -19,6 +19,9 @@ ask](deploy.md#who-can-ask)).
 | `query` | yes | One `SELECT` over a view, in the subset below. |
 | `parameters` | no | The values for `$1`, `$2` and on, in order. |
 
+Straum refuses any other field. When a body gives a field twice, the last one
+counts.
+
 ## The query
 
 ```text
@@ -255,15 +258,14 @@ round.
 | 421 | The `Host` is none `--allow-hosts` lists, or Straum listens on loopback and the `Host` names another machine or port ([Who can ask](deploy.md#who-can-ask)). |
 | 503 | `{"errors": ["not ready"]}`: Straum is [loading](deploy.md#states). Retry after `/readyz` returns 200. |
 | 503 | `{"errors": ["busy: every core is answering an ask; ask again shortly"]}`: Straum answers as many asks at once as it has cores. Retry. |
-| 503 | `{"errors": ["busy: every turn to read the views is taken; read again shortly"]}`: `GET /views`, `GET /llms.txt` and the markdown of `GET /` share 2 view turns. Retry. |
 | 503 | `{"errors": ["busy: unread answers hold the memory that this answer of at least N bytes needs; ask again shortly, or narrow the ask"]}`: the answers that Straum has not sent yet hold all the bytes that they may hold ([Connections](deploy.md#connections)). Retry. |
 | 503 | `{"errors": ["busy: asks and unread answers hold the memory that this ask of at least N bytes needs; ask again shortly"]}`: the same budget has too few bytes for the body of this ask. Retry. |
 
-`GET /views/NAME` and each run of a [subscription](#subscriptions) count as
-asks for the busy errors. Straum never answers an ask with 500. A panic while
-Straum reads
-or answers an ask closes that connection, and Straum goes on, because an ask
-only reads the store.
+`GET /views`, `GET /views/NAME`, `GET /llms.txt`, the markdown of `GET /` and
+each run of a [subscription](#subscriptions) count as asks for the busy
+errors. Straum never answers an ask with 500. A panic while Straum reads or
+answers an ask closes that connection, and Straum goes on, because an ask only
+reads the store.
 
 ## Subscriptions
 
@@ -318,10 +320,8 @@ reads ([What a run reads](#what-a-run-reads)).
 share one run. `Accept` does not change the events.
 
 A client that does not read receives fewer events, and its next `patch` holds
-each change since the last event that Straum sent. Straum ends the
-subscription of a client that reads no part of an event for 30 s in a row. It
-sends an `error` event with the text `the client did not read an event for 30
-s`. A client that reads a long event slowly is not ended.
+each change since the last event that Straum sent. It stays until its
+connection reaches the deadline.
 
 Read the reply with `fetch`: `EventSource` cannot send a `POST`. Straum does
 not read `Last-Event-ID`, because it keeps no log of changes. After an `end`

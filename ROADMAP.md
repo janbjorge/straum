@@ -162,10 +162,6 @@ expects it to have an effect.
 An audit on 2026-12-18 found these. The full text is in the git history
 of `SECURITY-AUDIT.md`.
 
-- A body of 1 MiB for `/ask` or `/subscribe` can use many times its size
-  while Straum parses it. The budget for answers counts only the raw
-  bytes. This item is on hold, because a limit on the count of parameters
-  goes against the rule of no caps.
 - Many idle connections to the health port can make `/livez` fail, and
   then the kubelet starts the pod again. The chart value
   `networkPolicy.enabled` keeps other pods away from that port, but it is

@@ -215,7 +215,6 @@ mod tests {
     use straum_domain::{Identifier, Table};
 
     use super::*;
-    use crate::json::{Field, Json};
 
     fn identifier(name: &str) -> Identifier {
         Identifier::new(name).unwrap()
@@ -376,39 +375,21 @@ dim public.zones
         assert_eq!(String::from_utf8(json(&held)).unwrap(), expected.concat());
     }
 
-    fn names(fields: &[Field]) -> Vec<String> {
-        let mut names = Vec::with_capacity(fields.len());
-        for field in fields {
-            names.push(field.name.clone());
-        }
-        names
-    }
-
     #[test]
     fn views_as_json_hold_only_what_the_shell_reads() {
         let held = Held {
             views: vec![trips()],
             dims: vec![zones(2)],
         };
-        let Ok(Json::Object(top)) = Json::parse(&json(&held)) else {
-            panic!("not an object");
-        };
-        assert_eq!(names(&top), ["views"]);
-        let Json::Array(views) = &top[0].value else {
-            panic!("views is not an array");
-        };
-        let Json::Object(view) = &views[0] else {
-            panic!("a view is not an object");
-        };
-        let view = names(view);
+        let body: serde_json::Value = serde_json::from_slice(&json(&held)).unwrap();
+        let top: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(top, ["views"]);
+        let view = body["views"][0].as_object().unwrap();
+        let view: Vec<&String> = view.keys().collect();
         assert_eq!(
             view,
-            ["name", "time", "from", "to", "kept", "keys", "measures"]
+            ["from", "kept", "keys", "measures", "name", "time", "to"]
         );
-        for dropped in ["buckets", "cells", "bound_cells", "dims"] {
-            assert!(!view.contains(&dropped.to_owned()), "{dropped}");
-            assert!(!names(&top).contains(&dropped.to_owned()), "{dropped}");
-        }
     }
 
     /// A width kept for a time says for how long and, once the store is

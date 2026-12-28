@@ -1,7 +1,6 @@
 //! Writes an answer from the app for a client: `write` as JSON for
-//! programs, `table` as plain text for people. `routes.rs` calls
-//! `range_errors` on the bounds an ask writes before asking the app, then
-//! calls one of the two writers on the app's answer.
+//! programs, `table` as plain text for people. `routes.rs` calls one of
+//! the two on the app's answer.
 //!
 //! ```json
 //! {
@@ -39,73 +38,15 @@ use std::time::SystemTime;
 use jiff::Timestamp;
 use straum_app::Answered;
 use straum_domain::{
-    AnswerColumn, AnswerRow, Ask, Cut, Datum, Value, format_date, format_uuid, push_decimal,
-    push_uuid, push_wide_decimal,
+    AnswerColumn, AnswerRow, Cut, Datum, Value, format_date, format_uuid, push_decimal, push_uuid,
+    push_wide_decimal,
 };
 
-use crate::json::{push_quoted, quoted};
+use crate::json::quoted;
 use crate::time::{rfc3339_of, rfc3339_or_unix_second};
-
-/// How far an ask's range stays clear of the earliest time jiff can write,
-/// so a time key that starts up to a month before it still prints.
-const LOOK_BACK_SECONDS: i64 = 32 * 86_400;
 
 /// Places past a column's scale that avg keeps.
 const AVG_PLACES: u32 = 4;
-
-/// Which end of an ask's range.
-#[derive(Debug, Clone, Copy)]
-enum RangeEnd {
-    Start,
-    End,
-}
-
-/// An end of an ask's range that jiff could not write as a time.
-#[derive(Debug)]
-pub(crate) struct RangeError {
-    end: RangeEnd,
-    at_seconds: i64,
-}
-
-impl fmt::Display for RangeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let end = match self.end {
-            RangeEnd::Start => "start",
-            RangeEnd::End => "end",
-        };
-        write!(
-            formatter,
-            "range {end} {} is not between {} and {}",
-            self.at_seconds,
-            earliest_seconds(),
-            latest_seconds()
-        )
-    }
-}
-
-fn earliest_seconds() -> i64 {
-    Timestamp::MIN.as_second() + LOOK_BACK_SECONDS
-}
-
-fn latest_seconds() -> i64 {
-    Timestamp::MAX.as_second()
-}
-
-/// The bounds an ask writes that jiff could not write as a time; an open
-/// end has none to check.
-pub(crate) fn range_errors(ask: &Ask) -> Vec<RangeError> {
-    let writable = earliest_seconds()..=latest_seconds();
-    let mut errors = Vec::new();
-    for (end, bound) in [(RangeEnd::Start, ask.from), (RangeEnd::End, ask.to)] {
-        let Some(at_seconds) = bound else {
-            continue;
-        };
-        if !writable.contains(&at_seconds) {
-            errors.push(RangeError { end, at_seconds });
-        }
-    }
-    errors
-}
 
 /// A time key that RFC 3339 can't write: PostgreSQL keeps times past the
 /// year 9999, and an open end of an ask reads them.
@@ -144,10 +85,6 @@ pub(crate) fn writable_times(answered: &Answered) -> Result<(), UnwritableTime> 
     }
     Ok(())
 }
-
-/// The most bytes the JSON writer reserves ahead of the rows: past it the
-/// body grows by doubling.
-const MAX_RESERVE: usize = 64 << 20;
 
 /// An answer past the bytes that one answer may hold. The writer stops at
 /// the first row past them, so `written` is a lower bound of the whole.
@@ -248,18 +185,6 @@ pub(crate) fn write_open(
         rows.push_row(out, row);
         each_row(row, &out[start..]);
         within(out.len(), max_bytes)?;
-        if row_index == 0 {
-            // The rows to come, at about the first one's length: growing
-            // by doubling copies the answer written so far each time. At
-            // most `MAX_RESERVE`: one long first row is no measure of the
-            // rest, and a 200 MB key times a million rows aborted.
-            let rows_to_come = (out.len() - start + 1)
-                .saturating_mul(answer.rows.len() - 1)
-                .saturating_add(3);
-            out.reserve(rows_to_come.min(MAX_RESERVE).min(max_bytes));
-        }
-        // The bytes written, not the capacity: the system gives a page only
-        // when it is written, so reserved space costs no memory.
         holds(hold, out.len())?;
     }
     out.push(']');
@@ -283,7 +208,7 @@ impl RowWriter {
             if index > 0 {
                 prefix.push(',');
             }
-            push_quoted(&mut prefix, &column.name);
+            prefix.push_str(&quoted(&column.name));
             prefix.push(':');
             prefixes.push(prefix);
         }
@@ -407,19 +332,13 @@ pub(crate) fn table(
 
     let mut out = String::new();
     for (line_index, line) in lines.iter().enumerate() {
-        // The bytes are checked before the line is built, so one wide cell
-        // makes no copy of a line that the limit refuses.
-        let mut needs = line_bytes(line, &widths);
-        if line_index == 0 {
-            needs += widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1) + 1;
-        }
-        within(out.len() + needs, max_bytes)?;
-        // The cells stay until the table is written.
-        holds(hold, cell_bytes + out.len() + needs)?;
         out.push_str(&table_line(line, &widths));
         if line_index == 0 {
             out.push_str(&rule(&widths));
         }
+        within(out.len(), max_bytes)?;
+        // The cells stay until the table is written.
+        holds(hold, cell_bytes + out.len())?;
     }
     let rows = row_count(*cut);
     let _ = writeln!(out, "{rows}, as of {}", as_of_text(*as_of));
@@ -538,24 +457,6 @@ fn table_line(line: &[Cell], widths: &[usize]) -> String {
     format!("{}\n", cells.join(" | ").trim_end())
 }
 
-/// The bytes of `table_line(line, widths)`.
-fn line_bytes(line: &[Cell], widths: &[usize]) -> usize {
-    let mut bytes = 3 * line.len().saturating_sub(1) + 1;
-    for (index, cell) in line.iter().enumerate() {
-        bytes += cell.text.len() + widths[index] - cell.text.chars().count();
-    }
-    // The last cell loses its padding when the line is trimmed, and with
-    // no text it loses the space of the separator too.
-    let last = &line[line.len() - 1];
-    if matches!(last.align, Align::Left) {
-        bytes -= widths[line.len() - 1] - last.text.chars().count();
-        if last.text.is_empty() && line.len() > 1 {
-            bytes -= 1;
-        }
-    }
-    bytes
-}
-
 fn padded(cell: &Cell, width: usize) -> String {
     let text = &cell.text;
     // A format width stops at u16::MAX; a cell can be longer.
@@ -602,7 +503,7 @@ fn push_datum_json(out: &mut String, datum: &Datum, scale: u32) {
         Datum::Bool(true) => out.push_str("true"),
         Datum::Bool(false) => out.push_str("false"),
         Datum::Int(integer) => push_decimal(out, i128::from(*integer), scale),
-        Datum::Text(text) => push_quoted(out, text),
+        Datum::Text(text) => out.push_str(&quoted(text)),
         Datum::Date(days) => {
             out.push('"');
             out.push_str(&format_date(*days));
@@ -648,33 +549,11 @@ fn push_value_json(out: &mut String, value: &Value, scale: u32) {
 /// even. The whole part is an average of `i64`s, so it fits with room for
 /// the places.
 fn avg(sum: i128, count: u64) -> i128 {
-    const SHIFT_U64: u64 = 10u64.pow(AVG_PLACES);
-    // Bounds every intermediate u64 operation (`r * SHIFT`, `q * SHIFT + tail + 1`,
-    // and `rest * 2`) strictly below `u64::MAX`.
-    const FAST_MAX: u64 = (u64::MAX - SHIFT_U64) / SHIFT_U64;
-
-    let negative = sum < 0;
-    let abs_sum = sum.unsigned_abs();
-    if abs_sum <= u128::from(FAST_MAX) && count <= FAST_MAX {
-        let fast_sum = u64::try_from(abs_sum).expect("bounded by FAST_MAX");
-        let tail = fast_sum % count * SHIFT_U64;
-        let mut units = fast_sum / count * SHIFT_U64 + tail / count;
-        let twice_rest = tail % count * 2;
-        if twice_rest > count || (twice_rest == count && units % 2 == 1) {
-            units += 1;
-        }
-        let units = i128::from(units);
-        return if negative { -units } else { units };
-    }
-    avg_wide(abs_sum, count, negative)
-}
-
-/// `u128` fallback for sums or counts past the `u64` fast path.
-fn avg_wide(sum: u128, count: u64, negative: bool) -> i128 {
     let count = u128::from(count);
     let shift = 10u128.pow(AVG_PLACES);
-    let tail = sum % count * shift;
-    let mut units = sum / count * shift + tail / count;
+    let magnitude = sum.unsigned_abs();
+    let tail = magnitude % count * shift;
+    let mut units = magnitude / count * shift + tail / count;
     // Doubled, what is left over compares with half of count without
     // dividing, which would round the half away.
     let twice_rest = tail % count * 2;
@@ -682,7 +561,7 @@ fn avg_wide(sum: u128, count: u64, negative: bool) -> i128 {
         units += 1;
     }
     let units = i128::try_from(units).expect("an average of i64s");
-    if negative { -units } else { units }
+    if sum < 0 { -units } else { units }
 }
 
 #[cfg(test)]
@@ -802,22 +681,6 @@ mod tests {
         }
     }
 
-    /// A long first row reserves no more than [`MAX_RESERVE`] for the
-    /// rest: one key of a megabyte before 100,000 short rows would have
-    /// reserved 100 GB.
-    #[test]
-    fn a_long_first_row_reserves_a_bounded_amount() {
-        let long = "x".repeat(1 << 20);
-        let mut rows = vec![row(Datum::Text(long.as_str().into()), Value::Int(1))];
-        for _ in 0..100_000 {
-            rows.push(row(Datum::Bool(true), Value::Int(1)));
-        }
-        let body = whole_json(&answered(rows));
-        assert!(body.len() > long.len() && body.capacity() < 2 * MAX_RESERVE);
-        let short = whole_json(&answered(vec![row(Datum::Bool(true), Value::Int(1))]));
-        assert!(short.ends_with(b"]}\n"));
-    }
-
     /// Memory with no limit: every byte is free.
     fn free(_: usize) -> bool {
         true
@@ -891,37 +754,6 @@ mod tests {
         }
     }
 
-    /// The bytes of a line are known before the line is built, with the
-    /// padding of wide characters and of a last cell that is trimmed.
-    #[test]
-    fn a_line_says_its_bytes_before_it_is_built() {
-        let cell = |text: &str, align| Cell {
-            text: text.to_owned(),
-            align,
-        };
-        let widths = [6, 4, 5];
-        let lines = [
-            vec![
-                cell("name", Align::Left),
-                cell("é", Align::Right),
-                cell("ab", Align::Left),
-            ],
-            vec![
-                cell("naïve", Align::Left),
-                cell("1234", Align::Right),
-                cell("x", Align::Right),
-            ],
-            vec![
-                cell("", Align::Left),
-                cell("日本", Align::Left),
-                cell("", Align::Left),
-            ],
-        ];
-        for line in &lines {
-            assert_eq!(line_bytes(line, &widths), table_line(line, &widths).len());
-        }
-    }
-
     /// A cell counts its own size and its text: 1,000 short rows are cells
     /// that the text of the table does not show.
     #[test]
@@ -945,7 +777,6 @@ mod tests {
     #[test]
     fn a_writer_stops_when_the_bytes_it_needs_are_not_free() {
         let key = "x".repeat(3_000);
-        // A short first row reserves little, so the body grows by doubling.
         let mut rows = vec![row(Datum::Bool(true), Value::Int(1))];
         for _ in 0..1_000 {
             rows.push(row(Datum::Text(key.as_str().into()), Value::Int(1)));
@@ -1352,41 +1183,6 @@ bucket | shared | fare
         );
     }
 
-    fn ask_over(from: Option<i64>, to: Option<i64>) -> Ask {
-        Ask {
-            view: straum_domain::Identifier::new("trips").unwrap(),
-            measures: Vec::new(),
-            keys: Vec::new(),
-            filter: Vec::new(),
-            having: Vec::new(),
-            from,
-            to,
-            bounded: None,
-            bound_zone: straum_domain::BoundZone::Utc,
-        }
-    }
-
-    #[test]
-    fn a_range_jiff_can_write_has_no_errors() {
-        assert!(range_errors(&ask_over(Some(0), Some(3_600))).is_empty());
-        let errors = range_errors(&ask_over(Some(i64::MIN), Some(i64::MAX)));
-        let mut lines = Vec::new();
-        for error in &errors {
-            lines.push(error.to_string());
-        }
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("range start -9223372036854775808 is not between "));
-        assert!(lines[1].starts_with("range end 9223372036854775807 is not between "));
-    }
-
-    #[test]
-    fn an_open_end_has_no_range_error() {
-        assert!(range_errors(&ask_over(None, None)).is_empty());
-        let errors = range_errors(&ask_over(None, Some(i64::MAX)));
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].to_string().starts_with("range end "));
-    }
-
     fn written(sum: i128, count: u64, scale: u32) -> String {
         value_json(&Value::Avg { sum, count }, scale)
     }
@@ -1409,36 +1205,5 @@ bucket | shared | fare
         let max = i128::from(i64::MAX);
         assert_eq!(avg(max * 3, 3), max * 10_000);
         assert_eq!(avg(-max * 3, 3), -max * 10_000);
-    }
-
-    #[test]
-    fn avg_fast_path_matches_u128_across_boundary_and_overflow() {
-        let shift = 10u64.pow(AVG_PLACES);
-        let boundary = (u64::MAX - shift) / shift;
-        let boundary_sum = i128::from(boundary);
-        let cases = [
-            (0i128, 1u64),
-            (1, 20_000),
-            (3, 20_000),
-            (-3, 20_000),
-            (boundary_sum, 1),
-            (-boundary_sum, 1),
-            (boundary_sum, 3),
-            (boundary_sum, boundary),
-            (boundary_sum - 1, boundary),
-            (boundary_sum + 1, 1),
-            (-(boundary_sum + 1), 3),
-            (boundary_sum, boundary + 1),
-            (1, u64::MAX),
-            (i128::from(u64::MAX) * 7 + 3, u64::MAX),
-            (-(i128::from(u64::MAX) * 7 + 3), u64::MAX),
-        ];
-        for (sum, count) in cases {
-            assert_eq!(
-                avg(sum, count),
-                avg_wide(sum.unsigned_abs(), count, sum < 0),
-                "sum={sum} count={count}"
-            );
-        }
     }
 }

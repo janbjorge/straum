@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 
 use crate::answer::{self, RowWriter};
 use crate::json::quoted;
-use crate::routes::{RESERVATION_CHUNK, Reservation, Unwritten};
+use crate::routes::{Reservation, Unwritten};
 
 /// Bytes that a subscription state or an event holds, of the
 /// subscriptions' share and of the whole answer byte budget at once.
@@ -49,7 +49,7 @@ impl Budget {
 
     /// Holds `total` bytes in all; `false` when they are not free.
     pub(super) fn hold(&mut self, total: usize) -> bool {
-        self.share.hold(total, RESERVATION_CHUNK) && self.all.hold(total, RESERVATION_CHUNK)
+        self.share.hold(total) && self.all.hold(total)
     }
 
     /// Gives back all but `total` bytes.
@@ -315,8 +315,6 @@ pub(super) fn first(
     // The event and the state, and then the old and the new state of a
     // run, hold their bytes at one time. Past `max_bytes`, no retry fits.
     answer::within(out.len().max(bytes) + bytes, max_bytes).map_err(Unwritten::TooBig)?;
-    // Trim the event reservation before holding state bytes so chunk
-    // headroom does not block the state under a tight budget.
     let event = written(out, event);
     let built = BuiltRows {
         id: answered.applied,

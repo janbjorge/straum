@@ -647,7 +647,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
- "serde",
  "serde_json",
  "straum-app",
  "straum-domain",
