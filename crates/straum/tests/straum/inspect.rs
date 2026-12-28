@@ -4,25 +4,19 @@
 
 use std::fs::{self, File};
 
-use straum_disk::{Criticality, FileId, FileWriter, Header};
+use straum_disk::{FileWriter, Header};
 
 use crate::{Scratch, output, straum};
 
-/// The byte where the first save frame of section 1 starts.
-const FRAME_0: usize = 168;
-
-/// A whole file: HEADER, then an optional section of tag 7 in three save
-/// frames.
+/// A whole file with one save frame.
 fn whole() -> Vec<u8> {
     let header = Header {
         lsn: 0x0000_0001_6B37_4800,
         timeline: 3,
         ..Header::default()
     };
-    let mut writer = FileWriter::new(Vec::new(), FileId([0x22; 16]), &header).unwrap();
-    writer
-        .write_section(7, Criticality::Optional, b"0123456789", 4)
-        .unwrap();
+    let mut writer = FileWriter::new(Vec::new(), &header).unwrap();
+    writer.write_frame(b"0123456789").unwrap();
     writer.finish().unwrap()
 }
 
@@ -43,14 +37,11 @@ fn a_whole_file_exits_with_0() {
     let (code, stdout, stderr, path) = inspect(&whole());
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stderr, "");
-    assert!(stdout.starts_with(&format!("file:               {path}, 254 bytes\n")));
+    assert!(stdout.starts_with(&format!("file:               {path}, 138 bytes\n")));
     for line in [
-        "version:            2",
-        "file id:            22222222222222222222222222222222",
+        "version:            3",
         "LSN:                1/6B374800",
-        "section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 148",
-        "  frames:           3 read, each CRC matches",
-        "END:                at byte 202, 2 sections, matches",
+        "timeline:           3",
     ] {
         assert!(stdout.contains(&format!("{line}\n")), "{line}\n{stdout}");
     }
@@ -71,19 +62,17 @@ fn a_locked_file_is_read() {
 }
 
 #[test]
-fn a_flipped_bit_exits_with_4_and_names_the_frame() {
+fn a_flipped_bit_exits_with_4() {
     let mut bytes = whole();
-    bytes[FRAME_0 + 5] ^= 1;
+    bytes[120] ^= 1;
     let (code, stdout, stderr, path) = inspect(&bytes);
     assert_eq!(code, Some(4), "{stderr}");
-    let said = "damaged file: the CRC of the frame does not match at byte 168, section 1, frame 0";
+    let said = "damaged file: the check does not match";
     assert_eq!(stderr, format!("straum: {path}: {said}\n"));
     assert!(
         stdout.ends_with(&format!("problem:            {said}\n")),
         "{stdout}"
     );
-    let frames = "  frames:           1 read, the CRC of frame 0 at byte 168 does not match\n";
-    assert!(stdout.contains(frames), "{stdout}");
 }
 
 #[test]
@@ -95,19 +84,19 @@ fn a_cut_file_exits_with_4() {
         stderr.starts_with(&format!("straum: {path}: damaged file: ")),
         "{stderr}"
     );
-    assert!(stdout.contains("END:                "), "{stdout}");
+    assert!(stdout.contains("LSN:                "), "{stdout}");
 }
 
 #[test]
 fn another_version_exits_with_5_and_says_it_is_not_damage() {
     let mut bytes = whole();
-    bytes[8] = 1;
+    bytes[8] = 2;
     let (code, stdout, stderr, path) = inspect(&bytes);
     assert_eq!(code, Some(5), "{stderr}");
     let said =
-        "unsupported file layout, not damage: the file has version 1, and this build reads 2";
+        "unsupported file layout, not damage: the file has version 2, and this build reads 3";
     assert_eq!(stderr, format!("straum: {path}: {said}\n"));
-    assert!(stdout.contains("version:            1\n"), "{stdout}");
+    assert!(stdout.contains("version:            2\n"), "{stdout}");
 }
 
 #[test]

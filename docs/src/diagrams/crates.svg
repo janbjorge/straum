@@ -95,8 +95,8 @@
   <text x="354" y="149" class="s ink2">crates, runs the shell</text>
   <rect class="box" x="24" y="84" width="192" height="80" rx="8"/>
   <text x="38" y="109" class="h mono">straum-disk</text>
-  <text x="38" y="130" class="s ink2">the save file: checked</text>
-  <text x="38" y="149" class="s ink2">sections, durable save</text>
+  <text x="38" y="130" class="s ink2">the save file: its check,</text>
+  <text x="38" y="149" class="s ink2">the durable save</text>
   <rect class="box" x="24" y="204" width="192" height="80" rx="8"/>
   <text x="38" y="229" class="h mono">straum-libpq</text>
   <text x="38" y="250" class="s ink2">libpq and OpenSSL;</text>

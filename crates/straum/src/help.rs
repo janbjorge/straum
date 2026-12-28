@@ -207,12 +207,10 @@ Guide: https://janbjorge.github.io/straum/cli.html#straum-ask
 pub(crate) const INSPECT_HELP: &str = "\
 usage: straum inspect FILE
 
-Reads the save file FILE and prints each part of it: the version, the
-file id, the HEADER fields, each section with its save frames and the
-CRC result of each, and END. It stops at the first problem and prints
-it with its byte, section and save frame. It only reads FILE: it does
-not lock or change it, so it works on a file that a running Straum
-holds. It reads no variable and opens no connection. In a pod:
+Reads the save file FILE whole and prints its version, each field of its
+header and the first problem. It only reads FILE: it does not lock or
+change it, so it works on a file that a running Straum holds. It reads
+no variable and opens no connection. In a pod:
 kubectl exec deployment/straum -- /straum inspect PATH
 
 Exits with 0 for a whole file, 4 for a damaged file, 5 for a layout that

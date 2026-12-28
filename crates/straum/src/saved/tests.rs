@@ -2,11 +2,10 @@ use std::fs;
 use std::time::{Duration, UNIX_EPOCH};
 
 use straum_app::{HeaderError, Lsn, Origin, Save, SaveError, Saved};
-use straum_disk::{Criticality, FileId, FileWriter, LockError};
+use straum_disk::{FileWriter, LockError};
 use straum_domain::{ColumnType, Datum, Spec, Store};
 
-use super::{NAME, SERVING, STORE, SaveDirectory, TAKEN, header_of};
-use crate::inspect::KNOWN_TAGS;
+use super::{NAME, SERVING, SaveDirectory, header_of};
 use crate::testing::Scratch;
 
 fn spec(width: &str) -> Spec {
@@ -63,9 +62,8 @@ fn read_save(saved: &mut SaveDirectory, spec: &Spec) -> Result<Option<(Save, Sto
     }
 }
 
-/// A write reads back as the same save and the same store, records the
-/// exact encoded length on the STORE section, and `straum inspect` finds
-/// the file whole.
+/// A write reads back as the same save and the same store, and `straum
+/// inspect` finds the file whole.
 #[test]
 fn a_written_file_reads_back() {
     let path = Scratch::new("saved-round-trip");
@@ -80,62 +78,12 @@ fn a_written_file_reads_back() {
     // Put the file back to inspect it.
     saved.keep().unwrap();
     let file = fs::File::open(path.join(NAME)).unwrap();
-    let length = file.metadata().unwrap().len();
-    let report = straum_disk::inspect(file, length, KNOWN_TAGS);
+    let report = straum_disk::inspect(file);
     assert!(report.problem.is_none(), "{:?}", report.problem);
-    let store_section = report
-        .sections
-        .iter()
-        .find(|section| section.tag == STORE)
-        .expect("a STORE section");
-    assert_eq!(store_section.length, expected.len() as u64);
 }
 
-/// A file without the snapshot time is refused at the header read, so
-/// the start loads in full.
-#[test]
-fn a_file_without_the_snapshot_time_is_refused() {
-    let path = Scratch::new("saved-no-taken");
-    let mut saved = SaveDirectory::lock(&path).unwrap();
-    let spec = spec("1 hour");
-    write_by_hand(&path, &spec, &[Section::Store]);
-    let error = saved.header().unwrap_err().to_string();
-    assert!(
-        error.ends_with("the file holds no snapshot time"),
-        "{error}"
-    );
-}
-
-/// Each write holds the section of the snapshot time, then the store.
-#[test]
-fn a_written_save_always_holds_the_snapshot_time() {
-    let path = Scratch::new("saved-always-taken");
-    let mut saved = SaveDirectory::lock(&path).unwrap();
-    let spec = spec("1 hour");
-    saved.write(&save(), &store(&spec)).unwrap();
-    let file = fs::File::open(path.join(NAME)).unwrap();
-    let length = file.metadata().unwrap().len();
-    let report = straum_disk::inspect(file, length, KNOWN_TAGS);
-    let tags: Vec<u32> = report.sections.iter().map(|section| section.tag).collect();
-    assert!(tags.ends_with(&[TAKEN, STORE]), "{tags:?}");
-}
-
-/// A build that knows only the store section refuses a reload save:
-/// the section of the snapshot time is critical.
-#[test]
-fn an_older_build_refuses_a_reload_save() {
-    let path = Scratch::new("saved-older");
-    let mut saved = SaveDirectory::lock(&path).unwrap();
-    let spec = spec("1 hour");
-    saved.write(&save(), &store(&spec)).unwrap();
-    let file = fs::File::open(path.join(NAME)).unwrap();
-    let length = file.metadata().unwrap().len();
-    let report = straum_disk::inspect(file, length, &[STORE]);
-    assert!(report.problem.is_some());
-}
-
-/// A damaged file, a file of another spec and a file with no store each
-/// give an error that names the file.
+/// A damaged file, a file of another spec and an empty file each give an
+/// error that names the file.
 #[test]
 fn a_file_that_cannot_be_used_says_why() {
     let path = Scratch::new("saved-unusable");
@@ -149,7 +97,7 @@ fn a_file_that_cannot_be_used_says_why() {
         other.contains("the encoding is of other views than the spec"),
         "{other}"
     );
-    // Each failed read deletes the file: write it again for the damage.
+    // Each read moves the file aside: write it again for the damage.
     saved.write(&save(), &store(&spec)).unwrap();
     let file = path.join(NAME);
     let mut bytes = fs::read(&file).unwrap();
@@ -162,13 +110,12 @@ fn a_file_that_cannot_be_used_says_why() {
         "{damaged}"
     );
     assert!(damaged.contains("damaged file"), "{damaged}");
-    assert!(!path.join(SERVING).exists());
     fs::write(&file, b"").unwrap();
     assert!(read_save(&mut saved, &spec).is_err());
 }
 
 /// A header read of a file of other views gives the save and moves the
-/// file aside. Only the store read fails, and it deletes the file.
+/// file aside. Only the store read fails.
 #[test]
 fn a_header_read_decodes_no_store() {
     let path = Scratch::new("saved-header");
@@ -180,7 +127,8 @@ fn a_header_read_decodes_no_store() {
     assert!(path.join(SERVING).exists());
     let other = saved.store(&self::spec("1 day")).unwrap_err().to_string();
     assert!(other.contains("other views than the spec"), "{other}");
-    assert!(!path.join(SERVING).exists());
+    let error = saved.store(&spec).unwrap_err().to_string();
+    assert!(error.contains("no save file is open"), "{error}");
 }
 
 /// A keep puts the file that the header moved aside back in its place,
@@ -216,22 +164,6 @@ fn a_stop_in_a_decode_leaves_no_save_file() {
     let mut saved = SaveDirectory::lock(&path).unwrap();
     assert!(!path.join(SERVING).exists());
     assert!(saved.header().unwrap().is_none());
-}
-
-/// A forget deletes the file that the header moved aside, and leaves no
-/// open file for a store read.
-#[test]
-fn a_forget_deletes_the_file_aside() {
-    let path = Scratch::new("saved-forget-aside");
-    let mut saved = SaveDirectory::lock(&path).unwrap();
-    let spec = spec("1 hour");
-    saved.write(&save(), &store(&spec)).unwrap();
-    saved.header().unwrap();
-    saved.forget();
-    assert!(!path.join(NAME).exists());
-    assert!(!path.join(SERVING).exists());
-    let error = saved.store(&spec).unwrap_err().to_string();
-    assert!(error.contains("no save file is open"), "{error}");
 }
 
 /// A write puts a new file in place, so a file aside is of no use and
@@ -303,99 +235,46 @@ fn a_second_process_cannot_hold_the_directory() {
     assert!(SaveDirectory::lock(&path).is_ok());
 }
 
-/// A section of a save file that a test writes by hand.
-enum Section {
-    Store,
-    /// A section with a tag that Straum does not know.
-    Other(Criticality),
-    /// The section of the snapshot time, with these bytes.
-    Taken(Vec<u8>),
-}
-
-/// The section of the snapshot time of [`save`].
-fn taken() -> Section {
-    Section::Taken(1_700_000_000u64.to_le_bytes().to_vec())
-}
-
-/// Writes the save file in `path` with `sections`, in that order.
-fn write_by_hand(path: &std::path::Path, spec: &Spec, sections: &[Section]) {
-    let file = fs::File::create(path.join(NAME)).unwrap();
-    let mut writer = FileWriter::new(file, FileId([5; 16]), &header_of(&save())).unwrap();
-    for section in sections {
-        match section {
-            Section::Store => {
-                let payload = bytes(&store(spec));
-                writer
-                    .write_section(STORE, Criticality::Critical, &payload, 1_024)
-                    .unwrap();
-            }
-            Section::Other(criticality) => {
-                writer
-                    .write_section(9, *criticality, b"other", 1_024)
-                    .unwrap();
-            }
-            Section::Taken(bytes) => {
-                writer
-                    .write_section(TAKEN, Criticality::Critical, bytes, 1_024)
-                    .unwrap();
-            }
-        }
-    }
-    writer.finish().unwrap();
-}
-
-/// A section of another tag that is optional is skipped. A critical one,
-/// before or after the store, makes the file unusable, and a file without
-/// a store is unusable too.
+/// A file that is whole but has a snapshot time that the clock cannot
+/// hold, or no store, cannot be used.
 #[test]
-fn a_section_of_another_tag_is_skipped_only_if_optional() {
-    let path = Scratch::new("saved-tags");
+fn a_whole_file_with_wrong_content_cannot_be_used() {
+    let path = Scratch::new("saved-content");
     let mut saved = SaveDirectory::lock(&path).unwrap();
-    let spec = spec("1 hour");
-    let optional = Section::Other(Criticality::Optional);
-    write_by_hand(&path, &spec, &[optional, taken(), Section::Store]);
-    let (read, decoded) = read_save(&mut saved, &spec).unwrap().unwrap();
-    assert_eq!(read, save());
-    assert_eq!(bytes(&decoded), bytes(&store(&spec)));
-    let unknown = "is critical, and its tag 9 is unknown";
-    let cases = [
-        (
-            vec![
-                Section::Other(Criticality::Critical),
-                taken(),
-                Section::Store,
-            ],
-            unknown,
-        ),
-        (
-            vec![
-                taken(),
-                Section::Store,
-                Section::Other(Criticality::Critical),
-            ],
-            unknown,
-        ),
-        (vec![], "the file holds no snapshot time"),
-        (
-            vec![Section::Other(Criticality::Optional)],
-            "the file holds no snapshot time",
-        ),
-        (
-            vec![Section::Taken(vec![1; 4]), Section::Store],
-            "the snapshot time is not 8 bytes",
-        ),
-        (
-            vec![Section::Taken(vec![0xff; 8]), Section::Store],
-            "the snapshot time is past the end of the clock",
-        ),
-        (vec![Section::Taken(vec![1; 8])], "the file holds no store"),
-    ];
-    for (sections, said) in cases {
-        write_by_hand(&path, &spec, &sections);
-        let error = read_save(&mut saved, &spec).unwrap_err().to_string();
+    for (taken, said) in [
+        (u64::MAX, "the snapshot time is past the end of the clock"),
+        (1, "the pieces stop before the store does"),
+    ] {
+        let mut header = header_of(&save()).unwrap();
+        header.taken = taken;
+        let file = fs::File::create(path.join(NAME)).unwrap();
+        FileWriter::new(file, &header).unwrap().finish().unwrap();
+        let error = read_save(&mut saved, &spec("1 hour"))
+            .unwrap_err()
+            .to_string();
         assert!(error.ends_with(said), "{error}");
         assert!(error.starts_with(&path.join(NAME).display().to_string()));
     }
+}
+
+/// A snapshot time before 1970 has no place in the header, so the write
+/// fails and keeps the old file.
+#[test]
+fn a_snapshot_time_before_1970_is_not_saved() {
+    let path = Scratch::new("saved-before-1970");
+    let mut saved = SaveDirectory::lock(&path).unwrap();
+    let spec = spec("1 hour");
+    saved.write(&save(), &store(&spec)).unwrap();
+    let early = Save {
+        taken: UNIX_EPOCH - Duration::from_secs(1),
+        ..save()
+    };
+    let error = saved.write(&early, &store(&spec)).unwrap_err().to_string();
+    assert!(
+        error.ends_with("the snapshot time is before 1970"),
+        "{error}"
+    );
+    assert_eq!(saved.header().unwrap(), Some(save()));
 }
 
 /// A file that is there but cannot be opened is an error, not a missing
@@ -448,16 +327,18 @@ fn a_read_moves_the_file_aside() {
     assert!(!path.join(NAME).exists());
 }
 
-/// A read that fails leaves no file, aside or not, so a crash in the
-/// decode does not repeat at each start.
+/// A read that fails leaves no save file, and the next write deletes the
+/// one aside.
 #[test]
-fn a_read_that_fails_leaves_no_file() {
+fn a_read_that_fails_leaves_no_save_file() {
     let path = Scratch::new("saved-read-fails");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     fs::write(path.join(NAME), b"damaged").unwrap();
-    assert!(read_save(&mut saved, &spec("1 hour")).is_err());
-    assert!(!path.join(SERVING).exists());
+    let spec = spec("1 hour");
+    assert!(read_save(&mut saved, &spec).is_err());
     assert!(!path.join(NAME).exists());
+    saved.write(&save(), &store(&spec)).unwrap();
+    assert!(!path.join(SERVING).exists());
 }
 
 /// Only the owner reads the save directory, the lock file and the save
@@ -490,22 +371,21 @@ fn an_existing_save_directory_keeps_its_mode() {
     drop(saved);
 }
 
-/// A file of version 1, which had a redo point in HEADER, is of another
-/// layout. The header read says so and deletes the file, so the start
-/// loads in full.
+/// A file of version 2, as v0.30.0 wrote it, is of another layout. The
+/// header read says so, and no save file stays, so there is one full load.
 #[test]
-fn a_file_of_version_1_cannot_be_used() {
-    let path = Scratch::new("saved-version-1");
+fn a_file_of_version_2_cannot_be_used() {
+    let path = Scratch::new("saved-version-2");
     let mut saved = SaveDirectory::lock(&path).unwrap();
     let spec = spec("1 hour");
     saved.write(&save(), &store(&spec)).unwrap();
     let file = path.join(NAME);
     let mut bytes = fs::read(&file).unwrap();
-    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
     fs::write(&file, &bytes).unwrap();
     let error = saved.header().unwrap_err().to_string();
-    let said = "unsupported file layout, not damage: the file has version 1, \
-                and this build reads 2";
+    let said = "unsupported file layout, not damage: the file has version 2, \
+                and this build reads 3";
     assert!(error.ends_with(said), "{error}");
     assert!(!file.exists());
 }

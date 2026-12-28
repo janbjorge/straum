@@ -29,6 +29,6 @@ are never reused, so a dropped record leaves a gap.
 | [0023](0023-straum-tells-an-agent-how-to-ask-it-at-llms-txt.md) | The service's `/llms.txt`, markdown on `/` by `Accept` |
 | [0024](0024-a-feed-skips-the-run-when-no-commit-touched-its-ask.md) | What each commit touched, and the runs of a feed that it skips or reads in part |
 | [0025](0025-an-answer-is-a-frame-and-tools-are-clients-of-the-http-contract.md) | The frame of an answer, clients of the HTTP contract, where a tool connects |
-| [0026](0026-the-save-file-is-a-container-of-checked-sections.md) | The save file: layout, CRCs, the reader's outcomes, the durable save |
+| [0026](0026-the-save-file-is-a-container-of-checked-sections.md) | The save file: layout, check, the reader's outcomes, the durable save |
 | [0027](0027-a-restart-resumes-from-the-save-file.md) | The serve of the save file in the reload mode: the start checks, the age, the volume |
 | [0028](0028-a-reload-reads-every-table-again-when-no-stream-is-available.md) | The reload mode: a round, the swap, the position, a failed round, lag and memory |

@@ -1,6 +1,6 @@
 # ADR-0021: Straum lives inside 1024 open files
 
-Status: Accepted 2026-11-28; revised 2026-12-19
+Status: Accepted 2026-11-28; revised 2026-12-25
 
 ## Context
 
@@ -54,11 +54,10 @@ clients they were 1020 and 1017, and `/livez` answered 200 to each
 probe. The thread caught no file of libpq's open at a peak.
 
 With `--save-dir` Straum holds more files. The lock file stays open
-for the life of Straum: one file. A save opens the temp file. It
-reads `/dev/urandom` for the file id, and closes it again. Then it
+for the life of Straum: one file. A save opens the temp file. Then it
 opens the directory to sync it, while the temp file is still open.
 A start that serves the save holds the save file, and opens the
-directory to delete the file. So the peak is the lock file and two
+directory to sync it. So the peak is the lock file and two
 more: 22 + 3 = 25. The two files for libpq stay. So `OWN_FILES` is
 25 + 2 = 27, and
 `MAX_CONNECTIONS` is 1024 - 16 - 27 = 981.

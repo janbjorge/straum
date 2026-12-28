@@ -368,14 +368,10 @@ impl<S: Source> Writer<S> {
                         }
                     }
                 } else {
-                    saved.forget();
                     Reason::Uptime
                 }
             }
-            Err(reason) => {
-                saved.forget();
-                reason
-            }
+            Err(reason) => reason,
         };
         (self.report)(&format!("loads each table in full: {reason}"));
         Ok(None)

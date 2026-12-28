@@ -14,7 +14,7 @@ Every file opens with a few lines that say what it holds.
 | `straum-notation` | Reads Straum SQL into the domain types. | `sql/` (the walker), `ask_error.rs` |
 | `straum-app` | The use cases. | `app.rs` (`App` answers asks), `writer.rs` (`Writer` loads the tables and applies the stream), `serve.rs` |
 | `straum-libpq` | libpq, the PostgreSQL client, behind a safe API. | `lib.rs` |
-| `straum-disk` | The save file, with no rule of Straum's (ADR-0026). | `format.rs`, `write.rs`, `read.rs`, `save.rs` |
+| `straum-disk` | The save file, with no rule of Straum's (ADR-0026). | `file.rs`, `save.rs` |
 | `straum-pg` | The talk with PostgreSQL. | `wire.rs`, `source.rs`, `load.rs`, `stream.rs` |
 | `straum-http` | Asks, subscriptions and status over HTTP. | `lib.rs`, `routes.rs`, `routes/subscribe.rs` |
 | `straum` | The binary. | `main.rs` |

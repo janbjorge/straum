@@ -26,15 +26,12 @@ struct File {
     damaged: bool,
     /// Each write fails and keeps the old file.
     full: bool,
-    /// The file that a header read moved aside, until a keep, a forget or
-    /// a failed store read.
+    /// The file that a header read moved aside, until a keep or a write.
     serving: Option<(Save, Vec<Vec<u8>>)>,
     /// Each move aside fails.
     stuck: bool,
     /// The reads of the store.
     reads: usize,
-    /// The times that the writer dropped an opened file unread.
-    forgets: usize,
     /// The writes of a store.
     writes: usize,
 }
@@ -67,11 +64,8 @@ impl Saved for Disk {
         file.reads += 1;
         let (_, pieces) = file.serving.as_ref().ok_or("no file is open")?;
         let pieces = pieces.clone().into_iter().map(Ok::<_, Infallible>);
-        let store = Store::decode(spec.clone(), pieces).map_err(|error| error.to_string());
-        if store.is_err() {
-            file.serving = None;
-        }
-        Ok(store?)
+        let store = Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
     fn keep(&mut self) -> Result<(), SaveError> {
@@ -80,14 +74,9 @@ impl Saved for Disk {
         Ok(())
     }
 
-    fn forget(&mut self) {
-        let mut file = self.0.lock().unwrap();
-        file.forgets += 1;
-        file.serving = None;
-    }
-
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
         let mut file = self.0.lock().unwrap();
+        file.serving = None;
         if file.full {
             return Err("the disk is full".into());
         }
@@ -205,10 +194,10 @@ fn a_reload_save_whose_store_does_not_decode_loads_in_full() {
     );
 }
 
-/// A store that does not decode leaves no file, not even the one moved
-/// aside.
+/// A store that does not decode leaves no save file, so the next start
+/// does not read it again.
 #[test]
-fn a_store_that_does_not_decode_leaves_no_file() {
+fn a_store_that_does_not_decode_leaves_no_save_file() {
     let database = database();
     let disk = Disk::default();
     saved_once(&database, &disk);
@@ -218,7 +207,6 @@ fn a_store_that_does_not_decode_leaves_no_file() {
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
     assert!(disk.save().is_none());
-    assert!(disk.0.lock().unwrap().serving.is_none());
 }
 
 /// A start that stops in the decode leaves the file aside and none in
@@ -255,20 +243,16 @@ fn a_header_that_cannot_be_read_loads_in_full() {
     );
 }
 
-/// A header that `serve` refuses never decodes the store, and the writer
-/// drops the file that it opened.
+/// A header that `serve` refuses never decodes the store.
 #[test]
 fn a_refused_header_never_reads_the_store() {
     let database = database();
     let disk = Disk::default();
     saved_once(&database, &disk);
-    let forgets = disk.0.lock().unwrap().forgets;
     database.borrow_mut().origin.timeline += 1;
     let mut writer = reloading_saved(&database, &disk, RELOAD_EVERY);
     assert!(matches!(writer.step().unwrap(), Step::Reloaded(_)));
-    let file = disk.0.lock().unwrap();
-    assert_eq!(file.reads, 0);
-    assert_eq!(file.forgets, forgets + 1);
+    assert_eq!(disk.0.lock().unwrap().reads, 0);
 }
 
 /// A header that `serve` accepts reads the store once.

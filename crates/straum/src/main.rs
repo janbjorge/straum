@@ -445,9 +445,9 @@ fn check(check: &Check) -> Result<(), Failure> {
 fn inspect(path: &str) -> Result<(), Failure> {
     let opened = File::open(path).and_then(|file| Ok((file.metadata()?.len(), file)));
     let (length, file) = opened.map_err(|error| reading(path, error))?;
-    let mut report = straum_disk::inspect(file, length, inspect::KNOWN_TAGS);
-    print(&inspect::text(path, &report))?;
-    match report.problem.take() {
+    let report = straum_disk::inspect(file);
+    print(&inspect::text(path, length, &report))?;
+    match report.problem {
         Some(error) => Err(Failure::SaveFile {
             path: path.to_owned(),
             error,
@@ -1258,20 +1258,13 @@ mod tests {
             path: "save".into(),
             error,
         };
-        let damaged = failure(ReadError::Corrupt(straum_disk::Corrupt {
-            problem: straum_disk::Problem::FrameCrc,
-            offset: 152,
-            section: Some(1),
-            frame: Some(0),
-        }));
+        let damaged = failure(ReadError::Corrupt("the check does not match"));
         assert_eq!(damaged.exit_code(), ExitCode::from(DAMAGED));
         assert_eq!(
             damaged.to_string(),
-            "save: damaged file: the CRC of the frame does not match at byte 152, section 1, frame 0"
+            "save: damaged file: the check does not match"
         );
-        let unsupported = failure(ReadError::Unsupported(straum_disk::Unsupported::Version {
-            found: 2,
-        }));
+        let unsupported = failure(ReadError::Unsupported(2));
         assert_eq!(unsupported.exit_code(), ExitCode::from(UNSUPPORTED));
         let unread = failure(ReadError::Io(gone()));
         assert_eq!(unread.exit_code(), ExitCode::FAILURE);

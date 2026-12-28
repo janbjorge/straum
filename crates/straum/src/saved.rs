@@ -1,43 +1,34 @@
 //! The save file in a directory: the adapter of the `Saved` port over
-//! `straum-disk` (ADR-0026, ADR-0027). The file holds HEADER and two
-//! critical sections: the snapshot time, then the encoding of the
-//! store. A write streams the store into the temp file in one pass,
-//! then writes the section length into the section head. Thus no copy
-//! of the store is in memory.
+//! `straum-disk` (ADR-0026, ADR-0027). The header holds the origin and
+//! the snapshot time, and the save frames hold the encoding of the store.
+//! A write streams the store into the temp file, so no copy of it is in
+//! memory.
 
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek, SeekFrom};
 use std::iter;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use straum_app::{HeaderError, Lsn, Origin, Save, SaveError, Saved};
 use straum_disk::{
-    Criticality, Directory, FRAME_MAX, FileId, FileReader, FileWriter, Header, LockError,
+    Directory, FRAME_MAX, FRAMES_AT, FileWriter, Header, LockError, inspect, read_frame,
 };
 use straum_domain::{Spec, Store};
 
-/// The tag of the section that holds the store.
-pub(crate) const STORE: u32 = 2;
-/// The tag of the section that holds the snapshot time, in Unix seconds.
-/// It comes before the store, and a file without it is refused. An older
-/// build finds a critical tag that it does not know, and loads in full.
-pub(crate) const TAKEN: u32 = 3;
-/// The bytes of the snapshot time: a little-endian `u64`.
-const TAKEN_BYTES: usize = 8;
 /// The name of the save file in the save directory.
 pub(crate) const NAME: &str = "straum.save";
 /// The name that the save file has while a start decodes it. The next
-/// lock deletes a file of this name.
+/// save or lock deletes a file of this name.
 pub(crate) const SERVING: &str = "straum.save.serving";
 
 /// The save directory, which this process holds the lock of.
 pub(crate) struct SaveDirectory {
     directory: Directory,
     /// The file that `header` moved aside, until `store` decodes it.
-    open: Option<FileReader<File>>,
+    open: Option<File>,
 }
 
 impl SaveDirectory {
@@ -71,13 +62,6 @@ impl SaveDirectory {
         let synced = File::open(self.directory.path()).and_then(|directory| directory.sync_all());
         synced.map_err(|error| at(path, format!("cannot sync the directory: {error}")))
     }
-
-    /// Deletes the file that `header` moved aside. A failure leaves it
-    /// for the next lock, which deletes it, and no start serves it.
-    fn drop_serving(&mut self) {
-        self.open = None;
-        let _ = fs::remove_file(self.serving());
-    }
 }
 
 impl Saved for SaveDirectory {
@@ -99,16 +83,10 @@ impl Saved for SaveDirectory {
             let _ = fs::rename(self.serving(), &path);
             return Err(HeaderError::Stuck(error));
         }
-        match header_read(&self.serving()) {
-            Ok((reader, save)) => {
-                self.open = Some(reader);
-                Ok(Some(save))
-            }
-            Err(error) => {
-                self.drop_serving();
-                Err(HeaderError::Unusable(at(&path, error)))
-            }
-        }
+        let (file, save) =
+            checked(&self.serving()).map_err(|error| HeaderError::Unusable(at(&path, error)))?;
+        self.open = Some(file);
+        Ok(Some(save))
     }
 
     fn keep(&mut self) -> Result<(), SaveError> {
@@ -118,39 +96,29 @@ impl Saved for SaveDirectory {
         self.sync(&path)
     }
 
-    fn forget(&mut self) {
-        self.drop_serving();
-    }
-
     fn store(&mut self, spec: &Spec) -> Result<Store, SaveError> {
-        let reader = self.open.take().ok_or("no save file is open")?;
-        store_of(reader, spec).map_err(|error| {
-            self.drop_serving();
-            at(&self.file(), error)
-        })
+        let file = self.open.take().ok_or("no save file is open")?;
+        store_of(file, spec).map_err(|error| at(&self.file(), error))
     }
 
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError> {
-        let path = self.file();
+        // A file that is still aside is of no use, and its space can be
+        // what this write needs.
         self.open = None;
-        write(&self.directory, save, store).map_err(|error| at(&path, error))?;
-        self.drop_serving();
-        Ok(())
+        let _ = fs::remove_file(self.serving());
+        write(&self.directory, save, store).map_err(|error| at(&self.file(), error))
     }
 }
 
-/// The reader of the file at `path`, at its first critical section, and
-/// the save of its header and snapshot time.
-fn header_read(path: &Path) -> Result<(FileReader<File>, Save), String> {
+/// The file at `path`, once its check matched, and the save of its header.
+fn checked(path: &Path) -> Result<(File, Save), String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut reader = open(file)?;
-    let first = reader.next_section().map_err(|error| error.to_string())?;
-    if first.is_none_or(|info| info.tag != TAKEN) {
-        return Err("the file holds no snapshot time".to_owned());
+    let report = inspect(&file);
+    if let Some(problem) = report.problem {
+        return Err(problem.to_string());
     }
-    let taken = taken_of(&mut reader)?;
-    let save = save_of(reader.header(), taken);
-    Ok((reader, save))
+    let header = report.header.ok_or("the file has no header")?;
+    Ok((file, save_of(&header)?))
 }
 
 /// `error`, after the path of the file that it is about.
@@ -158,73 +126,21 @@ fn at(path: &Path, error: impl Display) -> SaveError {
     format!("{}: {error}", path.display()).into()
 }
 
-/// The most bytes of one piece of the store: one save frame.
-fn piece_max() -> usize {
-    usize::try_from(FRAME_MAX).unwrap_or(usize::MAX)
-}
-
-/// The reader of `file`, with its header read.
-fn open(file: File) -> Result<FileReader<File>, String> {
-    let length = file.metadata().map_err(|error| error.to_string())?.len();
-    FileReader::open(file, length, &[TAKEN, STORE]).map_err(|error| error.to_string())
-}
-
-/// The snapshot time in the section that `reader` stands at.
-fn taken_of(reader: &mut FileReader<File>) -> Result<SystemTime, String> {
-    let mut bytes = Vec::new();
-    while let Some(frame) = reader.next_frame().map_err(|error| error.to_string())? {
-        bytes.extend_from_slice(frame);
-    }
-    let seconds: [u8; TAKEN_BYTES] = bytes
-        .try_into()
-        .map_err(|_| "the snapshot time is not 8 bytes".to_owned())?;
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(u64::from_le_bytes(seconds)))
-        .ok_or_else(|| "the snapshot time is past the end of the clock".to_owned())
-}
-
-/// The store in `reader`, once END matched.
-fn store_of(mut reader: FileReader<File>, spec: &Spec) -> Result<Store, String> {
-    let next = reader.next_section().map_err(|error| error.to_string())?;
-    if next.is_none_or(|info| info.tag != STORE) {
-        return Err("the file holds no store".to_owned());
-    }
-    let pieces = iter::from_fn(|| match reader.next_frame() {
-        Ok(Some(frame)) => Some(Ok(frame.to_vec())),
-        Ok(None) => None,
-        Err(error) => Some(Err(error)),
-    });
-    let store = Store::decode(spec.clone(), pieces).map_err(|error| error.to_string())?;
-    // Only after END matched is the content whole.
-    match reader.next_section() {
-        Ok(None) => Ok(store),
-        Ok(Some(_)) => Err("the file holds a second store".to_owned()),
-        Err(error) => Err(error.to_string()),
-    }
+/// The store in the save frames of `file`.
+fn store_of(mut file: File, spec: &Spec) -> Result<Store, String> {
+    file.seek(SeekFrom::Start(FRAMES_AT))
+        .map_err(|error| error.to_string())?;
+    let frames = iter::from_fn(|| read_frame(&mut file).transpose());
+    Store::decode(spec.clone(), frames).map_err(|error| error.to_string())
 }
 
 /// Writes a new file through a temp file, and puts it in place.
 fn write(directory: &Directory, save: &Save, store: &Store) -> Result<(), String> {
+    let header = header_of(save)?;
     let temp = directory.create_temp().map_err(|error| error.to_string())?;
-    let file_id = FileId::random().map_err(|error| error.to_string())?;
-    let mut writer =
-        FileWriter::new(temp, file_id, &header_of(save)).map_err(|error| error.to_string())?;
-    let seconds = save
-        .taken
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "the snapshot time is before 1970".to_owned())?
-        .as_secs();
-    let bytes = seconds.to_le_bytes();
-    writer
-        .write_section(TAKEN, Criticality::Critical, &bytes, TAKEN_BYTES)
-        .map_err(|error| error.to_string())?;
-    writer
-        .begin_section_seekable(STORE, Criticality::Critical)
-        .map_err(|error| error.to_string())?;
-    let written = store.encode(piece_max(), |piece| writer.write_frame(piece));
-    written.map_err(|error| error.to_string())?;
-    writer
-        .end_section_seekable()
+    let mut writer = FileWriter::new(temp, &header).map_err(|error| error.to_string())?;
+    store
+        .encode(FRAME_MAX, |piece| writer.write_frame(piece))
         .map_err(|error| error.to_string())?;
     let temp = writer.finish().map_err(|error| error.to_string())?;
     directory
@@ -232,8 +148,11 @@ fn write(directory: &Directory, save: &Save, store: &Store) -> Result<(), String
         .map_err(|error| format!("cannot put the file in place: {error}"))
 }
 
-fn save_of(header: &Header, taken: SystemTime) -> Save {
-    Save {
+fn save_of(header: &Header) -> Result<Save, String> {
+    let taken = UNIX_EPOCH
+        .checked_add(Duration::from_secs(header.taken))
+        .ok_or("the snapshot time is past the end of the clock")?;
+    Ok(Save {
         lsn: Lsn(header.lsn),
         origin: Origin {
             system: header.system_identifier,
@@ -243,18 +162,22 @@ fn save_of(header: &Header, taken: SystemTime) -> Save {
             schema: header.schema_hash,
         },
         taken,
-    }
+    })
 }
 
-fn header_of(save: &Save) -> Header {
-    Header {
+fn header_of(save: &Save) -> Result<Header, String> {
+    let taken = (save.taken)
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the snapshot time is before 1970")?;
+    Ok(Header {
         lsn: save.lsn.0,
         timeline: save.origin.timeline,
         system_identifier: save.origin.system,
         spec_hash: save.origin.spec_hash,
         schema_hash: save.origin.schema,
         format_fingerprint: save.origin.format,
-    }
+        taken: taken.as_secs(),
+    })
 }
 
 #[cfg(test)]

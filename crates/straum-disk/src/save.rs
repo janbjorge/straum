@@ -1,24 +1,24 @@
 //! A durable save in a directory. One process at a time holds the lock of
-//! the directory. It writes a temp file with a new random name, and calls
-//! `sync_data` after each `SYNC_STEP` bytes, so dirty pages do not grow
-//! without a limit. Then it calls `sync_all`, renames the temp file over
+//! the directory. It writes a temp file, and calls `sync_data` after each
+//! `SYNC_STEP` bytes, so dirty pages do not grow without a limit. Then it
+//! calls `sync_all`, renames the temp file over
 //! the old file and syncs the directory. A failure before the rename keeps
 //! the old file, and a temp file goes when it drops. After the rename, a
 //! failed directory sync leaves the old or the new file, each one whole.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::{error, fmt};
-
-use crate::format::random_bytes;
 
 /// The file whose lock a saver holds, in the directory of the save.
 pub const LOCK_NAME: &str = "straum.lock";
 /// The written bytes after which a temp file calls `sync_data`: 64 MiB.
 pub const SYNC_STEP: u64 = 64 * 1024 * 1024;
 const WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const TEMP_NAME: &str = "straum-save-new.tmp";
+// The temp files of v0.30.0 and before have a random number between these.
 const TEMP_PREFIX: &str = "straum-save-";
 const TEMP_SUFFIX: &str = ".tmp";
 
@@ -88,12 +88,11 @@ impl Directory {
         &self.path
     }
 
-    /// A new temp file with a random name in the directory.
+    /// A new temp file in the directory. The lock allows one saver, so one
+    /// name is enough, and a file that has it is of no use.
     pub fn create_temp(&self) -> io::Result<TempFile> {
-        let random = u64::from_le_bytes(random_bytes()?);
-        let path = self
-            .path
-            .join(format!("{TEMP_PREFIX}{random:016x}{TEMP_SUFFIX}"));
+        let path = self.path.join(TEMP_NAME);
+        let _ = fs::remove_file(&path);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -107,9 +106,7 @@ impl Directory {
         })
     }
 
-    /// Makes `temp` durable as `name`, in place of the old file. The
-    /// name of the lock file or of a temp file is an error: the first
-    /// breaks the lock, and the next lock holder deletes the second.
+    /// Makes `temp` durable as `name`, in place of the old file.
     pub fn publish(&self, temp: TempFile, name: &str) -> io::Result<()> {
         self.publish_with(&mut disk, temp, name)
     }
@@ -121,10 +118,6 @@ impl Directory {
         mut temp: TempFile,
         name: &str,
     ) -> io::Result<()> {
-        if name == LOCK_NAME || is_temp(name.as_ref()) {
-            let message = format!("{name} is a name of the saver");
-            return Err(io::Error::new(ErrorKind::InvalidInput, message));
-        }
         call(Step::Write(&mut temp.file))?;
         call(Step::SyncFile(temp.file.get_ref()))?;
         // Open the directory before the rename, so that only the sync can
@@ -191,16 +184,6 @@ impl Write for TempFile {
     }
 }
 
-impl Seek for TempFile {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.file.seek(position)
-    }
-
-    fn stream_position(&mut self) -> io::Result<u64> {
-        self.file.stream_position()
-    }
-}
-
 impl Drop for TempFile {
     fn drop(&mut self) {
         if !self.published {
@@ -209,6 +192,7 @@ impl Drop for TempFile {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::{Directory, Step, disk};

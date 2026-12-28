@@ -40,16 +40,16 @@ pub trait Saved {
     /// The header of the file, as a [`Save`], or `None` when there is
     /// no file. It moves the file aside, so that a crash in a later
     /// decode leaves no save file, and it returns only when the move is
-    /// durable. It decodes nothing, so that [`serve`](crate::serve)
-    /// runs before any store decode. The file that was moved aside stays
-    /// until [`keep`](Saved::keep), [`forget`](Saved::forget) or a
-    /// failed [`store`](Saved::store). A file that cannot be used
-    /// gives [`HeaderError::Unusable`] and is gone.
+    /// durable. It decodes no store, so that [`serve`](crate::serve)
+    /// runs before that. The file that was moved aside stays there until
+    /// [`keep`](Saved::keep), the next [`write`](Saved::write) or the
+    /// next process, and no start reads it there. A file that cannot be
+    /// used gives [`HeaderError::Unusable`].
     fn header(&mut self) -> Result<Option<Save>, HeaderError>;
 
     /// The store of the file that `header` moved aside, for `spec`. An
     /// error says why it cannot be used: it is damaged, or of other
-    /// views than the spec. The file is then gone.
+    /// views than the spec.
     fn store(&mut self, spec: &Spec) -> Result<Store, SaveError>;
 
     /// Puts back the file that `header` moved aside, after its store
@@ -57,11 +57,8 @@ pub trait Saved {
     /// leaves no save file, and the next swap writes one.
     fn keep(&mut self) -> Result<(), SaveError>;
 
-    /// Deletes the file that `header` moved aside, when no `store` read
-    /// follows or none gave a store that was served.
-    fn forget(&mut self) {}
-
     /// Puts `store` at `save` in place of the file, and returns only
-    /// when the new file is durable. A failure keeps the old file.
+    /// when the new file is durable. A failure keeps the old file, but
+    /// not one that `header` moved aside.
     fn write(&mut self, save: &Save, store: &Store) -> Result<(), SaveError>;
 }

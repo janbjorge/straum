@@ -338,17 +338,17 @@ over the guide and this glossary.
 ## Saved state
 
 - **Save file**: the file that Straum saves its state in: a magic, a
-  version, a file id, sections and END
+  version, a header, the store in save frames and a check
   ([The save file](save-file.md), ADR-0026).
 - **Save directory** (`--save-dir`): the directory of the save file of
   `straum run`, which one process at a time holds
   ([The file of straum run](save-file.md#the-file-of-straum-run)).
 - **Damaged file**: a save file that breaks a rule of its layout, such
-  as a CRC that does not match. `straum inspect` exits with 4
+  as a check that does not match. `straum inspect` exits with 4
   ([straum inspect](cli.md#straum-inspect)).
-- **Unsupported file**: a save file of another version, or with an
-  unknown critical tag or flag. It is not damage. `straum inspect` exits
-  with 5 ([straum inspect](cli.md#straum-inspect)).
+- **Unsupported file**: a save file of another version. It is not
+  damage. `straum inspect` exits with 5
+  ([straum inspect](cli.md#straum-inspect)).
 - **Origin** (`Origin`): what the cells come from. It holds the system
   identifier, the timeline, the spec hash, the format fingerprint and a
   hash of each spec table, column and type (ADR-0027).
@@ -359,12 +359,9 @@ over the guide and this glossary.
   ([A start in the reload mode](save-file.md#a-start-in-the-reload-mode),
   ADR-0027).
 
-- **File id**: 16 random bytes, new for each save, that start each CRC
-  (ADR-0026).
-- **Section**: a part of a save file, with a tag, flags and a length
-  (ADR-0026).
-- **HEADER**: section 0: the LSN, the timeline, the system identifier, the
-  spec hash, the schema hash and the format fingerprint (ADR-0026).
+- **Header** (`Header`): the start of a save file: the LSN, the timeline,
+  the system identifier, the spec hash, the schema hash, the format
+  fingerprint and the snapshot time (ADR-0026).
 - **Schema hash**: a SHA-256 hash of each spec table and its columns, which
   PostgreSQL computes ([The origin](save-file.md#the-origin)).
 - **Spec hash**: a SHA-256 hash of the spec as Straum parsed it
@@ -372,11 +369,8 @@ over the guide and this glossary.
 - **Saved** (`Saved`): the port of `straum-app` that the save file sits
   behind ([A start from the save
   file](save-file.md#a-start-from-the-save-file)).
-- **Critical section**: a section that a reader must know; an unknown one
-  makes the file unsupported (ADR-0026).
-- **Save frame** (`frame` in `straum-disk`): 1 byte to 4 MiB of a section,
-  with its own CRC (ADR-0026).
-- **END**: the last part of a save file; it lists each section (ADR-0026).
+- **Save frame** (`frame` in `straum-disk`): 1 byte to 4 MiB of the store
+  in a save file (ADR-0026).
 
 ## Testing
 

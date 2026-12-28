@@ -417,43 +417,32 @@ last.
 straum inspect FILE
 ```
 
-It reads the [save file](glossary.md#saved-state) `FILE` and prints each part
-of it (ADR-0026). It stops at the first problem and prints it with its byte
-offset, section and save frame. It takes no flag, reads no variable and opens
-no connection. It does not lock or change `FILE`, so it can read a file that a
-running Straum holds.
+It reads the [save file](glossary.md#saved-state) `FILE` whole and prints its
+version, each field of its header and the first problem (ADR-0026). It takes no
+flag, reads no variable and opens no connection. It does not lock or change
+`FILE`, so it can read a file that a running Straum holds.
 
 ```text
 $ straum inspect /data/straum.save
-file:               /data/straum.save, 254 bytes
-version:            2
-file id:            11111111111111111111111111111111
+file:               /data/straum.save, 138 bytes
+version:            3
 LSN:                1/6B374800
 timeline:           3
 system identifier:  7312345678901234567
 spec hash:          abababababababababababababababababababababababababababababababab
 schema hash:        cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
 format fingerprint: 0123456789abcdef
-section 0:          HEADER, critical, flags 0x1, 92 bytes at byte 28
-  frames:           1 read, each CRC matches
-section 1:          tag 7, unknown, optional, flags 0x0, 10 bytes at byte 148
-  frames:           3 read, each CRC matches
-END:                at byte 202, 2 sections, matches
+snapshot time:      1782864000, in Unix seconds
 problem:            none, the file is whole
 ```
 
-| Line | Shows |
-| --- | --- |
-| `file`, `version`, `file id` | The path with its length, the layout version and the 16 random bytes of this save, in hex. |
-| `LSN` to `format fingerprint` | The fields of HEADER. |
-| `section N` | The tag, critical or optional, the flags, the length and the start byte. `unknown` marks a tag that this build does not know ([The file of straum run](save-file.md#the-file-of-straum-run)). |
-| `frames` | The save frames read and the CRC result of each. |
-| `END` | Where END starts, the sections that it counts, and whether it matches them. |
-| `problem` | The first problem, or `none`. |
+[The parts of a file](save-file.md#the-parts-of-a-file) gives the meaning of
+each field. With a problem, the check did not prove the fields. For a file that
+ends before the header or has another version, one line says
+`header: not read`.
 
 The problem also goes to stderr, after the path. The exit code tells
-the types of problem apart ([Exit status](#exit-status)). A part after the
-problem shows as `not read`.
+the types of problem apart ([Exit status](#exit-status)).
 
 ## straum version
 

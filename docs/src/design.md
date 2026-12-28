@@ -38,7 +38,7 @@ no crate of Straum's.*
 | `straum-pg` | Implements `Source` on libpq through `straum-libpq`. |
 | `straum-libpq` | The driver. It holds every `unsafe` block of the client and no rule of Straum's. |
 | `straum-http` | Serves the endpoints. It is the only crate that runs tokio. The binary hands it `AskSyntax`: a reader and the words for `AskError`. |
-| `straum-disk` | Writes the save file in checked sections and makes each save durable (ADR-0026). The binary implements `Saved` on it. |
+| `straum-disk` | Writes and checks the save file, and makes each save durable (ADR-0026). The binary implements `Saved` on it. |
 
 At run time data flows against the arrows. PostgreSQL feeds `straum-pg`,
 which hands commits to the writer, which applies them to the store. Apps

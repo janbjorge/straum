@@ -1,6 +1,6 @@
 # ADR-0027: A restart serves the save file
 
-Status: Accepted 2026-12-08; revised 2026-12-22
+Status: Accepted 2026-12-08; revised 2026-12-25
 
 ## Context
 
@@ -23,12 +23,12 @@ PostgreSQL stays the source of truth. The save file is a cache that
 can only skip work. Any doubt gives a full load, never a serve. Each
 start moves the file aside, to `straum.save.serving`, before it
 decodes the file. So a crash in a decode leaves no save file, and the
-next start loads in full. After a serve, the start puts the file back.
+next start loads in full. After a serve, the start puts the file back. The
+next save or the next start deletes a file that stays aside.
 
 The reload mode saves after each swap, the first load included, and
 makes no save at a stop: the save of the last swap is already on disk.
-A save holds the cells and the snapshot time of the store, in a
-critical section before the store.
+A save holds the cells of the store, and its snapshot time in the header.
 
 The age is the clock of the server minus the snapshot time, so one
 clock gives both times. The start reads the origin in one
@@ -43,7 +43,6 @@ A start serves the saved store only when each check passes:
 
 - The file reads whole, and its format and spec hash agree with the
   binary and the spec (ADR-0026).
-- The file holds the snapshot time. A file with none gives a full load.
 - The system identifier and the timeline are the saved ones.
 - The database is the saved one, by its OID in the schema hash.
 - Each spec table, column and type is as saved.
@@ -65,8 +64,6 @@ Rejected:
   rarely fits in the grace period of 30 s (PERSISTENCE.md, K6).
 - The clock of the host that runs Straum for the age of a save. It can
   differ from the clock of the server.
-- A new header version for the snapshot time. A new critical section
-  makes an older build load in full, and the container stays as it is.
 - A file that stays in place during a decode. A decode that crashes
   would then crash each start.
 - A new write after each serve. It encodes and syncs the whole store
