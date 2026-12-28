@@ -13,47 +13,35 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHART = ROOT / "deploy" / "helm" / "straum"
-LOCAL_K8S = ROOT / "docs" / "k8s"
-LOCAL_CASES = [
-    [],
-    ["--local"],
-    ["--reload-every", "60", "--persistent"],
+K8S = ROOT / "docs" / "k8s"
+VALUES = [
+    ["--values", CHART / "ci" / "values.yaml"],
+    ["--values", K8S / "values.yaml", "--set-file", f"spec={K8S / 'trips.sql'}"],
 ]
 NEWEST_KUBERNETES = "1.36.0"
 
 
-def run(*command: str | pathlib.Path, given: bytes = b"") -> None:
-    """Run `command` with `given` on its input. A failure ends the check."""
-    subprocess.run(command, input=given, check=True)
+def run(*command: str | pathlib.Path) -> None:
+    """Run `command`. A failure ends the check."""
+    subprocess.run(command, check=True)
 
 
-def output(*command: str | pathlib.Path, given: bytes = b"") -> bytes:
-    """What `command` prints with `given` on its input."""
-    return subprocess.run(
-        command, input=given, check=True, stdout=subprocess.PIPE
-    ).stdout
-
-
-def conform(manifest: bytes, versions: list[str]) -> None:
+def conform(manifest: bytes) -> None:
     """Check `manifest` against the schemas of each Kubernetes."""
-    options = ["-strict", "-summary", "-kubernetes-version"]
-    for version in versions:
-        run("kubeconform", *options, version, given=manifest)
+    chart = (CHART / "Chart.yaml").read_text()
+    [oldest] = re.findall(r'^kubeVersion: ">=([\d.]+)', chart, re.MULTILINE)
+    command = ["kubeconform", "-strict", "-summary", "-kubernetes-version"]
+    for version in [oldest, NEWEST_KUBERNETES]:
+        subprocess.run([*command, version], input=manifest, check=True)
 
 
 def main() -> None:
-    chart = (CHART / "Chart.yaml").read_text()
-    [oldest] = re.findall(r'^kubeVersion: ">=([\d.]+)', chart, re.MULTILINE)
-    versions = [oldest, NEWEST_KUBERNETES]
-    local = [output(LOCAL_K8S / "values.py", *args) for args in LOCAL_CASES]
-    for values in [(CHART / "ci" / "values.yaml").read_bytes(), *local]:
-        run("helm", "lint", "--strict", CHART, "--values", "-", given=values)
-        rendered = output(
-            "helm", "template", "straum", CHART, "--values", "-", given=values
-        )
-        conform(rendered, versions)
+    for values in VALUES:
+        run("helm", "lint", "--strict", CHART, *values)
+        template = ["helm", "template", "straum", CHART, *values]
+        conform(subprocess.run(template, check=True, stdout=subprocess.PIPE).stdout)
     run("helm", "unittest", CHART)
-    conform((LOCAL_K8S / "postgres.yaml").read_bytes(), versions)
+    conform((K8S / "postgres.yaml").read_bytes())
 
 
 if __name__ == "__main__":

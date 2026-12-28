@@ -295,8 +295,9 @@ checkout names no release, so an install from it needs `image.tag`. The
 [README](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/README.md)
 says what the chart requires, and
 [`values.yaml`](https://github.com/janbjorge/straum/blob/main/deploy/helm/straum/values.yaml)
-documents every value. [`docs/k8s/`](https://github.com/janbjorge/straum/tree/main/docs/k8s) tries it
-on a local cluster with the taxi trips.
+documents every value. In a checkout, `just k8s` tries it on a local cluster
+with the taxi trips
+([`docs/k8s/`](https://github.com/janbjorge/straum/tree/main/docs/k8s)).
 
 It runs one pod. The spec is a ConfigMap. The data source name (DSN) comes
 from a Secret that the chart never holds. The probes read `/readyz` and

@@ -14,9 +14,10 @@ docker compose -f <(curl -fsSL https://raw.githubusercontent.com/janbjorge/strau
   run --rm shell
 ```
 
-The file, `docs/compose/quick-start.yaml` in the repository, starts
-PostgreSQL. A load service loads the month and the setup, then exits.
-Straum starts after it, and the shell opens once Straum can answer:
+The file is `docs/compose/quick-start.yaml` in the repository. Its load
+service writes the month as SQL and exits. PostgreSQL runs that SQL and the
+setup at its first start. Then Straum starts, and the shell opens once Straum
+can answer:
 
 ```text
 Straum at http://straum:8080. Tab completes; \? lists the commands, \q leaves.
@@ -24,7 +25,7 @@ straum>
 ```
 
 [`load_taxi_trips.py`](https://github.com/janbjorge/straum/blob/main/bench/load_taxi_trips.py)
-downloads the trips and loads `taxi_zones` and `yellow_trips`.
+downloads the trips and writes the SQL of `taxi_zones` and `yellow_trips`.
 
 `\q` leaves the shell; Straum keeps running. This reopens the shell:
 

@@ -1,0 +1,13 @@
+# Values of the chart for docs/k8s/postgres.yaml. The spec is trips.sql,
+# which `just k8s` gives with --set-file.
+image:
+  tag: latest
+dsn:
+  existingSecret: straum-dsn
+maxStreamMemory: 128Mi
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    memory: 1Gi

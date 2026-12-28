@@ -1,57 +1,50 @@
 # Quick start. From any directory, with bash or zsh:
 # docker compose -f <(curl -fsSL https://raw.githubusercontent.com/janbjorge/straum/main/docs/compose/quick-start.yaml) \
 #   run --rm shell
-# PostgreSQL answers, then load brings in the taxi month and the setup,
-# then Straum starts. The shell service waits until Straum is healthy.
+# load writes the taxi month as SQL, PostgreSQL runs it and the setup, then
+# Straum starts. The shell service waits until Straum is healthy.
 # The project name is straum.
 name: straum
 
 services:
+  load:
+    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    volumes:
+      - taxi:/taxi
+    working_dir: /taxi
+    # The next start uses the file that is there.
+    command:
+      - sh
+      - -c
+      - |
+        test -e trips.sql && exit
+        uv run https://raw.githubusercontent.com/janbjorge/straum/main/bench/load_taxi_trips.py --data . > part &&
+          mv part trips.sql
+
   postgres:
     image: postgres:18
+    depends_on:
+      load:
+        condition: service_completed_successfully
     command: postgres -c wal_level=logical
     environment:
       POSTGRES_PASSWORD: postgres
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
-      interval: 1s
-      timeout: 5s
-      retries: 30
-      start_period: 20s
-
-  load:
-    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: "no"
-    environment:
-      PGHOST: postgres
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: postgres
-      PGSSLMODE: disable
     volumes:
-      - taxi:/data
+      - taxi:/taxi:ro
     configs:
       - source: setup
-        target: /setup.sql
-    command:
-      - /usr/local/bin/uv
-      - run
-      - https://raw.githubusercontent.com/janbjorge/straum/main/bench/load_taxi_trips.py
-      - --months
-      - "1"
-      - --data
-      - /data
-      - --setup
-      - /setup.sql
+        target: /docker-entrypoint-initdb.d/setup.sql
+    # Over TCP: the server that runs the setup listens on the socket alone.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      retries: 600
 
   straum:
     image: ghcr.io/janbjorge/straum
     depends_on:
-      load:
-        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     # Only these Host names, so a page rebound to 127.0.0.1 can't ask.
     command:
       - run
@@ -105,23 +98,14 @@ configs:
 
   setup:
     content: |
-      -- Straum setup: run once, as an owner of the tables that has CREATEROLE.
-      -- A line that only a superuser can run is a comment.
-      -- On a managed service, use its parameter or role for that line instead.
-      -- The server starts with wal_level = logical, so it needs no ALTER SYSTEM.
-      -- The role Straum connects as.
-      CREATE ROLE "straum" LOGIN PASSWORD 'straum';
-      -- The role needs replication to read the stream. This demo runs as a superuser:
-      ALTER ROLE "straum" REPLICATION;
-      GRANT USAGE ON SCHEMA "public" TO "straum";
-      GRANT SELECT ON "public"."taxi_zones", "public"."yellow_trips" TO "straum";
-      -- If a policy of row-level security hides rows of a table, a superuser runs:
-      -- ALTER ROLE "straum" BYPASSRLS;
-      -- fact trips: Straum needs the old row of every update and delete; inserts cost no more.
-      ALTER TABLE "public"."yellow_trips" REPLICA IDENTITY FULL;
-      -- dim taxi_zones: Straum holds its key and the columns the views read, and follows it.
-      ALTER TABLE "public"."taxi_zones" REPLICA IDENTITY FULL;
-      CREATE PUBLICATION "straum" FOR TABLE "public"."taxi_zones", "public"."yellow_trips";
+      \i /taxi/trips.sql
+      -- As straum plan prints it for the view, with the replication role.
+      CREATE ROLE straum LOGIN REPLICATION PASSWORD 'straum';
+      GRANT USAGE ON SCHEMA public TO straum;
+      GRANT SELECT ON taxi_zones, yellow_trips TO straum;
+      ALTER TABLE yellow_trips REPLICA IDENTITY FULL;
+      ALTER TABLE taxi_zones REPLICA IDENTITY FULL;
+      CREATE PUBLICATION straum FOR TABLE taxi_zones, yellow_trips;
 
 volumes:
   taxi:

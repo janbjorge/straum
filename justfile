@@ -65,7 +65,7 @@ test crates=changed *args: (_named crates)
 cov crates=changed: (_named crates)
     cargo llvm-cov --no-fail-fast {{ if crates == "all" { "--workspace" } else { prepend("-p ", crates) } }} --all-targets
 
-# Run the checks in scripts/ and the tests of scripts/, bench/ and docs/k8s/
+# Run the checks in scripts/ and the tests of scripts/ and bench/
 [group('check')]
 scripts:
     scripts/check-layers.py
@@ -73,7 +73,6 @@ scripts:
     scripts/check-rust-pin.py
     scripts/test-checks.py
     bench/test-bench.py
-    docs/k8s/test-k8s.py
 
 # Test the logical stream and reload mode on random workloads; STRAUM_TEST_SEEDS=50 runs 50
 [group('check')]
