@@ -29,8 +29,8 @@ janbjorge/straum` does the same for an image. Outside the image, set
 `SSL_CERT_FILE` to the CA bundle of the host for
 `sslrootcert=system` ([TLS](postgresql.md#tls)).
 
-Straum is before 1.0, so read the `## Breaking changes` of the notes of
-each release before an upgrade.
+Straum is before 1.0, so a release can change what you use. Read the notes
+of each release before an upgrade.
 
 A release has no binary for macOS or another system. Build one with
 Rust 1.100 or newer, a C compiler, perl and make:
