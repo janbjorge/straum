@@ -196,7 +196,7 @@ Each needs Docker, a Rust toolchain, [just](https://just.systems) and
 into `bench/data/`, which git ignores, and the loader pins the SHA-256
 of each file. `just postgres=17 taxi` picks another PostgreSQL major,
 and `just taxi --help` lists the other modes. A run of `just taxi` takes
-about 80 seconds once the data is there.
+about 6 minutes once the data is there. PostgreSQL needs most of that time.
 
 The runs are on an Apple M2 Pro with 16 GB: PostgreSQL 18.7 in Docker
 Desktop with 10 CPUs, and Straum's release build on the same machine.

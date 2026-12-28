@@ -4,9 +4,7 @@ and writes a time.
 bench/taxi.py hands `alike` Straum's rows, decoded with their decimals as
 decimals, and PostgreSQL's rows as asyncpg read them. Each row goes to
 one plain form, and the two answers are equal when they hold the same
-rows the same number of times, in any order. Imports nothing outside
-the standard library, so bench/test-stack.py runs it without the
-bench's packages.
+rows the same number of times, in any order.
 """
 
 import datetime
