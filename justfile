@@ -40,11 +40,6 @@ default:
 _named crates:
     {{ if trim(crates) == "" { error("no crate changed since HEAD; name one, as in just test straum-pg") } else { "" } }}
 
-# Show each tool the recipes need, and each one missing or not at the CI pin
-[group('check')]
-doctor:
-    scripts/doctor.py
-
 # Run fmt, lint, the tests under cov, and scripts
 [group('check')]
 check crates=changed: (_named crates) fmt (lint crates) (cov crates) scripts
@@ -119,11 +114,6 @@ taxi-month: (test "straum-pg" "--release" "taxi_month" "--" "--ignored" "--nocap
 # Time an ask and a zone change on a store the size of the taxi month, and many medians
 [group('bench')]
 cost-bench: (test "straum-domain" "--release" "--test" "cost" "--" "--ignored" "--nocapture")
-
-# Score an agent that has only llms.txt; the script reads its key from the variable that --api-key-env names
-[group('bench')]
-agent-eval *args:
-    bench/agent_eval.py "$@"
 
 # Build the release binary at target/release/straum; STRAUM_VERSION overrides its version
 [group('try')]

@@ -19,8 +19,6 @@ these tests hand it each text. The OpenAPI
 check reads a document; these tests hand it one.
 changed-crates.py maps paths to crates; these tests hand it paths. The
 test filter check reads a justfile and a crate; these tests write both.
-The doctor reads ci.yml and the versions of the tools; these tests hand
-it both.
 The justfile's guard against a crate recipe with no crate runs under
 `just -n`, which prints what would run and runs nothing. Many cases
 here are ways past a check that a red team found; each stays so the
@@ -64,7 +62,7 @@ changed = load("changed-crates")
 filters = load("check-test-filters")
 openapi = load("check-openapi")
 rust_pin = load("check-rust-pin")
-doctor = load("doctor")
+WORKFLOW = SCRIPTS.parent / ".github" / "workflows" / "ci.yml"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
@@ -933,7 +931,7 @@ class ChangedRootFiles(unittest.TestCase):
 
 class CiDownloads(unittest.TestCase):
     def test_kubeconform_is_checked_against_a_sum(self):
-        text = doctor.WORKFLOW.read_text()
+        text = WORKFLOW.read_text()
         step = text.split("Install kubeconform")[1].split("\n      - ")[0]
         self.assertNotIn("go install", step)
         self.assertIn("sha256sum -c", step)
@@ -943,7 +941,7 @@ class CiDownloads(unittest.TestCase):
 
 class ReleaseNotes(unittest.TestCase):
     def step(self) -> str:
-        text = doctor.WORKFLOW.read_text()
+        text = WORKFLOW.read_text()
         return text.split("Attach the binaries and extend the notes")[1].split(
             "\n  docs:"
         )[0]
@@ -1001,102 +999,6 @@ class RustPin(unittest.TestCase):
                     rust_pin.errors(texts),
                     [f"{path} pins no Rust version that this check reads"],
                 )
-
-
-class Doctor(unittest.TestCase):
-    def workflow(self) -> str:
-        return doctor.WORKFLOW.read_text()
-
-    def pinned(self) -> dict[str, str | None]:
-        """Each tool at the version ci.yml pins, one with no pin at 1.0.0."""
-        workflow = self.workflow()
-        return {t.name: doctor.pin(t, workflow) or "1.0.0" for t in doctor.TOOLS}
-
-    def failed(self, workflow: str, versions: dict[str, str | None]) -> list[str]:
-        return [line for ok, line in doctor.lines(workflow, versions) if not ok]
-
-    def test_reads_each_pin_of_ci_yml(self):
-        workflow = self.workflow()
-        unpinned = [t.name for t in doctor.TOOLS if doctor.pin(t, workflow) is None]
-        self.assertEqual(unpinned, ["docker compose", "cc", "perl", "make"])
-        self.assertEqual(self.failed(workflow, self.pinned()), [])
-
-    def test_a_tool_missing_or_at_another_version_fails(self):
-        versions = self.pinned()
-        versions["cargo-llvm-cov"] = "0.0.1"
-        versions["kubeconform"] = None
-        versions["uv"] = None
-        cov, kube = self.pinned()["cargo-llvm-cov"], self.pinned()["kubeconform"]
-        self.assertEqual(
-            self.failed(self.workflow(), versions),
-            [
-                f"differs  cargo-llvm-cov 0.0.1, for just cov; CI pins {cov}",
-                f"missing  kubeconform, for just chart; CI pins {kube}",
-                f"missing  uv, for the scripts and the crate recipes; CI pins {self.pinned()['uv']}",
-            ],
-        )
-
-    def test_a_tool_that_ci_starts_to_pin_fails(self):
-        workflow = self.workflow().replace(
-            "tool: cargo-llvm-cov@", "tool: cargo-nextest@0.9.100,cargo-llvm-cov@"
-        )
-        number = workflow[: workflow.index("cargo-nextest")].count("\n") + 1
-        self.assertEqual(
-            self.failed(workflow, self.pinned()),
-            [f"unread   ci.yml:{number} pins 0.9.100, which no tool here reads"],
-        )
-
-    def test_a_pin_gone_from_ci_yml_fails(self):
-        workflow = re.sub(
-            r"kubeconform/releases/download/v?[\d.]+",
-            "kubeconform/releases/download/latest",
-            self.workflow(),
-        )
-        self.assertEqual(
-            self.failed(workflow, self.pinned()),
-            ["no pin   kubeconform: ci.yml names no version"],
-        )
-
-    def test_a_just_or_uv_pin_gone_from_ci_yml_fails(self):
-        workflow = re.sub(r"(just|uv)@v?[\d.]+", r"\1@latest", self.workflow())
-        self.assertEqual(
-            self.failed(workflow, self.pinned()),
-            [
-                "no pin   just: ci.yml names no version",
-                "no pin   uv: ci.yml names no version",
-            ],
-        )
-
-    def test_reads_the_version_that_a_tool_prints(self):
-        def printing(text: str, found: str = doctor.VERSION, code: int = 0):
-            script = f"print({text!r}); raise SystemExit({code})"
-            return doctor.Tool("t", [sys.executable, "-c", script], found, None, "x")
-
-        unittest_found = next(
-            t for t in doctor.TOOLS if t.name == "helm-unittest"
-        ).found
-        listed = "NAME\tVERSION\nunittest\t1.2.1  \tcli/v1\n"
-        self.assertEqual(doctor.installed(printing("v4.3.2+g8346aaa")), "4.3.2")
-        self.assertEqual(doctor.installed(printing(listed, unittest_found)), "1.2.1")
-        self.assertIsNone(doctor.installed(printing("NAME\tVERSION\n", unittest_found)))
-        self.assertIsNone(doctor.installed(printing("1.0.0", code=101)))
-        absent = doctor.Tool("t", ["/nowhere/t"], doctor.VERSION, None, "x")
-        self.assertIsNone(doctor.installed(absent))
-
-    def test_the_llvm_variables_name_programs(self):
-        program = sys.executable
-        both = {"LLVM_COV": program, "LLVM_PROFDATA": program}
-        self.assertIsNone(doctor.llvm_tools(both))
-        for environ, why in [
-            ({"LLVM_COV": program}, "LLVM_PROFDATA names no program: ''"),
-            (
-                {**both, "LLVM_COV": "/nowhere/llvm-cov"},
-                "LLVM_COV names no program: '/nowhere/llvm-cov'",
-            ),
-            ({**both, "LLVM_PROFDATA": "/"}, "LLVM_PROFDATA names no program: '/'"),
-        ]:
-            with self.subTest(environ=environ):
-                self.assertEqual(doctor.llvm_tools(environ), why)
 
 
 def filter_errors(call: str, extra: dict[str, str] | None = None) -> list[str]:

@@ -16,8 +16,6 @@ recipes add it. PostgreSQL tests need Docker with Compose. A test in
 `tests::hosts` of `straum-pg` needs `localhost` to resolve to both
 `::1` and `127.0.0.1`. If you do not have rustup, set `LLVM_COV` and
 `LLVM_PROFDATA` to the tools in `$(brew --prefix llvm)/bin`.
-`just doctor` shows each tool that is missing, or not at the version
-that CI pins.
 
 Run these recipes for these changes:
 
@@ -28,8 +26,8 @@ Run these recipes for these changes:
 - The Dockerfile or `compose.yaml`: `just image`.
 - An HTTP route or a JSON reply: change
   `crates/straum-http/openapi.json` in the same commit.
-- A tool version that `ci.yml` pins: add the tool to `TOOLS` in
-  `scripts/doctor.py` in the same commit, or `just scripts` fails.
+- The Rust version: change the `Dockerfile`, `ci.yml` and
+  `rust-toolchain.toml` in the same commit, or `just scripts` fails.
 - A check script: change `scripts/test-checks.py` in the same commit.
   Add a planted break for each new rule, and a correct form that
   passes.

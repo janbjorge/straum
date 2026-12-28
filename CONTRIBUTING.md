@@ -6,8 +6,8 @@ and why.
 ## Set up
 
 Every tool runs through [just](https://just.systems). Run `just` to
-list the recipes, and `just doctor` to see each tool that is missing.
-PostgreSQL tests need Docker with Compose.
+list the recipes. `.github/workflows/ci.yml` names the version of each
+tool. PostgreSQL tests need Docker with Compose.
 
 Run `just check <crate>` for each crate that you change. CI runs all
 of them. [AGENTS.md](AGENTS.md) lists the other recipes, such as

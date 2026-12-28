@@ -63,11 +63,9 @@ An agent can drive Straum through the `straum` command, the
 `openapi.json` of the HTTP crate and `/llms.txt` (ADR-0023). These
 steps remain:
 
-1. Run `just agent-eval` against a model and record the score. The
-   eval is in `bench/agent_eval.py`.
-2. Add `straum verify VIEW`, which compares a view with PostgreSQL.
-3. Give each error a kind in `details`, only if the eval shows that
-   agents need it.
+1. Add `straum verify VIEW`, which compares a view with PostgreSQL.
+2. Give each error a kind in `details`, only if use shows that agents
+   need it.
 
 Back when: the launch shows that users drive Straum with an agent.
 
@@ -158,6 +156,31 @@ the logical mode refuses `--save-dir`.
 
 Back when: a user sets one of these flags in the reload mode and
 expects it to have an effect.
+
+## Open from the security audit
+
+An audit on 2026-12-18 found these. The full text is in the git history
+of `SECURITY-AUDIT.md`.
+
+- A body of 1 MiB for `/ask` or `/subscribe` can use many times its size
+  while Straum parses it. The budget for answers counts only the raw
+  bytes. This item is on hold, because a limit on the count of parameters
+  goes against the rule of no caps.
+- Many idle connections to the health port can make `/livez` fail, and
+  then the kubelet starts the pod again. The chart value
+  `networkPolicy.enabled` keeps other pods away from that port, but it is
+  off by default.
+- Straum gives one warning for `sslmode` `prefer` or `allow`, and does
+  not refuse them. It sets no `require_auth`, so a machine between can
+  ask for the password as plain text.
+- `load.sql` runs `schema.sql` with `\i`, and does not check its lines. A
+  source that is not trusted can run a shell command on the loading host.
+- The quick start and `docs/compose/try.yaml` use files from `main` and
+  images with no digest.
+- `try.yaml` gives the DSN in the environment, so `docker inspect` shows
+  the password.
+- The build stage of the `Dockerfile` installs `make` and `perl` with no
+  version.
 
 ## Open in the records
 

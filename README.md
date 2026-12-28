@@ -183,10 +183,7 @@ Every tool runs through [just](https://just.systems): `just` lists the
 recipes. [AGENTS.md](AGENTS.md) has the rules. PostgreSQL tests need
 Docker.
 
-Run `just doctor` before you start. It prints a line for each tool
-that the recipes need: `ok`, `missing`, or `differs` from the version
-that `.github/workflows/ci.yml` pins, with the recipe that needs it. It
-installs nothing, and exits with 1 when a tool is missing or differs.
+`.github/workflows/ci.yml` names the version of each tool.
 
 ## License
 
