@@ -3,11 +3,10 @@
 //! the same query over them: bounds with an offset, and a FILTER on every
 //! measure, which keeps the groups a WHERE would drop.
 
-mod common;
-
-use common::{JAN, described};
 use straum_domain::{AnswerRow, AskError, ColumnType, Datum, Literal, Store, Value};
 use straum_notation::{parse, parse_ask};
+
+use crate::common::{JAN, described};
 
 /// Seconds in an hour.
 const HOUR: i64 = 3_600;

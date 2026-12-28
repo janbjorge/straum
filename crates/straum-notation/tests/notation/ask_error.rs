@@ -1,11 +1,10 @@
 //! What each ask error says: the words straum-notation gives the
 //! domain's `AskError`, naming the Straum SQL to write.
 
-mod common;
-
-use common::id;
 use straum_domain::{AskError, ColumnType, Comparison, Instead, Literal, Width};
 use straum_notation::describe_ask_error;
+
+use crate::common::id;
 
 const DAY: u32 = 86_400;
 const WEEK: u32 = 7 * DAY;

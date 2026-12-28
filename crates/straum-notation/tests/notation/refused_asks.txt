@@ -1,0 +1,231 @@
+# One SELECT from one view
+
+?0
+! an ask is one SELECT
+?0 SELECT 1; SELECT 2
+! an ask is one SELECT
+?0 DELETE FROM t WHERE a = $3
+! line 1: statement `DELETE FROM t WHERE a = $3` is not in Straum SQL
+?0 WITH x AS (SELECT 1) SELECT n FROM t
+! line 1: WITH (a CTE) is not in Straum SQL
+?0 SELECT n FROM t UNION SELECT n FROM t
+! line 1: ask, use one SELECT, `SELECT n FROM t UNION SELECT n FROM t` is not in Straum SQL
+?0 SELECT DISTINCT n FROM t
+! line 1: SELECT DISTINCT is not in Straum SQL
+?0 SELECT n
+! line 1: an ask reads FROM one view
+?0 SELECT n FROM t, u
+! line 1: an ask reads FROM one view
+?0 SELECT n FROM t x
+! line 1: alias in an ask, read FROM the view by name, `x` is not in Straum SQL
+?0 SELECT n FROM public.t
+! line 1: view public.t must be a bare name
+?0 SELECT n FROM t JOIN u ON t.a = u.a
+! line 1: join in an ask, read FROM one view, `JOIN u ON t.a = u.a` is not in Straum SQL
+?0 SELECT n FROM t ORDER BY n
+! line 1: ORDER BY is not in Straum SQL
+?0 SELECT n FROM t LIMIT 3
+! line 1: LIMIT or OFFSET is not in Straum SQL
+?0 SELECT n FROM t WHERE
+! sql parser error: Expected: an expression, found: EOF
+?0 SELECT n FROM t END SELECT n FROM t
+! line 1: `END` after a statement is not in Straum SQL
+?0 SELECT n FROM t;
+! line 1: a ;, write the ask without it, is not in Straum SQL
+?0 ;SELECT n FROM t
+! line 1: a ;, write the ask without it, is not in Straum SQL
+?0 SELECT n FROM t -- n
+! line 1: a comment, write the ask without it, is not in Straum SQL
+?1 SELECT n FROM t HAVING n /* != */ <> $1
+! line 1: a comment, write the ask without it, is not in Straum SQL
+
+# SELECT items
+
+?0 SELECT N FROM t
+! line 1: N: write names in lowercase, n
+?0 SELECT "N" FROM t
+! line 1: quoted identifier `"N"` is not in Straum SQL
+?0 SELECT n AS m FROM t
+! line 1: SELECT item `n AS m` is not in Straum SQL
+?0 SELECT * FROM t
+! line 1: SELECT item `*` is not in Straum SQL
+?0 SELECT count(*) FROM t
+! line 1: expression, write the name the view gives the key or measure, `count(*)` is not in Straum SQL
+?0 SELECT z.name, n FROM t GROUP BY z.name
+! line 1: expression, write the name the view gives the key or measure, `z.name` is not in Straum SQL
+! line 1: expression, write the name the view gives the key or measure, `z.name` is not in Straum SQL
+
+# GROUP BY
+
+?0 SELECT n FROM t GROUP BY a
+! line 1: GROUP BY a is not selected
+?0 SELECT a, n FROM t GROUP BY a, a
+! line 1: GROUP BY a given twice
+?0 SELECT a, n FROM t GROUP BY 1
+! line 1: expression, write the name the view gives the key or measure, `1` is not in Straum SQL
+?0 SELECT n, a FROM t GROUP BY a
+! line 1: select a before the measures
+?0 SELECT n FROM t GROUP BY ALL
+! line 1: GROUP BY ALL is not in Straum SQL
+?0 SELECT a, n FROM t GROUP BY ROLLUP (a)
+! line 1: expression, write the name the view gives the key or measure, `ROLLUP (a)` is not in Straum SQL
+
+# Parameters
+
+?0 SELECT n FROM t WHERE a = 1
+! line 1: value, use a parameter such as $1, `1` is not in Straum SQL
+?1 SELECT n FROM t WHERE a IN ($1, 'x')
+! line 1: value, use a parameter such as $1, `'x'` is not in Straum SQL
+?1 SELECT n FROM t
+! parameter $1 is not used
+?1 SELECT n FROM t WHERE a = $1 AND b = $0
+! line 1: $0 is not a parameter: there are 1, $1 on
+?1 SELECT n FROM t WHERE a = $1 AND b = $2
+! line 1: $2 is not a parameter: there are 1, $1 on
+?1 SELECT n FROM t WHERE a = $1 AND b = $x
+! line 1: $x is not a parameter: there are 1, $1 on
+?1 SELECT n FROM t WHERE a = $01
+! line 1: $01: write $1
+?1 SELECT n FROM t WHERE a = $00
+! line 1: $00 is not a parameter: there are 1, $1 on
+?1 SELECT n FROM t WHERE a = ?
+! sql parser error: Expected: an expression, found: ? at Line: 1, Column: 27
+
+# WHERE
+
+?0 SELECT n FROM t WHERE true
+! line 1: filter condition, write = or IN joined by AND, `true` is not in Straum SQL
+?1 SELECT n FROM t WHERE a <> $1
+! line 1: comparison, WHERE takes = or IN on a key, >= and < on the time; compare a measure in HAVING, `a <> $1` is not in Straum SQL
+?1 SELECT n FROM t WHERE NOT a = $1
+! line 1: filter condition, write = or IN joined by AND, `NOT a = $1` is not in Straum SQL
+?1 SELECT n FROM t WHERE (a = $1)
+! line 1: parentheses, write the condition without them, `(a = $1)` is not in Straum SQL
+?1 SELECT n FROM t WHERE a == $1
+! line 1: write = for equal, not ==
+?2 SELECT n FROM t WHERE a = $1 OR a = $2
+! line 1: filter condition, write = or IN joined by AND, `a = $1 OR a = $2` is not in Straum SQL
+?2 SELECT n FROM t WHERE a BETWEEN $1 AND $2
+! line 1: filter condition, write = or IN joined by AND, `a BETWEEN $1 AND $2` is not in Straum SQL
+?1 SELECT n FROM t WHERE a IN ($1)
+! line 1: IN with one value, write =, `a IN ($1)` is not in Straum SQL
+?1 SELECT n FROM t WHERE a IN ($1, $1)
+! line 1: $1 given twice
+?1 SELECT n FROM t WHERE a = $1 AND a = $1
+! line 1: a = $1 given twice
+?2 SELECT n FROM t WHERE a IN ($1, $2) AND a IN ($1, $2)
+! line 1: a IN ($1, $2) given twice
+?2 SELECT n FROM t WHERE a = $1 AND a = $2
+?1 SELECT n FROM t WHERE z.name = $1
+! line 1: expression, write the name the view gives the key or measure, `z.name` is not in Straum SQL
+?0 SELECT n FROM t WHERE done_at IS NULL
+! line 1: filter condition, write = or IN joined by AND, `done_at IS NULL` is not in Straum SQL
+?0 SELECT n FROM t WHERE done_at NOTNULL
+! line 1: write IS NOT NULL, not NOTNULL
+?0 SELECT n FROM t WHERE a OPERATOR(a) a
+! line 1: filter condition, write = or IN joined by AND, `a OPERATOR(a) a` is not in Straum SQL
+
+# The range
+
+?1 SELECT n FROM t WHERE bucket > $1
+! line 1: comparison, WHERE takes = or IN on a key, >= and < on the time; compare a measure in HAVING, `bucket > $1` is not in Straum SQL
+?1 SELECT n FROM t WHERE bucket <= $1
+! line 1: comparison, WHERE takes = or IN on a key, >= and < on the time; compare a measure in HAVING, `bucket <= $1` is not in Straum SQL
+?1 SELECT n FROM t WHERE $1 <= bucket
+! line 1: filter condition, write = or IN joined by AND, `$1 <= bucket` is not in Straum SQL
+?1 SELECT n FROM t WHERE BUCKET >= $1
+! line 1: BUCKET: write names in lowercase, bucket
+?2 SELECT n FROM t WHERE bucket >= $1 AND bucket >= $2
+! line 1: bucket >= given twice
+?2 SELECT n FROM t WHERE bucket < $1 AND bucket < $2
+! line 1: bucket < given twice
+?2 SELECT n FROM t WHERE bucket >= $1 AND day < $2
+! line 1: the range bounds one time, not bucket and day
+?2 SELECT n FROM t WHERE bucket BETWEEN $1 AND $2
+! line 1: filter condition, write = or IN joined by AND, `bucket BETWEEN $1 AND $2` is not in Straum SQL
+?0 SELECT n FROM t WHERE bucket > now() - interval '15 minutes'
+! line 1: comparison, WHERE takes = or IN on a key, >= and < on the time; compare a measure in HAVING, `bucket > now() - INTERVAL '15 minutes'` is not in Straum SQL
+?0 SELECT n FROM t WHERE bucket >= now() - interval '15 minutes' AND bucket < now()
+! line 1: value, use a parameter such as $1, `now() - INTERVAL '15 minutes'` is not in Straum SQL
+! line 1: value, use a parameter such as $1, `now()` is not in Straum SQL
+?1 SELECT n FROM t WHERE bucket < $1 + interval '1 hour'
+! line 1: value, use a parameter such as $1, `$1 + INTERVAL '1 hour'` is not in Straum SQL
+
+# HAVING
+
+?1 SELECT n FROM t HAVING n = $1
+?2 SELECT n FROM t HAVING n > $1 OR n < $2
+! line 1: HAVING condition, write a measure, = <> < <= > or >=, and $n, joined by AND, `n > $1 OR n < $2` is not in Straum SQL
+?1 SELECT n FROM t HAVING (n > $1)
+! line 1: parentheses, write the condition without them, `(n > $1)` is not in Straum SQL
+?0 SELECT n FROM t HAVING n IS NULL
+! line 1: HAVING condition, write a measure, = <> < <= > or >=, and $n, joined by AND, `n IS NULL` is not in Straum SQL
+?1 SELECT n FROM t HAVING n + 1 > $1
+! line 1: expression, write the name the view gives the key or measure, `n + 1` is not in Straum SQL
+?1 SELECT n FROM t HAVING $1 < n
+! line 1: expression, write the name the view gives the key or measure, `$1` is not in Straum SQL
+! line 1: value, use a parameter such as $1, `n` is not in Straum SQL
+?0 SELECT n FROM t HAVING n > 7
+! line 1: value, use a parameter such as $1, `7` is not in Straum SQL
+?1 SELECT n FROM t HAVING n == $1
+! line 1: write = for equal, not ==
+?1 SELECT n FROM t HAVING n != $1
+! line 1: write <> for not equal, not !=
+?1 SELECT n FROM t HAVING n > $1 AND n > $1
+! line 1: n > $1 given twice
+?1 SELECT "æøå", n FROM t HAVING n != $1
+! line 1: quoted identifier `"æøå"` is not in Straum SQL
+! line 1: write <> for not equal, not !=
+?1 SELECT "æøå", n FROM t HAVING n <> $1
+! line 1: quoted identifier `"æøå"` is not in Straum SQL
+
+# Wider buckets
+
+?0 SELECT buckets(bucket, '1 day'), n FROM t GROUP BY buckets(bucket, '1 day')
+?0 SELECT buckets(bucket, '1 day'), n FROM t GROUP BY buckets(bucket, '7 days')
+! line 1: buckets(bucket, '1 day') is selected but not in GROUP BY
+! line 1: GROUP BY bucket is not selected
+?0 SELECT buckets(bucket, '24 hours'), n FROM t GROUP BY buckets(bucket, '24 hours')
+! line 1: bucket width '24 hours': write '1 day'
+! line 1: bucket width '24 hours': write '1 day'
+?1 SELECT buckets(bucket, $1), n FROM t GROUP BY a
+! line 1: bucket width $1: use '<n> seconds|minutes|hours|days'
+! line 1: GROUP BY a is not selected
+?0 SELECT buckets(bucket + 1, '1 day'), n FROM t GROUP BY a
+! line 1: buckets in an ask reads the view's time by name, not bucket + 1
+! line 1: GROUP BY a is not selected
+?0 SELECT buckets('1 day', bucket), n FROM t GROUP BY a
+! line 1: bucket width bucket: use '<n> seconds|minutes|hours|days'
+! line 1: buckets in an ask reads the view's time by name, not '1 day'
+! line 1: GROUP BY a is not selected
+?0 SELECT buckets(bucket, '1 day', '7 days'), n FROM t GROUP BY a
+! line 1: buckets arguments in an ask, write buckets(<time>, '<width>'), `buckets(bucket, '1 day', '7 days')` is not in Straum SQL
+! line 1: GROUP BY a is not selected
+?0 SELECT buckets(DISTINCT bucket, '1 day'), n FROM t GROUP BY a
+! line 1: DISTINCT on buckets is not in Straum SQL
+! line 1: buckets(DISTINCT bucket, '1 day') is selected but not in GROUP BY
+! line 1: GROUP BY a is not selected
+?1 SELECT buckets(bucket, '1 day') FILTER (WHERE a = $1), n FROM t GROUP BY a
+! line 1: FILTER on buckets is not in Straum SQL
+! line 1: buckets(bucket, '1 day') FILTER (WHERE a = $1) is selected but not in GROUP BY
+! line 1: GROUP BY a is not selected
+?0 SELECT buckets(bucket, '1 day') WITHIN GROUP (ORDER BY a), n FROM t GROUP BY a
+! line 1: WITHIN GROUP is not in Straum SQL
+! line 1: buckets(bucket, '1 day') WITHIN GROUP (ORDER BY a) is selected but not in GROUP BY
+! line 1: GROUP BY a is not selected
+?0 SELECT buckets(bucket, keep('1 day', '7 days')), n FROM t GROUP BY a
+! line 1: keep goes only in a view's buckets, in place of a width: keep('<width>', '<duration>')
+! line 1: GROUP BY a is not selected
+?0 SELECT date_bin('1 day', bucket), n FROM t GROUP BY a
+! line 1: date_bin in an ask: write buckets(<time>, '<width>')
+! line 1: GROUP BY a is not selected
+?0 SELECT date_trunc('day', bucket), n FROM t GROUP BY a
+! line 1: date_trunc in an ask: write buckets(<time>, '<width>')
+! line 1: GROUP BY a is not selected
+?0 SELECT lower(bucket), n FROM t GROUP BY a
+! line 1: expression, write the name the view gives the key or measure, `lower(bucket)` is not in Straum SQL
+! line 1: GROUP BY a is not selected
+?1 SELECT n FROM t WHERE buckets(bucket, '1 day') = $1
+! line 1: buckets goes only in SELECT and GROUP BY
+?1 SELECT n FROM t HAVING buckets(bucket, '1 day') > $1
+! line 1: buckets goes only in SELECT and GROUP BY

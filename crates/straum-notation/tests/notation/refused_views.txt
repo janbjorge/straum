@@ -1,0 +1,699 @@
+CREATE VIEW t AS
+SELECT buckets(f.at, '1 hour', '1 day') AS bucket,
+       f.a AS a,
+       f.b AS b,
+       (f.done_at IS NOT NULL) AS done,
+       z.name AS name,
+       count(*) AS n,
+       sum(f.x) AS s,
+       count(*) FILTER (WHERE f.b = 1) AS one
+FROM public.t AS f
+LEFT OUTER JOIN public.z AS z ON z.id = f.z_id
+WHERE EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a)
+GROUP BY 1, 2, 3, 4, 5
+
+# The statement
+
+- CREATE VIEW t AS
++ CREATE MATERIALIZED VIEW t AS
+! line 1: MATERIALIZED is not in Straum SQL
++ CREATE TEMPORARY VIEW t AS
+! line 1: TEMPORARY is not in Straum SQL
++ CREATE VIEW IF NOT EXISTS t AS
+! line 1: IF NOT EXISTS is not in Straum SQL
++ CREATE OR ALTER VIEW t AS
+! line 1: OR ALTER is not in Straum SQL
++ CREATE OR REPLACE VIEW t AS
+! line 1: OR REPLACE is not in Straum SQL
++ CREATE SECURE VIEW t AS
+! line 1: SECURE is not in Straum SQL
++ CREATE ALGORITHM = MERGE VIEW t AS
+! line 1: ALGORITHM, DEFINER or SQL SECURITY is not in Straum SQL
++ CREATE VIEW t COPY GRANTS AS
+! line 1: COPY GRANTS is not in Straum SQL
++ CREATE VIEW t (a, b) AS
+! line 1: a view column list is not in Straum SQL
++ CREATE VIEW t WITH (buckets = '1 hour') AS
+! line 1: view options `WITH (buckets = '1 hour')` is not in Straum SQL
++ CREATE VIEW s.t AS
+! line 1: view s.t must be a bare name
++ CREATE VIEW "t" AS
+! line 1: quoted identifier `"t"` is not in Straum SQL
++ CREATE VIEW all AS
+! line 1: all is a word SQL reserves in an ask; name it otherwise
++ CREATE VIEW t AS WITH c AS (SELECT 1)
+! line 1: WITH (a CTE) is not in Straum SQL
+- GROUP BY 1, 2, 3, 4, 5
++ GROUP BY 1, 2, 3, 4, 5 END x
+! line 13: `END` after a statement is not in Straum SQL
+
+# Names
+
+- f.a AS a
++ f.a AS "A"
+! line 3: quoted identifier `"A"` is not in Straum SQL
++ f.a AS Kind
+! line 3: Kind: write names in lowercase, kind
++ f.a AS KIND
+! line 3: KIND: write names in lowercase, kind
++ F.a AS a
+! line 3: F: write names in lowercase, f
++ f.a AS bucket
+! t: bucket declared twice
++ f.a AS done
+! t: done declared twice
++ f.a AS blåbær
+! line 3: bad identifier blåbær
++ f.a AS day
++ f.a AS all
+! line 3: all is a word SQL reserves in an ask; name it otherwise
++ f.a AS from
+! line 3: from is a word SQL reserves in an ask; name it otherwise
++ f.a AS interval
+! line 3: interval is a word SQL reserves in an ask; name it otherwise
++ f.a AS null
+! line 3: null is a word SQL reserves in an ask; name it otherwise
++ f.a AS user
+! line 3: user is a word SQL reserves in an ask; name it otherwise
+- z.name AS name
++ z.name AS bucket
+! t: bucket declared twice
+- count(*) AS n
++ count(*) AS bucket
+! t: bucket declared twice
++ count(*) AS one
+! t: one declared twice
++ count(*) AS notnull
+! line 7: notnull is a word SQL reserves in an ask; name it otherwise
++ count(*) AS /* all */ n
+- AS bucket
++ AS all
+! line 2: all is a word SQL reserves in an ask; name it otherwise
+
+# SELECT items
+
+- f.a AS a
++ *
+! line 3: SELECT item `*` is not in Straum SQL
+! line 13: GROUP BY 1, 2, 3, 4, 5 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4
++ f.*
+! line 3: SELECT item `f.*` is not in Straum SQL
+! line 13: GROUP BY 1, 2, 3, 4, 5 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4
++ f.a
+! line 3: name every SELECT item: f.a AS <name>
+! line 13: GROUP BY 1, 2, 3, 4, 5 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4
++ f.a a
+! line 3: write f.a AS a, not f.a a
++ a AS a
+! line 3: column, write alias.column, `a` is not in Straum SQL
++ public.f.a AS a
+! line 3: column, write alias.column, `public.f.a` is not in Straum SQL
++ q.a AS a
+! line 3: unknown table alias q
++ f.a + 1 AS a
+! line 3: column, write alias.column, `f.a + 1` is not in Straum SQL
++ (f.a) AS a
+! line 3: parentheses, write alias.column or (alias.column IS NULL), `(f.a)` is not in Straum SQL
+- (f.done_at IS NOT NULL) AS done
++ (f.done_at IS NOT NULL)
+! line 5: name every SELECT item: (f.done_at IS NOT NULL) AS <name>
+! line 13: GROUP BY 1, 2, 3, 4, 5 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4
++ (f.done_at IS NOT NULL) done
+! line 5: write (f.done_at IS NOT NULL) AS done, not (f.done_at IS NOT NULL) done
++ (done_at IS NOT NULL) AS done
+! line 5: column, write alias.column, `done_at` is not in Straum SQL
++ f.done_at IS NOT NULL AS done
+! line 5: null-ness key without parentheses, write (f.done_at IS NOT NULL), `f.done_at IS NOT NULL` is not in Straum SQL
++ f.done_at IS NULL AS done
+! line 5: null-ness key without parentheses, write (f.done_at IS NULL), `f.done_at IS NULL` is not in Straum SQL
++ ((f.done_at IS NOT NULL)) AS done
+! line 5: parentheses, write alias.column or (alias.column IS NULL), `((f.done_at IS NOT NULL))` is not in Straum SQL
++ (f.done_at NOTNULL) AS done
+! line 5: write IS NOT NULL, not NOTNULL
++ (f.at IS NULL) AS done
+! view t: done asks whether the time column at is null, which no ask could see: a row with no time is never answered
++ (z.name IS NULL) AS done
+! line 5: the IS NULL column must be a f column
++ (z.id IS NULL) AS done
+! line 5: z.id is null where no z row matches, and f.z_id is not; write f.z_id, or join z with INNER JOIN
++ (p.k IS NULL) AS done
+! line 5: p.k is read outside its EXISTS; p is a semi join, which keeps no row to read
+- z.name AS name
++ z.id AS name
+! line 6: z.id is null where no z row matches, and f.z_id is not; write f.z_id, or join z with INNER JOIN
++ p.k AS name
+! line 6: p.k is read outside its EXISTS; p is a semi join, which keeps no row to read
+- count(*) AS n
++ count(*)
+! line 7: name every SELECT item: count(*) AS <name>
++ count(*) n
+! line 7: write count(*) AS n, not count(*) n
+
+# Casts
+
+- f.a AS a
++ f.a::text AS a
++ f.a::varchar AS a
+! line 3: ::VARCHAR, write ::text, `f.a::VARCHAR` is not in Straum SQL
++ CAST(f.a AS text) AS a
+! line 3: CAST, write alias.column::text, `CAST(f.a AS TEXT)` is not in Straum SQL
++ CAST(f.a AS TEXT FORMAT 'x') AS a
+! line 3: CAST ... FORMAT is not in Straum SQL
+! line 3: CAST, write alias.column::text, `CAST(f.a AS TEXT FORMAT 'x')` is not in Straum SQL
++ TRY_CAST(f.a AS TEXT) AS a
+! line 3: cast `TRY_CAST(f.a AS TEXT)` is not in Straum SQL
+- f.b = 1
++ f.b::text = 'x'
+! line 9: f.b::text: SELECT spells the column f.b; write it alike
++ f.done_at::text IS NULL
+! line 9: f.done_at::text: SELECT spells the column f.done_at; write it alike
+- f.b AS b
++ f.b::text AS b
+! line 9: f.b: SELECT spells the column f.b::text; write it alike
+- sum(f.x) AS s
++ sum(f.x::text) AS s
+! line 8: an aggregated column f.x::text can't be ::text; it goes on a key or a FILTER column
+- buckets(f.at,
++ buckets(f.at::text,
+! line 2: the buckets column f.at::text can't be ::text; it goes on a key or a FILTER column
+- z.id = f.z_id
++ z.id::text = f.z_id
+! line 11: ::text outside a key or a FILTER column, `z.id::TEXT` is not in Straum SQL
+! line 6: unknown table alias z
+
+# The time
+
+- buckets(f.at, '1 hour', '1 day') AS bucket
++ f.y AS bucket
+! line 2: SELECT needs its buckets: buckets(<column>, '<n> <unit>', ...) AS <name>, every width kept, narrowest first
++ buckets(f.at, '1 hour')
+! line 2: name every SELECT item: buckets(f.at, '1 hour') AS <name>
+! line 13: GROUP BY 1, 2, 3, 4, 5 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4
+! line 2: SELECT needs its buckets: buckets(<column>, '<n> <unit>', ...) AS <name>, every width kept, narrowest first
++ buckets(f.at, '1 hour') bucket
+! line 2: write buckets(f.at, '1 hour') AS bucket, not buckets(f.at, '1 hour') bucket
++ buckets(at, '1 hour') AS bucket
+! line 2: column, write alias.column, `at` is not in Straum SQL
++ buckets(z.at, '1 hour') AS bucket
+! line 2: the buckets column must be a f column
++ buckets(f.at) AS bucket
+! line 2: buckets needs a width after the column: buckets(<column>, '<n> <unit>', ...)
++ BUCKETS(f.at, '1 hour') AS bucket
+! line 2: BUCKETS: write names in lowercase, buckets
++ buckets(DISTINCT f.at, '1 hour') AS bucket
+! line 2: DISTINCT on buckets is not in Straum SQL
++ buckets(f.at, '1 hour') FILTER (WHERE f.a = 1) AS bucket
+! line 2: FILTER on buckets is not in Straum SQL
++ buckets(f.at, '1 hour') WITHIN GROUP (ORDER BY f.a) AS bucket
+! line 2: WITHIN GROUP is not in Straum SQL
++ date_bin('1 hour', f.at, 'epoch') AS bucket
+! line 2: date_bin in a view: write buckets(<alias.column>, '<width>', ...) AS <name>
++ date_trunc('hour', f.at) AS bucket
+! line 2: date_trunc in a view: write buckets(<alias.column>, '<width>', ...) AS <name>
++ time_bucket('1 hour', f.at) AS bucket
+! line 2: time_bucket in a view: write buckets(<alias.column>, '<width>', ...) AS <name>
+- f.a AS a
++ buckets(f.at, '1 day') AS a
+! line 2: SELECT has more than one buckets item
+
+# Bucket widths
+
+- '1 hour', '1 day'
++ '1 hour', '7 days', '28 days'
++ '1 hour, 1 day'
+! line 2: bucket width '1 hour, 1 day': use '<n> seconds|minutes|hours|days'
++ '1 hour', f.a
+! line 2: bucket width f.a: use '<n> seconds|minutes|hours|days'
++ interval '1 hour'
+! line 2: bucket width INTERVAL '1 hour': use '<n> seconds|minutes|hours|days'
++ 1
+! line 2: bucket width 1: use '<n> seconds|minutes|hours|days'
++ ''
+! line 2: bucket width '': use '<n> seconds|minutes|hours|days'
++ '15x'
+! line 2: bucket width '15x': use '<n> seconds|minutes|hours|days'
++ '1 week'
+! line 2: bucket width '1 week': use '<n> seconds|minutes|hours|days'
++ '99999999 days'
+! line 2: bucket width '99999999 days': use '<n> seconds|minutes|hours|days'
++ '0 hours'
+! line 2: bucket width '0 hours': use '<n> seconds|minutes|hours|days'
++ '01 hour'
+! line 2: bucket width '01 hour': write '1 hour'
++ '60 minutes'
+! line 2: bucket width '60 minutes': write '1 hour'
++ '7 minutes'
+! view t: width of 7 minutes does not divide a day
++ '1 hour', '90 minutes', '1 day'
+! view t: bucket of 90 minutes is not a wider multiple of 1 hour
+
+# Widths kept for a time
+
+- '1 hour', '1 day'
++ KEEP('1 hour', '7 days'), '1 day'
+! line 2: KEEP: write names in lowercase, keep
++ keep(DISTINCT '1 hour', '7 days'), '1 day'
+! line 2: DISTINCT on keep is not in Straum SQL
++ keep('1 hour', '7 days') FILTER (WHERE f.a = 1), '1 day'
+! line 2: FILTER on keep is not in Straum SQL
++ keep('1 hour'), '1 day'
+! line 2: keep('1 hour') has 1 argument; write keep('<width>', '<duration>')
++ keep('1 hour', '7 days', '1 day'), '1 day'
+! line 2: keep('1 hour', '7 days', '1 day') has 3 arguments; write keep('<width>', '<duration>')
++ keep(keep('1 hour', '1 day'), '7 days'), '1 day'
+! line 2: bucket width keep('1 hour', '1 day'): use '<n> seconds|minutes|hours|days'
++ keep('60 minutes', '7 days'), '1 day'
+! line 2: bucket width '60 minutes': write '1 hour'
++ keep('1 hour', '168 hours'), '1 day'
+! line 2: bucket width '168 hours': write '7 days'
++ keep('1 hour', '2 weeks'), '1 day'
+! line 2: bucket width '2 weeks': use '<n> seconds|minutes|hours|days'
++ keep('1 hour', '0 days'), '1 day'
+! line 2: bucket width '0 days': use '<n> seconds|minutes|hours|days'
++ keep('1 hour', '7 days')
+! view t: 1 hour is the widest width and keeps every bucket; only a narrower width can be kept for a time
++ keep('1 hour', '7 days'), keep('1 day', '14 days')
+! view t: 1 day is the widest width and keeps every bucket; only a narrower width can be kept for a time
++ keep('1 hour', '12 hours'), '1 day'
+! view t: 1 hour is kept for 12 hours, not a whole multiple of 1 day, the next wider width; keep it for 1 day or a multiple of it
++ keep('1 hour', '36 hours'), '1 day'
+! view t: 1 hour is kept for 36 hours, not a whole multiple of 1 day, the next wider width; keep it for 1 day or a multiple of it
++ '15 minutes', keep('1 hour', '7 days'), '1 day'
+! view t: 1 hour is kept for a time but a narrower width is not; keep every narrower width for a time too
++ keep('15 minutes', '1 day'), keep('1 hour', '1 day'), '1 day'
++ keep('15 minutes', '2 days'), keep('1 hour', '1 day'), '1 day'
+! view t: 1 hour is kept for 1 day, less than the 2 days a narrower width is kept for; keep each width at least as long as the narrower ones
+- buckets(f.at,
++ buckets(keep(f.at, '1 day'),
+! line 2: keep goes only in a view's buckets, in place of a width: keep('<width>', '<duration>')
+- count(*) AS n
++ keep('1 hour', '7 days') AS n
+! line 7: keep goes only in a view's buckets, in place of a width: keep('<width>', '<duration>')
+
+# Aggregates
+
+- sum(f.x) AS s
++ median(f.x) AS s
+! line 8: aggregate `median(f.x)` is not in Straum SQL
++ "sum"(f.x) AS s
+! line 8: aggregate `"sum"(f.x)` is not in Straum SQL
++ Sum(f.x) AS s
+! line 8: Sum: write names in lowercase, sum
++ sum(x) AS s
+! line 8: column, write alias.column, `x` is not in Straum SQL
++ sum(f.x + 1) AS s
+! line 8: column, write alias.column, `f.x + 1` is not in Straum SQL
++ sum(z.name) AS s
+! line 8: an aggregated column must be a f column
++ sum(p.k) AS s
+! line 8: p.k is read outside its EXISTS; p is a semi join, which keeps no row to read
++ sum(*) AS s
+! line 8: arguments `sum(*)` is not in Straum SQL
++ sum(f.x, f.y) AS s
+! line 8: arguments `sum(f.x, f.y)` is not in Straum SQL
++ sum(ALL f.x) AS s
+! line 8: ALL inside a call is not in Straum SQL
++ sum(f.x ORDER BY f.x) AS s
+! line 8: ORDER BY or LIMIT inside a call is not in Straum SQL
++ sum(f.x) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: WITHIN GROUP is not in Straum SQL
++ sum(f.x) RESPECT NULLS AS s
+! line 8: IGNORE or RESPECT NULLS is not in Straum SQL
++ sum(f.x) OVER () AS s
+! line 8: a window function (OVER) is not in Straum SQL
++ {fn sum(f.x)} AS s
+! line 8: ODBC call syntax is not in Straum SQL
++ current_timestamp AS s
+! line 8: function call `current_timestamp` is not in Straum SQL
++ min(DISTINCT f.x) AS s
+! line 8: DISTINCT outside count, sum and avg `min(DISTINCT f.x)` is not in Straum SQL
++ var_samp(DISTINCT f.x) AS s
+! line 8: DISTINCT outside count, sum and avg `var_samp(DISTINCT f.x)` is not in Straum SQL
++ variance(f.x) AS s
+! line 8: variance, write var_samp, `variance(f.x)` is not in Straum SQL
++ stddev(f.x) AS s
+! line 8: stddev, write stddev_samp, `stddev(f.x)` is not in Straum SQL
++ every(f.x) AS s
+! line 8: every, write bool_and, `every(f.x)` is not in Straum SQL
++ count(1) AS s
+! line 8: count of a constant, use count(*), `count(1)` is not in Straum SQL
++ count(z.id) AS s
+! line 8: z.id is null where no z row matches, and f.z_id is not; write f.z_id, or join z with INNER JOIN
++ mode(f.x) AS s
+! line 8: arguments, write mode() WITHIN GROUP (ORDER BY alias.column), `mode(f.x)` is not in Straum SQL
+! line 8: mode() without WITHIN GROUP (ORDER BY alias.column) `mode(f.x)` is not in Straum SQL
++ mode() AS s
+! line 8: mode() without WITHIN GROUP (ORDER BY alias.column) `mode()` is not in Straum SQL
++ mode() WITHIN GROUP (ORDER BY f.x DESC) AS s
+! line 8: ASC, DESC or USING in WITHIN GROUP is not in Straum SQL
++ MODE() WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: MODE: write names in lowercase, mode
+- count(*) FILTER (WHERE f.b = 1)
++ variance(f.x) FILTER (WHERE f.b = 1 AND f.b = 1)
+! line 9: variance, write var_samp, `variance(f.x) FILTER (WHERE f.b = 1 AND f.b = 1)` is not in Straum SQL
+! line 9: f.b = 1 given twice
+
+# Percentiles
+
+- sum(f.x) AS s
++ percentile_cont(0.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: percentile_cont, use percentile_disc, `percentile_cont(0.5) WITHIN GROUP (ORDER BY f.x)` is not in Straum SQL
++ Percentile_Disc(0.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: Percentile_Disc: write names in lowercase, percentile_disc
++ percentile_disc(0.5) AS s
+! line 8: percentile_disc without WITHIN GROUP (ORDER BY alias.column) `percentile_disc(0.5)` is not in Straum SQL
++ percentile_disc(DISTINCT 0.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: DISTINCT outside count, sum and avg is not in Straum SQL
++ percentile_disc(0.5, 0.9) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: arguments, write one fraction, `percentile_disc(0.5, 0.9) WITHIN GROUP (ORDER BY f.x)` is not in Straum SQL
++ percentile_disc(0.5) WITHIN GROUP (ORDER BY f.x, f.a) AS s
+! line 8: WITHIN GROUP of more than one column `percentile_disc(0.5) WITHIN GROUP (ORDER BY f.x, f.a)` is not in Straum SQL
++ percentile_disc(0.5) WITHIN GROUP (ORDER BY f.x ASC) AS s
+! line 8: ASC, DESC or USING in WITHIN GROUP is not in Straum SQL
++ percentile_disc(0.5) WITHIN GROUP (ORDER BY f.x NULLS LAST) AS s
+! line 8: NULLS FIRST or LAST is not in Straum SQL
++ percentile_disc(0.5) WITHIN GROUP (ORDER BY z.name) AS s
+! line 8: an aggregated column must be a f column
++ percentile_disc(f.a) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction, write a number from 0 to 1, `f.a` is not in Straum SQL
++ percentile_disc(-0.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction, write a number from 0 to 1, `-0.5` is not in Straum SQL
++ percentile_disc(.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction, write a number from 0 to 1, `.5` is not in Straum SQL
++ percentile_disc(5e-1) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction, write a number from 0 to 1, `5e-1` is not in Straum SQL
++ percentile_disc(1.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction 1.5: write a number from 0 to 1 in at most 19 places
++ percentile_disc(0.00000000000000000001) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction 0.00000000000000000001: write a number from 0 to 1 in at most 19 places
++ percentile_disc(0.50) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction 0.50: write 0.5
++ percentile_disc(00.5) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction 00.5: write 0.5
++ percentile_disc(1.0) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction 1.0: write 1
++ percentile_disc(00) WITHIN GROUP (ORDER BY f.x) AS s
+! line 8: fraction 00: write 0
+
+# FILTER
+
+- f.b = 1
++ f.b > 1
+! line 9: filter condition, write = or IN joined by AND, `f.b > 1` is not in Straum SQL
++ f.b <> 1
+! line 9: filter condition, write = or IN joined by AND, `f.b <> 1` is not in Straum SQL
++ f.b NOT IN (1, 2)
+! line 9: filter condition, write = or IN joined by AND, `f.b NOT IN (1, 2)` is not in Straum SQL
++ NOT f.b = 1
+! line 9: filter condition, write = or IN joined by AND, `NOT f.b = 1` is not in Straum SQL
++ f.b = 1 OR f.b = 2
+! line 9: filter condition, write = or IN joined by AND, `f.b = 1 OR f.b = 2` is not in Straum SQL
++ f.b BETWEEN 1 AND 2
+! line 9: filter condition, write = or IN joined by AND, `f.b BETWEEN 1 AND 2` is not in Straum SQL
++ f.b IN (SELECT id FROM public.q AS q)
+! line 9: filter condition, write = or IN joined by AND, `f.b IN (SELECT id FROM public.q AS q)` is not in Straum SQL
++ (f.b = 1)
+! line 9: parentheses, write the condition without them, `(f.b = 1)` is not in Straum SQL
++ f.b = 1 AND (z.name = 'x')
+! line 9: parentheses, write the condition without them, `(z.name = 'x')` is not in Straum SQL
++ b = 1
+! line 9: column, write alias.column, `b` is not in Straum SQL
++ done = true
+! line 9: column, write alias.column, `done` is not in Straum SQL
++ f.b == 1
+! line 9: write = for equal, not ==
++ f.done_at NOTNULL
+! line 9: write IS NOT NULL, not NOTNULL
++ f.b = f.a
+! line 9: literal, use an integer, 'text', true or false, `f.a` is not in Straum SQL
++ f.b = NULL
+! line 9: literal, use an integer, 'text', true or false, `NULL` is not in Straum SQL
++ f.b = 1.5
+! line 9: literal, use an integer, 'text', true or false, `1.5` is not in Straum SQL
++ f.b = -'x'
+! line 9: literal, use an integer, 'text', true or false, `-'x'` is not in Straum SQL
++ f.b = 'x
+! sql parser error: Unterminated string literal at Line: 9, Column: 37
++ f.b = 99999999999999999999
+! line 9: literal, use an integer, 'text', true or false, `99999999999999999999` is not in Straum SQL
++ f.b = 007
+! line 9: literal 007: write 7
++ f.b = -007
+! line 9: literal -007: write -7
++ f.b = -0
+! line 9: literal -0: write 0
++ f.b IN (1)
+! line 9: IN with one value, write =, `f.b IN (1)` is not in Straum SQL
++ f.b IN (1, x)
+! line 9: literal, use an integer, 'text', true or false, `x` is not in Straum SQL
++ f.b IN (1, 02)
+! line 9: literal 02: write 2
++ f.b IN (1, 1)
+! line 9: 1 given twice
++ f.b = 1 AND f.b = 1
+! line 9: f.b = 1 given twice
++ f.x = 1
+! line 9: FILTER on f.x needs f.x AS <name> in SELECT
++ z.code = 'x'
+! line 9: FILTER on z.code needs z.code AS <name> in SELECT
++ f.done_at = true
+! line 9: FILTER on f.done_at needs f.done_at AS <name> in SELECT
++ f.x IS NULL
+! line 9: FILTER (WHERE f.x IS NULL) needs the key (f.x IS NULL) AS <name> in SELECT
++ f.x IS NOT NULL
+! line 9: FILTER (WHERE f.x IS NOT NULL) needs the key (f.x IS NULL) AS <name> in SELECT
++ z.id = 1
+! line 9: z.id is null where no z row matches, and f.z_id is not; write f.z_id, or join z with INNER JOIN
++ p.k = 1
+! line 9: p.k is read outside its EXISTS; p is a semi join, which keeps no row to read
+
+# WHERE
+
+- EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a)
++ f.a = 1 AND f.a = 1
+! line 12: f.a = 1 given twice
++ f.a = 1 OR f.a = 2
+! line 12: filter condition, write = or IN joined by AND, `f.a = 1 OR f.a = 2` is not in Straum SQL
++ f.a IN (1, 1)
+! line 12: 1 given twice
++ (f.a = 1)
+! line 12: parentheses, write the condition without them, `(f.a = 1)` is not in Straum SQL
++ f.a == 1
+! line 12: write = for equal, not ==
++ a = 1
+! line 12: column, write alias.column, `a` is not in Straum SQL
++ f.y = 1
+! line 12: WHERE on f.y needs f.y AS <name> in SELECT
++ f.y IS NULL
+! line 12: WHERE f.y IS NULL needs the key (f.y IS NULL) AS <name> in SELECT
+
+# EXISTS
+
+- EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a)
++ (EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a))
+! line 12: parentheses, write the condition without them, `(EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a))` is not in Straum SQL
++ EXISTS (SELECT * FROM public.p AS p WHERE p.k = f.a)
+! line 12: EXISTS, write EXISTS (SELECT 1 FROM ...), `EXISTS (SELECT * FROM public.p AS p WHERE p.k = f.a)` is not in Straum SQL
++ EXISTS (SELECT 1 FROM public.p AS p, public.q AS q WHERE p.k = f.a)
+! line 12: EXISTS, write EXISTS (SELECT 1 FROM one table), `EXISTS (SELECT 1 FROM public.p AS p, public.q AS q WHERE p.k...` is not in Straum SQL
++ EXISTS (SELECT 1 FROM public.p AS p JOIN public.q AS q ON q.a = p.a WHERE p.k = f.a)
+! line 12: a join inside EXISTS is not in Straum SQL
++ EXISTS (SELECT 1 FROM public.p WHERE p.k = f.a)
+! line 12: table public.p must be public.p AS <alias>
++ EXISTS (SELECT 1 FROM public.p AS z WHERE z.k = f.a)
+! line 12: alias z used twice
++ EXISTS (SELECT 1 FROM public.p AS p)
+! line 12: EXISTS without WHERE alias.key = ..., `EXISTS (SELECT 1 FROM public.p AS p)` is not in Straum SQL
++ EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = 1)
+! line 12: join ON p.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found p.k = 1
++ EXISTS (SELECT 1 FROM public.p AS p WHERE (p.k = f.a))
+! line 12: join ON p.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found (p.k = f.a)
++ EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a AND p.live = true)
+! line 12: join ON p.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found p.k = f.a AND p.live = true
++ EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a GROUP BY p.k)
+! line 12: GROUP BY inside EXISTS is not in Straum SQL
++ EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a GROUP BY ALL)
+! line 12: GROUP BY inside EXISTS is not in Straum SQL
++ EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a) AND EXISTS (SELECT 1 FROM public.q AS q WHERE q.k = p.x)
+! line 12: p.x is read outside its EXISTS; p is a semi join, which keeps no row to read
++ NOT EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a) AND EXISTS (SELECT 1 FROM public.q AS q WHERE q.k = p.x)
+! line 12: p.x is read outside its EXISTS; p is an anti join, which keeps no row to read
+
+# FROM
+
+- FROM public.t AS f
++ FROM public.t f
+! line 10: table public.t must be public.t AS <alias>
++ FROM public.t
+! line 10: table public.t must be public.t AS <alias>
++ FROM t AS f
+! line 10: table t must be schema.table
++ FROM a.public.t AS f
+! line 10: table a.public.t must be schema.table
++ FROM public.t AS f(a)
+! line 10: an alias column list is not in Straum SQL
++ FROM public.t AS f, public.u AS u
+! line 2: SELECT needs exactly one FROM table; join with LEFT OUTER JOIN
++ FROM (SELECT 1) AS f
+! line 10: table `(SELECT 1) AS f` is not in Straum SQL
++ FROM ONLY public.t AS f
+! line 10: ONLY or * is not in Straum SQL
++ FROM public.t * AS f
+! line 10: ONLY or * is not in Straum SQL
++ FROM public.t(1) AS f
+! line 10: a table function is not in Straum SQL
++ FROM public.t(1) WITH ORDINALITY AS f
+! line 10: a table function is not in Straum SQL
+! line 10: WITH ORDINALITY is not in Straum SQL
++ FROM public.t AS f WITH (NOLOCK)
+! line 10: a table hint is not in Straum SQL
++ FROM public.t AS f TABLESAMPLE SYSTEM (10)
+! line 10: TABLESAMPLE is not in Straum SQL
+
+# Joins
+
+- LEFT OUTER JOIN public.z AS z ON z.id = f.z_id
++ JOIN public.z AS z ON z.id = f.z_id
+! line 11: JOIN, write INNER JOIN, `JOIN public.z AS z ON z.id = f.z_id` is not in Straum SQL
+! line 6: unknown table alias z
++ LEFT JOIN public.z AS z ON z.id = f.z_id
+! line 11: LEFT JOIN, write LEFT OUTER JOIN, `LEFT JOIN public.z AS z ON z.id = f.z_id` is not in Straum SQL
+! line 6: unknown table alias z
++ RIGHT JOIN public.z AS z ON z.id = f.z_id
+! line 11: join, write INNER JOIN or LEFT OUTER JOIN, `RIGHT JOIN public.z AS z ON z.id = f.z_id` is not in Straum SQL
+! line 6: unknown table alias z
++ FULL OUTER JOIN public.z AS z ON z.id = f.z_id
+! line 11: join, write INNER JOIN or LEFT OUTER JOIN, `FULL JOIN public.z AS z ON z.id = f.z_id` is not in Straum SQL
+! line 6: unknown table alias z
++ CROSS JOIN public.z AS z
+! line 11: join, write INNER JOIN or LEFT OUTER JOIN, `CROSS JOIN public.z AS z` is not in Straum SQL
+! line 6: unknown table alias z
++ NATURAL LEFT OUTER JOIN public.z AS z
+! line 11: join condition, write ON, `NATURAL LEFT OUTER JOIN public.z AS z` is not in Straum SQL
+! line 6: unknown table alias z
++ LEFT OUTER JOIN public.z AS z USING (z_id)
+! line 11: join condition, write ON, `LEFT OUTER JOIN public.z AS z USING(z_id)` is not in Straum SQL
+! line 6: unknown table alias z
++ GLOBAL LEFT OUTER JOIN public.z AS z ON z.id = f.z_id
+! line 11: GLOBAL is not in Straum SQL
++ LEFT OUTER JOIN public.z z ON z.id = f.z_id
+! line 11: table public.z must be public.z AS <alias>
+! line 6: unknown table alias z
++ LEFT OUTER JOIN z AS z ON z.id = f.z_id
+! line 11: table z must be schema.table
+! line 6: unknown table alias z
++ LEFT OUTER JOIN public.z AS f ON f.id = f.z_id
+! line 11: alias f used twice
+! line 6: unknown table alias z
+- z.id = f.z_id
++ f.z_id = z.id
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found f.z_id = z.id
+! line 6: unknown table alias z
++ (z.id = f.z_id)
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found (z.id = f.z_id)
+! line 6: unknown table alias z
++ z.id = 1
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found z.id = 1
+! line 6: unknown table alias z
++ z.id > f.z_id
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found z.id > f.z_id
+! line 6: unknown table alias z
++ z.id = f.z_id OR z.id = f.a
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found z.id = f.z_id OR z.id = f.a
+! line 6: unknown table alias z
++ z.id = f.z_id AND z.live = true
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found z.id = f.z_id AND z.live = true
+! line 6: unknown table alias z
++ z.id = z.z_id
+! line 11: join ON z.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found z.id = z.z_id
+! line 6: unknown table alias z
++ z.id = z_id
+! line 11: column, write alias.column, `z_id` is not in Straum SQL
+! line 6: unknown table alias z
++ z.id = F.z_id
+! line 11: F: write names in lowercase, f
+! line 6: unknown table alias z
++ Z.id = f.z_id
+! line 11: Z: write names in lowercase, z
+! line 6: unknown table alias z
++ z.id == f.z_id
+! line 11: write = for equal, not ==
++ z.id = f.z_id LEFT OUTER JOIN public.w AS w ON w.id = q.x
+! line 11: join ON w.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found w.id = q.x
++ z.id = f.z_id LEFT OUTER JOIN public.w AS w ON w.id = z.id
+! line 11: z.id is null where no z row matches, and f.z_id is not; write f.z_id, or join z with INNER JOIN
++ z.id = f.z_id INNER JOIN public.w AS w ON w.id = f.w_id
+! view t: join w reads no column of its dim; a key column reads the column it is joined to, so select another
+
+# Other clauses
+
+- SELECT
++ SELEC
+! sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: SELEC at Line: 2, Column: 1
++ SELECT ALL
+! line 2: SELECT ALL is not in Straum SQL
++ SELECT DISTINCT
+! line 2: SELECT DISTINCT is not in Straum SQL
++ SELECT TOP 1
+! line 2: TOP is not in Straum SQL
++ SELECT /*+ x */
+! line 2: an optimizer hint is not in Straum SQL
+- count(*) FILTER (WHERE f.b = 1) AS one
++ count(*) AS one INTO x
+! line 2: SELECT INTO is not in Straum SQL
+- f.z_id
++ f.z_id LATERAL VIEW explode(x) e AS y
+! line 2: LATERAL VIEW is not in Straum SQL
+- GROUP BY 1, 2, 3, 4, 5
++ CONNECT BY a = b GROUP BY 1, 2, 3, 4, 5
+! line 2: CONNECT BY is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 CLUSTER BY 1
+! line 2: CLUSTER BY is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 DISTRIBUTE BY 1
+! line 2: DISTRIBUTE BY is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 SORT BY 1
+! line 2: SORT BY is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 HAVING count(*) > 1
+! line 2: HAVING is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 QUALIFY n > 1
+! line 2: QUALIFY is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 WINDOW w AS ()
+! line 2: WINDOW is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 ORDER BY 1
+! line 2: ORDER BY is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 LIMIT 5
+! line 2: LIMIT or OFFSET is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 FETCH FIRST 1 ROWS ONLY
+! line 2: FETCH is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 FOR UPDATE
+! line 2: FOR UPDATE or FOR SHARE is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 FOR XML RAW
+! line 2: FOR is not in Straum SQL
++ GROUP BY 1, 2, 3, 4, 5 UNION SELECT 1
+! line 2: view body, use one SELECT, `SELECT buckets(f.at, '1 hour', '1 day') AS bucket, f.a AS a,...` is not in Straum SQL
+
+# GROUP BY
+
+- GROUP BY 1, 2, 3, 4, 5
++
+! line 2: GROUP BY  must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4, 5
++ GROUP BY 1, 2, 3, 4
+! line 13: GROUP BY 1, 2, 3, 4 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4, 5
++ GROUP BY 1, 2, 3, 4, 5, 6
+! line 13: GROUP BY 1, 2, 3, 4, 5, 6 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4, 5
++ GROUP BY 2, 1, 3, 4, 5
+! line 13: GROUP BY 2, 1, 3, 4, 5 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4, 5
++ GROUP BY 0, 1, 2, 3, 4
+! line 13: GROUP BY 0, 1, 2, 3, 4 must list the keys' positions in SELECT: GROUP BY 1, 2, 3, 4, 5
++ GROUP BY 1, (2), 3, 4, 5
+! line 13: GROUP BY item, write the key's position in SELECT, `(2)` is not in Straum SQL
++ GROUP BY 01, 2, 3, 4, 5
+! line 13: GROUP BY 01: write 1
++ GROUP BY 00, 2, 3, 4, 5
+! line 13: GROUP BY item, write the key's position in SELECT, `00` is not in Straum SQL
++ GROUP BY bucket, a, b, done, name
+! line 13: GROUP BY item, write the key's position in SELECT, `bucket` is not in Straum SQL
++ GROUP BY ROLLUP (1, 2, 3, 4, 5)
+! line 13: GROUP BY item, write the key's position in SELECT, `ROLLUP (1, 2, 3, 4, 5)` is not in Straum SQL
++ GROUP BY ALL
+! line 2: GROUP BY ALL is not in Straum SQL

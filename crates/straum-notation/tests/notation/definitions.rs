@@ -5,7 +5,7 @@
 use straum_domain::Definition;
 use straum_notation::{definitions, parse};
 
-const TAXI: &str = include_str!("taxi.sql");
+const TAXI: &str = include_str!("../taxi.sql");
 
 /// Each view's name and text, from a spec that parses.
 fn cut(text: &str) -> Vec<(String, String)> {
