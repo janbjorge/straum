@@ -1,6 +1,6 @@
 # ADR-0028: A reload reads every table again when no stream is available
 
-Status: Accepted 2026-12-18; revised 2026-12-21
+Status: Accepted 2026-12-18; revised 2026-12-27
 
 ## Context
 
@@ -27,8 +27,7 @@ The position of a swap is the larger of the insert position read
 before the snapshot and the last position plus 1. In the reload mode
 the position is a label of the store. A commit below it can be absent
 from the store until the next round. A client must not use it to read
-its own write. The swap clears what each commit touched, so the next
-run of each feed after a swap reads its whole ask (ADR-0024).
+its own write.
 
 A failed round keeps the served store, logs the error, and the next
 round runs at the next interval. This is the exception that ADR-0009

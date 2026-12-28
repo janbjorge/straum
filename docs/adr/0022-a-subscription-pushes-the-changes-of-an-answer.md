@@ -46,9 +46,7 @@ keeps the subscription state of each client. It repeats these steps:
 2. Read the applied LSN. Go to step 1 if each client has its rows.
 3. Take an ask turn with `try_acquire`. Go to step 1 if none is free.
 4. Run the ask once, as `POST /ask` does. Compare its rows with the
-   subscription state of each client. Skip the run when no commit after the
-   oldest state touched what the ask reads. Then no row changed. Read only
-   the touched buckets of an ask by the time with both ends (ADR-0024).
+   subscription state of each client.
 5. Send a `patch` event to each client. Then change the state of that client.
 
 The row key is the `GROUP BY` columns of the ask. The rows of an answer are
@@ -66,8 +64,6 @@ The comparison has these assumptions and limits:
 
 - The client keeps the rows in a map by row key, and sorts them as an
   answer is sorted. The order of the rows in a patch is not fixed.
-- A run of only the touched buckets compares no hash. Its patch upserts
-  each row of these buckets, also a row that did not change (ADR-0024).
 - The rows of an answer are unique by row key.
 - A hash is valid only in its process. Straum does not send it or write it
   to disk.
@@ -165,12 +161,16 @@ events:
 
 - A client does not poll. It sees a change within the gap after the writer
   applies the commit.
-- One feed runs its ask at each gap while commits that touch its ask
-  come. An ask by the time with both ends reads only the touched buckets
-  (ADR-0024). Equal asks share the cost of a run, and different asks do
-  not. In the bench at 10 commits a second, 100 subscriptions to one ask
-  used 1.4% of a core, and 100 to different asks used 14.1%
-  (`just taxi subscribe`, `docs/src/performance.md`).
+- One feed runs its whole ask at each gap while commits come, also when no
+  commit changed its rows. Equal asks share the cost of a run, and
+  different asks do not. In the bench at 10 commits a second, 100
+  subscriptions to one ask used 2.9% of a core. 20 to different asks used
+  23.4%, and 100 used 113.1% (`just taxi subscribe`,
+  `docs/src/performance.md`).
+- Until 2026-12-27 a feed skipped a run that no commit touched, and read
+  only the touched buckets (ADR-0024, in the git history). 20 different asks
+  then used 4.4% of a core, and 100 used 14.1%. Straum serves a few
+  subscriptions, so that gain did not pay for its code.
 - On a host with one core, the one turn of the subscriptions is also the only
   ask turn. While a run holds it, `POST /ask` receives 503 `busy`. With many
   subscriptions, this can occur often.
@@ -184,5 +184,5 @@ events:
   buffer the reply. The guide says so.
 - A property test holds this rule. The `rows` event and all patches up to LSN
   L give the rows of a new ask at L. Its clients join one feed at random
-  steps, one client is slow, and runs read the whole ask or a part. A
-  planted bug, such as a lost delete, makes it fail.
+  steps, and one client is slow. A planted bug, such as a lost delete,
+  makes it fail.

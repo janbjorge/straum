@@ -11,7 +11,7 @@ use crate::rollup::{Cells, LevelBucket, LevelIndex, Rollup, RowError};
 use crate::value::{ColumnType, Datum};
 
 use super::bound::{Bound, KeyCodes, KeyedCell, Overlay, cell_holds};
-use super::{DimIndex, FactIndex, POURED, Store, Table, Touched};
+use super::{DimIndex, FactIndex, POURED, Store, Table};
 
 /// One dim row and whether it goes into the projection or out of it.
 #[derive(Clone, Copy)]
@@ -24,12 +24,11 @@ struct DimRowChange<'r> {
 impl Store {
     /// Sets the types of a row of `table`, a fact's [`Fact::columns`] or
     /// a dim's [`Dim::columns`]. Only the source knows them, so a load
-    /// sets them. They touch every view.
+    /// sets them.
     ///
     /// [`Fact::columns`]: crate::spec::Fact::columns
     /// [`Dim::columns`]: crate::spec::Dim::columns
     pub fn set_types(&mut self, table: &str, types: &[ColumnType]) -> Result<(), RowError> {
-        self.touch_all();
         match self.table(table) {
             Table::Fact(fact) => self.rollups[fact.0].set_types(types)?,
             Table::Dim(dim) => self.projections[dim.0].set_types(types)?,
@@ -64,13 +63,12 @@ impl Store {
         if let Table::Dim(dim) = table {
             self.reclaim_dim(dim);
         }
-        self.touch_if_failed(added)
+        added
     }
 
     fn add_rows_coded(&mut self, table: Table, rows: &[Datum]) -> Result<(), RowError> {
         match table {
             Table::Fact(fact) => {
-                self.touched[fact.0] = Touched::All;
                 self.rollups[fact.0].add_rows(rows)?;
                 let Some(bound) = &mut self.bound[fact.0] else {
                     return Ok(());
@@ -97,7 +95,7 @@ impl Store {
         if let Table::Dim(dim) = table {
             self.reclaim_dim(dim);
         }
-        self.touch_if_failed(added)
+        added
     }
 
     /// Removes one row equal to the one given. A row never added is not
@@ -106,7 +104,7 @@ impl Store {
         let table = self.table(table);
         let removed = self.change_row(table, row, Direction::Remove);
         self.reclaim_table(table);
-        self.touch_if_failed(removed)
+        removed
     }
 
     /// Adds `row` to `table`, or removes it.
@@ -118,30 +116,17 @@ impl Store {
     ) -> Result<(), RowError> {
         match table {
             Table::Fact(fact) => {
-                self.touch_row(fact, row);
-                self.shift_fact(fact, row, direction)
+                self.rollups[fact.0].shift(row, direction)?;
+                self.bind(fact, row, direction)
             }
             Table::Dim(dim) => self.change_dim(dim, DimRowChange { row, direction }, None),
         }
     }
 
-    /// Adds a fact row to the keyed and the bound cells, or removes it,
-    /// and touches no bucket.
-    fn shift_fact(
-        &mut self,
-        fact: FactIndex,
-        row: &[Datum],
-        direction: Direction,
-    ) -> Result<(), RowError> {
-        self.rollups[fact.0].shift(row, direction)?;
-        self.bind(fact, row, direction)
-    }
-
-    /// An update: the old row out and the new one in. A row that reads
-    /// the same holds no column the views read, so it changes nothing and
-    /// touches no bucket. A fact row that reads the same still goes out and
-    /// in, so that the update fails when the store does not hold it. A dim
-    /// row that keeps its key moves the bound cells once.
+    /// An update: the old row out and the new one in. A fact row that
+    /// reads the same still goes out and in, so that the update fails when
+    /// the store does not hold it. A dim row that reads the same changes
+    /// nothing, and one that keeps its key moves the bound cells once.
     pub fn update_row(
         &mut self,
         table: &str,
@@ -152,12 +137,11 @@ impl Store {
         if let Table::Dim(dim) = table
             && old == new
         {
-            let checked = self.projections[dim.0].check(old);
-            return self.touch_if_failed(checked);
+            return self.projections[dim.0].check(old);
         }
         let updated = self.update_row_coded(table, old, new);
         self.reclaim_table(table);
-        self.touch_if_failed(updated)
+        updated
     }
 
     fn update_row_coded(
@@ -171,10 +155,6 @@ impl Store {
         match table {
             Table::Fact(fact) => {
                 self.rollups[fact.0].check(new)?;
-                if old == new {
-                    self.shift_fact(fact, old, Direction::Remove)?;
-                    return self.shift_fact(fact, new, Direction::Add);
-                }
             }
             Table::Dim(dim) => {
                 self.projections[dim.0].check(new)?;
@@ -225,7 +205,6 @@ impl Store {
     pub fn clear(&mut self, table: &str) {
         match self.table(table) {
             Table::Fact(fact) => {
-                self.touched[fact.0] = Touched::All;
                 self.rollups[fact.0].clear();
                 if let Some(bound) = &mut self.bound[fact.0] {
                     bound.rollup.clear();
@@ -258,7 +237,6 @@ impl Store {
         if old == self.projections[dim.0].matches(key) {
             return Ok(());
         }
-        self.touch_dim(dim);
         for fact in self.facts_reading(dim) {
             self.retarget(fact, dim, key, &old)?;
         }
@@ -370,7 +348,6 @@ impl Store {
     /// The dim was replaced wholesale: pour the keyed cells into a
     /// fresh bound rollup.
     fn rebuild_dim(&mut self, dim: DimIndex) {
-        self.touch_dim(dim);
         for fact in self.facts_reading(dim) {
             if !self.rollups[fact.0].holds_cells() {
                 continue;

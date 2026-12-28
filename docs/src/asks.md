@@ -304,7 +304,7 @@ event never shows half of a transaction.
 | Event | `data` |
 | --- | --- |
 | `rows` | The answer that `POST /ask` gives, then `key`: the names of the row key, the keys that `GROUP BY` names. It replaces all rows. |
-| `patch` | `upsert` holds each row that is new or changed, in the form of a row of `rows`, and can hold a row that did not change ([What a run reads](#what-a-run-reads)). `delete` holds the row key of each row that is gone, as in `{"bucket": "2026-11-11T00:00:00Z"}`. The order of the rows is not fixed. A patch with no rows gives only the new `id`. |
+| `patch` | `upsert` holds each row that is new or changed, in the form of a row of `rows`. `delete` holds the row key of each row that is gone, as in `{"bucket": "2026-11-11T00:00:00Z"}`. The order of the rows is not fixed. A patch with no rows gives only the new `id`. |
 | `as_of` | The `as_of` of [the answer](#the-answer), as a JSON string, every 15 s while no new commit comes. It has the `id` of the last event. |
 | `error` | A JSON string: the lines of `errors` that `POST /ask` gives, joined with a newline. The reply ends after it. |
 | `end` | `{}`. Straum stops, or the connection reaches its deadline, 5 minutes after it opened ([Connections](deploy.md#connections)). The reply ends after it. |
@@ -315,9 +315,9 @@ row with the same key, or add it. Then remove each row that `delete` names. A
 each field that you do not know, because Straum can add more.
 
 Straum looks for a new commit every 250 ms. When the applied LSN moves, it
-answers the ask again. It skips the run when no commit touched what the ask
-reads ([What a run reads](#what-a-run-reads)).
-share one run. `Accept` does not change the events.
+answers the whole ask again. Subscriptions with an equal ask share one run, so
+many different asks cost more CPU ([Subscriptions](performance.md#subscriptions)).
+`Accept` does not change the events.
 
 A client that does not read receives fewer events, and its next `patch` holds
 each change since the last event that Straum sent. It stays until its
@@ -342,31 +342,12 @@ In the second, twice the row keys and hashes pass that half. The text is
 `the answer has at least N bytes, past
 the M that one answer may hold`. A later event past that limit ends only its
 own subscription, with an `error` event of the same text. ADR-0022 holds the
-reasons for these limits, and [Subscriptions](performance.md#subscriptions)
-the bench.
+reasons for these limits.
 
-### What a run reads
-
-Straum records what each commit changes of each view: the `date_bin` bucket of
-each fact row that comes or goes, or all of the view. A run reads only what
-the commits after the oldest rows of its clients touched.
-
-| Ask | A run reads |
-| --- | --- |
-| No commit touched a bucket in its range | No cell. Its `patch` has no rows. |
-| By the time, `bucket` or `buckets()`, with both ends | Only the spans of the touched buckets; more than 16 spans read the whole ask. |
-| No time key, or an open end | Its whole range. |
-
-A touch is for a `date_bin` bucket, not for a key value. So the `patch` of a
-run of spans upserts each row of a touched bucket, including a row that did
-not change. The next run reads the whole ask after a dim change that the view
-joins, a truncate or a load. It does the same after a horizon that moves, a
-change that fails, or rows older than the last 1024 commits.
-
-The run compares a 128-bit hash of each new row with the hash of the row that
+Each run compares a 128-bit hash of each new row with the hash of the row that
 the client has. Two rows can have the same hash. The odds are about 2.9e-39
 for each changed row. The client then misses that change until the row
-changes again (ADR-0022, ADR-0024).
+changes again (ADR-0022).
 
 ## Endpoints
 

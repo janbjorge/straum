@@ -108,23 +108,23 @@ is cheaper to [stop and load again](how-it-works.md#following).
 to the ask "Trips per hour by borough, one month" on the taxi month,
 while a writer commits 10 times a second.
 
-Subscriptions to the same ask share one feed. An event came 134 ms after
-its commit at the median, for 1.4% of a core. 100 subscriptions to
-different ranges have a feed each. They took 173 ms at the median and 1.4
-s at the 99th percentile, for 14.1% of a core. A patch held about 1 KB,
-and a `POST /ask` of the same ask held 287 KB.
+Subscriptions to the same ask share one feed. An event came 138 ms after
+its commit at the median, for 2.9% of a core. Subscriptions to different
+ranges have a feed each, and each feed runs its whole ask after a commit. 20
+of them used 23.4% of a core, and 100 used 113.1%. A patch held less than
+300 bytes, and a `POST /ask` of the same ask held 287 KB.
 
 <details>
 <summary>Each measure</summary>
 
 | Measure | 100 equal asks | 20 different asks | 100 different asks |
 | --- | ---: | ---: | ---: |
-| Commit to event, median | 134.4 ms | 129.0 ms | 172.7 ms |
-| Commit to event, p99 | 254.7 ms | 251.6 ms | 1,382.2 ms |
-| Commit to event, max | 260.0 ms | 254.6 ms | 3,514.0 ms |
-| Bytes of a patch, median | 956 | 965 | 1,222 |
-| Bytes of a `POST /ask` | 287,372 | 287,372 | 287,372 |
-| Straum CPU of the subscriptions | 1.4% of a core | 4.4% of a core | 14.1% of a core |
+| Commit to event, median | 137.9 ms | 234.8 ms | 163.5 ms |
+| Commit to event, p99 | 263.8 ms | 1,166.7 ms | 706.8 ms |
+| Commit to event, max | 266.9 ms | 1,512.1 ms | 1,678.7 ms |
+| Bytes of a patch, median | 198 | 267 | 263 |
+| Bytes of a `POST /ask` | 287,372 | 287,372 | 287,373 |
+| Straum CPU of the subscriptions | 2.9% of a core | 23.4% of a core | 113.1% of a core |
 
 </details>
 

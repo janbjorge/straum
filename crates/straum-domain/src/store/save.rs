@@ -1,10 +1,9 @@
 //! The store as bytes for a save, and back. The encoding holds the
 //! types and the keyed cells of each fact, then the types and the
 //! projection of each dim. It holds no bound cells: a decode pours the
-//! keyed cells into them, as a dim that a truncate replaced does. It
-//! holds no touched marks: a decoded store is touched whole, as after a
-//! load. The same store gives the same bytes, and decode gives a store
-//! that answers each ask as the encoded one did.
+//! keyed cells into them, as a dim that a truncate replaced does. The
+//! same store gives the same bytes, and decode gives a store that answers
+//! each ask as the encoded one did.
 
 use crate::encoding::{DecodeError, EncodeError, Fault, Problem, Reader, Stop, Writer};
 use crate::spec::Spec;
@@ -126,7 +125,6 @@ impl Store {
             bound.rollup.copy_horizons(&store.rollups[fact]);
             store.rebuild_fact(FactIndex(fact));
         }
-        store.touch_all();
         Ok(store)
     }
 }

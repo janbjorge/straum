@@ -1,8 +1,8 @@
 //! The tests of `subscribe.rs`: the events of a subscription, the feed
 //! that clients of equal asks share, and the diff of the rows of each
-//! client against a new ask at each id, from whole answers and from parts.
+//! client against a new ask at each id.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::pin::Pin;
 use std::task::{Context, Waker};
@@ -13,7 +13,7 @@ use hyper::body::Body;
 use serde_json::Value as Json;
 use straum_domain::{Answer, AnswerColumn, AnswerRow, BoundZone, Cut, Datum, Identifier, Value};
 
-use super::patch::{hash_of, held_bytes};
+use super::patch::{Held, hash_of, held_bytes};
 use super::*;
 use crate::test_rng::Rng;
 
@@ -241,86 +241,6 @@ fn clients_with_one_state_receive_the_same_bytes() {
     );
 }
 
-/// A run that no commit touched builds no rows. Each client with room
-/// receives an empty patch at the new id, and the new state shares the
-/// rows of the oldest client.
-#[test]
-fn a_run_that_no_commit_touched_shares_the_oldest_rows() {
-    let rows = vec![row(0, Datum::Int(1), 1, 100, 1)];
-    let mut subscribers = Vec::new();
-    let mut bodies = Vec::new();
-    for lsn in [2, 1] {
-        let (subscriber, mut events) = subscriber(&answered(lsn, rows.clone()));
-        next_chunk(&mut events).unwrap();
-        subscribers.push(subscriber);
-        bodies.push(events);
-    }
-    let oldest = Arc::clone(&subscribers[1].has);
-    let new = send_same(Lsn(3), &mut subscribers);
-    assert!(Arc::ptr_eq(&new.rows, &oldest.rows));
-    for (subscriber, events) in subscribers.iter().zip(&mut bodies) {
-        assert!(Arc::ptr_eq(&subscriber.has, &new));
-        assert_eq!(
-            next_chunk(events).unwrap(),
-            "id: 0/3\nevent: patch\ndata: {\"upsert\":[],\"delete\":[]}\n\n"
-        );
-    }
-}
-
-/// A row of `trips` trips at `seconds`, of kind 1.
-fn row_at(seconds: i64, trips: i128) -> AnswerRow {
-    AnswerRow {
-        keys: vec![Datum::Int(seconds), Datum::Int(1)],
-        values: vec![Value::Int(trips), Value::Null],
-    }
-}
-
-/// A part upserts each row that it holds, also a row that did not
-/// change, and deletes each row in its spans that it lacks. A span holds
-/// its start and its last second, and not its end. The new state keeps
-/// each row outside the spans.
-#[test]
-fn a_part_upserts_its_rows_and_deletes_the_rows_of_its_spans_that_it_lacks() {
-    let rows = vec![
-        row_at(3_599, 1),
-        row_at(3_600, 1),
-        row_at(5_400, 1),
-        row_at(7_199, 1),
-        row_at(7_200, 1),
-    ];
-    let (subscriber, mut events) = subscriber(&answered(1, rows));
-    next_chunk(&mut events).unwrap();
-    let mut subscribers = vec![subscriber];
-    let part = answered(2, vec![row_at(3_600, 1), row_at(5_400, 2)]);
-    let spans = [Range {
-        start: 3_600,
-        end: 7_200,
-    }];
-    let new = send_part(&part, &spans, &mut subscribers, &budget(), usize::MAX, 4).unwrap();
-    assert_eq!(
-        next_chunk(&mut events).unwrap(),
-        concat!(
-            "id: 0/2\nevent: patch\ndata: ",
-            r#"{"upsert":[{"bucket":"1970-01-01T01:00:00Z","kind":1,"trips":1,"fare_avg":null},"#,
-            r#"{"bucket":"1970-01-01T01:30:00Z","kind":1,"trips":2,"fare_avg":null}],"#,
-            r#""delete":[{"bucket":"1970-01-01T01:59:59Z","kind":1}]}"#,
-            "\n\n"
-        )
-    );
-    let mut times = Vec::new();
-    for held in new.rows() {
-        times.push(held.key[0].clone());
-    }
-    let expected = [3_599, 3_600, 5_400, 7_200].map(Datum::Int);
-    assert_eq!(times, expected);
-    assert!(Arc::ptr_eq(&subscribers[0].has, &new));
-    let refused = send_part(&part, &spans, &mut subscribers, &budget(), usize::MAX, 3);
-    assert!(matches!(
-        refused,
-        Err(Unwritten::TooManyRows { total: 4, .. })
-    ));
-}
-
 /// A row whose JSON does not change is not sent, though its raw value
 /// changed: the hash is over the JSON that an event writes.
 #[test]
@@ -458,7 +378,7 @@ fn a_state_holds_its_bytes_of_the_share_and_of_the_budget() {
     let refused = send_patches(&answered(2, many), &mut subscribers, &budget, 10_000);
     assert!(matches!(refused, Err(Unwritten::NoBytes { .. })));
     assert_eq!(share.available_permits(), 10_000 - held);
-    assert_eq!(subscribers[0].has.rows().len(), 1);
+    assert_eq!(subscribers[0].has.rows.len(), 1);
     drop(subscribers);
     assert_eq!(share.available_permits(), 10_000);
     assert_eq!(all.available_permits(), 20_000);
@@ -486,7 +406,8 @@ fn an_answer_whose_event_and_state_pass_the_most_bytes_is_too_big() {
     for rows in [vec![big_value], many] {
         let first = answered(1, rows);
         let First { state, event, .. } = super::first(ask(), &first, budget(), usize::MAX).unwrap();
-        let needs = event.len().max(state.bytes()) + state.bytes();
+        let bytes: usize = state.rows.iter().map(|held| held_bytes(&held.key)).sum();
+        let needs = event.len().max(bytes) + bytes;
         let tight = |max_bytes: usize| {
             let share = Arc::new(Semaphore::new(max_bytes));
             let all = Arc::new(Semaphore::new(max_bytes));
@@ -546,40 +467,6 @@ fn a_patch_too_big_for_one_client_ends_only_that_client() {
     let runtime = crate::runtime().unwrap();
     let _entered = runtime.enter();
     let new = send_patches(&answered(3, last_rows), &mut subscribers, &budget(), 1_000).unwrap();
-    assert_eq!(subscribers.len(), 1);
-    assert!(Arc::ptr_eq(&subscribers[0].has, &new));
-    let fast_patch = next_chunk(&mut fast_events).unwrap();
-    assert!(
-        fast_patch.starts_with("id: 0/3\nevent: patch\n"),
-        "{fast_patch}"
-    );
-    let error = runtime.block_on(slow_events.collect()).unwrap().to_bytes();
-    let error = String::from_utf8(error.to_vec()).unwrap();
-    let refused = "id: 0/1\nevent: error\ndata: \"the answer has at least ";
-    assert!(error.starts_with(refused), "{error}");
-}
-
-/// A part whose patch is too big for one client ends only that client,
-/// as [`send_patches`] does.
-#[test]
-fn a_part_too_big_for_one_client_ends_only_that_client() {
-    let many = (0..20)
-        .map(|minute| row_at(3_600 + 60 * minute, 1))
-        .collect();
-    let (slow, mut slow_events) = subscriber(&answered(1, many));
-    let (fast, mut fast_events) = subscriber(&answered(2, vec![row_at(3_600, 1)]));
-    next_chunk(&mut slow_events).unwrap();
-    next_chunk(&mut fast_events).unwrap();
-    let mut subscribers = vec![slow, fast];
-    // The slow patch deletes 19 rows, and the fast patch deletes none.
-    let part = answered(3, vec![row_at(3_600, 2)]);
-    let spans = [Range {
-        start: 3_600,
-        end: 7_200,
-    }];
-    let runtime = crate::runtime().unwrap();
-    let _entered = runtime.enter();
-    let new = send_part(&part, &spans, &mut subscribers, &budget(), 500, 100).unwrap();
     assert_eq!(subscribers.len(), 1);
     assert!(Arc::ptr_eq(&subscribers[0].has, &new));
     let fast_patch = next_chunk(&mut fast_events).unwrap();
@@ -719,47 +606,6 @@ fn random_answer(random: &mut Rng, lsn: u64) -> Answered {
     answered(lsn, rows)
 }
 
-/// Some of the hours of [`random_answer`], each one time in three.
-fn random_hours(random: &mut Rng) -> BTreeSet<i64> {
-    let mut hours = BTreeSet::new();
-    for hour in 0..3 {
-        if random.below(3) == 0 {
-            hours.insert(hour);
-        }
-    }
-    hours
-}
-
-/// The answer at `lsn`: the rows of `before` outside `hours`, and
-/// random rows in them.
-fn random_part(random: &mut Rng, before: &Answered, hours: &BTreeSet<i64>, lsn: u64) -> Answered {
-    let mut rows = Vec::new();
-    for row in random_answer(random, lsn).answer.rows {
-        if hours.contains(&hour_of(&row)) {
-            rows.push(row);
-        }
-    }
-    for row in &before.answer.rows {
-        if !hours.contains(&hour_of(row)) {
-            rows.push(row.clone());
-        }
-    }
-    rows.sort_by(|left, right| left.keys.cmp(&right.keys));
-    answered(lsn, rows)
-}
-
-fn hour_of(row: &AnswerRow) -> i64 {
-    let Datum::Int(seconds) = row.keys[0] else {
-        panic!("a bucket is a time");
-    };
-    seconds / 3_600
-}
-
-/// The JSON of the bucket of `hour`, as a row writes it.
-fn bucket_json(hour: i64) -> Json {
-    Json::from(format!("1970-01-01T{hour:02}:00:00Z"))
-}
-
 /// Each row of an answer by its row key, as a new ask writes it.
 fn by_key(rows: &[Json]) -> BTreeMap<String, Json> {
     let mut keyed = BTreeMap::new();
@@ -797,9 +643,8 @@ impl Client {
     }
 
     /// Reads the next event, if one is in the channel, and checks it
-    /// against a new ask at its id. `parts` holds the touched hours of
-    /// each id that a part gave.
-    fn read(&mut self, answers: &BTreeMap<String, Answered>, parts: &BTreeMap<String, Vec<Json>>) {
+    /// against a new ask at its id.
+    fn read(&mut self, answers: &BTreeMap<String, Answered>) {
         let Some(chunk) = next_chunk(&mut self.events) else {
             return;
         };
@@ -810,7 +655,7 @@ impl Client {
         let data: Json = serde_json::from_str(data).unwrap();
         match name {
             "rows" => self.rows = by_key(data["rows"].as_array().unwrap()),
-            "patch" => self.patch(&data, parts.get(id).map_or(&[][..], Vec::as_slice)),
+            "patch" => self.patch(&data),
             "as_of" => {
                 assert_eq!(id, self.id, "an as_of names other rows");
                 let lsn = answers[id].applied.0;
@@ -824,14 +669,11 @@ impl Client {
         id.clone_into(&mut self.id);
     }
 
-    /// Applies a patch. Each row that it names changes, but a part can
-    /// upsert a row of a touched bucket that did not change.
-    fn patch(&mut self, data: &Json, touched: &[Json]) {
+    /// Applies a patch. Each row that it names changes.
+    fn patch(&mut self, data: &Json) {
         for row in data["upsert"].as_array().unwrap() {
             let old = self.rows.insert(key_of(row), row.clone());
-            if !touched.contains(&row["bucket"]) {
-                assert_ne!(old.as_ref(), Some(row), "an upsert that changes nothing");
-            }
+            assert_ne!(old.as_ref(), Some(row), "an upsert that changes nothing");
         }
         for key in data["delete"].as_array().unwrap() {
             let old = self.rows.remove(&key_of(key));
@@ -853,14 +695,6 @@ struct Fed {
     listed: Option<Listed>,
     subscribers: Vec<Subscriber>,
     clients: Vec<Client>,
-    /// The touched hours of each id that a part gave.
-    parts: BTreeMap<String, Vec<Json>>,
-}
-
-/// The commits that touched what the ask reads: the hours that each
-/// touched, or `None` for all.
-struct Commits {
-    touched: BTreeMap<Lsn, Option<BTreeSet<i64>>>,
 }
 
 impl Fed {
@@ -874,56 +708,11 @@ impl Fed {
         self.clients.push(Client::new(events));
     }
 
-    /// One run of the feed at `lsn`, as the task does it. It sends an
-    /// empty patch when no commit after the oldest rows of a client is in
-    /// `commits`, and a part when each such commit touched some hours.
-    /// It keeps the touched hours of a part in `parts`.
-    fn run(&mut self, answers: &BTreeMap<String, Answered>, commits: &Commits, lsn: u64) {
+    /// One run of the feed that gives `answer`, as the task does it.
+    fn run(&mut self, answer: &Answered) {
         let listed = self.listed.as_ref().unwrap();
         self.subscribers.append(&mut listed.take_joined());
-        let since = oldest(&self.subscribers).id;
-        let applied = Lsn(lsn);
-        let mut hours = Some(BTreeSet::new());
-        if since < applied {
-            for touched in commits.touched.range(Lsn(since.0 + 1)..=applied) {
-                if let (Some(all), Some(touched)) = (&mut hours, touched.1) {
-                    all.extend(touched);
-                } else {
-                    hours = None;
-                }
-            }
-        }
-        let answer = &answers[&applied.to_string()];
-        let latest = match hours {
-            None => send(answer, &mut self.subscribers),
-            Some(hours) if hours.is_empty() => send_same(applied, &mut self.subscribers),
-            Some(hours) => {
-                let mut spans = Vec::new();
-                let mut buckets = Vec::new();
-                for hour in &hours {
-                    spans.push(hour * 3_600..(hour + 1) * 3_600);
-                    buckets.push(bucket_json(*hour));
-                }
-                let mut rows = Vec::new();
-                for row in &answer.answer.rows {
-                    if hours.contains(&hour_of(row)) {
-                        rows.push(row.clone());
-                    }
-                }
-                let part = answered(lsn, rows);
-                self.parts.insert(applied.to_string(), buckets);
-                let subscribers = &mut self.subscribers;
-                send_part(
-                    &part,
-                    &spans,
-                    subscribers,
-                    &budget(),
-                    usize::MAX,
-                    usize::MAX,
-                )
-                .unwrap()
-            }
-        };
+        let latest = send(answer, &mut self.subscribers);
         lock(&listed.feed.joins).latest = latest;
     }
 }
@@ -932,21 +721,14 @@ impl Fed {
 /// ask at that id, whatever each client reads and when. Clients join the
 /// feed at random steps, and one client is slow. In half of the seeds the
 /// first answer has no rows, so the first clients build all rows from
-/// patches. Each patch holds only the rows that changed, but a part can
-/// upsert a row of a touched hour that did not change. An `as_of` names
-/// the rows that the client has. Some commits touch nothing that the ask
-/// reads, and a run after them reads no rows. Some touch only some hours,
-/// and a run after them sends a part.
+/// patches. Each patch holds only the rows that changed. An `as_of` names
+/// the rows that the client has. Some commits change no row of the answer.
 #[test]
 fn events_give_the_rows_of_a_new_ask_at_each_id() {
-    let mut parts = 0;
     for seed in 0..SEEDS {
         let mut random = Rng::new(seed);
         let mut lsn = 1;
         let mut answers = BTreeMap::new();
-        let mut commits = Commits {
-            touched: BTreeMap::new(),
-        };
         let mut first = random_answer(&mut random, lsn);
         if seed % 2 == 0 {
             first = answered(lsn, Vec::new());
@@ -957,15 +739,13 @@ fn events_give_the_rows_of_a_new_ask_at_each_id() {
             listed: None,
             subscribers: Vec::new(),
             clients: Vec::new(),
-            parts: BTreeMap::new(),
         };
         fed.join(&answers[&Lsn(lsn).to_string()]);
         for _ in 0..STEPS {
             let applied = Lsn(lsn).to_string();
             match random.below(8) {
-                0 if random.below(4) == 0 => {
+                0 | 2 => {
                     lsn += 1;
-                    commits.touched.insert(Lsn(lsn), None);
                     let next = random_answer(&mut random, lsn);
                     answers.insert(Lsn(lsn).to_string(), next);
                 }
@@ -974,56 +754,37 @@ fn events_give_the_rows_of_a_new_ask_at_each_id() {
                     lsn += 1;
                     answers.insert(Lsn(lsn).to_string(), answered(lsn, rows));
                 }
-                0 | 2 => {
-                    let hours = random_hours(&mut random);
-                    lsn += 1;
-                    let next = random_part(&mut random, &answers[&applied], &hours, lsn);
-                    commits.touched.insert(Lsn(lsn), Some(hours));
-                    answers.insert(Lsn(lsn).to_string(), next);
-                }
                 // A run even when a channel is full: then that client keeps
                 // its rows.
-                3 => fed.run(&answers, &commits, lsn),
+                3 => fed.run(&answers[&applied]),
                 4 => fed.join(&answers[&applied]),
                 5 | 6 => {
                     let clients = u64::try_from(fed.clients.len()).unwrap();
                     let reader = usize::try_from(random.below(clients)).unwrap();
                     // Client 0 is slow: it seldom reads.
                     if reader > 0 || random.below(SLOW) == 0 {
-                        fed.clients[reader].read(&answers, &fed.parts);
+                        fed.clients[reader].read(&answers);
                     }
                 }
                 _ => send_as_of(&status(Some(lsn)), &fed.subscribers),
             }
         }
         for client in &mut fed.clients {
-            client.read(&answers, &fed.parts);
+            client.read(&answers);
         }
         let applied = Lsn(lsn).to_string();
-        fed.run(&answers, &commits, lsn);
+        fed.run(&answers[&applied]);
         for client in &mut fed.clients {
-            client.read(&answers, &fed.parts);
+            client.read(&answers);
             assert_eq!(client.id, applied, "seed {seed}");
         }
-        parts += fed.parts.len();
     }
-    assert!(parts > 500, "{parts} parts");
 }
 
 /// A row with a long text key at `hour`, sorted by `index`.
 fn wide_row(hour: i64, index: usize, width: usize) -> AnswerRow {
     let key = format!("{index:04}-{}", "x".repeat(width));
     row(hour, Datum::Text(key.as_str().into()), 1, 100, 1)
-}
-
-/// The `written` byte count named in a too-big `error` event.
-fn error_written(event: &str) -> usize {
-    let prefix = "id: 0/1\nevent: error\ndata: \"the answer has at least ";
-    let rest = event
-        .strip_prefix(prefix)
-        .unwrap_or_else(|| panic!("not a too-big error: {event}"));
-    let count = rest.split(' ').next().unwrap();
-    count.parse().unwrap()
 }
 
 /// `patch` stops at the first deleted key past `max_bytes` or past the
@@ -1041,7 +802,7 @@ fn a_patch_stops_at_the_first_deleted_key_past_the_byte_limit() {
     let new = BuiltRows::of(&empty);
 
     let max_bytes = 10_000;
-    let Err(Unwritten::TooBig(too_big)) = patch(state.rows(), &new, &empty, max_bytes, budget())
+    let Err(Unwritten::TooBig(too_big)) = patch(&state.rows, &new, &empty, max_bytes, budget())
     else {
         panic!("patch did not stop past max_bytes");
     };
@@ -1053,307 +814,13 @@ fn a_patch_stops_at_the_first_deleted_key_past_the_byte_limit() {
     let share = Arc::new(Semaphore::new(free_bytes));
     let all = Arc::new(Semaphore::new(free_bytes));
     let small = Budget::new(&share, &all, usize::MAX);
-    let Err(Unwritten::NoBytes { needs }) = patch(state.rows(), &new, &empty, usize::MAX, small)
+    let Err(Unwritten::NoBytes { needs }) = patch(&state.rows, &new, &empty, usize::MAX, small)
     else {
         panic!("patch did not stop past the free bytes");
     };
     assert!(
         needs > free_bytes && needs < free_bytes + 2 * KEY_WIDTH,
         "{needs}"
-    );
-}
-
-/// `send_part` stops at the first deleted key past `max_bytes` or past
-/// the free bytes of the budget, instead of writing every deleted key
-/// first.
-#[test]
-fn a_part_stops_at_the_first_deleted_key_past_the_byte_limit() {
-    const KEY_WIDTH: usize = 3_000;
-    let mut rows = Vec::new();
-    for index in 0..1_000 {
-        rows.push(wide_row(1, index, KEY_WIDTH));
-    }
-    let (subscriber, mut events) = subscriber(&answered(1, rows));
-    next_chunk(&mut events).unwrap();
-    let mut subscribers = vec![subscriber];
-    let part = answered(2, Vec::new());
-    let spans = [Range {
-        start: 3_600,
-        end: 7_200,
-    }];
-
-    let free_bytes = 10_000;
-    let share = Arc::new(Semaphore::new(free_bytes));
-    let all = Arc::new(Semaphore::new(free_bytes));
-    let small = Budget::new(&share, &all, usize::MAX);
-    let Err(Unwritten::NoBytes { needs }) =
-        send_part(&part, &spans, &mut subscribers, &small, usize::MAX, 2_000)
-    else {
-        panic!("send_part did not stop past the free bytes");
-    };
-    assert!(
-        needs > free_bytes && needs < free_bytes + 2 * KEY_WIDTH,
-        "{needs}"
-    );
-
-    let max_bytes = 10_000;
-    let runtime = crate::runtime().unwrap();
-    let _entered = runtime.enter();
-    send_part(&part, &spans, &mut subscribers, &budget(), max_bytes, 2_000).unwrap();
-    assert!(subscribers.is_empty());
-    let error = runtime.block_on(events.collect()).unwrap().to_bytes();
-    let error = String::from_utf8(error.to_vec()).unwrap();
-    let written = error_written(&error);
-    assert!(
-        written > max_bytes && written < max_bytes + 2 * KEY_WIDTH,
-        "{error}"
-    );
-}
-
-/// A part whose upserts alone push the patch past `max_bytes` stops
-/// before writing any deleted keys.
-#[test]
-fn a_part_stops_before_deletes_when_upserts_already_pass_the_byte_limit() {
-    const KEY_WIDTH: usize = 3_000;
-    let mut initial = Vec::new();
-    for index in 0..100 {
-        initial.push(wide_row(1, index, KEY_WIDTH));
-    }
-    let (subscriber, mut events) = subscriber(&answered(1, initial));
-    next_chunk(&mut events).unwrap();
-    let mut subscribers = vec![subscriber];
-    // One upserted row of ~3 KB fits `max_bytes`, while the patch head
-    // plus upsert plus delete header passes `max_bytes`.
-    let upsert_row = wide_row(1, 9_999, KEY_WIDTH);
-    let part = answered(2, vec![upsert_row]);
-    let spans = [Range {
-        start: 3_600,
-        end: 7_200,
-    }];
-    let max_bytes = KEY_WIDTH + 90;
-    let runtime = crate::runtime().unwrap();
-    let _entered = runtime.enter();
-    send_part(&part, &spans, &mut subscribers, &budget(), max_bytes, 200).unwrap();
-    assert!(subscribers.is_empty());
-    let error = runtime.block_on(events.collect()).unwrap().to_bytes();
-    let error = String::from_utf8(error.to_vec()).unwrap();
-    let written = error_written(&error);
-    assert!(
-        written > max_bytes && written < max_bytes + 200,
-        "stopped before deletes: {error}"
-    );
-}
-
-/// A run that no commit touched shares the rows of the oldest state and
-/// takes no second reservation from the byte budget. So a subscription
-/// whose state takes more than half of the budget stays open after an
-/// untouched commit, and slow and fast clients sharing those rows hold
-/// their bytes once.
-#[test]
-fn a_run_that_no_commit_touched_takes_no_new_bytes_of_the_budget() {
-    let mut rows = Vec::new();
-    for kind in 0..30 {
-        rows.push(row(0, Datum::Int(kind), 1, 100, 1));
-    }
-    let first_answer = answered(1, rows);
-    let First {
-        state: probe_state,
-        event: probe_event,
-        ..
-    } = super::first(ask(), &first_answer, budget(), usize::MAX).unwrap();
-    let held = probe_state.bytes();
-    let event_bytes = probe_event.len();
-    assert!(
-        held > event_bytes,
-        "state ({held}) must hold more bytes than the event ({event_bytes})"
-    );
-    // A run of a patch holds the old and the new state at one time.
-    let total = 2 * held;
-
-    let share = Arc::new(Semaphore::new(total));
-    let all = Arc::new(Semaphore::new(total));
-    let budget = Budget::new(&share, &all, total);
-    let First { state, event, .. } =
-        super::first(ask(), &first_answer, budget.empty(), total).unwrap();
-    let shared = Arc::new(state);
-    let (fast_sender, mut fast_events) = events::channel();
-    fast_sender.try_send(event).unwrap();
-    drop(next_chunk(&mut fast_events));
-    // A slow client shares the same initial state and keeps its channel full.
-    let (slow_sender, _slow_events) = events::channel();
-    slow_sender.try_send(Bytes::from_static(b"held")).unwrap();
-    assert_eq!(share.available_permits(), total - held);
-
-    let mut subscribers = vec![
-        Subscriber {
-            sender: slow_sender,
-            has: Arc::clone(&shared),
-            deadline: Instant::now(),
-        },
-        Subscriber {
-            sender: fast_sender,
-            has: shared,
-            deadline: Instant::now(),
-        },
-    ];
-    let new = send_same(Lsn(2), &mut subscribers);
-    assert_eq!(new.id, Lsn(2));
-    assert_eq!(subscribers[0].has.id, Lsn(1));
-    assert_eq!(subscribers[1].has.id, Lsn(2));
-    assert!(Arc::ptr_eq(
-        &subscribers[0].has.rows,
-        &subscribers[1].has.rows
-    ));
-    assert_eq!(share.available_permits(), total - held);
-    assert_eq!(all.available_permits(), total - held);
-    drop(new);
-    subscribers.pop();
-    assert_eq!(share.available_permits(), total - held);
-    subscribers.clear();
-    assert_eq!(share.available_permits(), total);
-    assert_eq!(all.available_permits(), total);
-}
-
-/// Builds a row with keys ordered `(kind, bucket)` so `time == 1`.
-fn kind_first_row(kind: i64, hour: i64, trips: i128) -> AnswerRow {
-    AnswerRow {
-        keys: vec![Datum::Int(kind), Datum::Int(hour * 3_600)],
-        values: vec![Value::Int(trips), Value::Avg { sum: 100, count: 1 }],
-    }
-}
-
-fn kind_first_answered(lsn: u64, rows: Vec<AnswerRow>) -> Answered {
-    let total = rows.len();
-    Answered {
-        answer: Answer {
-            columns: vec![
-                column("kind", 0),
-                column("bucket", 0),
-                column("trips", 0),
-                column("fare_avg", 2),
-            ],
-            rows,
-        },
-        cut: Cut::whole(total),
-        applied: Lsn(lsn),
-        as_of: as_of_at(lsn),
-    }
-}
-
-fn spliced_keys(built: &BuiltRows) -> Vec<Vec<Datum>> {
-    let mut keys = Vec::with_capacity(built.rows.len());
-    for held in &built.rows {
-        keys.push(held.key.to_vec());
-    }
-    keys
-}
-
-/// Checks `spliced` and `part_patch` for `time == 0` (binary search) across
-/// empty, boundary, disjoint, and overlapping spans.
-#[test]
-fn spliced_and_part_patch_handle_time_first_spans_and_boundaries() {
-    let base_rows = vec![
-        row(0, Datum::Int(1), 1, 100, 1),
-        row(1, Datum::Int(1), 1, 100, 1),
-        row(1, Datum::Int(2), 1, 100, 1),
-        row(2, Datum::Int(1), 1, 100, 1),
-        row(3, Datum::Int(1), 1, 100, 1),
-        row(4, Datum::Int(1), 1, 100, 1),
-    ];
-    let base_answer = answered(1, base_rows);
-    let base = BuiltRows::of(&base_answer).hold(budget()).unwrap();
-    let replacement = vec![
-        row(1, Datum::Int(1), 9, 100, 1),
-        row(3, Datum::Int(2), 5, 100, 1),
-    ];
-    let part_answer = answered(2, replacement);
-    let part_held = BuiltRows::of(&part_answer).rows;
-    let mut writer = RowWriter::new(&part_answer.answer.columns);
-    let mut upserts = String::new();
-    for (index, item) in part_answer.answer.rows.iter().enumerate() {
-        if index > 0 {
-            upserts.push(',');
-        }
-        writer.push_row(&mut upserts, item);
-    }
-
-    // Empty span, boundary span [3600, 7200), overlapping span [10800, 14400).
-    let spans = [
-        3_600..3_600,
-        3_600..7_200,
-        10_800..14_400,
-        10_800..14_400,
-        28_800..32_400,
-    ];
-
-    let built = spliced(&base, part_held, 0, &spans, Lsn(2));
-    let expected: Vec<Vec<Datum>> = [(0, 1), (1, 1), (2, 1), (3, 2), (4, 1)]
-        .into_iter()
-        .map(|(hour, kind)| vec![Datum::Int(hour * 3_600), Datum::Int(kind)])
-        .collect();
-    assert_eq!(spliced_keys(&built), expected);
-
-    let patch = PartPatch {
-        id: Lsn(2),
-        upserts: &upserts,
-        part_rows: &part_answer.answer.rows,
-        time: 0,
-        spans: &spans,
-        max_bytes: usize::MAX,
-    };
-    let event = part_patch(&patch, &mut writer, base.rows(), budget()).unwrap();
-    let text = std::str::from_utf8(&event).unwrap();
-    assert!(
-        text.contains(
-            r#""delete":[{"bucket":"1970-01-01T01:00:00Z","kind":2},{"bucket":"1970-01-01T03:00:00Z","kind":1}]}"#
-        ),
-        "{text}"
-    );
-}
-
-/// Checks `spliced` and `part_patch` when the time column is not first (`time == 1`).
-#[test]
-fn spliced_and_part_patch_handle_non_zero_time_index() {
-    let base_rows = vec![
-        kind_first_row(1, 0, 1),
-        kind_first_row(1, 1, 2),
-        kind_first_row(2, 1, 3),
-        kind_first_row(2, 2, 4),
-    ];
-    let base = BuiltRows::of(&kind_first_answered(1, base_rows))
-        .hold(budget())
-        .unwrap();
-    let part_answer = kind_first_answered(2, vec![kind_first_row(1, 1, 9)]);
-    let part_held = BuiltRows::of(&part_answer).rows;
-    let spans = [Range {
-        start: 3_600,
-        end: 7_200,
-    }];
-    let built = spliced(&base, part_held, 1, &spans, Lsn(2));
-    assert_eq!(
-        spliced_keys(&built),
-        vec![
-            vec![Datum::Int(1), Datum::Int(0)],
-            vec![Datum::Int(1), Datum::Int(3_600)],
-            vec![Datum::Int(2), Datum::Int(7_200)],
-        ]
-    );
-    let mut writer = RowWriter::new(&part_answer.answer.columns);
-    let mut upserts = String::new();
-    writer.push_row(&mut upserts, &part_answer.answer.rows[0]);
-    let patch_part = PartPatch {
-        id: Lsn(2),
-        upserts: &upserts,
-        part_rows: &part_answer.answer.rows,
-        time: 1,
-        spans: &spans,
-        max_bytes: usize::MAX,
-    };
-    let event = part_patch(&patch_part, &mut writer, base.rows(), budget()).unwrap();
-    let text = std::str::from_utf8(&event).unwrap();
-    assert!(
-        text.contains(r#""delete":[{"kind":2,"bucket":"1970-01-01T01:00:00Z"}]}"#),
-        "{text}"
     );
 }
 

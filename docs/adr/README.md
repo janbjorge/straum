@@ -27,7 +27,6 @@ are never reused, so a dropped record leaves a gap.
 | [0021](0021-straum-lives-inside-1024-open-files.md) | Open files, the connections they hold |
 | [0022](0022-a-subscription-pushes-the-changes-of-an-answer.md) | Subscriptions: the route, the events, the state, the feed and the limits |
 | [0023](0023-straum-tells-an-agent-how-to-ask-it-at-llms-txt.md) | The service's `/llms.txt`, markdown on `/` by `Accept` |
-| [0024](0024-a-feed-skips-the-run-when-no-commit-touched-its-ask.md) | What each commit touched, and the runs of a feed that it skips or reads in part |
 | [0025](0025-an-answer-is-a-frame-and-tools-are-clients-of-the-http-contract.md) | The frame of an answer, clients of the HTTP contract, where a tool connects |
 | [0026](0026-the-save-file-is-a-container-of-checked-sections.md) | The save file: layout, check, the reader's outcomes, the durable save |
 | [0027](0027-a-restart-resumes-from-the-save-file.md) | The serve of the save file in the reload mode: the start checks, the age, the volume |

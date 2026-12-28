@@ -4,14 +4,12 @@
 //! writer's progress, and so the status, go behind a lock of their own,
 //! so they never wait on an ask.
 
-use std::collections::VecDeque;
 use std::fmt;
-use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use straum_domain::{Answer, Ask, AskError, Cut, Spec, Store, Touched, Window, WindowAnswer};
+use straum_domain::{Answer, Ask, AskError, Cut, Spec, Store, Window, WindowAnswer};
 
 use crate::lag::Lag;
 use crate::loading::Loading;
@@ -28,10 +26,6 @@ const PROGRESS_POISONED: &str = "a thread panicked while it held the writer's pr
 /// while an ask holds the store with a stream applied the progress
 /// follows that stream.
 const FOLLOWING: &str = "the progress follows a stream while the store has one applied";
-
-/// `State::touched` keeps what each of this many last commits touched. An
-/// ask since an older commit runs in full.
-const TOUCHED_COMMITS: usize = 1_024;
 
 /// How far behind the server Straum may fall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,52 +73,6 @@ pub(crate) struct State {
     /// Every commit up to here is in the store. `None` until every table
     /// is loaded, and again after a failure.
     pub(crate) applied: Option<Lsn>,
-    /// What each commit after `floor` touched, oldest first: the last
-    /// [`TOUCHED_COMMITS`] at most. It holds no rows and no values.
-    pub(crate) touched: VecDeque<Touches>,
-    /// `touched` holds every commit after this one, up to `applied`.
-    pub(crate) floor: Lsn,
-}
-
-/// What one commit touched of each view.
-#[derive(Debug)]
-pub(crate) struct Touches {
-    lsn: Lsn,
-    views: Vec<Touched>,
-}
-
-impl State {
-    /// Keeps what the commit at `lsn` touched, and returns the oldest
-    /// commit forgotten past [`TOUCHED_COMMITS`] so the caller can drop it
-    /// outside the store's write lock.
-    pub(crate) fn remember(&mut self, lsn: Lsn) -> Option<Touches> {
-        let evicted = if self.touched.len() == TOUCHED_COMMITS {
-            self.touched.pop_front()
-        } else {
-            None
-        };
-        if let Some(oldest) = &evicted {
-            self.floor = oldest.lsn;
-        }
-        let views = self.store.take_touched();
-        self.touched.push_back(Touches { lsn, views });
-        evicted
-    }
-
-    /// The spans of `ask` that commits after `since`, up to `applied`,
-    /// touched, as [`Store::spans`] gives them. `None` when `touched` can
-    /// lack such a commit.
-    fn spans(&self, ask: &Ask, since: Lsn, applied: Lsn) -> Option<Vec<Range<i64>>> {
-        if since < self.floor || since > applied {
-            return None;
-        }
-        let start = self.touched.partition_point(|entry| entry.lsn <= since);
-        let mut commits = Vec::with_capacity(self.touched.len() - start);
-        for commit in self.touched.range(start..) {
-            commits.push(commit.views.as_slice());
-        }
-        self.store.spans(&commits, ask)
-    }
 }
 
 /// What the writer did, beside the store.
@@ -174,23 +122,6 @@ pub struct Answered {
     pub as_of: SystemTime,
 }
 
-/// What [`App::ask_since`] gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Since {
-    /// No commit after the LSN given touched what the ask reads. So the
-    /// answer at this applied LSN is the answer at that LSN.
-    Same(Lsn),
-    /// Commits after the LSN given touched only the rows whose time is in
-    /// `spans`. `part` holds these rows of the answer, sorted by row key.
-    /// Each other row is as it was at that LSN.
-    Part {
-        part: Answered,
-        spans: Vec<Range<i64>>,
-    },
-    /// The answer, as [`App::ask_window`] gives it.
-    Whole(Answered),
-}
-
 /// What [`App::status`] reports, read at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -238,8 +169,6 @@ impl App {
             state: Arc::new(RwLock::new(State {
                 store: Store::new(spec),
                 applied: None,
-                touched: VecDeque::with_capacity(TOUCHED_COMMITS),
-                floor: Lsn(0),
             })),
             progress: Arc::new(Mutex::new(Progress {
                 last_save: None,
@@ -274,41 +203,6 @@ impl App {
         // store checks.
         self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
         self.answer_checked(&self.read(), ask, Some(window), hold)
-    }
-
-    /// As [`App::ask_window_within`], unless commits after `since` touched
-    /// only some buckets of what the ask reads. With no bucket touched, the
-    /// answer is the one at `since`, and no cell is read. Else an ask by
-    /// the time with both ends reads only the spans of those buckets. An
-    /// error or a window that cuts their rows reads the whole ask. One
-    /// lock holds the store, the applied LSN and what each commit
-    /// touched, so they agree. The `hold` is that of
-    /// [`App::ask_window_within`].
-    pub fn ask_since_within(
-        &self,
-        ask: &Ask,
-        window: Window,
-        since: Lsn,
-        hold: &mut dyn FnMut(usize) -> bool,
-    ) -> Result<Since, AnswerError> {
-        self.spec.check_ask(ask).map_err(AnswerError::Invalid)?;
-        let state = self.read();
-        let applied = state.applied.ok_or(AnswerError::NotReady)?;
-        if let Some(spans) = state.spans(ask, since, applied) {
-            if spans.is_empty() {
-                return Ok(Since::Same(applied));
-            }
-            if let Ok(read) = state
-                .store
-                .ask_spans_within(ask, &spans, Some(window), &mut *hold)
-                && read.cut.count == read.cut.total
-            {
-                let part = self.answered(read, applied);
-                return Ok(Since::Part { part, spans });
-            }
-        }
-        self.answer_checked(&state, ask, Some(window), hold)
-            .map(Since::Whole)
     }
 
     /// As [`App::ask_window_within`], from the store that `state` holds.
@@ -623,10 +517,6 @@ pub(crate) mod tests {
         assert_eq!(app.ask(&count()).unwrap().cut, Cut::whole(1));
     }
 
-    fn one_span(start: i64, end: i64) -> Vec<super::Range<i64>> {
-        vec![super::Range { start, end }]
-    }
-
     fn follow_at(app: &App, lsn: Lsn) {
         let mut state = app.write();
         state.applied = Some(lsn);
@@ -663,69 +553,6 @@ pub(crate) mod tests {
             app.ask_window_within(&bad, window, &mut |_| true),
             Err(super::AnswerError::Invalid(_))
         ));
-        assert!(matches!(
-            app.ask_since_within(&bad, window, Lsn(1), &mut |_| true),
-            Err(super::AnswerError::Invalid(_))
-        ));
         drop(held);
-    }
-
-    /// `State::spans` handles `since == applied`, exact `partition_point`
-    /// boundaries, and `State::remember` returns evicted touches.
-    #[test]
-    fn state_spans_handles_all_boundaries_and_remember_evicts() {
-        use straum_domain::{AskKey, Datum};
-
-        let app = app();
-        let by_bucket = Ask {
-            view: id("trips"),
-            measures: vec![id("trips")],
-            keys: vec![AskKey::Key(id("bucket"))],
-            filter: Vec::new(),
-            having: Vec::new(),
-            from: Some(0),
-            to: Some(20_000),
-            bounded: None,
-            bound_zone: straum_domain::BoundZone::Utc,
-        };
-        let mut state = app.write();
-        state.floor = Lsn(5);
-        for (index, lsn) in [10_u64, 20, 30, 40].into_iter().enumerate() {
-            let hour = i64::try_from(index + 1).unwrap() * 3_600;
-            state.store.add_row("trips", &[Datum::Int(hour)]).unwrap();
-            assert!(state.remember(Lsn(lsn)).is_none());
-        }
-        let applied = Lsn(40);
-        state.applied = Some(applied);
-
-        let empty_range = Ask {
-            from: Some(3_600),
-            to: Some(3_600),
-            ..by_bucket.clone()
-        };
-        assert_eq!(state.spans(&empty_range, Lsn(40), applied), None);
-
-        let cases = [
-            (Lsn(4), None),
-            (Lsn(41), None),
-            (Lsn(5), Some(one_span(3_600, 18_000))),
-            (Lsn(10), Some(one_span(7_200, 18_000))),
-            (Lsn(15), Some(one_span(7_200, 18_000))),
-            (Lsn(20), Some(one_span(10_800, 18_000))),
-            (Lsn(25), Some(one_span(10_800, 18_000))),
-            (Lsn(30), Some(one_span(14_400, 18_000))),
-            (Lsn(35), Some(one_span(14_400, 18_000))),
-            (Lsn(40), Some(Vec::new())),
-        ];
-        for (since, expected) in cases {
-            assert_eq!(state.spans(&by_bucket, since, applied), expected, "{since}");
-        }
-
-        for extra in 4..super::TOUCHED_COMMITS {
-            let lsn = Lsn(100 + u64::try_from(extra).unwrap());
-            assert!(state.remember(lsn).is_none());
-        }
-        assert!(state.remember(Lsn(10_000)).is_some());
-        assert_eq!(state.floor, Lsn(10));
     }
 }

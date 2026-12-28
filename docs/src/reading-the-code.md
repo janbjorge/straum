@@ -34,7 +34,6 @@ Review holds the rest.
 | A named struct, constant (`RECORD_XID`) or index type (`FactIndex`) | A tuple, a bare number, a bare `usize` |
 | A plain type | A lifetime, generic or `impl Trait` where one type would do |
 | A trait only at a port: `Source` | A trait anywhere else |
-| A `&mut` method of `Store` that marks what it changed (`Touched`, ADR-0024) | A change of the store that no mark shows |
 | A hand-written error enum with `Display` and `From` | `thiserror`, `anyhow`, a panic on input |
 | A walk's errors pushed onto a list, then `Err(Reported)` | Returning the first error of a spec |
 | Dense code only where a benchmark measured the plain form slower, naming it | Dense code no measurement asks for |

@@ -8,12 +8,12 @@ use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use straum_app::{AnswerError, App, Memory, Since, Step, Writer};
+use straum_app::{AnswerError, App, Memory, Step, Writer};
 use straum_domain::Value;
 
 use crate::common::{
-    AskEveryRow, EVERY_ROW, Harness, LIMITS, MIB, REPORTED, ask, count, count_aside, database,
-    record, setup, spec, trip, watching, zone,
+    AskEveryRow, Harness, LIMITS, MIB, REPORTED, count, count_aside, database, record, setup, spec,
+    trip, watching, zone,
 };
 use crate::fake::{Database, Fake};
 use crate::random::{Rng, random_ask, random_writes};
@@ -191,7 +191,7 @@ fn a_failed_round_reports_the_served_store() {
     );
 }
 
-/// A subscriber since the last swap gets a whole answer, though no commit
+/// Each subscription runs its ask again after a swap, though no commit
 /// came between the two rounds.
 #[test]
 fn two_rounds_at_one_position_publish_a_greater_lsn() {
@@ -202,23 +202,12 @@ fn two_rounds_at_one_position_publish_a_greater_lsn() {
         .commit(vec![zone(1, "Bronx"), trip(1, 1, 1, 10)]);
     assert_eq!(writer.step().unwrap(), Step::Reloaded(first));
     let app = writer.app().clone();
-    let by_kind = ask("trips", &["trips"], &["kind"]);
-    assert!(matches!(
-        app.ask_since_within(&by_kind, EVERY_ROW, first, &mut |_| true)
-            .unwrap(),
-        Since::Same(_)
-    ));
 
     let Step::Reloaded(second) = writer.step().unwrap() else {
         panic!("not reloaded");
     };
     assert!(second > first, "{second} after {first}");
     assert_eq!(app.applied(), Some(second));
-    assert!(matches!(
-        app.ask_since_within(&by_kind, EVERY_ROW, first, &mut |_| true)
-            .unwrap(),
-        Since::Whole(_)
-    ));
 }
 
 /// The second round takes longer than the interval. Straum says so, and
@@ -298,8 +287,7 @@ fn the_lag_grows_between_rounds() {
 }
 
 /// Random writes between rounds, and failed rounds. After each round the
-/// answers equal a fresh load of the database at the served LSN. An ask
-/// since the LSN of the swap before gets a whole answer.
+/// answers equal a fresh load of the database at the served LSN.
 #[test]
 fn reload_answers_equal_a_fresh_store() {
     let (mut reloaded, mut kept) = (0, 0);
@@ -336,18 +324,6 @@ fn reload_answers_equal_a_fresh_store() {
                 assert_eq!(answered.applied, lsn);
                 let answer = reference.ask(&ask).unwrap();
                 assert_eq!(answered.answer, answer, "seed {seed}: {ask:?}");
-                if let Some(before) = before
-                    && before < lsn
-                {
-                    let Since::Whole(whole) = writer
-                        .app()
-                        .ask_since_within(&ask, EVERY_ROW, before, &mut |_| true)
-                        .unwrap()
-                    else {
-                        panic!("seed {seed}: a part since {before}");
-                    };
-                    assert_eq!(whole.answer, answer, "seed {seed}: {ask:?}");
-                }
             }
         }
     }

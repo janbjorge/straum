@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use straum_domain::{Identifier, RowError, Spec, Store};
 
-use crate::app::{App, Following, Progress, State, Touches};
+use crate::app::{App, Following, Progress, State};
 use crate::lag::Lag;
 use crate::loading::{Load, Loading, loaded, loads, planned};
 use crate::memory::Memory;
@@ -135,9 +135,8 @@ impl Progress {
 
 impl State {
     /// Applies the commit to every fact and dim, or names the first table
-    /// it no longer fits, and why. Returns any evicted `Touches` so the
-    /// caller can drop it outside the store's write lock.
-    fn apply(&mut self, commit: &Commit) -> Result<Option<Touches>, Error> {
+    /// it no longer fits, and why.
+    fn apply(&mut self, commit: &Commit) -> Result<(), Error> {
         if let Err(error) = apply_commit(&mut self.store, commit) {
             // The earlier changes of this commit are in the store. Clear
             // the stream before the write guard drops, so an ask waiting
@@ -146,7 +145,7 @@ impl State {
             return Err(error);
         }
         self.applied = Some(commit.lsn);
-        Ok(self.remember(commit.lsn))
+        Ok(())
     }
 }
 
@@ -403,7 +402,7 @@ impl<S: Source> Writer<S> {
         let opened = Instant::now();
         let Opened { start, at } = self.source.open(&spec)?;
         // A swap at the position of the last one still gives a new
-        // position, so an ask since the last one gets a whole answer.
+        // position, so each subscription runs its ask again.
         let start = self
             .app
             .applied()
@@ -469,14 +468,10 @@ impl<S: Source> Writer<S> {
 
     /// Swaps `store` in at `start`, with `lag` and the reading `wal`,
     /// then drops the old store outside the lock.
-    fn swap(&mut self, mut store: Store, start: Lsn, lag: Lag, wal: Wal) {
+    fn swap(&mut self, store: Store, start: Lsn, lag: Lag, wal: Wal) {
         let mut state = self.app.write();
-        // The load touched every view before any ask could read it.
-        store.take_touched();
         let old = mem::replace(&mut state.store, store);
         state.applied = Some(start);
-        state.touched.clear();
-        state.floor = start;
         let mut progress = self.app.progress();
         progress.loading = None;
         progress.following = Some(Following {
@@ -631,12 +626,10 @@ impl<S: Source> Writer<S> {
 
     /// Applies `first` and any queued commits under one write lock, up to
     /// [`APPLY_BUDGET`] or a waiting reader. Moves the applied position at
-    /// each commit, counts the batch once and drops evicted touch records
-    /// after releasing the store lock.
+    /// each commit, and counts the batch once.
     fn apply_batch(&mut self, first: Commit) -> Result<Lsn, Error> {
         // One wait for the lock applies a batch of queued commits, so a
         // long ask delays a batch and not each commit.
-        let mut evicted = Vec::new();
         let mut state = self.app.write();
         // The wait for the lock is the time of an ask, not of the batch.
         let batch_deadline = Instant::now() + APPLY_BUDGET;
@@ -649,9 +642,7 @@ impl<S: Source> Writer<S> {
             if ahead_of_clock(unix_seconds(commit.committed)) {
                 ahead = ahead.saturating_add(1);
             }
-            if let Some(oldest) = state.apply(&commit)? {
-                evicted.push(oldest);
-            }
+            state.apply(&commit)?;
             commits = commits.saturating_add(1);
             let change_count = u64::try_from(commit.changes.len()).unwrap_or(u64::MAX);
             changes = changes.saturating_add(change_count);
@@ -677,7 +668,6 @@ impl<S: Source> Writer<S> {
         progress.following().applying.count_batch(commits, changes);
         drop(progress);
         drop(state);
-        drop(evicted);
         if ahead > 0 {
             (self.report)(&format!(
                 "{ahead} commits are more than a day ahead of the clock of Straum: \

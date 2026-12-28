@@ -1,6 +1,6 @@
 # ADR-0026: The save file is one stream with one check
 
-Status: Accepted 2026-12-07; revised 2026-12-25
+Status: Accepted 2026-12-07; revised 2026-12-27
 
 ## Context
 
@@ -128,9 +128,7 @@ The binary puts the store in the save frames. `Store::encode` in
 bytes and the spec. The encoding holds the column types, the codes and
 the keyed cells of each fact, then the column types, the codes and the
 rows of each dim. It does not hold the bound cells. `Store::decode`
-pours the keyed cells into them, as a dim truncate does. It does not
-hold the `Touched` marks, so a decoded store is touched whole, as after
-a load.
+pours the keyed cells into them, as a dim truncate does.
 
 `Store::encode` gives the bytes in pieces of at most `piece_max` bytes.
 Each piece ends where a record ends, so the caller can give each piece

@@ -10,7 +10,7 @@ use crate::ask::{Ask, AskKey, BoundZone};
 use crate::encoding::{DecodeError, EncodeError, Problem};
 use crate::save_fixture::{AT, HOUR, QUARTER, id, kept, measures, row, spec, trips, zones};
 use crate::spec::Spec;
-use crate::store::{Store, Touched};
+use crate::store::Store;
 use crate::test_rng::Rng;
 use crate::value::{ColumnType, Datum};
 
@@ -224,7 +224,6 @@ fn a_decoded_store_answers_as_the_encoded_one() {
     let mut decoded = decode(spec(), vec![bytes.clone()]).unwrap();
     assert_same_answers(&store, &decoded);
     assert_eq!(self::bytes(&decoded), bytes);
-    assert_eq!(decoded.take_touched(), vec![Touched::All]);
     // A row added to both changes both alike.
     let columns = spec().fact("trips").unwrap().columns();
     let late = row(&columns, &[("at", Datum::Int(AT)), ("home", Datum::Int(2))]);

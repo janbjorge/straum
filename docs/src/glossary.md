@@ -172,16 +172,15 @@ over the guide and this glossary.
   pushes each change of its answer as events
   ([Subscriptions](asks.md#subscriptions)).
 - **Feed** (`Feed`): one task for all subscriptions with an equal ask,
-  the same parsed `Ask`. It runs the ask once after each commit that
-  touched what the ask reads. It sends each client the patch from the
-  rows that the client has ([A subscription](design.md#a-subscription)).
+  the same parsed `Ask`. When the applied LSN moves, it runs the
+  ask once. It sends each client the patch from the rows that the client
+  has ([A subscription](design.md#a-subscription)).
 - **Event**: one message of a subscription: `rows`, `patch`, `as_of`,
   `error` or `end`. Its `id` is the applied LSN of the rows that the
   client has after it. Not a usage event.
 - **Patch**: the event with the rows that changed after the last `rows`
-  or `patch` event, in `upsert` and `delete`. A patch after a run of
-  spans also upserts the rows of the spans that did not change. A patch
-  with no rows gives only a new `id`.
+  or `patch` event, in `upsert` and `delete`. A patch with no rows gives
+  only a new `id`.
 - **as_of** (`Lag::caught_up`): every commit before it is in the answer
   ([The answer](asks.md#the-answer)).
 - **Straum-LSN** and **Server-Timing**: response headers
@@ -202,11 +201,6 @@ over the guide and this glossary.
 - **Ask turn** (`turns`): a permit to read the store, one for each core.
   With none free, an ask gets 503 busy and a feed skips a run
   ([Answering an ask](design.md#answering-an-ask)). Also "turn".
-- **Touched** (`Touched`): the buckets of a view that a commit changed, or
-  all of it. A feed skips an ask that no commit touched
-  ([The store](design.md#the-store)).
-- **Span** (`Store::spans`): the buckets of an ask around a touched bucket,
-  in its range ([What a run reads](asks.md#what-a-run-reads)).
 - **Subscription state** (`State`): the row key and a 128-bit hash of each
   row that a client has ([A subscription](design.md#a-subscription)).
 - **Gap**: the wait of 250 ms before a feed looks for a new commit.

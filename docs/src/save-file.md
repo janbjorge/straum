@@ -110,9 +110,8 @@ puts the bytes in the save frames.
 
 For each fact, the encoding holds the column types, the codes and the
 keyed cells. For each dim, it holds the column types, the codes and the
-rows. It does not hold the bound cells or the `Touched` marks, so Straum
-treats a decoded store as touched whole, as after a load. The encoder
-a record, so each piece fits in one save frame.
+rows. It does not hold the bound cells. The encoder ends each piece
+where a record ends, so each piece fits in one save frame.
 
 `Store::decode` checks each value before it uses it, and it never
 allocates from a length before the bytes are there. A value that breaks

@@ -21,7 +21,7 @@ mod source;
 mod test_rng;
 mod writer;
 
-pub use app::{AnswerError, Answered, App, Limits, Since, Status};
+pub use app::{AnswerError, Answered, App, Limits, Status};
 pub use held::{Held, HeldDim, HeldKept, HeldKey, HeldView, ViewKey};
 pub use loading::Loading;
 pub use memory::{Memory, MemoryReadings};

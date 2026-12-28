@@ -135,11 +135,6 @@ reads no projection (ADR-0006). The cost falls on writes: a fact row goes
 into both rollups, and a dim change moves the bound cells that name its
 key (`Store::retarget`).
 
-Each `&mut` method of the store marks what it changed of each view
-(`Touched`). After each commit the writer keeps the marks in a ring of the
-last 1024 commits, beside the applied LSN. A feed reads the ring to skip a
-run that no commit touched, or to read only the touched buckets (ADR-0024).
-
 ![How a row finds its cell](diagrams/cells.svg)
 
 *The key values become codes, the time picks a bucket per level, and
@@ -153,8 +148,7 @@ appends one (`Cells::entry`). A column that holds more than 4,096
 codes, most of them dead, numbers its codes again (`Store::reclaim_codes`).
 
 `Store::encode` gives the store as bytes for a save, and `Store::decode`
-makes it again from the bytes and the spec. The bytes hold no bound cells
-and no `Touched` marks, so Straum treats a decoded store as touched whole.
+makes it again from the bytes and the spec. The bytes hold no bound cells.
 [The encoding of the store](save-file.md#the-encoding-of-the-store) gives
 the layout.
 
@@ -274,13 +268,9 @@ Each gap of 250 ms the task reads `App::applied`, which takes no store lock.
 When a client lacks the rows at that LSN, the task takes a turn of the
 subscriptions and an ask turn with `try_acquire`. It gives up for this
 gap if either turn is busy. On a blocking thread it calls
-`App::ask_since_within` with the LSN of the oldest state.
-
-That call answers the whole ask, or the
-touched buckets only (`Since::Part`), or nothing when no commit touched the
-ask (`Since::Same`; ADR-0024). The task compares the rows with each state
-and sends each client a `patch`. The rows are unique and sorted by row key,
-so one pass over two lists finds each change.
+`App::ask_window_within`, as `POST /ask` does. The task compares the rows
+with each state and sends each client a `patch`. The rows are unique and
+sorted by row key, so one pass over two lists finds each change.
 
 A client that did not read the last event keeps its state, and its next
 patch starts from there. Every 15 s with no new commit the task sends an
@@ -291,8 +281,8 @@ Subscriptions may hold half of the turns, rounded down and at least one,
 and half of the bytes that answers may hold. Each state holds its bytes in
 that half (`Budget`). A first answer that passes the half is 400, since no
 retry fits it. A later run that lacks the bytes ends the feed with an
-`error` event with the busy text. If the task skipped the run, no client
-would receive an event.
+`error` event with the busy text. If the task gave up for the gap instead, no
+client would receive an event.
 
 The feed ends when its last client leaves, under the lock of the list of
 feeds (`Listed`), so no client joins a feed that ended. At a stop, and at
@@ -384,7 +374,6 @@ property test.
 | Bound cells are the keyed cells, bound as the dims are now. | `Bound::new`, `Store::retarget`, `Store::rebuild_dim`. |
 | Lag never understates. | Readings merge only toward older (`Lag::read`), checked by `matches_every_reading_kept`. |
 | A process loads once. | A step after a failed one panics (`Writer::step`), so two loaded stores never take memory at once. |
-| A skipped or partial run misses no change. | `Touched` marks and the ring of 1024 commits (ADR-0024). Property tests such as `follows_the_database` hold it. |
 | The events of a subscription give its answer. | The `rows` event and each `patch` give the rows of a new ask at that LSN (ADR-0022). |
 | One name, one thing, per view. | `Spec::new`, `Spec::check_ask`. |
 
