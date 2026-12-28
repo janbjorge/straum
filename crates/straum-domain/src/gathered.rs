@@ -2,16 +2,13 @@
 //! value of each cell an ask meets, read in place for one cell and copied
 //! out for several. `Gathered::answer` picks the value a `Pick` names.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::mem;
 
 use crate::aggregate::rank_of;
 use crate::hash::FastMap;
 use crate::value::Value;
 use crate::value_counts::{ValueCount, ValueCounts};
-
-/// Entry count past which `mode()` aggregates in a map rather than sorting.
-const MODE_MAP_THRESHOLD: usize = 256;
 
 /// Most counters a histogram holds: 2 MiB of `u64`.
 const HISTOGRAM_MAX: u128 = 1 << 18;
@@ -47,6 +44,9 @@ pub(crate) enum Gathered<'s> {
 pub(crate) enum Built {
     /// The count of each value from `least` up: the values lie close
     /// enough for a counter each to cost less than a sort.
+    // Benchmark: in `just taxi asks` the most common fare by payment type
+    // takes 11.6 ms with counters and 35.7 with entries, and the median
+    // fare 15.7 and 23.6.
     Histogram {
         least: i64,
         counts: Vec<u64>,
@@ -86,7 +86,9 @@ impl<'s> Gathered<'s> {
             (Gathered::OneCell(counts), Pick::Rank(fraction)) => {
                 percentile_in_order(fraction, counts)
             }
-            (Gathered::OneCell(counts), Pick::Mode) => mode_in_order(counts.iter()),
+            (Gathered::OneCell(counts), Pick::Mode) => {
+                most_counted(counts.iter().map(|entry| (entry.value, entry.count)))
+            }
             (Gathered::Cells { cells, built }, pick) => {
                 built.get_or_insert_with(|| Built::of(cells)).answer(pick)
             }
@@ -147,25 +149,20 @@ impl Built {
                 let offset = pick_rank(rank, (0_i64..).zip(counts.iter().copied()));
                 Value::Int(least.wrapping_add(offset).into())
             }
-            // The first of those tied is the least value.
             (Built::Histogram { least, counts, .. }, Pick::Mode) => {
-                let mut best = 0;
-                let mut best_count = 0;
-                for (offset, &count) in (0_i64..).zip(counts.iter()) {
-                    if count > best_count {
-                        best = offset;
-                        best_count = count;
-                    }
-                }
-                Value::Int(least.wrapping_add(best).into())
+                let offsets = (0_i64..).zip(counts.iter().copied());
+                most_counted(offsets.map(|(offset, count)| (least.wrapping_add(offset), count)))
             }
             (Built::Entries(values), Pick::Rank(fraction)) => percentile(fraction, values),
-            (Built::Entries(values), Pick::Mode) if values.len() > MODE_MAP_THRESHOLD => {
-                mode_by_map(values)
-            }
+            // Benchmark: in `just taxi asks` the most common fare by payment
+            // type takes 11.6 ms with a map, against 29.5 ms with a sort: a few
+            // very high fares keep one group out of a histogram.
             (Built::Entries(values), Pick::Mode) => {
-                values.sort_unstable_by_key(value_of);
-                mode_in_order(values.iter().copied())
+                let mut totals: FastMap<i64, u64> = FastMap::default();
+                for entry in values {
+                    *totals.entry(entry.value).or_insert(0) += entry.count;
+                }
+                most_counted(totals.into_iter())
             }
         }
     }
@@ -176,75 +173,9 @@ pub(crate) fn gathered_none<'s>() -> Gathered<'s> {
     Gathered::None
 }
 
-/// Boundaries and weighted counts of a three-way partition around a pivot.
-struct Partition {
-    low: usize,
-    high: usize,
-    below_count: u64,
-    equal_count: u64,
-}
-
-/// Median of three values, branchless.
-fn median_of_three(first: i64, middle: i64, last: i64) -> i64 {
-    first.max(middle).min(last).max(first.min(middle))
-}
-
-/// Three-way partitions `entries` around `pivot` (`<`, `==`, `>`),
-/// summing the counts of the first two regions in the same pass.
-fn partition_three_way(entries: &mut [ValueCount], pivot: i64) -> Partition {
-    let mut low = 0;
-    let mut cursor = 0;
-    let mut high = entries.len();
-    let mut below_count = 0;
-    let mut equal_count = 0;
-    while cursor < high {
-        let entry = entries[cursor];
-        match entry.value.cmp(&pivot) {
-            Ordering::Less => {
-                below_count += entry.count;
-                entries.swap(low, cursor);
-                low += 1;
-                cursor += 1;
-            }
-            Ordering::Equal => {
-                equal_count += entry.count;
-                cursor += 1;
-            }
-            Ordering::Greater => {
-                high -= 1;
-                entries.swap(cursor, high);
-            }
-        }
-    }
-    Partition {
-        low,
-        high,
-        below_count,
-        equal_count,
-    }
-}
-
-fn least_value(entries: &[ValueCount]) -> i64 {
-    let mut least = i64::MAX;
-    for entry in entries {
-        least = least.min(entry.value);
-    }
-    least
-}
-
-fn greatest_value(entries: &[ValueCount]) -> i64 {
-    let mut greatest = i64::MIN;
-    for entry in entries {
-        greatest = greatest.max(entry.value);
-    }
-    greatest
-}
-
 /// The value at `fraction`'s rank among `values`, as `percentile_disc`
-/// gives it. Each pass three-way partitions around a median-of-three pivot
-/// and groups duplicate values across cells together.
-// Benchmark: the median fare of the six taxi months, 2.2 million entries,
-// takes 32 ms where sorting them took 49.
+/// gives it. Each split puts the lesser values first, and the side with the
+/// rank stays.
 fn percentile(fraction: f64, values: &mut [ValueCount]) -> Value {
     let total = counted(values);
     if total == 0 {
@@ -252,25 +183,17 @@ fn percentile(fraction: f64, values: &mut [ValueCount]) -> Value {
     }
     // From 1 up to the count of the entries left.
     let mut rank = rank_of(fraction, total);
-    if rank == 1 {
-        return Value::Int(least_value(values).into());
-    }
-    if rank == total {
-        return Value::Int(greatest_value(values).into());
-    }
     let mut left = values;
     loop {
-        let last = left.len() - 1;
-        let pivot = median_of_three(left[0].value, left[left.len() / 2].value, left[last].value);
-        let part = partition_three_way(left, pivot);
-        let (below, rest) = mem::take(&mut left).split_at_mut(part.low);
-        let (_, above) = rest.split_at_mut(part.high - part.low);
-        if rank <= part.below_count {
+        let middle = left.len() / 2;
+        let (below, at, above) = mem::take(&mut left).select_nth_unstable_by_key(middle, value_of);
+        let below_count = counted(below);
+        if rank <= below_count {
             left = below;
-        } else if rank <= part.below_count + part.equal_count {
-            return Value::Int(pivot.into());
+        } else if rank <= below_count + at.count {
+            return Value::Int(at.value.into());
         } else {
-            rank -= part.below_count + part.equal_count;
+            rank -= below_count + at.count;
             left = above;
         }
     }
@@ -303,58 +226,12 @@ fn pick_rank<V>(rank: u64, entries: impl Iterator<Item = (V, u64)>) -> V {
     unreachable!("the rank is at most the count of the entries")
 }
 
-/// Mode of non-empty `values` aggregated in a map, breaking ties to the
-/// least value.
-fn mode_by_map(values: &[ValueCount]) -> Value {
-    let mut totals: FastMap<i64, u64> = FastMap::default();
-    for entry in values {
-        *totals.entry(entry.value).or_insert(0) += entry.count;
-    }
-    let mut best_value = 0;
-    let mut best_count = 0;
-    for (value, count) in totals {
-        if count > best_count || (count == best_count && value < best_value) {
-            best_value = value;
-            best_count = count;
-        }
-    }
-    Value::Int(best_value.into())
-}
-
-/// The value counted most among `entries`, which come in value order, so
-/// the first of those tied is the least, as PostgreSQL's `mode()` takes
-/// it. A value met in several cells comes once from each, side by side.
-fn mode_in_order(entries: impl Iterator<Item = ValueCount>) -> Value {
-    let mut best: Option<ValueCount> = None;
-    let mut run: Option<ValueCount> = None;
-    for entry in entries {
-        run = match run {
-            Some(current) if current.value == entry.value => Some(ValueCount {
-                value: entry.value,
-                count: current.count + entry.count,
-            }),
-            Some(current) => {
-                best = Some(more_counted(best, current));
-                Some(entry)
-            }
-            None => Some(entry),
-        };
-    }
-    if let Some(current) = run {
-        best = Some(more_counted(best, current));
-    }
-    match best {
-        Some(entry) => Value::Int(entry.value.into()),
+/// The value counted most among `entries` of a value and its count, each value
+/// once. The least of those tied, as PostgreSQL's `mode()` takes it.
+fn most_counted(entries: impl Iterator<Item = (i64, u64)>) -> Value {
+    match entries.max_by_key(|&(value, count)| (count, Reverse(value))) {
+        Some((value, _)) => Value::Int(value.into()),
         None => Value::Null,
-    }
-}
-
-/// `candidate` where it is counted more than `best`; a tie keeps `best`,
-/// the lesser value.
-fn more_counted(best: Option<ValueCount>, candidate: ValueCount) -> ValueCount {
-    match best {
-        Some(kept) if kept.count.cmp(&candidate.count) != Ordering::Less => kept,
-        _ => candidate,
     }
 }
 
@@ -559,10 +436,6 @@ mod tests {
             }
             let expected = mode_by_counting(&all);
             assert_eq!(gathered.answer(Pick::Mode), expected, "{all:?}");
-            assert_eq!(
-                mode_in_order(cells[0].iter()),
-                mode_by_counting(&cells[0].iter().collect::<Vec<_>>())
-            );
         }
         let tied = [
             ValueCount { value: 7, count: 2 },
@@ -662,34 +535,5 @@ mod tests {
         let more = ValueCounts::from_ascending(&[ValueCount { value: 1, count: 5 }]);
         gathered.meet(&more);
         assert_eq!(gathered.answer(Pick::Mode), Value::Int(1));
-    }
-
-    /// Past [`MODE_MAP_THRESHOLD`], `mode()` aggregates via map and still
-    /// breaks ties to the smallest value.
-    #[test]
-    fn mode_above_threshold_breaks_ties_to_smallest() {
-        let mut entries = Vec::with_capacity(400);
-        for step in 0..100_i64 {
-            entries.push(ValueCount {
-                value: 50,
-                count: 1,
-            });
-            entries.push(ValueCount {
-                value: -50,
-                count: 1,
-            });
-            entries.push(ValueCount {
-                value: step % 10,
-                count: 1,
-            });
-            entries.push(ValueCount {
-                value: 200 + (step % 5),
-                count: 1,
-            });
-        }
-        assert!(entries.len() > MODE_MAP_THRESHOLD);
-        let expected = mode_by_counting(&entries);
-        assert_eq!(expected, Value::Int(-50));
-        assert_eq!(Built::Entries(entries).answer(Pick::Mode), expected);
     }
 }

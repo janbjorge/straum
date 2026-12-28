@@ -21,9 +21,6 @@ pub struct U256 {
 /// The low 64 bits of a `u128`.
 const LOW_64: u128 = u64::MAX as u128;
 
-/// Digits a `U256` has at most: 2^256 is about 1.2 * 10^77.
-pub(crate) const U256_DIGITS: usize = 78;
-
 /// The largest power of ten a `u64` holds, so printing divides by it
 /// and takes 19 digits at a time.
 const TEN_TO_19: u128 = 10_000_000_000_000_000_000;
@@ -142,33 +139,6 @@ impl U256 {
         root
     }
 
-    /// The decimal digits, most significant first, into the end of
-    /// `digits`; how many there are.
-    pub(crate) fn digits(self, digits: &mut [u8; U256_DIGITS]) -> usize {
-        let mut first = digits.len();
-        let mut rest = self;
-        // 19 digits a division, while the number is past a `u128`.
-        while rest.high != 0 {
-            let (quotient, mut chunk) = rest.div_rem(TEN_TO_19);
-            for _ in 0..19 {
-                first -= 1;
-                digits[first] = b'0' + (chunk % 10) as u8;
-                chunk /= 10;
-            }
-            rest = quotient;
-        }
-        let mut low = rest.low;
-        loop {
-            first -= 1;
-            digits[first] = b'0' + (low % 10) as u8;
-            low /= 10;
-            if low == 0 {
-                break;
-            }
-        }
-        digits.len() - first
-    }
-
     fn bit(self, bit: u32) -> u128 {
         if bit >= 128 {
             (self.high >> (bit - 128)) & 1
@@ -203,10 +173,16 @@ impl From<u128> for U256 {
 
 impl fmt::Display for U256 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut digits = [0; U256_DIGITS];
-        let count = self.digits(&mut digits);
-        let text = std::str::from_utf8(&digits[U256_DIGITS - count..]).expect("ASCII digits");
-        formatter.write_str(text)
+        let mut rest = *self;
+        let mut digits = String::new();
+        // 19 digits a division, while the number is past a `u128`.
+        while rest.high != 0 {
+            let (quotient, chunk) = rest.div_rem(TEN_TO_19);
+            digits.insert_str(0, &format!("{chunk:019}"));
+            rest = quotient;
+        }
+        digits.insert_str(0, &rest.low.to_string());
+        formatter.pad_integral(true, "", &digits)
     }
 }
 

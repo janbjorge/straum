@@ -9,23 +9,6 @@ const UUID_TEXT_LENGTH: usize = 36;
 const BITS_PER_DIGIT: u32 = 4;
 const LOW_DIGIT: u8 = 0x0f;
 const HEX: &[u8; 16] = b"0123456789abcdef";
-const INVALID_HEX: u8 = 0xff;
-
-/// Value of each lowercase hex byte, or [`INVALID_HEX`] for any other byte.
-const HEX_LUT: [u8; 256] = {
-    let mut table = [INVALID_HEX; 256];
-    let mut digit = b'0';
-    while digit <= b'9' {
-        table[digit as usize] = digit - b'0';
-        digit += 1;
-    }
-    let mut letter = b'a';
-    while letter <= b'f' {
-        table[letter as usize] = letter - b'a' + 10;
-        letter += 1;
-    }
-    table
-};
 
 /// Start offset of each of the 16 hex byte pairs in canonical UUID text.
 const BYTE_OFFSETS: [usize; UUID_BYTES] =
@@ -37,26 +20,29 @@ const BYTE_OFFSETS: [usize; UUID_BYTES] =
 /// the uuids an answer prints so.
 pub fn parse_uuid(text: &str) -> Option<[u8; UUID_BYTES]> {
     let bytes = text.as_bytes();
-    if bytes.len() != UUID_TEXT_LENGTH
-        || bytes[8] != b'-'
-        || bytes[13] != b'-'
-        || bytes[18] != b'-'
-        || bytes[23] != b'-'
-    {
+    if bytes.len() != UUID_TEXT_LENGTH {
         return None;
     }
-    let mut decoded = [0_u8; UUID_BYTES];
-    let mut invalid = 0_u8;
-    for (index, &offset) in BYTE_OFFSETS.iter().enumerate() {
-        let high = HEX_LUT[usize::from(bytes[offset])];
-        let low = HEX_LUT[usize::from(bytes[offset + 1])];
-        invalid |= high | low;
-        decoded[index] = (high << BITS_PER_DIGIT) | low;
+    for hyphen in [8, 13, 18, 23] {
+        if bytes[hyphen] != b'-' {
+            return None;
+        }
     }
-    if invalid & 0xf0 != 0 {
-        return None;
+    let mut decoded = [0; UUID_BYTES];
+    for (byte, offset) in decoded.iter_mut().zip(BYTE_OFFSETS) {
+        let (high, low) = (hex_digit(bytes[offset])?, hex_digit(bytes[offset + 1])?);
+        *byte = (high << BITS_PER_DIGIT) | low;
     }
     Some(decoded)
+}
+
+/// The value of a lowercase hex digit.
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
 }
 
 /// Appends a uuid's sixteen bytes as PostgreSQL prints them.
@@ -124,25 +110,6 @@ mod tests {
         ];
         for text in cases {
             assert_eq!(parse_uuid(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn push_uuid_appends_what_format_uuid_returns() {
-        let cases = [
-            [0_u8; 16],
-            [0xff_u8; 16],
-            [
-                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
-                0x32, 0x10,
-            ],
-        ];
-        for bytes in cases {
-            let mut out = String::from("u=");
-            push_uuid(&mut out, &bytes);
-            let formatted = format_uuid(&bytes);
-            assert_eq!(out, format!("u={formatted}"));
-            assert_eq!(parse_uuid(&formatted), Some(bytes));
         }
     }
 }

@@ -110,21 +110,19 @@ puts the bytes in the save frames.
 
 For each fact, the encoding holds the column types, the codes and the
 keyed cells. For each dim, it holds the column types, the codes and the
-rows. It does not hold the bound cells. The encoder ends each piece
-where a record ends, so each piece fits in one save frame.
+rows. It does not hold the bound cells. The encoder gives the bytes in
+pieces, and each piece fits in one save frame.
 
-`Store::decode` checks each value before it uses it, and it never
-allocates from a length before the bytes are there. A value that breaks
-a rule is a `DecodeError::Invalid`, and the caller loads in full. The
-last 8 bytes are a check value over the rest. It does not check that the
-levels of a fact agree, because only a person who can write the volume
-can make such a file. The layout, each check and the steps to change
-the encoding are in
+`Store::decode` compares the types and the shape with the spec. Bytes that
+it cannot read are a `DecodeError::Invalid`, and the caller loads in full.
+It does not look for a wrong value, because the check of the file finds
+damage before the decode. The layout and the steps to change the encoding
+are in
 [ADR-0026](https://github.com/janbjorge/straum/blob/main/docs/adr/0026-the-save-file-is-a-container-of-checked-sections.md).
 
-`Store::FORMAT_FINGERPRINT` is the check value of a golden store. A
+`Store::FORMAT_FINGERPRINT` is a hash of the encoding of a golden store. A
 change of the encoding changes it, so the test
-`the_fingerprint_is_the_check_of_the_golden_store` fails until the
+`the_fingerprint_is_the_hash_of_the_golden_store` fails until the
 constant has the new value. `just cost-bench` gives the bytes of a
 store the size of the taxi month, and the time to encode and decode it.
 

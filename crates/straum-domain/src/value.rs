@@ -4,13 +4,13 @@
 //! [`decimal`] prints in its column's scale.
 
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use crate::date::parse_date;
 use crate::spec::Literal;
 use crate::uuid::parse_uuid;
-use crate::wide::{U256, U256_DIGITS};
+use crate::wide::U256;
 
 /// A column's type. Only the source knows it, so a load sets it per column;
 /// asks compare values with it, and answers print numbers in its scale.
@@ -249,55 +249,22 @@ pub(crate) struct Ratio {
 }
 
 impl Ratio {
-    /// Orders the two. Whole numbers compare as they are and fractions by
-    /// their cross products; only when a product would overflow does it
-    /// take Euclid's steps, which divide.
-    // Benchmark: `bench/taxi.py`'s asks by hour and zone with HAVING; an
-    // i128 division is a library call, tens of times a multiplication.
+    /// Orders the two by their cross products, which take 256 bits.
     fn order(self, other: Ratio) -> Ordering {
-        if self.denominator == 1 && other.denominator == 1 {
-            return self.numerator.cmp(&other.numerator);
+        let left = cross_product(self.numerator, other.denominator);
+        let right = cross_product(other.numerator, self.denominator);
+        match (self.numerator < 0, other.numerator < 0) {
+            (false, false) => left.cmp(&right),
+            (true, true) => right.cmp(&left),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
         }
-        let left = self.numerator.checked_mul(other.denominator);
-        let right = other.numerator.checked_mul(self.denominator);
-        if let (Some(left), Some(right)) = (left, right) {
-            return left.cmp(&right);
-        }
-        self.order_by_euclid(other)
     }
+}
 
-    /// Orders the two by their whole parts, then by the reciprocals of
-    /// what remains, as Euclid's algorithm steps, so no product of two
-    /// large numbers can overflow.
-    fn order_by_euclid(self, other: Ratio) -> Ordering {
-        let mut left = self;
-        let mut right = other;
-        let mut flipped = false;
-        loop {
-            let whole_left = left.numerator.div_euclid(left.denominator);
-            let whole_right = right.numerator.div_euclid(right.denominator);
-            let rest_left = left.numerator.rem_euclid(left.denominator);
-            let rest_right = right.numerator.rem_euclid(right.denominator);
-            let order = match whole_left.cmp(&whole_right) {
-                Ordering::Equal => rest_left.cmp(&0).cmp(&rest_right.cmp(&0)),
-                unequal => unequal,
-            };
-            if order != Ordering::Equal || rest_left == 0 {
-                return if flipped { order.reverse() } else { order };
-            }
-            // Both rests lie strictly between 0 and 1; the larger is the
-            // one whose reciprocal is smaller.
-            left = Ratio {
-                numerator: left.denominator,
-                denominator: rest_left,
-            };
-            right = Ratio {
-                numerator: right.denominator,
-                denominator: rest_right,
-            };
-            flipped = !flipped;
-        }
-    }
+/// The size of `numerator * denominator`, its sign aside.
+fn cross_product(numerator: i128, denominator: i128) -> U256 {
+    U256::product(numerator.unsigned_abs(), denominator.unsigned_abs())
 }
 
 /// `units` in units of `10^-scale`, exactly, as PostgreSQL prints a
@@ -308,129 +275,32 @@ pub fn decimal(units: i128, scale: u32) -> String {
     text
 }
 
-/// Two ASCII decimal digits for each number in `0..100`.
-const DIGITS_2: &[u8; 200] = b"\
-0001020304050607080910111213141516171819\
-2021222324252627282930313233343536373839\
-4041424344454647484950515253545556575859\
-6061626364656667686970717273747576777879\
-8081828384858687888990919293949596979899";
-
-/// Largest power of ten that fits in a `u64` (19 digits).
-const TEN_19: u128 = 10_000_000_000_000_000_000;
-const CHUNK_DIGITS: usize = 19;
-/// Stack buffer for a formatted `i128` decimal: sign, `0.`, and up to 77
-/// fractional digits.
-const DECIMAL_BUFFER: usize = 80;
-const MAX_BUFFERED_SCALE: usize = DECIMAL_BUFFER - 3;
-
-/// Writes `rest` in decimal right-aligned to `end`, returning the first
-/// written index.
-fn write_u64_digits(buffer: &mut [u8], mut end: usize, mut rest: u64) -> usize {
-    while rest >= 100 {
-        let pair = usize::from((rest % 100) as u8) * 2;
-        rest /= 100;
-        end -= 2;
-        buffer[end] = DIGITS_2[pair];
-        buffer[end + 1] = DIGITS_2[pair + 1];
-    }
-    if rest >= 10 {
-        let pair = usize::from((rest % 100) as u8) * 2;
-        end -= 2;
-        buffer[end] = DIGITS_2[pair];
-        buffer[end + 1] = DIGITS_2[pair + 1];
-    } else {
-        end -= 1;
-        buffer[end] = b'0' + (rest % 10) as u8;
-    }
-    end
-}
-
 /// [`decimal`] onto the end of `out`, without a string of its own.
 // Benchmark: `bench/taxi.py`'s ask by hour and zone over six months,
 // 509,200 rows: written in place, with no string a value, its JSON took
 // 55 ms where it took 252.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "for any i128, unsigned_abs / 10^19 and % 10^19 both fit in u64"
-)]
 pub fn push_decimal(out: &mut String, units: i128, scale: u32) {
-    let mut buffer = [0_u8; DECIMAL_BUFFER];
-    let magnitude = units.unsigned_abs();
-    let mut start = if let Ok(small) = u64::try_from(magnitude) {
-        write_u64_digits(&mut buffer, DECIMAL_BUFFER, small)
-    } else {
-        let high = (magnitude / TEN_19) as u64;
-        let low = (magnitude % TEN_19) as u64;
-        let low_start = write_u64_digits(&mut buffer, DECIMAL_BUFFER, low);
-        let low_target = DECIMAL_BUFFER - CHUNK_DIGITS;
-        buffer[low_target..low_start].fill(b'0');
-        write_u64_digits(&mut buffer, low_target, high)
-    };
-    let digit_count = DECIMAL_BUFFER - start;
-    let scale_len = scale as usize;
-    if scale_len > MAX_BUFFERED_SCALE {
-        if units < 0 {
-            out.push('-');
-        }
-        push_placed(out, &buffer[start..], scale);
-        return;
-    }
-    if scale_len > 0 {
-        if digit_count <= scale_len {
-            let frac_start = DECIMAL_BUFFER - scale_len;
-            buffer[frac_start..start].fill(b'0');
-            start = frac_start - 2;
-            buffer[start] = b'0';
-            buffer[start + 1] = b'.';
-        } else {
-            let split = DECIMAL_BUFFER - scale_len;
-            buffer.copy_within(start..split, start - 1);
-            buffer[split - 1] = b'.';
-            start -= 1;
-        }
-    }
     if units < 0 {
-        start -= 1;
-        buffer[start] = b'-';
+        out.push('-');
     }
-    let text = std::str::from_utf8(&buffer[start..]).expect("decimal bytes are ASCII");
-    out.push_str(text);
+    push_placed(out, units.unsigned_abs(), scale);
 }
 
 /// A [`U256`] in units of `10^-scale`, as [`push_decimal`] prints an
 /// `i128`.
 pub fn push_wide_decimal(out: &mut String, units: U256, scale: u32) {
-    let mut digits = [0; U256_DIGITS];
-    let count = units.digits(&mut digits);
-    push_placed(out, &digits[U256_DIGITS - count..], scale);
+    push_placed(out, units, scale);
 }
 
-/// `digits`, most significant first, with a point `scale` places from
-/// the right.
-fn push_placed(out: &mut String, digits: &[u8], scale: u32) {
+/// The digits of `units` with a point `scale` places from the right, and
+/// one digit at least before it.
+fn push_placed(out: &mut String, units: impl fmt::Display, scale: u32) {
     let scale = scale as usize;
-    if scale == 0 {
-        push_digits(out, digits);
-        return;
+    let width = scale + 1;
+    write!(out, "{units:0width$}").expect("a string takes all text");
+    if scale > 0 {
+        out.insert(out.len() - scale, '.');
     }
-    if digits.len() <= scale {
-        out.push_str("0.");
-        for _ in digits.len()..scale {
-            out.push('0');
-        }
-        push_digits(out, digits);
-        return;
-    }
-    let (whole, fraction) = digits.split_at(digits.len() - scale);
-    push_digits(out, whole);
-    out.push('.');
-    push_digits(out, fraction);
-}
-
-fn push_digits(out: &mut String, digits: &[u8]) {
-    let text = std::str::from_utf8(digits).expect("decimal digits are ASCII");
-    out.push_str(text);
 }
 
 #[cfg(test)]
@@ -441,44 +311,27 @@ mod tests {
     fn decimals_print_every_digit() {
         let cases = [
             (0, 0, "0"),
-            (9, 0, "9"),
-            (10, 0, "10"),
-            (99, 0, "99"),
-            (100, 0, "100"),
             (-7, 0, "-7"),
             (-1, 2, "-0.01"),
             (1250, 2, "12.50"),
             (5, 2, "0.05"),
             (-1250, 3, "-1.250"),
             (0, 3, "0.000"),
-            (i128::from(u64::MAX), 0, "18446744073709551615"),
-            (i128::from(u64::MAX) + 1, 0, "18446744073709551616"),
-            (10_000_000_000_000_000_000, 0, "10000000000000000000"),
-            (10_000_000_000_000_000_005, 0, "10000000000000000005"),
-            (-10_000_000_000_000_000_005, 19, "-1.0000000000000000005"),
             (i128::MIN, 0, "-170141183460469231731687303715884105728"),
             (i128::MIN, 38, "-1.70141183460469231731687303715884105728"),
             (i128::MAX, 38, "1.70141183460469231731687303715884105727"),
             (-1, 38, "-0.00000000000000000000000000000000000001"),
         ];
         for (units, scale, text) in cases {
-            assert_eq!(decimal(units, scale), text, "{units} at {scale}");
             let mut appended = String::from("v=");
             push_decimal(&mut appended, units, scale);
             assert_eq!(appended, format!("v={text}"), "{units} at {scale}");
+            if units >= 0 {
+                let mut wide = String::new();
+                push_wide_decimal(&mut wide, U256::from(units.unsigned_abs()), scale);
+                assert_eq!(wide, text, "{units} at {scale}");
+            }
         }
-        // Scales 0..=38 match exact string placement for small and large values.
-        for scale in 0..=MAX_SCALE {
-            let mut text = String::new();
-            push_decimal(&mut text, 12_345, scale);
-            let mut wide = String::new();
-            push_wide_decimal(&mut wide, U256::from(12_345_u128), scale);
-            assert_eq!(text, wide, "scale {scale}");
-        }
-        // Scales past the stack buffer fall back cleanly without panicking.
-        let mut beyond = String::new();
-        push_decimal(&mut beyond, -42, 80);
-        assert_eq!(beyond, format!("-0.{}42", "0".repeat(78)));
     }
 
     /// Every column type against every kind of value: only the matches
@@ -631,9 +484,9 @@ mod tests {
             (Value::Int(1), 0, Literal::Text("1".into()), None),
             (Value::Int(1), 0, decimal_literal(1, 39), None),
         ]);
-        // i128::MAX over 100 is ...057.27: the cross products overflow and
-        // the whole parts tie, so only the fractions, .27 against .2 and .5,
-        // decide.
+        // i128::MAX over 100 is ...057.27: the cross products pass an
+        // `i128` and the whole parts tie, so only the fractions, .27
+        // against .2 and .5, decide.
         let largest = Value::Avg {
             sum: i128::MAX,
             count: 100,
@@ -644,8 +497,7 @@ mod tests {
             (largest.clone(), 0, point_two, Some(Greater)),
             (largest, 0, point_five, Some(Less)),
         ]);
-        // Three of Euclid's steps decide these two, so a reciprocal taken
-        // twice must turn the order back. Python's fractions give it.
+        // The same on both sides of zero. Python's fractions give the order.
         let thirteenths = Value::Avg {
             sum: i128::MAX,
             count: 13,

@@ -11,7 +11,7 @@ use crate::rollup::{Cells, LevelBucket, LevelIndex, Rollup, RowError};
 use crate::value::{ColumnType, Datum};
 
 use super::bound::{Bound, KeyCodes, KeyedCell, Overlay, cell_holds};
-use super::{DimIndex, FactIndex, POURED, Store, Table};
+use super::{DimIndex, FactIndex, Store, Table};
 
 /// One dim row and whether it goes into the projection or out of it.
 #[derive(Clone, Copy)]
@@ -238,7 +238,7 @@ impl Store {
             return Ok(());
         }
         for fact in self.facts_reading(dim) {
-            self.retarget(fact, dim, key, &old)?;
+            self.retarget(fact, dim, key, &old);
         }
         Ok(())
     }
@@ -286,20 +286,14 @@ impl Store {
     /// Bound cells whose join columns name `key` move; the rest stay.
     /// Scans the widest level first and visits only overlapping buckets in
     /// narrower levels.
-    fn retarget(
-        &mut self,
-        fact: FactIndex,
-        dim: DimIndex,
-        key: &[Datum],
-        old: &[Box<[u32]>],
-    ) -> Result<(), RowError> {
+    fn retarget(&mut self, fact: FactIndex, dim: DimIndex, key: &[Datum], old: &[Box<[u32]>]) {
         let bound = self.bound[fact.0]
             .as_mut()
             .expect("bound fact has bound cells");
         let keyed = &self.rollups[fact.0];
         let codes = bound.key_codes(keyed, dim, key);
         if codes.is_empty() {
-            return Ok(());
+            return;
         }
         let overlay = Overlay {
             dim,
@@ -315,7 +309,7 @@ impl Store {
                 level: widest,
                 start: *start,
             };
-            if retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay)? {
+            if retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay) {
                 match *start {
                     None => matched_null = true,
                     Some(wide_start) => matched_spans.push(wide_start..wide_start + widest_seconds),
@@ -323,14 +317,14 @@ impl Store {
             }
         }
         if !matched_null && matched_spans.is_empty() {
-            return Ok(());
+            return;
         }
         for level in 0..widest.0 {
             let level = LevelIndex(level);
             let buckets = keyed.buckets(level);
             if matched_null && let Some(cells) = buckets.get(&None) {
                 let at = LevelBucket { level, start: None };
-                retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay)?;
+                retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay);
             }
             for span in &matched_spans {
                 for (start, cells) in buckets.range(Some(span.start)..Some(span.end)) {
@@ -338,11 +332,10 @@ impl Store {
                         level,
                         start: *start,
                     };
-                    retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay)?;
+                    retarget_bucket(bound, keyed, &self.projections, at, cells, &codes, overlay);
                 }
             }
         }
-        Ok(())
     }
 
     /// The dim was replaced wholesale: pour the keyed cells into a
@@ -370,7 +363,7 @@ impl Store {
                     level,
                     start: *start,
                 };
-                (bound.pour(keyed, &self.projections, at, cells)).expect(POURED);
+                bound.pour(keyed, &self.projections, at, cells);
             }
         }
     }
@@ -386,16 +379,16 @@ fn retarget_bucket(
     cells: &Cells,
     codes: &[KeyCodes],
     overlay: Overlay<'_>,
-) -> Result<bool, RowError> {
+) -> bool {
     let mut matched = false;
     for cell in 0..cells.len() {
         let cell = KeyedCell { cells, cell };
         if cell_holds(cell, codes) {
             matched = true;
-            move_cell(bound, keyed, projections, at, cell, overlay)?;
+            move_cell(bound, keyed, projections, at, cell, overlay);
         }
     }
-    Ok(matched)
+    matched
 }
 
 /// Moves a keyed cell's share of the bound cells from the join rows it
@@ -408,19 +401,17 @@ fn move_cell(
     at: LevelBucket,
     cell: KeyedCell<'_>,
     overlay: Overlay<'_>,
-) -> Result<(), RowError> {
+) {
     let old_keys = bound.keys(keyed, cell, projections, Some(overlay));
     let new_keys = bound.keys(keyed, cell, projections, None);
     if old_keys == new_keys {
-        return Ok(());
+        return;
     }
     let KeyedCell { cells, cell } = cell;
-    let count = cells.rows().get(cell);
     for key in &old_keys {
-        (bound.rollup).adjust(at, key, count, cells.states(), cell, Direction::Remove)?;
+        (bound.rollup).adjust(at, key, cells, cell, Direction::Remove);
     }
     for key in &new_keys {
-        (bound.rollup).adjust(at, key, count, cells.states(), cell, Direction::Add)?;
+        (bound.rollup).adjust(at, key, cells, cell, Direction::Add);
     }
-    Ok(())
 }

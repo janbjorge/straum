@@ -21,6 +21,9 @@ use super::row_error::RowError;
 use super::state::State;
 use super::{BucketId, Cover, CoveredBucket, DATE_BIN, Input, LevelIndex, Rollup, TIME};
 
+/// Why a keyed cell can leave a bound cell.
+const MOVED_IN: &str = "a bound cell holds each keyed cell that moved in";
+
 /// The cells of one bucket width.
 #[derive(Debug)]
 pub(super) struct Level {
@@ -69,17 +72,6 @@ pub(super) enum Shift {
     Removed,
 }
 
-/// One keyed cell to move into or out of a bound cell.
-#[derive(Clone, Copy)]
-pub(super) struct MoveCell<'a> {
-    // Borrowed from the keyed cells, which copying would cost per cell.
-    pub(super) key: &'a [u32],
-    pub(super) count: u64,
-    pub(super) source: &'a [State],
-    pub(super) source_cell: usize,
-    pub(super) direction: Direction,
-}
-
 /// Whole buckets of one level from `from` to `to`.
 #[derive(Debug, Clone, Copy)]
 struct Run {
@@ -108,12 +100,6 @@ impl Level {
         }
     }
 
-    /// The cells of the bucket `time` falls in, made if it has none.
-    fn cells_of(&mut self, time: &Datum, key_parts: usize, inputs: &[Input]) -> &mut Cells {
-        let start = self.bucket(time);
-        self.cells_of_bucket(start, key_parts, inputs)
-    }
-
     /// The cells of the bucket at `start`, made if it has none.
     fn cells_of_bucket(
         &mut self,
@@ -126,40 +112,12 @@ impl Level {
 
     /// Adds every row of a load; how many cells are new.
     pub(super) fn add_coded(&mut self, coded: CodedRows<'_>, inputs: &[Input]) -> usize {
-        let width = coded.row_width;
         let parts = coded.key_parts;
-        let row_count = coded.rows.len() / width;
-        if row_count == 0 {
-            return 0;
-        }
-        let bucket_width = self.width;
         let mut new_cells = 0;
-        let mut row_index = 0;
-        let mut start = bucket_of(bucket_width, &coded.rows[TIME]);
-        while row_index < row_count {
-            if self.dropped_bucket(start) {
-                row_index += 1;
-                if row_index < row_count {
-                    start = bucket_of(bucket_width, &coded.rows[row_index * width + TIME]);
-                }
-                continue;
-            }
-            let cells = self.cells_of_bucket(start, parts, inputs);
-            loop {
-                let row = &coded.rows[row_index * width..][..width];
-                let key = &coded.keys[row_index * parts..][..parts];
-                if add_row(cells, row, key, inputs) {
-                    new_cells += 1;
-                }
-                row_index += 1;
-                if row_index == row_count {
-                    break;
-                }
-                let next_time = &coded.rows[row_index * width + TIME];
-                if !same_bucket(start, next_time, bucket_width) {
-                    start = bucket_of(bucket_width, next_time);
-                    break;
-                }
+        for (position, row) in coded.rows.chunks_exact(coded.row_width).enumerate() {
+            let key = &coded.keys[position * parts..][..parts];
+            if let Shift::New = self.add(row, key, inputs) {
+                new_cells += 1;
             }
         }
         new_cells
@@ -182,12 +140,6 @@ impl Level {
         let cells = bucket.get_mut();
         let cell = cells.find(key).ok_or(RowError::Missing)?;
         let rows = cells.rows.get(cell);
-        // Check every state first, so a miss leaves each one as it was.
-        let holds =
-            |(state, input): (&State, &Input)| state.holds(cell, rows, &row[input.column.0]);
-        if !cells.states.iter().zip(inputs).all(holds) {
-            return Err(RowError::Missing);
-        }
         for (state, input) in cells.states.iter_mut().zip(inputs) {
             state.remove(cell, rows, &row[input.column.0])?;
         }
@@ -195,40 +147,30 @@ impl Level {
         Ok(drop_if_empty(bucket, cell))
     }
 
-    /// Moves one keyed cell into or out of the bound cell `key` names, in
-    /// the bucket of `time`.
+    /// Moves cell `source_cell` of `source`, a keyed bucket, into the bound
+    /// cell of `key` in the bucket at `start`, or back out of it.
     pub(super) fn adjust(
         &mut self,
+        start: Option<i64>,
+        key: &[u32],
+        source: &Cells,
+        source_cell: usize,
+        direction: Direction,
         inputs: &[Input],
-        time: &Datum,
-        move_cell: MoveCell<'_>,
-    ) -> Result<Shift, RowError> {
-        let MoveCell {
-            key,
-            count,
-            source,
-            source_cell,
-            direction,
-        } = move_cell;
+    ) -> Shift {
         if direction == Direction::Add {
-            let cells = self.cells_of(time, key.len(), inputs);
+            let cells = self.cells_of_bucket(start, key.len(), inputs);
             let entry = cells.entry(key);
-            if !cells.shift(entry.position, count, source, source_cell, direction) {
-                return Err(RowError::Missing);
-            }
-            return Ok(if entry.new { Shift::New } else { Shift::Same });
+            cells.shift(entry.position, source, source_cell, direction);
+            return if entry.new { Shift::New } else { Shift::Same };
         }
-        let Entry::Occupied(mut bucket) = self.buckets.entry(self.bucket(time)) else {
-            return Err(RowError::Missing);
+        let Entry::Occupied(mut bucket) = self.buckets.entry(start) else {
+            panic!("{MOVED_IN}");
         };
         let cells = bucket.get_mut();
-        let Some(cell) = cells.find(key) else {
-            return Err(RowError::Missing);
-        };
-        if !cells.shift(cell, count, source, source_cell, direction) {
-            return Err(RowError::Missing);
-        }
-        Ok(drop_if_empty(bucket, cell))
+        let cell = cells.find(key).expect(MOVED_IN);
+        cells.shift(cell, source, source_cell, direction);
+        drop_if_empty(bucket, cell)
     }
 
     /// Whether `start` falls before the horizon, in a bucket this level
@@ -313,19 +255,6 @@ fn bucket_of(width: Width, time: &Datum) -> Option<i64> {
             Some(seconds.div_euclid(seconds_per_bucket) * seconds_per_bucket)
         }
         _ => None,
-    }
-}
-
-/// Whether `time` falls in the bucket starting at `start`. Both `start`
-/// and `time` passed `Rollup::check_time`, so `start + width <= i64::MAX`
-/// and an unsigned difference below `width` holds only inside the bucket.
-fn same_bucket(start: Option<i64>, time: &Datum, width: Width) -> bool {
-    match (start, time) {
-        (Some(bucket_start), Datum::Int(seconds)) => {
-            seconds.wrapping_sub(bucket_start).cast_unsigned() < u64::from(width.seconds)
-        }
-        (None, Datum::Null) => true,
-        _ => false,
     }
 }
 

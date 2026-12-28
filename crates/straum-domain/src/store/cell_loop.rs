@@ -4,8 +4,6 @@
 //! most walks each cell once; one whose joins can repeat a cell walks it
 //! once per join row, as PostgreSQL repeats the fact row.
 
-use std::mem;
-
 use crate::aggregate::Partials;
 use crate::ask::Ask;
 use crate::hash::FastMap;
@@ -181,6 +179,8 @@ const POINT_LOOKUP_MAX: usize = 16;
 const POINT_LOOKUP_RATIO: usize = 8;
 
 /// Pre-resolved full rollup-key probes for direct [`Cells::find`] lookups.
+// Benchmark: an ask for one of 200,000 keys takes 1.5 µs, against 1.4 ms
+// when it scans the cells.
 struct PointLookup {
     /// Probe keys laid end to end, `key_parts` codes each.
     keys: Vec<u32>,
@@ -486,145 +486,62 @@ impl<'s> CellLoop<'s> {
     }
 
     /// One row per group met that meets every HAVING check, in the order
-    /// of its keys; with a window, only the rows it shows. A group's
-    /// checked measures are finished first and kept; a group they drop
-    /// finishes no other measure and reads no keys.
+    /// of its keys; with a window, only the rows it shows.
     // Benchmark: `bench/taxi.py`'s ask by hour and zone over six months,
     // 509,200 groups, of which HAVING keeps one in eight.
-    pub(super) fn answer_rows(self, having: &[HavingCheck], window: Option<Window>) -> Rows {
-        let CellLoop {
-            rollup,
-            by,
-            groups,
-            mut measures,
-            ..
-        } = self;
-        let group_count = groups.len();
-        for measure in &mut measures {
+    pub(super) fn answer_rows(mut self, having: &[HavingCheck], window: Option<Window>) -> Rows {
+        let group_count = self.groups.len();
+        for measure in &mut self.measures {
             measure.partials.grow(group_count);
         }
-        let mut values = vec![Value::Null; measures.len()];
-        if having.is_empty() {
-            return rows_without_having(&groups, &by, rollup, &mut measures, &mut values, window);
-        }
-        // Exclude Spread measures from `Which::Checked`: `meets()` reads
-        // moments directly, so `Spread::answer` runs only for emitted rows.
-        let mut checked = vec![false; measures.len()];
-        for check in having {
-            if measures[check.position].partials.spread().is_none() {
-                checked[check.position] = true;
+        let mut meeting = Vec::with_capacity(group_count);
+        for group in 1..group_count {
+            if meets(&mut self.measures, group, having) {
+                meeting.push(group_number(group));
             }
         }
-        let checked_positions = positions_of(&checked);
-        let mut meeting = Vec::new();
-        let mut kept_values = Vec::new();
-        for place in 1..group_count {
-            if !checked_positions.is_empty() {
-                finish_where(&mut measures, &checked, Which::Checked, place, &mut values);
-            }
-            if meets(&measures, place, &values, having) {
-                meeting.push(group_number(place));
-                for &position in &checked_positions {
-                    kept_values.push(mem::replace(&mut values[position], Value::Null));
-                }
-            }
-        }
-        // Sort only the surviving groups in key order before cutting to the window.
-        let order = groups.order_subset(&by, rollup, &meeting);
+        let order = self.groups.in_key_order(&self.by, self.rollup, &meeting);
         let cut = Cut::of(window, order.len());
         let mut rows = Vec::with_capacity(cut.end() - cut.first);
-        for &slot_one_based in &order[cut.first..cut.end()] {
-            let slot = slot_one_based as usize - 1;
-            let group = meeting[slot];
-            let first_value = slot * checked_positions.len();
-            for (offset, &position) in checked_positions.iter().enumerate() {
-                let value = &mut kept_values[first_value + offset];
-                values[position] = mem::replace(value, Value::Null);
-            }
-            finish_where(
-                &mut measures,
-                &checked,
-                Which::Unchecked,
-                group as usize,
-                &mut values,
-            );
-            rows.push(AnswerRow {
-                keys: groups.key_values(&by, rollup, group),
-                values: values.clone(),
-            });
+        for &group in &order[cut.first..cut.end()] {
+            rows.push(self.row(group, group as usize));
         }
         Rows { rows, cut }
     }
-}
 
-/// Builds the answer rows for `window` when the ask has no HAVING clause.
-fn rows_without_having(
-    groups: &Groups,
-    by: &[Grouping<'_>],
-    rollup: &Rollup,
-    measures: &mut [Asked<'_>],
-    values: &mut [Value],
-    window: Option<Window>,
-) -> Rows {
-    let unchecked = vec![false; measures.len()];
-    let kept = groups.in_key_order(by, rollup);
-    let cut = Cut::of(window, kept.len());
-    let mut rows = Vec::with_capacity(cut.end() - cut.first);
-    for &group in &kept[cut.first..cut.end()] {
-        finish_where(
-            measures,
-            &unchecked,
-            Which::Unchecked,
-            group as usize,
-            values,
-        );
-        rows.push(AnswerRow {
-            keys: groups.key_values(by, rollup, group),
-            values: values.to_vec(),
-        });
-    }
-    Rows { rows, cut }
-}
-
-impl CellLoop<'_> {
     /// The groups `window` shows, in the order of their keys, and where
     /// they lie among all of the groups.
     pub(super) fn shown(&self, window: Option<Window>) -> (Vec<u32>, Cut) {
-        let kept = self.groups.in_key_order(&self.by, self.rollup);
-        let cut = Cut::of(window, kept.len());
-        (kept[cut.first..cut.end()].to_vec(), cut)
+        let mut every = Vec::with_capacity(self.groups.len());
+        every.extend(1..group_number(self.groups.len()));
+        let order = self.groups.in_key_order(&self.by, self.rollup, &every);
+        let cut = Cut::of(window, order.len());
+        (order[cut.first..cut.end()].to_vec(), cut)
     }
 
     /// The rows of the `shown` groups, from a loop that merged only them
     /// (`Merging::Shown`).
-    pub(super) fn shown_rows(self, shown: &[u32], cut: Cut) -> Rows {
-        let CellLoop {
-            rollup,
-            by,
-            groups,
-            mut measures,
-            ..
-        } = self;
-        let unchecked = vec![false; measures.len()];
-        let mut values = vec![Value::Null; measures.len()];
-        let mut rows = Vec::with_capacity(shown.len());
-        for measure in &mut measures {
+    pub(super) fn shown_rows(mut self, shown: &[u32], cut: Cut) -> Rows {
+        for measure in &mut self.measures {
             measure.partials.grow(shown.len() + 1);
         }
+        let mut rows = Vec::with_capacity(shown.len());
         for (place, &group) in (1..).zip(shown) {
-            finish_where(
-                &mut measures,
-                &unchecked,
-                Which::Unchecked,
-                place,
-                &mut values,
-            );
-            rows.push(AnswerRow {
-                keys: groups.key_values(&by, rollup, group),
-                values: values.clone(),
-            });
+            rows.push(self.row(group, place));
         }
         Rows { rows, cut }
+    }
+
+    /// The row of `group`, whose partial answers are at `place`.
+    fn row(&mut self, group: u32, place: usize) -> AnswerRow {
+        let mut values = Vec::with_capacity(self.measures.len());
+        for position in 0..self.measures.len() {
+            values.push(finish(&mut self.measures, position, place));
+        }
+        AnswerRow {
+            keys: self.groups.key_values(&self.by, self.rollup, group),
+            values,
+        }
     }
 }
 
@@ -635,56 +552,18 @@ pub(super) struct Rows {
     pub(super) cut: Cut,
 }
 
-/// Which of a group's measures to finish: those a HAVING check reads, or
-/// the rest.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Which {
-    Checked,
-    Unchecked,
-}
-
-/// The places of the measures `checked` marks.
-fn positions_of(checked: &[bool]) -> Vec<usize> {
-    let mut positions = Vec::new();
-    for (position, &is_checked) in checked.iter().enumerate() {
-        if is_checked {
-            positions.push(position);
-        }
+/// The answer of the measure at `position` for the partial answers at
+/// `place`. A second call gives the same answer.
+pub(super) fn finish(measures: &mut [Asked<'_>], position: usize, place: usize) -> Value {
+    let Some(AskedIndex(source)) = measures[position].shares else {
+        return measures[position].partials.finish(place);
+    };
+    if let Some(pick) = measures[position].partials.percentile_pick() {
+        return measures[source].partials.answer_as(place, pick);
     }
-    positions
-}
-
-/// Finishes `group`'s measures of the kind `which` into their place among
-/// `values`.
-fn finish_where(
-    measures: &mut [Asked<'_>],
-    checked: &[bool],
-    which: Which,
-    group: usize,
-    values: &mut [Value],
-) {
-    for position in 0..measures.len() {
-        let kind = if checked[position] {
-            Which::Checked
-        } else {
-            Which::Unchecked
-        };
-        if kind != which {
-            continue;
-        }
-        values[position] = match measures[position].shares {
-            Some(AskedIndex(source)) => {
-                if let Some(pick) = measures[position].partials.percentile_pick() {
-                    measures[source].partials.answer_as(group, pick)
-                } else {
-                    let finish = measures[position].partials.distinct_finish();
-                    let finish = finish.expect("only a distinct or a gathering measure shares");
-                    measures[source].partials.finish_as(group, finish)
-                }
-            }
-            None => measures[position].partials.finish(group),
-        };
-    }
+    let distinct = measures[position].partials.distinct_finish();
+    let distinct = distinct.expect("only a distinct or a gathering measure shares");
+    measures[source].partials.finish_as(place, distinct)
 }
 
 /// Enumerates how each cell's joins resolve, once per distinct tuple of

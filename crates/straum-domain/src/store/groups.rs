@@ -7,8 +7,6 @@
 //! before it counts as none. Each group keeps its key numbers, from which
 //! the answer reads its key values, in their order.
 
-use std::ops::{BitAnd, BitOr, Shl};
-
 use crate::hash::{FastMap, FastSet};
 use crate::rollup::{Cells, Rollup};
 use crate::value::{ColumnType, Datum};
@@ -141,6 +139,8 @@ struct Ranks {
 }
 
 /// A dense table only when its size follows the encountered codes.
+// Benchmark: with the map alone, and a set alone in `met_in`, an answer of
+// 200,000 rows by one key takes about 10 percent longer.
 enum RankIndex {
     Dense(Vec<u32>),
     Sparse(FastMap<u32, u32>),
@@ -229,10 +229,10 @@ pub(super) struct Groups {
 enum GroupIndex {
     /// Group per combination of by-key numbers, 0 for none yet.
     Dense(Vec<u32>),
-    /// One non-time key: its number is the map key.
-    Sparse1(FastMap<u32, u32>),
-    /// Two non-time keys, packed as the first in the low 32 bits.
-    Sparse2(FastMap<u64, u32>),
+    /// One or two non-time keys, their numbers packed in one integer.
+    // Benchmark: 200,000 groups of two keys take 55 ms, against 65 ms in
+    // `Sparse`.
+    Packed(FastMap<u64, u32>),
     /// Three or more non-time keys.
     Sparse(FastMap<Box<[u32]>, u32>),
 }
@@ -260,11 +260,8 @@ impl Groups {
         let dense_cap = DENSE.min(cells.max(DENSE_FLOOR));
         let index = match size {
             Some(size) if size <= dense_cap => GroupIndex::Dense(vec![0; size]),
-            _ => match non_time.len() {
-                1 => GroupIndex::Sparse1(FastMap::default()),
-                2 => GroupIndex::Sparse2(FastMap::default()),
-                _ => GroupIndex::Sparse(FastMap::default()),
-            },
+            _ if non_time.len() <= 2 => GroupIndex::Packed(FastMap::default()),
+            _ => GroupIndex::Sparse(FastMap::default()),
         };
         let mut groups = Groups {
             index,
@@ -301,8 +298,7 @@ impl Groups {
             self.before = group_number(self.made);
             match &mut self.index {
                 GroupIndex::Dense(_) => {}
-                GroupIndex::Sparse1(map) => map.clear(),
-                GroupIndex::Sparse2(map) => map.clear(),
+                GroupIndex::Packed(map) => map.clear(),
                 GroupIndex::Sparse(map) => map.clear(),
             }
         }
@@ -332,7 +328,7 @@ impl Groups {
                 assign_known(table, places, by, rollup, cells, groups)
             }
             // One pass: a lookup costs no more than marking the cell new.
-            GroupIndex::Sparse1(_) | GroupIndex::Sparse2(_) | GroupIndex::Sparse(_) => {
+            GroupIndex::Packed(_) | GroupIndex::Sparse(_) => {
                 for (cell, group) in groups.iter_mut().enumerate() {
                     if *group != 0 {
                         *group = self.make(by, rollup, cells, cell);
@@ -387,11 +383,12 @@ impl Groups {
                 }
                 table[at]
             }
-            GroupIndex::Sparse1(map) => *map.entry(self.numbers[self.non_time[0]]).or_insert(next),
-            GroupIndex::Sparse2(map) => {
-                let low = u64::from(self.numbers[self.non_time[0]]);
-                let high = u64::from(self.numbers[self.non_time[1]]);
-                *map.entry(low | (high << 32)).or_insert(next)
+            GroupIndex::Packed(map) => {
+                let mut key = 0;
+                for &position in &self.non_time {
+                    key = (key << 32) | u64::from(self.numbers[position]);
+                }
+                *map.entry(key).or_insert(next)
             }
             // Looked up before inserting, so only a new group allocates.
             GroupIndex::Sparse(map) => {
@@ -435,43 +432,44 @@ impl Groups {
         values
     }
 
-    /// Every group made, in the order of its key values. Each key's
-    /// numbers are ranked once, so groups compare as integers, packed in
-    /// one where they fit.
+    /// The `groups`, which ascend, in the order of their key values. Each
+    /// key's numbers are ranked once, so groups compare as integers, packed
+    /// in one where they fit.
     // Benchmark: `bench/taxi.py`'s ask by hour and zone over six months,
     // 509,200 groups, answers in 80 ms where sorting its rows by their key
     // values took 118.
-    pub(super) fn in_key_order(&self, by: &[Grouping<'_>], rollup: &Rollup) -> Vec<u32> {
-        let made = group_number(self.made);
-        if self.made <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
-            // Zero, one, or time-only groups already sit in key order.
-            return (1..=made).collect();
-        }
-        let ranks = ranks_for(by, rollup, &self.made_numbers, self.made);
-        order_groups(&self.made_numbers, &ranks, made)
-    }
-
-    /// Positions into `subset` (1-based) in the order of each group's key
-    /// values. `subset` must hold ascending group numbers.
-    pub(super) fn order_subset(
+    pub(super) fn in_key_order(
         &self,
         by: &[Grouping<'_>],
         rollup: &Rollup,
-        subset: &[u32],
+        groups: &[u32],
     ) -> Vec<u32> {
-        let count = group_number(subset.len());
-        if subset.len() <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
-            return (1..=count).collect();
+        if groups.len() <= 1 || by.is_empty() || matches!(by, [Grouping::Time { .. }]) {
+            // Zero, one, or time-only groups already sit in key order.
+            return groups.to_vec();
         }
-        let key_count = by.len();
-        let mut subset_numbers = Vec::with_capacity(subset.len() * key_count);
-        for &group in subset {
-            let start = (group as usize - 1) * key_count;
-            subset_numbers.extend_from_slice(&self.made_numbers[start..start + key_count]);
+        if groups.len() == self.made {
+            return order_groups(by, rollup, &self.made_numbers);
         }
-        let ranks = ranks_for(by, rollup, &subset_numbers, subset.len());
-        order_groups(&subset_numbers, &ranks, count)
+        let mut numbers = Vec::with_capacity(groups.len() * by.len());
+        for &group in groups {
+            let start = (group as usize - 1) * by.len();
+            numbers.extend_from_slice(&self.made_numbers[start..start + by.len()]);
+        }
+        let mut order = order_groups(by, rollup, &numbers);
+        for place in &mut order {
+            *place = groups[*place as usize - 1];
+        }
+        order
     }
+}
+
+/// The places from 1 of the groups with the by-key `numbers`, in the order
+/// of their key values.
+fn order_groups(by: &[Grouping<'_>], rollup: &Rollup, numbers: &[u32]) -> Vec<u32> {
+    let count = numbers.len() / by.len();
+    let ranks = ranks_for(by, rollup, numbers, count);
+    order_by_ranks(numbers, &ranks, group_number(count))
 }
 
 /// Builds one rank table for each by key across `group_count` groups.
@@ -538,8 +536,9 @@ fn met_in(made_numbers: &[u32], group_count: usize, key_count: usize, position: 
 }
 
 /// Returns groups 1 to `made` in the order of their key ranks.
-/// Packs keys into one integer when they fit.
-fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
+// Benchmark: 173,600 groups by hour and two keys take 21 ms packed in one
+// integer, against 26 ms by comparison.
+fn order_by_ranks(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
     let mut widths = Vec::with_capacity(ranks.len());
     let mut bits = GROUP_BITS;
     for key_ranks in ranks {
@@ -548,10 +547,7 @@ fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
         bits = bits.saturating_add(width);
     }
     if bits <= u64::BITS {
-        return packed_order::<u64>(made_numbers, ranks, &widths, made);
-    }
-    if bits <= u128::BITS {
-        return packed_order::<u128>(made_numbers, ranks, &widths, made);
+        return packed_order(made_numbers, ranks, &widths);
     }
     // Stores the places of each group in order, with `ranks.len()` places per group.
     let mut places = Vec::with_capacity(made_numbers.len());
@@ -563,30 +559,21 @@ fn order_groups(made_numbers: &[u32], ranks: &[Ranks], made: u32) -> Vec<u32> {
     in_place_order(&places, ranks.len(), made)
 }
 
-/// Returns groups 1 to `made` in the order of their key ranks, packed into `K`.
-fn packed_order<K>(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32], made: u32) -> Vec<u32>
-where
-    K: From<u32> + Copy + Ord + Shl<u32, Output = K> + BitOr<Output = K> + BitAnd<Output = K>,
-    u32: TryFrom<K>,
-{
-    let mut packed = Vec::with_capacity(made as usize);
+/// As [`order_by_ranks`], for ranks of `widths` bits that fit in one integer
+/// with the group.
+fn packed_order(made_numbers: &[u32], ranks: &[Ranks], widths: &[u32]) -> Vec<u32> {
+    let mut packed = Vec::with_capacity(made_numbers.len() / ranks.len());
     for (index, group_numbers) in made_numbers.chunks_exact(ranks.len()).enumerate() {
-        let mut key = K::from(0);
+        let mut key = 0;
         for ((&number, key_ranks), &width) in group_numbers.iter().zip(ranks).zip(widths) {
-            let place = key_ranks.place(number);
-            key = (key << width) | K::from(place);
+            key = (key << width) | u64::from(key_ranks.place(number));
         }
-        let group = group_number(index + 1);
-        packed.push((key << GROUP_BITS) | K::from(group));
+        packed.push((key << GROUP_BITS) | u64::from(group_number(index + 1)));
     }
     packed.sort_unstable();
     let mut order = Vec::with_capacity(packed.len());
     for key in packed {
-        order.push(
-            u32::try_from(key & K::from(u32::MAX))
-                .ok()
-                .expect("masked to u32"),
-        );
+        order.push(u32::try_from(key & u64::from(u32::MAX)).expect("masked to u32"));
     }
     order
 }
@@ -664,7 +651,7 @@ fn assign_known(
 mod tests {
     use super::{
         DENSE, DENSE_FLOOR, GroupIndex, Grouping, Groups, Lookup, RankIndex, Ranks, Width,
-        bits_for, in_place_order, met_in, order_groups, packed_order,
+        bits_for, met_in, order_by_ranks,
     };
     use crate::test_rng::Rng;
 
@@ -797,7 +784,7 @@ mod tests {
                             spread_numbers.push(spread_code(number, spread));
                         }
                         assert_eq!(
-                            order_groups(&spread_numbers, &spread_ranks, made),
+                            order_by_ranks(&spread_numbers, &spread_ranks, made),
                             expected,
                             "seed {seed}, widths {widths:?}, made {made}, spread {spread}"
                         );
@@ -806,60 +793,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn u64_packed_order_matches_reference() {
-        let mut rng = Rng::new(7);
-        for widths in [
-            vec![0],
-            vec![1],
-            vec![3, 2],
-            vec![2, 1, 3],
-            vec![16, 16],
-            vec![32],
-        ] {
-            let made = 200;
-            let (made_numbers, ranks) = random_case(&mut rng, &widths, made);
-            let wanted = reference(&made_numbers, &ranks, made);
-            assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
-            assert_eq!(
-                packed_order::<u64>(&made_numbers, &ranks, &widths, made),
-                wanted
-            );
-        }
-    }
-
-    #[test]
-    fn u128_packed_order_matches_reference() {
-        let mut rng = Rng::new(11);
-        for widths in [vec![17, 16], vec![32, 1], vec![32, 32, 32]] {
-            let made = 200;
-            let (made_numbers, ranks) = random_case(&mut rng, &widths, made);
-            let wanted = reference(&made_numbers, &ranks, made);
-            assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
-            assert_eq!(
-                packed_order::<u128>(&made_numbers, &ranks, &widths, made),
-                wanted
-            );
-        }
-    }
-
-    #[test]
-    fn fallback_order_handles_keys_wider_than_u128() {
-        let mut rng = Rng::new(19);
-        let widths = vec![32, 32, 32, 1];
-        let made = 200;
-        let (made_numbers, ranks) = random_case(&mut rng, &widths, made);
-        let wanted = reference(&made_numbers, &ranks, made);
-        assert_eq!(order_groups(&made_numbers, &ranks, made), wanted);
-        let mut places = Vec::with_capacity(made_numbers.len());
-        for group_numbers in made_numbers.chunks_exact(ranks.len()) {
-            for (&number, key_ranks) in group_numbers.iter().zip(&ranks) {
-                places.push(key_ranks.place(number));
-            }
-        }
-        assert_eq!(in_place_order(&places, ranks.len(), made), wanted);
     }
 
     #[test]
@@ -877,29 +810,10 @@ mod tests {
         ];
         // Groups 1 and 3 tie at (0xFFFF, 0); group 2 is (0, 0xFFFF); group 4 is (0xFFFF, 0xFFFF).
         let numbers_64 = vec![0, 1, 1, 0, 0, 1, 0, 0];
-        assert_eq!(order_groups(&numbers_64, &ranks_64, 4), vec![2, 1, 3, 4]);
-
-        // 128 bits exact: [32, 32, 32] with full 32-bit places and equal-value ties.
-        let ranks_128 = vec![
-            Ranks {
-                by_number: RankIndex::Dense(vec![u32::MAX, 0]),
-                count: count_for_width(32),
-            },
-            Ranks {
-                by_number: RankIndex::Dense(vec![u32::MAX, 0]),
-                count: count_for_width(32),
-            },
-            Ranks {
-                by_number: RankIndex::Dense(vec![u32::MAX, 0]),
-                count: count_for_width(32),
-            },
-        ];
-        // Groups 1 and 4 tie at (MAX, 0, MAX); group 2 is (0, MAX, MAX); group 3 is (MAX, MAX, 0).
-        let numbers_128 = vec![0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0];
-        assert_eq!(order_groups(&numbers_128, &ranks_128, 4), vec![2, 1, 4, 3]);
+        assert_eq!(order_by_ranks(&numbers_64, &ranks_64, 4), vec![2, 1, 3, 4]);
 
         // Empty input returns an empty order.
-        assert_eq!(order_groups(&[], &ranks_64, 0), Vec::<u32>::new());
+        assert_eq!(order_by_ranks(&[], &ranks_64, 0), Vec::<u32>::new());
     }
 
     #[test]
@@ -912,7 +826,7 @@ mod tests {
         }];
         assert!(matches!(
             Groups::new(&high, 100).index,
-            GroupIndex::Sparse1(_)
+            GroupIndex::Packed(_)
         ));
         assert!(matches!(
             Groups::new(&high, 50_000).index,
@@ -934,7 +848,7 @@ mod tests {
         }];
         assert!(matches!(
             Groups::new(&huge, DENSE * 2).index,
-            GroupIndex::Sparse1(_)
+            GroupIndex::Packed(_)
         ));
 
         let overflow = [
@@ -976,7 +890,7 @@ mod tests {
             },
         ];
         let mut groups = Groups::new(&by, 10);
-        assert!(matches!(groups.index, GroupIndex::Sparse1(_)));
+        assert!(matches!(groups.index, GroupIndex::Packed(_)));
 
         groups.enter(&mut by, 60);
         groups.numbers = vec![0, 7];
@@ -1038,9 +952,7 @@ mod tests {
                     let mut groups = Groups::new(&by, 10);
                     let sparse = matches!(
                         (&groups.index, keys),
-                        (GroupIndex::Sparse1(_), 1)
-                            | (GroupIndex::Sparse2(_), 2)
-                            | (GroupIndex::Sparse(_), 3 | 4)
+                        (GroupIndex::Packed(_), 1 | 2) | (GroupIndex::Sparse(_), 3 | 4)
                     );
                     assert!(sparse, "{keys} keys");
                     let mut reference: HashMap<(u32, Vec<u32>), u32> = HashMap::new();

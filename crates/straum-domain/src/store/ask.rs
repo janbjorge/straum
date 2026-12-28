@@ -13,12 +13,12 @@ use crate::identifier::Identifier;
 use crate::rollup::{Cover, CoveredBucket, Rollup};
 use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex, Via};
 
-use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, ViaFrom};
+use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, ViaFrom, finish};
 use super::groups::{Grouping, Groups};
 use super::lookup::{
     AttributeLookup, ConditionCheck, JoinCheck, Joined, Lookup, Memo, UNKNOWN, Wanted,
 };
-use crate::value::{ColumnType, Threshold, Value};
+use crate::value::{ColumnType, Threshold};
 
 use super::{
     Answer, AnswerColumn, CHECKED, FactIndex, Store, Window, WindowAnswer, bound_part_of,
@@ -516,21 +516,14 @@ fn having_checks(ask: &Ask, columns: &[AnswerColumn]) -> Vec<HavingCheck> {
     checks
 }
 
-/// Whether group `group`, with its measure `values`, meets every check.
-/// The values a check doesn't read may not be finished yet. A variance
-/// or deviation compares exactly from its `measures`' partials, not as
-/// its value rounds it.
-pub(super) fn meets(
-    measures: &[Asked<'_>],
-    group: usize,
-    values: &[Value],
-    checks: &[HavingCheck],
-) -> bool {
+/// Whether group `group` meets every check. A variance or deviation
+/// compares exactly from its partials, not as its value rounds it.
+pub(super) fn meets(measures: &mut [Asked<'_>], group: usize, checks: &[HavingCheck]) -> bool {
     for check in checks {
         let partials = &measures[check.position].partials;
         let order = match partials.spread() {
             Some(spread) => spread.order_against(partials.moments(group), check.threshold),
-            None => values[check.position].order_against(check.threshold),
+            None => finish(measures, check.position, group).order_against(check.threshold),
         };
         let Some(order) = order else {
             return false;

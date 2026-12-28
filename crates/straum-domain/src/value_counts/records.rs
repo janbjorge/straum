@@ -6,7 +6,6 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::hint;
 
 use super::{CELL_HEADER, INLINE, RUN_HEADER, RUN_MAX_BYTES, ValueCount, ValueCounts};
 
@@ -54,19 +53,6 @@ pub(super) enum Placement {
     Inserted { record: usize },
     /// The widths don't hold the value or its new count.
     TooWide,
-}
-
-/// At most [`INLINE`] entries copied out of a cell, with room for one more.
-pub(super) struct FewEntries {
-    pub(super) entries: [ValueCount; INLINE + 1],
-    pub(super) length: usize,
-}
-
-impl FewEntries {
-    /// The entries held.
-    pub(super) fn as_slice(&self) -> &[ValueCount] {
-        &self.entries[..self.length]
-    }
 }
 
 impl<'bytes> Records<'bytes> {
@@ -130,56 +116,26 @@ impl<'bytes> Records<'bytes> {
         }
     }
 
-    /// Calls `visit` with each distinct value, ascending, without reading
-    /// counts or multiplying per record.
+    /// Calls `visit` with each distinct value, ascending. The counts stay
+    /// unread.
     pub(super) fn for_each_value(self, mut visit: impl FnMut(i64)) {
-        let value_width = self.widths.value;
-        let step = self.size();
-        let mut end = self.start + value_width;
-        let base = self.base;
-        if value_width > 4 {
-            let shift = 64 - 8 * value_width;
-            for _ in 0..self.record_count {
-                let offset = i64::from_le_bytes(word(self.bytes, end - 8)) >> shift;
-                visit(base.wrapping_add(offset));
-                end += step;
-            }
-        } else {
-            let shift = 32 - 8 * value_width;
-            for _ in 0..self.record_count {
-                let offset = i64::from(i32::from_le_bytes(word(self.bytes, end - 4)) >> shift);
-                visit(base.wrapping_add(offset));
-                end += step;
-            }
+        for record in 0..self.record_count {
+            visit(self.value(record));
         }
     }
 
     /// Where `value` is, or where it would go.
     pub(super) fn find(self, value: i64) -> Search {
-        let value_width = self.widths.value;
-        if value_width > 4 {
-            let field = Field::Wide {
-                first: self.start + value_width - 8,
-                unused: 64 - 8 * value_width,
-                base: self.base,
-            };
-            return halve(self, field, value);
+        let (mut low, mut high) = (0, self.record_count);
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            match self.value(middle).cmp(&value) {
+                Ordering::Less => low = middle + 1,
+                Ordering::Equal => return Search::Found(middle),
+                Ordering::Greater => high = middle,
+            }
         }
-        // Up to four bytes never wrap, so `value` is sought as what a record
-        // holds of it: less the base.
-        let Some(offset) = value.checked_sub(self.base) else {
-            let place = if value < self.base {
-                0
-            } else {
-                self.record_count
-            };
-            return Search::Absent(place);
-        };
-        let field = Field::Narrow {
-            first: self.start + value_width - 4,
-            unused: 32 - 8 * value_width,
-        };
-        halve(self, field, offset)
+        Search::Absent(low)
     }
 
     /// Whether a record of these widths holds `value` counted `count` times.
@@ -212,95 +168,23 @@ impl<'bytes> Records<'bytes> {
         }
     }
 
-    /// The entries of at most [`INLINE`] records, with a place for one more.
-    pub(super) fn few(self) -> FewEntries {
-        let mut few = FewEntries {
-            entries: [ValueCount { value: 0, count: 0 }; INLINE + 1],
-            length: self.record_count,
-        };
-        for record in 0..self.record_count {
-            few.entries[record] = self.entry(record);
-        }
-        few
-    }
-
-    /// The entries with `count` more of `value`.
-    pub(super) fn with(self, value: i64, count: u64) -> Vec<ValueCount> {
+    /// The entries.
+    pub(super) fn entries(self) -> Vec<ValueCount> {
         let mut entries = Vec::with_capacity(self.record_count + 1);
         for record in 0..self.record_count {
             entries.push(self.entry(record));
         }
+        entries
+    }
+
+    /// The entries with `count` more of `value`.
+    pub(super) fn with(self, value: i64, count: u64) -> Vec<ValueCount> {
+        let mut entries = self.entries();
         match self.find(value) {
             Search::Found(record) => entries[record].count += count,
             Search::Absent(record) => entries.insert(record, ValueCount { value, count }),
         }
         entries
-    }
-}
-
-/// How a search reads a record's value: as the eight bytes that end with
-/// it, adding back the base, or as the four, which never wrap and are
-/// compared less the base.
-#[derive(Clone, Copy)]
-enum Field {
-    Wide {
-        /// Where the eight bytes of the first record's value start.
-        first: usize,
-        /// High bits of the eight that belong to the record before.
-        unused: usize,
-        base: i64,
-    },
-    Narrow {
-        first: usize,
-        unused: usize,
-    },
-}
-
-/// The value `field` reads `at` bytes past the first record's.
-fn read(bytes: &[u8], field: Field, at: usize) -> i64 {
-    match field {
-        Field::Wide {
-            first,
-            unused,
-            base,
-        } => base.wrapping_add(i64::from_le_bytes(word(bytes, first + at)) >> unused),
-        Field::Narrow { first, unused } => {
-            (i32::from_le_bytes(word(bytes, first + at)) >> unused).into()
-        }
-    }
-}
-
-/// Where `sought` is among the ascending values of `records`, read as
-/// `field` says.
-///
-/// Halved without a branch on a value read: which half holds `sought` is a
-/// coin toss, and a processor that guesses it wrong pays more than the
-/// read costs. And by powers of two, after one step that leaves such a
-/// count, so the next place is an addition away, with no product to wait
-/// for.
-fn halve(records: Records<'_>, field: Field, sought: i64) -> Search {
-    let (record_count, size, bytes) = (records.record_count, records.size(), records.bytes);
-    if record_count == 0 {
-        return Search::Absent(0);
-    }
-    // The last value that is `sought` or less is among `span` from `low`
-    // on, if there is one at all.
-    let mut span = 1 << record_count.ilog2();
-    let mut step = span * size;
-    let above = read(bytes, field, (record_count - span) * size) > sought;
-    let mut low = hint::select_unpredictable(above, 0, record_count - span);
-    let mut at = low * size;
-    while span > 1 {
-        span /= 2;
-        step /= 2;
-        let above = read(bytes, field, at + step) > sought;
-        low = hint::select_unpredictable(above, low, low + span);
-        at = hint::select_unpredictable(above, at, at + step);
-    }
-    match read(bytes, field, at).cmp(&sought) {
-        Ordering::Equal => Search::Found(low),
-        Ordering::Less => Search::Absent(low + 1),
-        Ordering::Greater => Search::Absent(low),
     }
 }
 
@@ -504,8 +388,7 @@ pub(super) fn runs_into(entries: &[ValueCount], runs: &mut BTreeMap<i64, Vec<u8>
 /// move at every change.
 pub(super) fn settled(run: &mut Vec<u8>) -> Option<ValueCounts> {
     if run.len() - RUN_HEADER <= INLINE / 2 {
-        let few = Records::of(run).few();
-        return Some(ValueCounts::from_ascending(few.as_slice()));
+        return Some(ValueCounts::from_ascending(&Records::of(run).entries()));
     }
     if run.len() <= run.capacity() / 2 {
         run.shrink_to_fit();

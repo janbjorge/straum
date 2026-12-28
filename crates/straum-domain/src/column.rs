@@ -55,20 +55,15 @@ where
     true
 }
 
-/// The entry of `cell` lowered by `number`, which is at most the entry.
+/// The entry of `cell` lowered by `number`; a panic when it holds less.
 fn lower<Entry: Copy + TryFrom<u64>>(column: &mut [Entry], cell: usize, number: u64)
 where
     u64: From<Entry>,
 {
     let entry = &mut column[cell];
-    *entry = (Entry::try_from(u64::from(*entry) - number).ok()).expect("less than it was");
+    let left = (u64::from(*entry).checked_sub(number)).expect("the cell holds what leaves it");
+    *entry = (Entry::try_from(left).ok()).expect("less than it was");
 }
-
-/// Chunk size whose `u8` or `u16` entries cannot overflow a `u32`.
-const COUNT_CHUNK: usize = 1 << 16;
-
-/// Chunk size whose `i32` entries cannot overflow an `i64`.
-const SUM_CHUNK: usize = 1 << 16;
 
 /// Copies every entry of `column` into a wider type losslessly.
 fn widen_from<Narrow: Copy, Wide: From<Narrow>>(column: &[Narrow]) -> Vec<Wide> {
@@ -89,46 +84,6 @@ fn total_of<Entry: Copy, Wide: From<Entry> + Add<Output = Wide>>(
         total = total + Wide::from(entry);
     }
     total
-}
-
-/// Sums `u8` or `u16` entries in `u32` chunks before widening to `u64`.
-fn total_narrow_counts<Entry: Copy>(column: &[Entry]) -> u64
-where
-    u32: From<Entry>,
-{
-    let mut total = 0_u64;
-    for chunk in column.chunks(COUNT_CHUNK) {
-        let mut partial = 0_u32;
-        for &entry in chunk {
-            partial += u32::from(entry);
-        }
-        total += u64::from(partial);
-    }
-    total
-}
-
-/// Sums `i32` entries in `i64` chunks before widening to `i128`.
-fn total_i32(column: &[i32]) -> i128 {
-    let mut total = 0_i128;
-    for chunk in column.chunks(SUM_CHUNK) {
-        let mut partial = 0_i64;
-        for &entry in chunk {
-            partial += i64::from(entry);
-        }
-        total += i128::from(partial);
-    }
-    total
-}
-
-/// Whether any entry in `column` is non-zero.
-fn has_nonzero<Entry: Copy + PartialEq + Default>(column: &[Entry]) -> bool {
-    let zero = Entry::default();
-    for &entry in column {
-        if entry != zero {
-            return true;
-        }
-    }
-    false
 }
 
 // `visit` is the caller's step per cell. Taking it as a closure puts the
@@ -328,35 +283,12 @@ impl Counts {
         }
     }
 
-    /// Each cell's count, in cell order.
-    #[cfg(test)]
-    pub(crate) fn iter(&self) -> CountsIter<'_> {
-        match self {
-            Counts::Zero(length) => CountsIter::Zero(*length),
-            Counts::U8(column) => CountsIter::U8(column.iter()),
-            Counts::U16(column) => CountsIter::U16(column.iter()),
-            Counts::U32(column) => CountsIter::U32(column.iter()),
-            Counts::U64(column) => CountsIter::U64(column.iter()),
-        }
-    }
-
-    /// Whether any cell's count is above zero.
-    pub(crate) fn any(&self) -> bool {
-        match self {
-            Counts::Zero(_) => false,
-            Counts::U8(column) => has_nonzero(column),
-            Counts::U16(column) => has_nonzero(column),
-            Counts::U32(column) => has_nonzero(column),
-            Counts::U64(column) => has_nonzero(column),
-        }
-    }
-
     /// Every cell's count added up.
     pub(crate) fn total(&self) -> u64 {
         match self {
             Counts::Zero(_) => 0,
-            Counts::U8(column) => total_narrow_counts(column),
-            Counts::U16(column) => total_narrow_counts(column),
+            Counts::U8(column) => total_of(column, 0),
+            Counts::U16(column) => total_of(column, 0),
             Counts::U32(column) => total_of(column, 0),
             Counts::U64(column) => total_of(column, 0),
         }
@@ -377,50 +309,6 @@ impl Counts {
             Counts::U32(column) => walk(column, beside, visit),
             Counts::U64(column) => walk(column, beside, visit),
         }
-    }
-}
-
-/// Each count of a column, in cell order.
-// Borrows the column, so reading it copies nothing.
-#[cfg(test)]
-pub(crate) enum CountsIter<'column> {
-    Zero(usize),
-    U8(std::slice::Iter<'column, u8>),
-    U16(std::slice::Iter<'column, u16>),
-    U32(std::slice::Iter<'column, u32>),
-    U64(std::slice::Iter<'column, u64>),
-}
-
-#[cfg(test)]
-impl Iterator for CountsIter<'_> {
-    type Item = u64;
-
-    fn next(&mut self) -> Option<u64> {
-        match self {
-            CountsIter::Zero(left) => {
-                if *left == 0 {
-                    return None;
-                }
-                *left -= 1;
-                Some(0)
-            }
-            CountsIter::U8(iter) => iter.next().copied().map(u64::from),
-            CountsIter::U16(iter) => iter.next().copied().map(u64::from),
-            CountsIter::U32(iter) => iter.next().copied().map(u64::from),
-            CountsIter::U64(iter) => iter.next().copied(),
-        }
-    }
-
-    // Exact, so a column copied into a list allocates once.
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = match self {
-            CountsIter::Zero(left) => *left,
-            CountsIter::U8(iter) => iter.len(),
-            CountsIter::U16(iter) => iter.len(),
-            CountsIter::U32(iter) => iter.len(),
-            CountsIter::U64(iter) => iter.len(),
-        };
-        (left, Some(left))
     }
 }
 
@@ -455,7 +343,6 @@ impl Sums {
     }
 
     /// Cells summed.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self {
             Sums::I32(column) => column.len(),
@@ -523,20 +410,11 @@ impl Sums {
         }
     }
 
-    /// Each cell's sum, in cell order.
-    #[cfg(test)]
-    pub(crate) fn iter(&self) -> SumsIter<'_> {
-        match self {
-            Sums::I32(column) => SumsIter::I32(column.iter()),
-            Sums::I64(column) => SumsIter::I64(column.iter()),
-            Sums::I128(column) => SumsIter::I128(column.iter()),
-        }
-    }
-
     /// Every cell's sum added up.
     pub(crate) fn total(&self) -> i128 {
         match self {
-            Sums::I32(column) => total_i32(column),
+            // A bucket has less than 2^32 cells, so an `i64` holds the sum.
+            Sums::I32(column) => total_of(column, 0_i64).into(),
             Sums::I64(column) => total_of(column, 0),
             Sums::I128(column) => total_of(column, 0),
         }
@@ -558,43 +436,13 @@ impl Sums {
     }
 }
 
-/// Each sum of a column, in cell order.
-// Borrows the column, so reading it copies nothing.
-#[cfg(test)]
-pub(crate) enum SumsIter<'column> {
-    I32(std::slice::Iter<'column, i32>),
-    I64(std::slice::Iter<'column, i64>),
-    I128(std::slice::Iter<'column, i128>),
-}
-
-#[cfg(test)]
-impl Iterator for SumsIter<'_> {
-    type Item = i128;
-
-    fn next(&mut self) -> Option<i128> {
-        match self {
-            SumsIter::I32(iter) => iter.next().copied().map(i128::from),
-            SumsIter::I64(iter) => iter.next().copied().map(i128::from),
-            SumsIter::I128(iter) => iter.next().copied(),
-        }
-    }
-
-    // Exact, so a column copied into a list allocates once.
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = match self {
-            SumsIter::I32(iter) => iter.len(),
-            SumsIter::I64(iter) => iter.len(),
-            SumsIter::I128(iter) => iter.len(),
-        };
-        (left, Some(left))
-    }
-}
-
 /// Sums of squares, one a cell, for a variance: as [`Sums`] while every
 /// sum fits an `i128`, then in 256 bits. A square of an `i64` is 2^126
 /// at most, so two at the least end of `bigint`, or three at the
 /// greatest, already pass an `i128`; below 2^64 rows a sum stays below
 /// 2^190.
+// Benchmark: six months of taxi trips, with one deviation, take 204 MiB,
+// against 244 with each sum in 256 bits.
 #[derive(Debug)]
 pub(crate) enum Squares {
     Narrow(Sums),
@@ -607,15 +455,7 @@ impl Squares {
         Squares::Narrow(Sums::with_room(cells))
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Squares::Narrow(sums) => sums.len(),
-            Squares::Wide(column) => column.len(),
-        }
-    }
-
-    /// The sum of squares of `cell`.
+    /// The sum of squares of `cell`, modulo 2^256.
     pub(crate) fn get(&self, cell: usize) -> U256 {
         match self {
             Squares::Narrow(sums) => wrapped(sums.get(cell)),
@@ -623,91 +463,44 @@ impl Squares {
         }
     }
 
-    /// Every cell's sum of squares added up, modulo 2^256.
-    pub(crate) fn total(&self) -> U256 {
+    /// Calls `visit` with each cell's place and its sum of squares.
+    // Benchmark: a deviation over 426,185 cells takes 0.55 ms with one
+    // match for the column, against 0.89 with one for each cell.
+    pub(crate) fn each(&self, mut visit: impl FnMut(usize, U256)) {
         match self {
-            // Up to 2^64 cells of an `i64` or less sum within an `i128`.
-            Squares::Narrow(Sums::I128(column)) => {
-                // Cells of an `i128` can sum past it, so each wraps first.
-                let mut sum = U256::ZERO;
-                for &square in column {
-                    sum = sum.wrapping_add(wrapped(square));
-                }
-                sum
-            }
-            Squares::Narrow(sums) => wrapped(sums.total()),
+            Squares::Narrow(Sums::I32(column)) => walk_squares(column, visit),
+            Squares::Narrow(Sums::I64(column)) => walk_squares(column, visit),
+            Squares::Narrow(Sums::I128(column)) => walk_squares(column, visit),
             Squares::Wide(column) => {
-                let mut sum = U256::ZERO;
-                for &square in column {
-                    sum = sum.wrapping_add(square);
-                }
-                sum
-            }
-        }
-    }
-
-    /// Calls `visit` with each cell's place, its entry of `beside` and its
-    /// sum of squares. One match for the column, not one for each cell.
-    pub(crate) fn each<Beside: Copy>(
-        &self,
-        beside: &[Beside],
-        mut visit: impl FnMut(usize, Beside, U256),
-    ) {
-        match self {
-            Squares::Narrow(Sums::I32(column)) => walk_squares(column, beside, visit),
-            Squares::Narrow(Sums::I64(column)) => walk_squares(column, beside, visit),
-            Squares::Narrow(Sums::I128(column)) => walk_squares(column, beside, visit),
-            Squares::Wide(column) => {
-                for (cell, (&square, &next)) in column.iter().zip(beside).enumerate() {
-                    visit(cell, next, square);
+                for (cell, &square) in column.iter().enumerate() {
+                    visit(cell, square);
                 }
             }
         }
     }
 
-    /// Adds `square` to the sum of `cell`, widening the column if it must.
-    pub(crate) fn add(&mut self, cell: usize, square: U256) {
-        if let Squares::Narrow(sums) = self {
-            if let Some(square) = narrow(square)
-                && sums.get(cell).checked_add(square).is_some()
-            {
-                sums.add(cell, square);
-                return;
-            }
-            self.widen();
-        }
-        let Squares::Wide(column) = self else {
-            unreachable!("widened above")
-        };
-        column[cell] = column[cell].wrapping_add(square);
-    }
-
-    /// Takes `square` out of the sum of `cell`, widening the column if it
-    /// must: a cell whose rows go out before they come in runs below zero.
-    pub(crate) fn sub(&mut self, cell: usize, square: U256) {
-        if let Squares::Narrow(sums) = self {
-            if let Some(square) = narrow(square)
-                && sums.get(cell).checked_sub(square).is_some()
-            {
-                sums.add(cell, -square);
-                return;
-            }
-            self.widen();
-        }
-        let Squares::Wide(column) = self else {
-            unreachable!("widened above")
-        };
-        column[cell] = column[cell].wrapping_sub(square);
-    }
-
-    /// Adds `square` to the sum of `cell`, or takes it out.
+    /// Adds `square` to the sum of `cell`, or takes it out, widening the
+    /// column if it must.
     pub(crate) fn shift(&mut self, cell: usize, square: U256, direction: Direction) {
-        match direction {
-            Direction::Add => self.add(cell, square),
-            Direction::Remove => self.sub(cell, square),
+        if let Squares::Narrow(sums) = self {
+            if let Some(change) = signed(square, direction)
+                && sums.get(cell).checked_add(change).is_some()
+            {
+                sums.add(cell, change);
+                return;
+            }
+            self.widen();
         }
+        let Squares::Wide(column) = self else {
+            unreachable!("widened above")
+        };
+        column[cell] = match direction {
+            Direction::Add => column[cell].wrapping_add(square),
+            Direction::Remove => column[cell].wrapping_sub(square),
+        };
     }
 
+    /// A new cell's sum, zero.
     pub(crate) fn push(&mut self) {
         match self {
             Squares::Narrow(sums) => sums.push(),
@@ -715,6 +508,7 @@ impl Squares {
         }
     }
 
+    /// Drops the sum of `cell`; the last cell's sum takes its place.
     pub(crate) fn swap_remove(&mut self, cell: usize) {
         match self {
             Squares::Narrow(sums) => sums.swap_remove(cell),
@@ -734,39 +528,16 @@ impl Squares {
         let Squares::Narrow(sums) = self else {
             return;
         };
-        let column = match sums {
-            Sums::I32(column) => wrap_slice(column),
-            Sums::I64(column) => wrap_slice(column),
-            Sums::I128(column) => wrap_slice(column),
-        };
+        let mut column = Vec::with_capacity(sums.len());
+        self.each(|_, square| column.push(square));
         *self = Squares::Wide(column);
     }
 }
 
-fn wrap_slice<Entry: Copy>(column: &[Entry]) -> Vec<U256>
-where
-    i128: From<Entry>,
-{
-    let mut out = Vec::with_capacity(column.len());
-    for &entry in column {
-        out.push(wrapped(i128::from(entry)));
-    }
-    out
-}
-
-/// `square` as an `i128`, if it fits one.
-fn narrow(square: U256) -> Option<i128> {
-    i128::try_from(square.to_u128()?).ok()
-}
-
 /// `visit` for each sum of a narrow column of squares, as 256 bits.
-fn walk_squares<Entry: Copy + Into<i128>, Beside: Copy>(
-    column: &[Entry],
-    beside: &[Beside],
-    mut visit: impl FnMut(usize, Beside, U256),
-) {
-    for (cell, (&sum, &next)) in column.iter().zip(beside).enumerate() {
-        visit(cell, next, wrapped(sum.into()));
+fn walk_squares<Entry: Copy + Into<i128>>(column: &[Entry], mut visit: impl FnMut(usize, U256)) {
+    for (cell, &sum) in column.iter().enumerate() {
+        visit(cell, wrapped(sum.into()));
     }
 }
 
@@ -779,6 +550,15 @@ fn wrapped(sum: i128) -> U256 {
         U256::ZERO.wrapping_sub(magnitude)
     } else {
         magnitude
+    }
+}
+
+/// `square`, or less than zero by it to take it out, if an `i128` holds it.
+fn signed(square: U256, direction: Direction) -> Option<i128> {
+    let square = i128::try_from(square.to_u128()?).ok()?;
+    match direction {
+        Direction::Add => Some(square),
+        Direction::Remove => Some(-square),
     }
 }
 
@@ -828,6 +608,16 @@ mod tests {
     }
 
     use crate::test_rng::Rng;
+
+    /// Each cell's count, in cell order.
+    fn counts_in(counts: &Counts) -> Vec<u64> {
+        (0..counts.len()).map(|cell| counts.get(cell)).collect()
+    }
+
+    /// Each cell's sum, in cell order.
+    fn sums_in(sums: &Sums) -> Vec<i128> {
+        (0..sums.len()).map(|cell| sums.get(cell)).collect()
+    }
 
     fn width(counts: &Counts) -> usize {
         match counts {
@@ -922,7 +712,7 @@ mod tests {
                 assert_eq!(counts.len(), list.len(), "{at}");
                 assert_eq!(width(&counts), width(&counts_of(&[widest])), "{at}");
                 if step % 97 == 0 {
-                    assert!(counts.iter().eq(list.iter().copied()), "{at}");
+                    assert_eq!(counts_in(&counts), list, "{at}");
                     assert_eq!(counts.total(), list.iter().sum::<u64>(), "{at}");
                     let beside: Vec<usize> = (0..list.len()).collect();
                     // A column of zeros is passed over whole.
@@ -933,7 +723,7 @@ mod tests {
                     };
                     assert_eq!(read(&counts, &beside), expected, "{at}");
                     let anew = counts_of(&list);
-                    assert!(anew.iter().eq(list.iter().copied()), "{at}");
+                    assert_eq!(counts_in(&anew), list, "{at}");
                     assert!(width(&anew) <= width(&counts), "{at}");
                 }
             }
@@ -958,7 +748,7 @@ mod tests {
             let mut counts = counts_of(&[0, 0, 0]);
             counts.set(1, count);
             assert_eq!(width(&counts), bytes, "{count} set");
-            assert!(counts.iter().eq([0, count, 0]), "{count} set");
+            assert_eq!(counts_in(&counts), [0, count, 0], "{count} set");
         }
     }
 
@@ -998,7 +788,7 @@ mod tests {
                     "{at}"
                 );
                 if step % 97 == 0 {
-                    assert!(sums.iter().eq(list.iter().copied()), "{at}");
+                    assert_eq!(sums_in(&sums), list, "{at}");
                     assert_eq!(sums.total(), list.iter().sum::<i128>(), "{at}");
                     let beside: Vec<usize> = (0..list.len()).collect();
                     for counts in [0, 9, 300, 70_000, 5_000_000_000] {
@@ -1014,7 +804,7 @@ mod tests {
                         });
                         assert_eq!(seen, every_cell(&list, counts), "{at}, beside {counts}");
                     }
-                    assert!(sums_of(&list).iter().eq(list.iter().copied()), "{at}");
+                    assert_eq!(sums_in(&sums_of(&list)), list, "{at}");
                 }
             }
         }
@@ -1052,91 +842,20 @@ mod tests {
                         };
                         let square = U256::product(root, root);
                         if draw < 7 {
-                            squares.add(cell, square);
+                            squares.shift(cell, square, Direction::Add);
                             list[cell] = list[cell].wrapping_add(square);
                         } else {
-                            squares.sub(cell, square);
+                            squares.shift(cell, square, Direction::Remove);
                             list[cell] = list[cell].wrapping_sub(square);
                         }
                     }
                 }
-                assert_eq!(squares.len(), list.len(), "{at}");
                 for (cell, &expected) in list.iter().enumerate() {
                     assert_eq!(squares.get(cell), expected, "{at}, cell {cell}");
                 }
             }
             assert!(matches!(squares, Squares::Wide(_)), "seed {seed} widened");
         }
-    }
-
-    /// `Squares::total` and `Squares::each` give what `get` gives for each
-    /// cell, in each column type: sums that pass an `i128` together, sums
-    /// below zero, and the 256-bit column.
-    #[test]
-    fn squares_total_and_each_match_get() {
-        let mut rng = Rng::new(3);
-        let mut small: Vec<i32> = Vec::new();
-        let mut mid: Vec<i64> = Vec::new();
-        let mut wide: Vec<i128> = vec![i128::MAX, i128::MAX, i128::MIN, 5, -3];
-        let mut huge: Vec<U256> = Vec::new();
-        for _ in 0..300 {
-            small.push(rng.below(1_000_000).cast_signed().try_into().unwrap_or(0) - 500_000);
-            mid.push(rng.next().cast_signed() >> rng.below(40));
-            wide.push(i128::from(rng.next().cast_signed()) * i128::from(rng.next()));
-            huge.push(U256::product(
-                u128::from(rng.next()),
-                u128::from(rng.next()),
-            ));
-        }
-        let columns = [
-            Squares::Narrow(Sums::I32(Vec::new())),
-            Squares::Narrow(Sums::I32(small)),
-            Squares::Narrow(Sums::I64(mid)),
-            Squares::Narrow(Sums::I128(wide)),
-            Squares::Wide(huge),
-        ];
-        for (index, squares) in columns.iter().enumerate() {
-            let mut total = U256::ZERO;
-            for cell in 0..squares.len() {
-                total = total.wrapping_add(squares.get(cell));
-            }
-            assert_eq!(squares.total(), total, "column {index}: total");
-            let beside: Vec<usize> = (0..squares.len()).map(|cell| cell * 7).collect();
-            let mut seen = 0;
-            squares.each(&beside, |cell, next, square| {
-                assert_eq!(cell, seen, "column {index}: in cell order");
-                assert_eq!(next, cell * 7, "column {index}: beside");
-                assert_eq!(square, squares.get(cell), "column {index}, cell {cell}");
-                seen += 1;
-            });
-            assert_eq!(seen, squares.len(), "column {index}: every cell");
-        }
-        // The two `i128` extremes alone sum past it, and the total stays exact.
-        let past = Squares::Narrow(Sums::I128(vec![i128::MAX, i128::MAX]));
-        assert_eq!(past.total(), U256::from(u128::MAX - 1));
-        let below = Squares::Narrow(Sums::I64(vec![-4, 1]));
-        assert_eq!(below.total(), U256::ZERO.wrapping_sub(U256::from(3_u128)));
-    }
-
-    /// Squares taken out of a cell that never held them run below the
-    /// least `i128`: the column widens and stays exact, as it does going
-    /// past the greatest, and a take that fits stays narrow.
-    #[test]
-    fn squares_taken_below_an_i128_widen() {
-        // Its square is just below 2^127, the most a narrow take holds.
-        let root: u128 = 13_000_000_000_000_000_000;
-        let square = U256::product(root, root);
-        let mut squares = Squares::with_room(0);
-        squares.push();
-        squares.sub(0, square);
-        assert!(matches!(squares, Squares::Narrow(_)));
-        assert_eq!(squares.get(0), U256::ZERO.wrapping_sub(square));
-        squares.sub(0, square);
-        assert!(matches!(squares, Squares::Wide(_)));
-        let twice = square.wrapping_add(square);
-        assert_eq!(squares.get(0), U256::ZERO.wrapping_sub(twice));
-        squares.add(0, twice);
-        assert_eq!(squares.get(0), U256::ZERO);
     }
 
     /// Sums at the ends of each width take that width and no more.
@@ -1157,7 +876,7 @@ mod tests {
             let mut sums = sums_of(&[1, 0, -1]);
             sums.add(1, sum);
             assert_eq!(sum_width(&sums), bytes, "{sum} added");
-            assert!(sums.iter().eq([1, sum, -1]), "{sum} added");
+            assert_eq!(sums_in(&sums), [1, sum, -1], "{sum} added");
         }
     }
 
@@ -1170,52 +889,5 @@ mod tests {
             assert!(column.capacity() <= column.len() + (column.len() / 8).max(4));
         }
         assert!(column.iter().copied().eq(0..10_000));
-    }
-
-    #[test]
-    fn chunked_totals_avoid_overflow_across_chunk_boundaries() {
-        let u8_len = COUNT_CHUNK + 300;
-        let u8_counts = Counts::U8(vec![u8::MAX; u8_len]);
-        assert_eq!(u8_counts.total(), u64::from(u8::MAX) * (u8_len as u64));
-
-        let u16_len = COUNT_CHUNK + 300;
-        let u16_counts = Counts::U16(vec![u16::MAX; u16_len]);
-        assert_eq!(u16_counts.total(), u64::from(u16::MAX) * (u16_len as u64));
-
-        let i32_len = SUM_CHUNK + 1_025;
-        let max_sums = Sums::I32(vec![i32::MAX; i32_len]);
-        assert_eq!(max_sums.total(), i128::from(i32::MAX) * (i32_len as i128));
-        let min_sums = Sums::I32(vec![i32::MIN; i32_len]);
-        assert_eq!(min_sums.total(), i128::from(i32::MIN) * (i32_len as i128));
-    }
-
-    #[test]
-    fn counts_any_and_all_widening_transitions_preserve_values() {
-        assert!(!Counts::Zero(3).any());
-        for wide in [1_u64, 300, 70_000, 5_000_000_000] {
-            let mut counts = Counts::Zero(3);
-            counts.set(1, wide);
-            assert!(counts.any(), "{wide}");
-            assert_eq!(counts.iter().size_hint(), (3, Some(3)));
-            counts.sub(1, wide);
-            assert!(!counts.any(), "{wide} zeroed");
-        }
-        // Exercise U8 -> U32, U8 -> U64, U16 -> U64 direct jumps and Sums I64 -> I128.
-        for target in [70_000_u64, 5_000_000_000] {
-            let mut from_u8 = counts_of(&[1, 2, 3]);
-            from_u8.set(1, target);
-            assert!(from_u8.iter().eq([1, target, 3]));
-        }
-        let mut from_u16 = counts_of(&[1, 300, 3]);
-        from_u16.set(2, 5_000_000_000);
-        assert!(from_u16.iter().eq([1, 300, 5_000_000_000]));
-
-        let mut sums = sums_of(&[1, i128::from(i32::MAX) + 5, -1]);
-        assert_eq!(sums.iter().size_hint(), (3, Some(3)));
-        sums.add(1, i128::from(i64::MAX));
-        assert!(
-            sums.iter()
-                .eq([1, i128::from(i32::MAX) + 5 + i128::from(i64::MAX), -1])
-        );
     }
 }

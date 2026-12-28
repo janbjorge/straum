@@ -48,18 +48,6 @@ fn same(left: &[u32], right: &[u32]) -> bool {
     true
 }
 
-/// The result of probing for a key in [`Index`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Probe {
-    /// Found an existing cell at this position.
-    Found(usize),
-    /// Not found; an empty slot ready to hold the key if the index does
-    /// not grow.
-    Empty(usize),
-    /// The index holds no slots yet.
-    Unallocated,
-}
-
 impl Index {
     fn home(&self, key: &[u32]) -> usize {
         // Pack pairs of codes into u64 so each multiply mixes two codes.
@@ -103,54 +91,32 @@ impl Index {
         self.slots.len()
     }
 
-    /// Probes for `key`, returning its cell position or the empty slot
-    /// where a new cell with `key` fits if the index does not grow.
-    pub(crate) fn find_slot(&self, key: &[u32], keys: Keys<'_>) -> Probe {
-        if self.slots.is_empty() {
-            return Probe::Unallocated;
-        }
-        let mut slot = self.home(key);
-        loop {
-            match self.slots[slot] {
-                EMPTY => return Probe::Empty(slot),
-                cell if same(keys.of(cell as usize), key) => return Probe::Found(cell as usize),
-                _ => slot = self.next(slot),
-            }
-        }
-    }
-
     /// The place of the cell with `key`, if any cell has it.
     pub(crate) fn get(&self, key: &[u32], keys: Keys<'_>) -> Option<usize> {
-        match self.find_slot(key, keys) {
-            Probe::Found(cell) => Some(cell),
-            Probe::Empty(_) | Probe::Unallocated => None,
+        if self.slots.is_empty() {
+            return None;
         }
-    }
-
-    /// Takes in the newest cell, the one at `cell`, whose key no other
-    /// holds. Uses `empty_slot` from a prior [`Index::find_slot`] probe
-    /// when the index does not grow.
-    pub(crate) fn place_at(&mut self, cell: usize, empty_slot: Option<usize>, keys: Keys<'_>) {
-        if (cell + 1) * 4 > self.slots.len() * 3 {
-            self.slots = vec![EMPTY; (self.slots.len() * 2).max(4)];
-            for held in 0..cell {
-                self.place(held, keys);
+        let mut slot = self.home(key);
+        while self.slots[slot] != EMPTY {
+            let cell = self.slots[slot] as usize;
+            if same(keys.of(cell), key) {
+                return Some(cell);
             }
-            self.place(cell, keys);
-            return;
+            slot = self.next(slot);
         }
-        if let Some(slot) = empty_slot {
-            self.slots[slot] =
-                u32::try_from(cell).expect("a bucket's cells are counted in four bytes");
-        } else {
-            self.place(cell, keys);
-        }
+        None
     }
 
     /// Takes in the newest cell, the one at `cell`, whose key no other
     /// holds.
     pub(crate) fn insert(&mut self, cell: usize, keys: Keys<'_>) {
-        self.place_at(cell, None, keys);
+        if (cell + 1) * 4 > self.slots.len() * 3 {
+            self.slots = vec![EMPTY; (self.slots.len() * 2).max(4)];
+            for held in 0..cell {
+                self.place(held, keys);
+            }
+        }
+        self.place(cell, keys);
     }
 
     fn place(&mut self, cell: usize, keys: Keys<'_>) {
@@ -298,63 +264,6 @@ mod tests {
             }
             // At most three quarters of the slots are taken.
             assert!(followed.held.len() * 4 <= followed.index.slots.len() * 3);
-        }
-    }
-
-    #[test]
-    fn with_room_zero_is_empty_and_find_slot_place_at_handles_multi_part_keys() {
-        let empty = Index::with_room(0);
-        assert_eq!(empty.slots(), 0);
-        let no_keys = Keys {
-            codes: &[],
-            codes_per_key: 1,
-        };
-        assert!(matches!(empty.find_slot(&[1], no_keys), Probe::Unallocated));
-
-        for codes_per_key in [1_usize, 2, 3, 4] {
-            let mut index = Index::with_room(0);
-            let mut codes = Vec::new();
-            let total = 40_u32;
-            for item in 0..total {
-                let mut key = Vec::with_capacity(codes_per_key);
-                for part in 0..codes_per_key {
-                    key.push(item * 7 + u32::try_from(part).expect("small part"));
-                }
-                let keys = Keys {
-                    codes: &codes,
-                    codes_per_key,
-                };
-                let hint = match index.find_slot(&key, keys) {
-                    Probe::Found(_) => panic!("fresh key was already present"),
-                    Probe::Empty(slot) => Some(slot),
-                    Probe::Unallocated => None,
-                };
-                let cell = item as usize;
-                codes.extend_from_slice(&key);
-                let keys = Keys {
-                    codes: &codes,
-                    codes_per_key,
-                };
-                index.place_at(cell, hint, keys);
-            }
-            let keys = Keys {
-                codes: &codes,
-                codes_per_key,
-            };
-            for item in 0..total {
-                let mut key = Vec::with_capacity(codes_per_key);
-                for part in 0..codes_per_key {
-                    key.push(item * 7 + u32::try_from(part).expect("small part"));
-                }
-                assert!(matches!(
-                    index.find_slot(&key, keys),
-                    Probe::Found(found) if found == item as usize
-                ));
-                assert_eq!(index.get(&key, keys), Some(item as usize));
-            }
-            let missing = vec![u32::MAX; codes_per_key];
-            assert!(matches!(index.find_slot(&missing, keys), Probe::Empty(_)));
-            assert_eq!(index.get(&missing, keys), None);
         }
     }
 }

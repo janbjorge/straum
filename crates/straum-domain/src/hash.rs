@@ -119,30 +119,6 @@ impl Hasher for Folded {
         self.write_u64(word as u64);
     }
 
-    fn write_i8(&mut self, byte: i8) {
-        self.write_u8(byte.cast_unsigned());
-    }
-
-    fn write_i16(&mut self, word: i16) {
-        self.write_u16(word.cast_unsigned());
-    }
-
-    fn write_i32(&mut self, word: i32) {
-        self.write_u32(word.cast_unsigned());
-    }
-
-    fn write_i64(&mut self, word: i64) {
-        self.write_u64(word.cast_unsigned());
-    }
-
-    fn write_i128(&mut self, word: i128) {
-        self.write_u128(word.cast_unsigned());
-    }
-
-    fn write_isize(&mut self, word: isize) {
-        self.write_usize(word.cast_unsigned());
-    }
-
     fn finish(&self) -> u64 {
         // A last round, so the low bits hashbrown buckets by mix in the
         // high ones.
@@ -154,89 +130,20 @@ impl Hasher for Folded {
 mod tests {
     use super::*;
 
-    fn hash_with<Item: Hash>(seeded: &Seeded, item: &Item) -> u64 {
-        seeded.hash_one(item)
-    }
-
+    /// Two keys that differ only in where one part ends, or in a zero at the
+    /// end, have their own hashes.
     #[test]
-    fn seeded_default_steps_distinct_seeds() {
-        let first = Seeded::default();
-        let second = Seeded::default();
-        let third = Seeded::default();
-        assert_ne!(first.0, second.0);
-        assert_ne!(second.0, third.0);
-        assert_eq!(second.0, first.0.wrapping_add(SEED_STEP));
-        assert_eq!(third.0, second.0.wrapping_add(SEED_STEP));
-    }
-
-    #[test]
-    fn folded_hashes_integers_strings_and_slices_deterministically() {
-        let seeded = Seeded(0x1234_5678_9abc_def0);
-        assert_eq!(hash_with(&seeded, &-7_i8), hash_with(&seeded, &-7_i8));
-        assert_ne!(hash_with(&seeded, &-7_i8), hash_with(&seeded, &7_i8));
-        assert_eq!(hash_with(&seeded, &-300_i16), hash_with(&seeded, &-300_i16));
-        assert_ne!(hash_with(&seeded, &1_i16), hash_with(&seeded, &2_i16));
-        assert_eq!(hash_with(&seeded, &-99_i32), hash_with(&seeded, &-99_i32));
-        assert_ne!(hash_with(&seeded, &99_i32), hash_with(&seeded, &-99_i32));
-        assert_eq!(hash_with(&seeded, &i64::MIN), hash_with(&seeded, &i64::MIN));
-        assert_ne!(hash_with(&seeded, &i64::MIN), hash_with(&seeded, &i64::MAX));
-        assert_eq!(
-            hash_with(&seeded, &i128::MIN),
-            hash_with(&seeded, &i128::MIN)
-        );
-        assert_ne!(
-            hash_with(&seeded, &1_i128),
-            hash_with(&seeded, &(1_i128 << 64))
-        );
-        assert_eq!(hash_with(&seeded, &-5_isize), hash_with(&seeded, &-5_isize));
-        assert_ne!(hash_with(&seeded, &-5_isize), hash_with(&seeded, &5_isize));
-        assert_eq!(hash_with(&seeded, &42_u16), hash_with(&seeded, &42_u16));
-        assert_ne!(hash_with(&seeded, &42_u16), hash_with(&seeded, &43_u16));
-        assert_eq!(
-            hash_with(&seeded, &u128::MAX),
-            hash_with(&seeded, &u128::MAX)
-        );
-        assert_ne!(
-            hash_with(&seeded, &1_u128),
-            hash_with(&seeded, &(1_u128 << 64))
-        );
-    }
-
-    #[test]
-    fn folded_separates_aligned_unaligned_slices_and_strings() {
+    fn keys_that_are_almost_alike_hash_apart() {
         let seeded = Seeded(0xfeed_face_cafe_beef);
-        let aligned: &[u8] = b"12345678";
-        let unaligned: &[u8] = b"123456789";
-        let empty: &[u8] = b"";
-        let zeroes: &[u8] = b"\0\0\0\0\0\0\0\0";
+        assert_eq!(seeded.hash_one("12345678a"), seeded.hash_one("12345678a"));
+        assert_ne!(seeded.hash_one("a"), seeded.hash_one("a\0"));
+        assert_ne!(seeded.hash_one(("ab", "c")), seeded.hash_one(("a", "bc")));
+        assert_ne!(seeded.hash_one(1_u128), seeded.hash_one(1_u128 << 64));
+        assert_ne!(seeded.hash_one(-7_i64), seeded.hash_one(7_i64));
+    }
 
-        let mut direct_aligned = seeded.build_hasher();
-        direct_aligned.write(aligned);
-        let mut direct_empty = seeded.build_hasher();
-        direct_empty.write(empty);
-        let mut direct_zeroes = seeded.build_hasher();
-        direct_zeroes.write(zeroes);
-        let mut direct_a = seeded.build_hasher();
-        direct_a.write(b"a");
-        let mut direct_a_nul = seeded.build_hasher();
-        direct_a_nul.write(b"a\0");
-
-        assert_ne!(direct_empty.finish(), direct_zeroes.finish());
-        assert_ne!(direct_a.finish(), direct_a_nul.finish());
-        assert_ne!(hash_with(&seeded, &aligned), hash_with(&seeded, &unaligned));
-
-        assert_ne!(
-            hash_with(&seeded, &("ab", "c")),
-            hash_with(&seeded, &("a", "bc"))
-        );
-        assert_ne!(hash_with(&seeded, &"a"), hash_with(&seeded, &"a\0"));
-        assert_ne!(
-            hash_with(&seeded, &("12345678", "")),
-            hash_with(&seeded, &("", "12345678"))
-        );
-        assert_eq!(
-            hash_with(&seeded, &"1234567890abcdef"),
-            hash_with(&seeded, &"1234567890abcdef")
-        );
+    #[test]
+    fn each_map_has_its_own_seed() {
+        assert_ne!(Seeded::default().0, Seeded::default().0);
     }
 }

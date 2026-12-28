@@ -25,7 +25,6 @@ use bound::Bound;
 
 const CHECKED: &str = "checked by Spec::new or Spec::check";
 const IN_SPEC: &str = "the table is in the spec";
-const POURED: &str = "a bound cell takes any cell of its fact";
 
 /// A position among the spec's facts, and so among the store's rollups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

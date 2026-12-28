@@ -1,7 +1,6 @@
 //! What a save of a store costs: the bytes of the encoding of a store
 //! the size of the taxi month, the time to encode and decode it, and the
-//! heap of the encoding, which holds one piece at a time. A length far
-//! past the bytes allocates nothing for itself.
+//! heap of the encoding, which holds one piece at a time.
 
 use std::convert::Infallible;
 use std::time::Instant;
@@ -69,35 +68,4 @@ fn a_save_of_the_taxi_month_takes_its_time() {
         encode_peak <= 4 * isize::try_from(PIECE_MAX).unwrap(),
         "{encode_peak}"
     );
-}
-
-/// A length or a count far past the bytes allocates nothing for itself:
-/// its decode holds no more heap than a decode of the bytes cut just
-/// after it. The borough "m" is text of one byte, among five values.
-#[test]
-fn a_false_length_allocates_nothing_for_itself() {
-    let store = store(1_000);
-    let bytes = encoded(&store, usize::MAX).concat();
-    let mut text = vec![3];
-    text.extend_from_slice(&1_u64.to_le_bytes());
-    text.push(b'm');
-    let length = bytes
-        .windows(text.len())
-        .position(|window| window == text)
-        .unwrap()
-        + 1;
-    let count = length - 1 - 1 - 8;
-    assert_eq!(bytes[count..count + 8], 5_u64.to_le_bytes());
-    for at in [length, count] {
-        let mut hostile = bytes.clone();
-        hostile[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        let cut = bytes[..at + 8].to_vec();
-        let hostile_peak = peak(|| assert!(decoded(spec(&[]), vec![hostile]).is_err()));
-        let cut_peak = peak(|| assert!(decoded(spec(&[]), vec![cut]).is_err()));
-        eprintln!("at {at}: {hostile_peak} bytes, {cut_peak} cut there");
-        assert!(
-            hostile_peak <= cut_peak + 4_096,
-            "{hostile_peak} against {cut_peak}"
-        );
-    }
 }

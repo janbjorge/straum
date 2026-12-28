@@ -82,17 +82,7 @@ impl Fraction {
     }
 
     /// The f64 nearest the fraction, as PostgreSQL reads its text.
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_wrap,
-        reason = "the units are below 2^53 and the places at most 22 there"
-    )]
     pub(crate) fn to_f64(self) -> f64 {
-        // Below 2^53 the units are exact in f64, and so is 10^22 at most.
-        // The quotient then rounds once, as the parse of the text does.
-        if self.units < 1 << 53 && self.places <= 22 {
-            return self.units as f64 / 10f64.powi(self.places as i32);
-        }
         format!("{}e-{}", self.units, self.places)
             .parse()
             .expect("digits and an exponent parse as f64")
@@ -111,49 +101,6 @@ impl Fraction {
 )]
 pub(crate) fn rank_of(fraction: f64, total: u64) -> u64 {
     ((fraction * total as f64).ceil() as u64).clamp(1, total)
-}
-
-#[cfg(test)]
-mod fraction_tests {
-    use super::Fraction;
-    use crate::test_rng::Rng;
-
-    fn parsed(units: u64, places: u32) -> f64 {
-        format!("{units}e-{places}").parse().unwrap()
-    }
-
-    /// Each fraction of 22 places at most and units below 2^53 divides to
-    /// the f64 its text parses to, bit for bit.
-    #[test]
-    fn a_fraction_divides_to_the_f64_its_text_parses_to() {
-        let mut rng = Rng::new(3);
-        for places in 0..=22 {
-            let most = 10u64.saturating_pow(places).min((1 << 53) - 1);
-            let mut units: Vec<u64> = (0..=most.min(10_000)).collect();
-            for _ in 0..20_000 {
-                units.push(rng.below(most + 1));
-            }
-            units.push(most);
-            for units in units {
-                let fraction = Fraction { units, places };
-                let (divided, text) = (fraction.to_f64(), parsed(units, places));
-                assert_eq!(divided.to_bits(), text.to_bits(), "{units}e-{places}");
-            }
-        }
-    }
-
-    /// A fraction of 17 digits has units past 2^53, so it reads its text.
-    /// A division would round twice and miss the nearest f64.
-    #[test]
-    fn a_fraction_of_17_digits_reads_its_text() {
-        const UNITS: u64 = 47_389_477_056_079_149;
-        let fraction = Fraction::new(UNITS, 17).unwrap();
-        let text = parsed(UNITS, 17);
-        assert_eq!(fraction.to_f64().to_bits(), text.to_bits());
-        #[expect(clippy::cast_precision_loss, reason = "the loss is the point")]
-        let divided = UNITS as f64 / 1e17;
-        assert_ne!(divided.to_bits(), text.to_bits());
-    }
 }
 
 impl Aggregate {
@@ -318,7 +265,7 @@ fn merge_squares(squares: &mut [U256], at: usize, cell_squares: Option<&Squares>
     if squares.is_empty() {
         return;
     }
-    squares[at] = squares[at].wrapping_add(cell_squares.total());
+    cell_squares.each(|_, square| squares[at] = squares[at].wrapping_add(square));
 }
 
 /// Bits in one group's boolean partial: bit 0 is a true seen, bit 1 a false.
@@ -394,10 +341,10 @@ fn merge_bool_cell(flag: &mut u8, cell: usize, cell_trues: &Counts, cell_falses:
 
 /// Marks true/false bits in `flag` for all cells of one bucket.
 fn merge_bools_into(flag: &mut u8, cell_trues: &Counts, cell_falses: &Counts) {
-    if *flag & SEEN_TRUE == 0 && cell_trues.any() {
+    if *flag & SEEN_TRUE == 0 && cell_trues.total() > 0 {
         *flag |= SEEN_TRUE;
     }
-    if *flag & SEEN_FALSE == 0 && cell_falses.any() {
+    if *flag & SEEN_FALSE == 0 && cell_falses.total() > 0 {
         *flag |= SEEN_FALSE;
     }
 }
@@ -609,8 +556,8 @@ impl<'s> Partials<'s> {
                 if let Some(cell_squares) = cell_squares
                     && !squares.is_empty()
                 {
-                    cell_squares.each(groups, |cell, group, square| {
-                        let at = lane(cell, group);
+                    cell_squares.each(|cell, square| {
+                        let at = lane(cell, groups[cell]);
                         squares[at] = squares[at].wrapping_add(square);
                     });
                 }
@@ -956,6 +903,7 @@ impl Partials<'_> {
 mod tests {
     use super::*;
     use crate::column::{Counts, Squares, Sums};
+    use crate::direction::Direction;
     use crate::rollup::{DistinctCells, State};
     use crate::value_counts::ValueCounts;
 
@@ -975,7 +923,7 @@ mod tests {
             if let Some(sq) = &mut squares {
                 sq.push();
                 let mag = u128::from(value.unsigned_abs());
-                sq.add(cell, U256::product(mag, mag));
+                sq.shift(cell, U256::product(mag, mag), Direction::Add);
             }
         }
         State::Sum {

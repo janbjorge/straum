@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::{mem, panic, thread};
+use std::{mem, thread};
 
 use crate::aggregate::{Aggregate, Reads};
 use crate::codes::{Codes, worth_recoding};
@@ -29,7 +29,7 @@ mod tests;
 pub(crate) use cells::Cells;
 pub(crate) use distinct::{DistinctCells, ONE_KIND};
 pub use level::KeptFrom;
-use level::{CodedRows, Horizon, Level, MoveCell, Shift};
+use level::{CodedRows, Horizon, Level, Shift};
 pub use row_error::RowError;
 pub(crate) use row_error::{arity, split_rows};
 pub(crate) use state::{State, StateKind};
@@ -493,35 +493,28 @@ impl Rollup {
         Ok(())
     }
 
-    /// Moves one keyed cell's aggregates into or out of the bound cell
-    /// `key` names, in `bucket` at its level only: `count` rows and entry `source_cell`
-    /// of `source`, the keyed cell's states at that same level. A keyed
-    /// cell at a wider level already merges its rows over the wider
+    /// Moves cell `source_cell` of `source`, a keyed bucket of the same
+    /// width, into the bound cell of `key` in `bucket`, or back out of it.
+    /// A keyed cell at a wider level already merges its rows over the wider
     /// bucket, so each level moves its own cells.
     pub(crate) fn adjust(
         &mut self,
         bucket: LevelBucket,
         key: &[u32],
-        count: u64,
-        source: &[State],
+        source: &Cells,
         source_cell: usize,
         direction: Direction,
-    ) -> Result<(), RowError> {
-        let LevelBucket { level, start } = bucket;
-        let time = match start {
-            Some(start) => Datum::Int(start),
-            None => Datum::Null,
-        };
-        let move_cell = MoveCell {
+    ) {
+        let level = &mut self.levels[bucket.level.0];
+        let shift = level.adjust(
+            bucket.start,
             key,
-            count,
             source,
             source_cell,
             direction,
-        };
-        let shift = self.levels[level.0].adjust(&self.inputs, &time, move_cell)?;
-        count_shift(&mut self.level_cells[level.0], shift);
-        Ok(())
+            &self.inputs,
+        );
+        count_shift(&mut self.level_cells[bucket.level.0], shift);
     }
 
     /// Drops the codes no cell holds any more from each part where they
@@ -723,40 +716,22 @@ fn count_shift(cells: &mut usize, shift: Shift) {
     }
 }
 
-/// Minimum rows in a batch before adding wider levels on separate threads.
-const THREAD_MIN_ROWS: usize = 1_024;
-
 /// Adds a load's rows at every level, each wider level on a thread of
-/// its own for large batches, and counts each level's new cells into
-/// `level_cells`.
+/// its own, and counts each level's new cells into `level_cells`.
 fn add_on_threads(
     levels: &mut [Level],
     coded: CodedRows<'_>,
     inputs: &[Input],
     level_cells: &mut [usize],
 ) {
-    let row_count = coded.rows.len() / coded.row_width;
     let (date_bin, wider) = levels.split_first_mut().expect("a rollup has its width");
     let (date_bin_cells, wider_cells) = level_cells.split_first_mut().expect("one count per level");
-    if row_count < THREAD_MIN_ROWS || wider.is_empty() {
-        *date_bin_cells += date_bin.add_coded(coded, inputs);
-        for (level, cells) in wider.iter_mut().zip(wider_cells) {
-            *cells += level.add_coded(coded, inputs);
-        }
-        return;
-    }
     // `thread::scope` and `spawn` take closures: a scoped thread may
     // borrow the rows, and the scope waits for every thread it spawned.
     thread::scope(|scope| {
-        let mut threads = Vec::with_capacity(wider.len());
         for (level, cells) in wider.iter_mut().zip(wider_cells) {
-            threads.push(scope.spawn(move || *cells += level.add_coded(coded, inputs)));
+            scope.spawn(move || *cells += level.add_coded(coded, inputs));
         }
         *date_bin_cells += date_bin.add_coded(coded, inputs);
-        for thread in threads {
-            if let Err(payload) = thread.join() {
-                panic::resume_unwind(payload);
-            }
-        }
     });
 }

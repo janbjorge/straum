@@ -42,8 +42,8 @@ The reader does not compare the fields: the start check of ADR-0027 does.
 | Format fingerprint | 96 | 8 (u64) |
 | Snapshot time, in Unix seconds | 104 | 8 (u64) |
 
-The first save frame starts at byte 112. The writer ends each save frame
-where the caller tells it, for example at a record. The length 0 comes
+The first save frame starts at byte 112. The caller of the writer
+decides where each save frame ends. The length 0 comes
 after the last save frame, and no byte follows the check.
 
 The check covers the header and each save frame, one part after the other.
@@ -61,8 +61,9 @@ version is unsupported, not damaged. It never allocates more than 4 MiB
 for a length, and it holds one save frame at a time.
 
 A start reads the file whole and compares the check before it uses the
-header. Then it reads the save frames again for the decode. The encoding
-of the store has its own check, so the second read is checked too.
+header. Then it reads the save frames again for the decode. The second
+read has no check: Straum does not find a disk that gives other bytes the
+second time.
 
 A save takes a lock file with `File::try_lock`. Then it writes a temp
 file, `straum-save-new.tmp`, and it calls `sync_data` after each 64 MiB.
@@ -112,8 +113,10 @@ Straum does not take these alternatives:
   about 256 MiB (pitfall 1). The check has 64 bits.
 - A CRC-32C for each save frame: the reader must then also find a lost or
   moved save frame, with a seed and a list.
-- No check of the file, only the check in the encoding of the store: it
-  does not cover the header.
+- A second check in the encoding of the store, and a test of each value in
+  its decode. Until 2026-12-27 Straum had both. They found nothing that
+  the check of the file does not find, except a fault of the disk between
+  the two reads.
 - A decode with the file in place: a decode that crashes would then crash
   each start (ADR-0027).
 - No lock: two processes would then write the same temp file and move the
@@ -130,19 +133,17 @@ the keyed cells of each fact, then the column types, the codes and the
 rows of each dim. It does not hold the bound cells. `Store::decode`
 pours the keyed cells into them, as a dim truncate does.
 
-`Store::encode` gives the bytes in pieces of at most `piece_max` bytes.
-Each piece ends where a record ends, so the caller can give each piece
-to `FileWriter::write_frame` with `piece_max` set to `FRAME_MAX`. A long
-text or a long list continues in the next records. `Store::decode` takes
-the pieces in the same order. A record that continues past the end of
-its piece is an error.
+`Store::encode` gives the bytes in pieces of 1 to `piece_max` bytes. The
+caller gives each piece to `FileWriter::write_frame`, with `piece_max` set
+to `FRAME_MAX`. `Store::decode` takes the pieces in the same order. A
+value can start in one piece and end in the next.
 
 Each integer is little-endian and has a fixed width. The encoding sorts
 each hash map, so one state gives one byte string. This is the layout,
 in order:
 
 ```text
-store   header, each fact, each dim, check
+store   header, each fact, each dim
 header  facts u64, dims u64
 fact    types, shape, the codes of each key part, each level
 types   count u64, then for each column a tag u8, and a scale u32
@@ -150,17 +151,16 @@ types   count u64, then for each column a tag u8, and a scale u32
 shape   columns u64, key parts u64, inputs u64, a kind u8 for each
         input, levels u64, then for each level the width u32 and a
         horizon flag u8, and the horizon i64 when it is set
-codes   count u64, then each value in its own record
+codes   count u64, then each value
 level   buckets u64, then each bucket in time order
 bucket  a time flag u8 and the start i64, cells u64, a flag u8 for
-        each count of distinct values, then each cell in its own record
+        each count of distinct values, then each cell
 cell    a code u32 for each key part, rows u64, an entry for each state
 dim     types, key columns u64, attributes u64, the codes of each
         attribute, keys u64, then for each key in ascending order: the
         key values, rows u64, a code u32 for each attribute of each row
 value   a tag u8, then nothing (null), a u8 (bool), an i64 (int),
         length u64 and UTF-8 (text), an i32 (date) or 16 bytes (uuid)
-check   u64
 ```
 
 | State | Entry of a cell |
@@ -171,47 +171,30 @@ check   u64
 | `Distinct` of values | Count u64, then each value and its count u64, sorted |
 | `Bools` | Trues u64, falses u64 |
 
-The check is the last 8 bytes. It reads the bytes before it in blocks of
-64 bytes, and pads the last block with zeros. Word `i` of 8 bytes in
-each block goes to lane `i` of 8 lanes. Each lane mixes its words as
-splitmix64 mixes its state. Then one state mixes each lane in order, and
-then the length in bytes. Each step is a bijection, so a change in one
-word always changes the check. The lanes do not wait for each other, so
-one thread computes the check fast.
+`Store::decode` compares the types and the shape with the spec. Bytes that
+end early, continue after the store or have an unknown tag are a
+`DecodeError::Invalid`, and the caller loads in full.
 
-`Store::decode` checks each value before it uses it. It never allocates
-from a length or a count before the bytes are there. A code must be one
-that its column gave. A code that a narrow level holds must be a code
-of the widest level too. A count of values or nulls must not be more
-than the rows of its cell. Keys, values and bucket starts must be in
-ascending order, and a bucket must be on an edge of its width. A shape
-of other views is an error too. Each error is a `DecodeError::Invalid`
-with the byte and the `Problem`. Then the caller loads in full.
+`Store::decode` does not look for a wrong value, such as a code that no
+column gave. The check of the file finds damage before the decode. Only
+a person who can write the volume can make a file that has a correct check
+and a wrong value. Such a file can give wrong answers or stop the decode.
 
-`Store::decode` does not check that the levels of a fact agree. A file
-with a daily cell that is not the sum of its hourly cells decodes, and
-its asks disagree. Damage on disk does not make such a file, because the
-check of the file and the check of the encoding find it. Only a person who can
-write the volume can make it. A check would cost a rebuild of each
-wider level, and decode stays fast without it.
-
-`Store::FORMAT_FINGERPRINT` is the check of the encoding of the golden
+`Store::FORMAT_FINGERPRINT` is an FNV-1a hash of the encoding of the golden
 store in `crates/straum-domain/src/store/save/tests.rs`. The binary
 writes it in the format fingerprint of the header. A change of the encoding
-changes the check of the golden store, so the test
-`the_fingerprint_is_the_check_of_the_golden_store` fails.
+changes the hash, so the test
+`the_fingerprint_is_the_hash_of_the_golden_store` fails.
 
 To change the encoding, do these steps in one commit:
 
 1. Change the encode and the decode of the part together:
    `encoding.rs`, `codes.rs`, `projection.rs`, `rollup/save.rs` or
    `store/save.rs`.
-2. Add a test for each new check of the decode, with a broken value
-   that the decode refuses.
-3. Run `just test straum-domain`. The fingerprint test fails and gives
+2. Run `just test straum-domain`. The fingerprint test fails and gives
    the new value.
-4. Set `FORMAT_FINGERPRINT` to that value.
-5. Change this layout.
+3. Set `FORMAT_FINGERPRINT` to that value.
+4. Change this layout.
 
 To change the layout of the file, do these steps in one commit:
 

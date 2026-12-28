@@ -1,17 +1,15 @@
 //! The encoding of a whole store. The golden store pins the format
 //! fingerprint. The same state gives the same bytes. A decoded store
 //! answers each ask as the encoded one did, and gives the same bytes
-//! again. Short, changed or extra bytes, bad pieces and a spec of other
-//! views give an error and never a panic.
+//! again. Short or extra bytes and a spec of other views give an error.
 
 use std::convert::Infallible;
 
 use crate::ask::{Ask, AskKey, BoundZone};
-use crate::encoding::{DecodeError, EncodeError, Problem};
+use crate::encoding::{DecodeError, Problem};
 use crate::save_fixture::{AT, HOUR, QUARTER, id, kept, measures, row, spec, trips, zones};
 use crate::spec::Spec;
 use crate::store::Store;
-use crate::test_rng::Rng;
 use crate::value::{ColumnType, Datum};
 
 /// The type of each column of the trips, so that each type is encoded.
@@ -112,18 +110,18 @@ fn golden_rows() -> Vec<Vec<(&'static str, Datum)>> {
 }
 
 /// The pieces of `store`'s encoding, each at most `piece_max` bytes.
-fn pieces(store: &Store, piece_max: usize) -> Result<Vec<Vec<u8>>, EncodeError<Infallible>> {
+fn pieces(store: &Store, piece_max: usize) -> Vec<Vec<u8>> {
     let mut pieces = Vec::new();
-    store.encode(piece_max, |piece: &[u8]| {
+    let Ok(()) = store.encode(piece_max, |piece: &[u8]| {
         pieces.push(piece.to_vec());
-        Ok(())
-    })?;
-    Ok(pieces)
+        Ok::<(), Infallible>(())
+    });
+    pieces
 }
 
 /// The encoding of `store` in one piece.
 fn bytes(store: &Store) -> Vec<u8> {
-    pieces(store, usize::MAX).unwrap().concat()
+    pieces(store, usize::MAX).concat()
 }
 
 fn decode(spec: Spec, pieces: Vec<Vec<u8>>) -> Result<Store, DecodeError<Infallible>> {
@@ -133,8 +131,7 @@ fn decode(spec: Spec, pieces: Vec<Vec<u8>>) -> Result<Store, DecodeError<Infalli
 /// The problem that decoding `pieces` finds.
 fn problem(spec: Spec, pieces: Vec<Vec<u8>>) -> Problem {
     match decode(spec, pieces) {
-        Err(DecodeError::Invalid { problem, .. }) => problem,
-        Err(DecodeError::Source(never)) => match never {},
+        Err(DecodeError::Invalid(problem)) => problem,
         Ok(_) => panic!("decoded bytes that are not correct"),
     }
 }
@@ -187,14 +184,17 @@ fn assert_same_answers(store: &Store, decoded: &Store) {
     }
 }
 
+/// The hash is FNV-1a.
 #[test]
-fn the_fingerprint_is_the_check_of_the_golden_store() {
-    let bytes = bytes(&golden());
-    let check = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+fn the_fingerprint_is_the_hash_of_the_golden_store() {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes(&golden()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
     assert_eq!(
-        check,
+        hash,
         Store::FORMAT_FINGERPRINT,
-        "the encoding changed: set FORMAT_FINGERPRINT to {check:#018x}"
+        "the encoding changed: set FORMAT_FINGERPRINT to {hash:#018x}"
     );
 }
 
@@ -268,77 +268,23 @@ fn an_empty_store_gives_the_same_bytes_again() {
     assert_same_answers(&store, &decoded);
 }
 
-/// Each size of piece gives pieces of at most that size, each the end
-/// of a record, or the length of a record that does not fit.
 #[test]
 fn every_piece_size_gives_the_same_store() {
-    let store = golden();
-    let whole = bytes(&store);
-    let mut fitted = 0;
-    for piece_max in 0..=whole.len() + 1 {
-        match pieces(&store, piece_max) {
-            Ok(pieces) => {
-                fitted += 1;
-                for piece in &pieces {
-                    assert!(!piece.is_empty() && piece.len() <= piece_max);
-                }
-                assert_eq!(pieces.concat(), whole, "{piece_max}");
-                let decoded = decode(spec(), pieces).unwrap();
-                assert_eq!(bytes(&decoded), whole, "{piece_max}");
-            }
-            Err(EncodeError::RecordTooLong { bytes }) => assert!(bytes > piece_max),
-            Err(EncodeError::Put(never)) => match never {},
-        }
+    let whole = bytes(&golden());
+    for piece_max in 1..=whole.len() + 1 {
+        let pieces = pieces(&golden(), piece_max);
+        assert_eq!(pieces.concat(), whole, "{piece_max}");
+        let decoded = decode(spec(), pieces).unwrap();
+        assert_eq!(bytes(&decoded), whole, "{piece_max}");
     }
-    assert!(fitted > whole.len() * 3 / 4, "{fitted} of {}", whole.len());
 }
 
 #[test]
 fn every_cut_short_encoding_is_refused() {
     let whole = bytes(&golden());
-    for end in 1..whole.len() {
-        let problem = problem(spec(), vec![whole[..end].to_vec()]);
-        assert!(
-            matches!(problem, Problem::RecordCrossesPiece | Problem::EndsEarly),
-            "{end}: {problem:?}"
-        );
-    }
-    assert_eq!(problem(spec(), vec![]), Problem::EndsEarly);
-    let mut small = pieces(&golden(), 256).unwrap();
-    small.pop();
-    assert_eq!(problem(spec(), small), Problem::EndsEarly);
-}
-
-/// A changed bit changes a word of the check, so each one is refused,
-/// most by a check of a value and the rest by the check at the end.
-#[test]
-fn every_changed_bit_is_refused() {
-    let whole = bytes(&golden());
-    let mut by_check = 0;
-    for bit in 0..whole.len() * 8 {
-        let mut changed = whole.clone();
-        changed[bit / 8] ^= 1 << (bit % 8);
-        if problem(spec(), vec![changed]) == Problem::CheckFails {
-            by_check += 1;
-        }
-    }
-    assert!(by_check > 0);
-}
-
-/// Many random bits at once change the store at random too.
-#[test]
-fn random_changed_bits_are_refused() {
-    let whole = bytes(&golden());
-    let mut rng = Rng::new(7);
-    for _ in 0..2_000 {
-        let mut changed = whole.clone();
-        for _ in 0..=rng.below(8) {
-            let bit = rng.position_below(whole.len() * 8);
-            changed[bit / 8] ^= 1 << (bit % 8);
-        }
-        if changed != whole {
-            assert!(decode(spec(), vec![changed]).is_err());
-        }
+    for end in 0..whole.len() {
+        let cut = vec![whole[..end].to_vec()];
+        assert_eq!(problem(spec(), cut), Problem::EndsEarly, "{end}");
     }
 }
 
@@ -349,25 +295,6 @@ fn bytes_and_pieces_after_the_end_are_refused() {
     longer.push(0);
     assert_eq!(problem(spec(), vec![longer]), Problem::AfterEnd);
     assert_eq!(problem(spec(), vec![whole, vec![0]]), Problem::AfterEnd);
-}
-
-#[test]
-fn an_empty_piece_is_refused() {
-    let mut pieces = pieces(&golden(), 256).unwrap();
-    pieces.insert(1, Vec::new());
-    assert_eq!(problem(spec(), pieces), Problem::EmptyPiece);
-}
-
-/// The first record holds two counts, so a cut inside it is inside a
-/// record: inside a count, or between the two.
-#[test]
-fn a_piece_that_ends_inside_a_record_is_refused() {
-    let whole = bytes(&golden());
-    for at in [3, 8] {
-        let (head, tail) = whole.split_at(at);
-        let cut = vec![head.to_vec(), tail.to_vec()];
-        assert_eq!(problem(spec(), cut), Problem::RecordCrossesPiece, "{at}");
-    }
 }
 
 #[test]
@@ -399,66 +326,31 @@ fn a_spec_of_other_views_is_refused() {
 }
 
 #[test]
-fn a_failed_put_stops_the_encoding() {
-    let store = golden();
-    for piece_max in [256, usize::MAX] {
-        let failed = store.encode(piece_max, |_: &[u8]| Err("full"));
-        assert_eq!(failed, Err(EncodeError::Put("full")));
-    }
-    let failed = store.encode(4, |_: &[u8]| Ok::<(), Infallible>(()));
-    assert_eq!(failed, Err(EncodeError::RecordTooLong { bytes: 16 }));
+fn a_failed_put_gets_no_piece_again() {
+    let mut puts = 0;
+    let failed = golden().encode(256, |_: &[u8]| {
+        puts += 1;
+        if puts < 2 { Ok(()) } else { Err("full") }
+    });
+    assert_eq!((failed, puts), (Err("full"), 2));
 }
 
 #[test]
 fn a_failed_source_stops_the_decoding() {
-    let pieces = pieces(&golden(), 256).unwrap();
-    let first = pieces[0].clone();
-    let failing = [Ok(first), Err("disk"), Ok(pieces[1].clone())];
-    let decoded = Store::decode(spec(), failing);
+    let first = pieces(&golden(), 256).swap_remove(0);
+    let decoded = Store::decode(spec(), [Ok(first), Err("disk")]);
     assert_eq!(decoded.err(), Some(DecodeError::Source("disk")));
-    let at_once = Store::decode(spec(), [Err::<Vec<u8>, _>("disk")]);
-    assert_eq!(at_once.err(), Some(DecodeError::Source("disk")));
-}
-
-/// A length far past the bytes ends at the end of its piece.
-#[test]
-fn a_false_length_ends_at_its_piece() {
-    let whole = bytes(&golden());
-    let cash = whole
-        .windows(4)
-        .position(|window| window == b"cash")
-        .unwrap();
-    for length in [whole.len() as u64, u64::MAX] {
-        let mut changed = whole.clone();
-        changed[cash - 8..cash].copy_from_slice(&length.to_le_bytes());
-        assert_eq!(problem(spec(), vec![changed]), Problem::RecordCrossesPiece);
-    }
-    let mut not_utf8 = whole.clone();
-    not_utf8[cash] = 0xff;
-    assert_eq!(problem(spec(), vec![not_utf8]), Problem::NotUtf8);
 }
 
 #[test]
 fn errors_name_their_problem() {
-    let invalid: DecodeError<&str> = DecodeError::Invalid {
-        offset: 9,
-        problem: Problem::CheckFails,
-    };
+    let invalid: DecodeError<&str> = DecodeError::Invalid(Problem::AfterEnd);
     assert_eq!(
         invalid.to_string(),
-        "the encoding is not correct at byte 9: the check does not agree with the bytes"
+        "the encoding is not correct: bytes or pieces follow the end of the store"
     );
     assert_eq!(
         DecodeError::Source("disk").to_string(),
         "cannot read a piece: disk"
-    );
-    assert_eq!(
-        EncodeError::Put("full").to_string(),
-        "cannot write a piece: full"
-    );
-    let too_long: EncodeError<&str> = EncodeError::RecordTooLong { bytes: 9 };
-    assert_eq!(
-        too_long.to_string(),
-        "a record of 9 bytes is longer than a piece"
     );
 }

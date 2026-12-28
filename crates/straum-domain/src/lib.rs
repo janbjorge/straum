@@ -54,7 +54,7 @@ pub use ask::{Ask, AskError, AskKey, BoundZone, Comparison, Instead, MeasureCond
 pub use closest::closest;
 pub use date::{Era, format_date, parse_calendar_day, parse_date};
 pub use digits::is_digits_nonempty;
-pub use encoding::{DecodeError, EncodeError, Problem};
+pub use encoding::{DecodeError, Problem};
 pub use hash::{FastMap, FastSet, Seeded};
 pub use identifier::Identifier;
 pub use rollup::{KeptFrom, RowError};

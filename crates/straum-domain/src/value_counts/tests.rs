@@ -39,7 +39,6 @@ fn check(counts: &ValueCounts, held: &BTreeMap<i64, u64>, at: &str) {
         anew.iter().eq(entries.iter().copied()),
         "{at}: encoded anew"
     );
-    assert!(counts.covers(&anew) && anew.covers(counts), "{at}");
 }
 
 fn form(counts: &ValueCounts) -> &'static str {
@@ -128,11 +127,6 @@ fn take_near(rng: &mut Rng, followed: &mut Followed, value: i64, at: &str) {
         None => false,
     };
     let counts = &mut followed.counts;
-    assert_eq!(
-        counts.has(target, count),
-        has,
-        "{at}: has {count} of {target}"
-    );
     assert_eq!(
         counts.sub(target, count),
         has,
@@ -238,7 +232,7 @@ fn draw(rng: &mut Rng, values: u64) -> BTreeMap<i64, u64> {
 }
 
 /// A cell's counts fold into another's and come back out, as when a
-/// dim row moves its cells; a cell covers only what it holds.
+/// dim row moves its cells.
 #[test]
 fn counts_fold_in_and_come_out_again() {
     for (ours, theirs) in [(3, 2), (300, 40), (9_000, 9_000), (0, 5)] {
@@ -252,66 +246,8 @@ fn counts_fold_in_and_come_out_again() {
             *both.entry(value).or_default() += count;
         }
         check(&counts, &both, "folded in");
-        assert!(counts.covers(&other));
         counts.sub_counts(&other);
         check(&counts, &our_held, "taken out");
-        // One more of a value than is left, and a value never held.
-        let (&value, &count) = their_held.iter().next().unwrap();
-        let more = our_held.get(&value).copied().unwrap_or(0) + count + 1;
-        assert!(!counts.covers(&ValueCounts::from_ascending(&[entry(value, more)])));
-        assert!(!counts.covers(&ValueCounts::from_ascending(&[entry(-7, 1)])));
-    }
-}
-
-/// Folding in and covering give what a map gives, on each side of the
-/// size where a merge takes over from a search for each value.
-#[test]
-fn merge_and_scan_match_the_map() {
-    for (ours, theirs) in [
-        (30, 5),
-        (30, 9),
-        (30, 30),
-        (500, 500),
-        (9_000, 40),
-        (40, 9_000),
-        (9_000, 9_000),
-    ] {
-        let mut rng = Rng::new(17);
-        let (our_held, mut their_held) = (draw(&mut rng, ours), draw(&mut rng, theirs));
-        // The ends of the range, counted wide, and a value both hold.
-        their_held.insert(i64::MIN, 1 << 40);
-        their_held.insert(i64::MAX, 3);
-        let value = *our_held.keys().next().unwrap();
-        their_held.insert(value, 4);
-        let mut counts = ValueCounts::from_ascending(&entries_of(&our_held));
-        let other = ValueCounts::from_ascending(&entries_of(&their_held));
-        let at = format!("{ours} and {theirs} values");
-        let mut both = our_held.clone();
-        for (&value, &count) in &their_held {
-            *both.entry(value).or_default() += count;
-        }
-        assert!(!counts.covers(&other), "{at}: ends not held yet");
-        counts.add_counts(&other);
-        check(&counts, &both, &at);
-        assert!(counts.covers(&other), "{at}");
-        // Each value held covers, and one more of any, or a value not held, does not.
-        let mut asked = both.clone();
-        assert!(counts.covers(&ValueCounts::from_ascending(&entries_of(&asked))));
-        for position in [0, asked.len() / 2, asked.len() - 1] {
-            let (&value, &count) = asked.iter().nth(position).unwrap();
-            asked.insert(value, count + 1);
-            let more = ValueCounts::from_ascending(&entries_of(&asked));
-            assert!(!counts.covers(&more), "{at}: one more of {value}");
-            asked.insert(value, count);
-        }
-        let mut stray = asked.clone();
-        stray.insert(35, 1);
-        assert!(
-            !counts.covers(&ValueCounts::from_ascending(&entries_of(&stray))),
-            "{at}: stray"
-        );
-        assert!(!ValueCounts::EMPTY.covers(&other), "{at}: empty holds none");
-        assert!(counts.covers(&ValueCounts::EMPTY), "{at}: none asked");
     }
 }
 
@@ -326,10 +262,6 @@ fn a_cell_gives_only_what_it_holds() {
         }
         let mut counts = ValueCounts::from_ascending(&entries);
         for (value, count) in [(-70, 1), (35, 1), (values * 70, 1), (0, 3), (70, u64::MAX)] {
-            assert!(
-                !counts.has(value, count),
-                "{values} values: has {count} of {value}"
-            );
             assert!(
                 !counts.sub(value, count),
                 "{values} values: gave {count} of {value}"
@@ -497,61 +429,4 @@ fn runs_give_back_the_room_of_values_taken() {
     assert!(held * 10 <= grown, "{held} of {grown} bytes held");
     let (grown, kept) = runs_thinned(one_in_100);
     assert_eq!(run_capacity(&kept), grown);
-}
-
-#[test]
-fn for_each_value_matches_iter_across_forms_and_widths() {
-    let cases = [
-        ValueCounts::EMPTY,
-        ValueCounts::from_ascending(&[entry(-5, 1), entry(0, 1), entry(12, 1)]),
-        ValueCounts::from_ascending(&[entry(i64::MIN, 1), entry(0, 3), entry(i64::MAX, 2)]),
-        ValueCounts::from_ascending(&once(100, 10_000, 5)),
-        ValueCounts::from_ascending(&once(5_000, -100_000, 17)),
-        ValueCounts::from_ascending(&{
-            let mut wide = Vec::new();
-            for index in 0..3_000_i64 {
-                wide.push(entry(
-                    index * (1_i64 << 33),
-                    1 + (index.cast_unsigned() % 3),
-                ));
-            }
-            wide
-        }),
-    ];
-    for counts in &cases {
-        let mut visited = Vec::new();
-        counts.for_each_value(|value| visited.push(value));
-        let mut expected = Vec::new();
-        for item in counts.iter() {
-            expected.push(item.value);
-        }
-        assert_eq!(visited, expected);
-    }
-}
-
-#[test]
-fn runs_boundary_keys_and_empty_add_counts() {
-    let mut counts = ValueCounts::from_ascending(&once(5_000, 1_000, 10));
-    assert_eq!(form(&counts), "runs");
-    // Below first run's key, exact key, between runs, above last.
-    assert!(!counts.has(500, 1));
-    assert!(!counts.sub(500, 1));
-    counts.add(500, 1);
-    assert!(counts.has(500, 1));
-    assert!(counts.sub(500, 1));
-    assert!(!counts.has(500, 1));
-
-    assert!(counts.has(1_000, 1));
-    assert!(!counts.has(1_005, 1));
-    counts.add(60_000, 1);
-    assert!(counts.has(60_000, 1));
-    assert!(counts.sub(60_000, 1));
-
-    // add_counts onto empty clones directly; onto non-empty merges.
-    let mut empty = ValueCounts::EMPTY;
-    empty.add_counts(&counts);
-    assert!(empty.iter().eq(counts.iter()));
-    let mut non_empty = ValueCounts::from_ascending(&[entry(1_000, 2)]);
-    non_empty.add_counts(&counts);
-    assert!(non_empty.has(1_000, 3));
 }

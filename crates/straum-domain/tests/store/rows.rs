@@ -243,9 +243,8 @@ fn fare_trip_at(spec: &Spec, at: i64, pay: i64, fare: &Datum) -> Vec<Datum> {
     row
 }
 
-/// A row never added is missed, and leaves the store as it was: one
-/// whose bucket holds other cells but not its own, and one whose cell
-/// holds only nulls where it has a value.
+/// A row never added is missed: one whose bucket holds other cells but
+/// not its own, and one whose cell holds only nulls where it has a value.
 #[test]
 fn a_row_never_added_is_missed_beside_rows_that_were() {
     let spec = fare_sum_spec();

@@ -68,15 +68,6 @@ impl DistinctCells {
         *counts[cell].entry(value.clone()).or_default() += 1;
     }
 
-    /// Whether `cell` holds one of `value` at least.
-    pub(super) fn holds(&self, cell: usize, value: &Datum) -> bool {
-        match (self, value) {
-            (DistinctCells::Numbers(counts), &Datum::Int(number)) => counts[cell].has(number, 1),
-            (DistinctCells::Numbers(_), _) => false,
-            (DistinctCells::Values(counts), _) => count_in(&counts[cell], value) > 0,
-        }
-    }
-
     /// Takes one of `value` out of `cell`; false, with nothing taken, when
     /// the cell holds none.
     pub(super) fn remove(&mut self, cell: usize, value: &Datum) -> bool {
@@ -88,29 +79,7 @@ impl DistinctCells {
         }
     }
 
-    /// Whether `cell` counts each value of `given` of `source` as often at
-    /// least.
-    pub(super) fn covers(&self, cell: usize, source: &DistinctCells, given: usize) -> bool {
-        match (self, source) {
-            (DistinctCells::Numbers(counts), DistinctCells::Numbers(source)) => {
-                counts[cell].covers(&source[given])
-            }
-            // One of the two has met no value yet, so it holds no other.
-            (DistinctCells::Values(_), DistinctCells::Numbers(source)) => source[given].is_empty(),
-            (DistinctCells::Numbers(_), DistinctCells::Values(source)) => source[given].is_empty(),
-            (DistinctCells::Values(counts), DistinctCells::Values(source)) => {
-                for (value, &count) in &source[given] {
-                    if count_in(&counts[cell], value) < count {
-                        return false;
-                    }
-                }
-                true
-            }
-        }
-    }
-
-    /// Moves cell `given` of `source` into `cell`, or back out of it,
-    /// which [`DistinctCells::covers`] found holds it.
+    /// Moves cell `given` of `source` into `cell`, or back out of it.
     pub(super) fn shift_from(
         &mut self,
         cell: usize,
@@ -155,20 +124,15 @@ impl DistinctCells {
 /// Why a column of numbers meets no other value.
 pub(crate) const ONE_KIND: &str = "a column holds values of one type";
 
-fn count_in(counts: &FastMap<Datum, u64>, value: &Datum) -> u64 {
-    match counts.get(value) {
-        Some(&count) => count,
-        None => 0,
-    }
-}
-
-/// Takes `count` of `value` out of `counts`, where one is taken or
-/// [`DistinctCells::covers`] found as many; false, with nothing taken,
-/// when none is held.
+/// Takes `count` of `value` out of `counts`; false, with nothing taken,
+/// when it holds fewer.
 fn take(counts: &mut FastMap<Datum, u64>, value: &Datum, count: u64) -> bool {
     let Some(held) = counts.get_mut(value) else {
         return false;
     };
+    if *held < count {
+        return false;
+    }
     *held -= count;
     if *held == 0 {
         counts.remove(value);
@@ -181,7 +145,7 @@ fn take(counts: &mut FastMap<Datum, u64>, value: &Datum, count: u64) -> bool {
 fn shift_value(counts: &mut FastMap<Datum, u64>, value: &Datum, count: u64, direction: Direction) {
     match direction {
         Direction::Add => *counts.entry(value.clone()).or_default() += count,
-        Direction::Remove => assert!(take(counts, value, count), "covers checked"),
+        Direction::Remove => assert!(take(counts, value, count), "the cell holds what leaves it"),
     }
 }
 
@@ -198,7 +162,7 @@ mod tests {
     use crate::test_rng::Rng;
     use crate::value::{Datum, Value};
 
-    use super::super::state::{CellRows, State, StateKind};
+    use super::super::state::{State, StateKind};
 
     const COLUMNS: usize = 4;
     const CELLS: usize = 4;
@@ -283,10 +247,6 @@ mod tests {
         true
     }
 
-    fn cell_rows(position: usize) -> CellRows {
-        CellRows { position, rows: 0 }
-    }
-
     /// Column `to` to change, and column `from` beside it.
     fn pair(columns: &mut [State], to: usize, from: usize) -> (&mut State, &State) {
         if to < from {
@@ -329,10 +289,7 @@ mod tests {
         let (state, source) = pair(&mut followed.columns, to.column, from.column);
         let given = followed.reference[from.column][from.cell].clone();
         let held = &mut followed.reference[to.column][to.cell];
-        let covered = covers(held, &given);
-        let found = state.covers(cell_rows(to.cell), source, cell_rows(from.cell));
-        assert_eq!(found, covered, "{from:?} in {to:?}");
-        if covered && rng.below(2) == 0 {
+        if covers(held, &given) && rng.below(2) == 0 {
             state.shift_from(to.cell, source, from.cell, Direction::Remove);
             for (value, count) in &given {
                 take_from(held, value, *count);

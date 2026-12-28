@@ -71,13 +71,6 @@ pub(crate) enum State {
     Bools { trues: Counts, falses: Counts },
 }
 
-/// A cell named by its place in its bucket, and the rows it holds.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct CellRows {
-    pub(super) position: usize,
-    pub(super) rows: u64,
-}
-
 impl State {
     /// An empty column of `kind`, with room for `cells` cells. A column
     /// of zeros needs no room.
@@ -204,7 +197,7 @@ impl State {
             (State::Sum { sums, squares, .. }, &Datum::Int(number)) => {
                 sums.add(cell, number.into());
                 if let Some(squares) = squares {
-                    squares.add(cell, square(number));
+                    squares.shift(cell, square(number), Direction::Add);
                 }
             }
             (State::Extent { mins, maxs, counts }, &Datum::Int(number)) => {
@@ -216,23 +209,6 @@ impl State {
             (State::Bools { trues, .. }, Datum::Bool(true)) => trues.add(cell, 1),
             (State::Bools { falses, .. }, Datum::Bool(false)) => falses.add(cell, 1),
             _ => unreachable!("Rollup::check lets through only what a state reads"),
-        }
-    }
-
-    /// Whether [`State::remove`] finds the value in `cell`, so it fails
-    /// before any state of the cell changes.
-    pub(super) fn holds(&self, cell: usize, rows: u64, value: &Datum) -> bool {
-        match (self, value) {
-            (State::Count { nulls } | State::Sum { nulls, .. }, Datum::Null) => nulls.get(cell) > 0,
-            (_, Datum::Null) => true,
-            (State::Count { nulls }, _) | (State::Sum { nulls, .. }, Datum::Int(_)) => {
-                nulls.get(cell) < rows
-            }
-            (State::Extent { counts, .. }, &Datum::Int(number)) => counts[cell].has(number, 1),
-            (State::Distinct(cells), _) => cells.holds(cell, value),
-            (State::Bools { trues, .. }, Datum::Bool(true)) => trues.get(cell) > 0,
-            (State::Bools { falses, .. }, Datum::Bool(false)) => falses.get(cell) > 0,
-            _ => true,
         }
     }
 
@@ -257,7 +233,7 @@ impl State {
                 held(nulls.get(cell) < rows)?;
                 sums.add(cell, -i128::from(number));
                 if let Some(squares) = squares {
-                    squares.sub(cell, square(number));
+                    squares.shift(cell, square(number), Direction::Remove);
                 }
             }
             (State::Extent { mins, maxs, counts }, &Datum::Int(number)) => {
@@ -277,82 +253,8 @@ impl State {
         Ok(())
     }
 
-    /// Whether both columns are of one kind, so a cell of one can move
-    /// into the other.
-    pub(super) fn same_kind(&self, other: &State) -> bool {
-        matches!(
-            (self, other),
-            (State::Count { .. }, State::Count { .. })
-                | (
-                    State::Sum { squares: None, .. },
-                    State::Sum { squares: None, .. }
-                )
-                | (
-                    State::Sum {
-                        squares: Some(_),
-                        ..
-                    },
-                    State::Sum {
-                        squares: Some(_),
-                        ..
-                    }
-                )
-                | (State::Extent { .. }, State::Extent { .. })
-                | (State::Distinct(_), State::Distinct(_))
-                | (State::Bools { .. }, State::Bools { .. })
-        )
-    }
-
-    /// Whether the `held` cell holds the `given` cell of `source`, so
-    /// [`State::shift_from`] can take it out.
-    pub(super) fn covers(&self, held: CellRows, source: &State, given: CellRows) -> bool {
-        let (cell, rows) = (held.position, held.rows);
-        let (source_cell, source_rows) = (given.position, given.rows);
-        match (self, source) {
-            (
-                State::Count { nulls },
-                State::Count {
-                    nulls: source_nulls,
-                },
-            )
-            | (
-                State::Sum { nulls, .. },
-                State::Sum {
-                    nulls: source_nulls,
-                    ..
-                },
-            ) => {
-                // As many nulls, and as many values that are not.
-                let nulls = nulls.get(cell);
-                let source_nulls = source_nulls.get(source_cell);
-                nulls >= source_nulls && rows - nulls >= source_rows - source_nulls
-            }
-            (
-                State::Extent { counts, .. },
-                State::Extent {
-                    counts: source_counts,
-                    ..
-                },
-            ) => counts[cell].covers(&source_counts[source_cell]),
-            (State::Distinct(cells), State::Distinct(source_cells)) => {
-                cells.covers(cell, source_cells, source_cell)
-            }
-            (
-                State::Bools { trues, falses },
-                State::Bools {
-                    trues: source_trues,
-                    falses: source_falses,
-                },
-            ) => {
-                trues.get(cell) >= source_trues.get(source_cell)
-                    && falses.get(cell) >= source_falses.get(source_cell)
-            }
-            _ => false,
-        }
-    }
-
     /// Moves cell `source_cell` of `source` into `cell`, or back out of
-    /// it, which [`State::covers`] found holds it.
+    /// it. A cell that holds less than leaves it is a bug, and a panic.
     pub(super) fn shift_from(
         &mut self,
         cell: usize,
@@ -410,7 +312,7 @@ impl State {
                 trues.shift(cell, source_trues.get(source_cell), direction);
                 falses.shift(cell, source_falses.get(source_cell), direction);
             }
-            _ => unreachable!("Cells::shift checks the column kinds"),
+            _ => unreachable!("keyed and bound cells have the same inputs"),
         }
     }
 }
