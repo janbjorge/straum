@@ -7,6 +7,8 @@ reloadEvery: 60
 maxLag: 120
 save:
   persistent: true
+networkPolicy:
+  enabled: true
 rootCert:
   existingSecret: "straum-ca"
 spec: |

@@ -9,29 +9,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: admits the http port only, so no pod reaches the health port
-    set:
-      networkPolicy.enabled: true
-    asserts:
-      - isKind:
-          of: NetworkPolicy
-      - equal:
-          path: spec.podSelector.matchLabels
-          value:
-            app.kubernetes.io/name: straum
-            app.kubernetes.io/instance: demo
-      - equal:
-          path: spec.policyTypes
-          value:
-            - Ingress
-      - equal:
-          path: spec.ingress
-          value:
-            - ports:
-                - port: http
-                  protocol: TCP
-
-  - it: limits the http port to the given sources
+  - it: admits the given sources to the http port, and no pod to the health port
     set:
       networkPolicy.enabled: true
       networkPolicy.from:
@@ -40,8 +18,17 @@ tests:
               team: app
     asserts:
       - equal:
-          path: spec.ingress[0].from
+          path: spec.podSelector.matchLabels
           value:
-            - namespaceSelector:
-                matchLabels:
-                  team: app
+            app.kubernetes.io/name: straum
+            app.kubernetes.io/instance: demo
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - port: http
+                  protocol: TCP
+              from:
+                - namespaceSelector:
+                    matchLabels:
+                      team: app

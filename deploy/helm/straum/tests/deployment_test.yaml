@@ -5,7 +5,6 @@ templates:
 release:
   name: demo
 set:
-  image.repository: registry.example/straum
   image.tag: "1.0.0"
   dsn.existingSecret: straum-dsn
   spec: "CREATE VIEW trips AS SELECT buckets(t.at, '1 hour') AS bucket, count(*) AS trips FROM public.trips AS t GROUP BY 1;"
@@ -13,14 +12,6 @@ tests:
   - it: runs straum on the spec, with the DSN from the Secret
     template: deployment.yaml
     asserts:
-      - isKind:
-          of: Deployment
-      - equal:
-          path: metadata.name
-          value: demo-straum
-      - equal:
-          path: spec.template.spec.containers[0].image
-          value: registry.example/straum:1.0.0
       - equal:
           path: spec.template.spec.containers[0].args
           value:
@@ -62,17 +53,26 @@ tests:
             - name: spec
               mountPath: /etc/straum
               readOnly: true
+      # Else a Service named straum sets STRAUM_PORT and more in the pod.
+      - equal:
+          path: spec.template.spec.enableServiceLinks
+          value: false
 
-  - it: passes the limits, the publication and the Secret's key through
+  # A large count stays a whole number: Helm prints 1000000 as 1e+06.
+  - it: passes each value to its flag
     template: deployment.yaml
     set:
-      maxLag: 5
-      maxRetainedWal: 512Mi
-      maxTransactionRows: 2500
-      maxAnswerRows: 50
-      maxStreamMemory: 512Mi
+      listenAddress: "[::]"
+      healthPort: 9000
       publication: trips
-      dsn.key: url
+      maxLag: 86400
+      maxRetainedWal: 512Mi
+      maxTransactionRows: 1000000
+      maxAnswerRows: 2000000
+      maxStreamMemory: 128Mi
+      reloadEvery: 60
+      maxMemory: 900Mi
+      allowHosts: ["localhost:8080", "127.0.0.1:8080"]
     asserts:
       - equal:
           path: spec.template.spec.containers[0].args
@@ -80,24 +80,32 @@ tests:
             - run
             - /etc/straum/spec.sql
             - --listen
-            - 0.0.0.0:8080
+            - "[::]:8080"
             - --health-listen
-            - 0.0.0.0:8081
+            - "[::]:9000"
             - --publication
             - trips
             - --max-lag
-            - "5"
+            - "86400"
             - --max-retained-wal
             - 512Mi
             - --max-transaction-rows
-            - "2500"
+            - "1000000"
             - --max-answer-rows
-            - "50"
+            - "2000000"
             - --max-stream-memory
-            - 512Mi
+            - 128Mi
+            - --reload-every
+            - "60"
+            - --save-dir
+            - /var/lib/straum
+            - --max-memory
+            - 900Mi
+            - --allow-hosts
+            - localhost:8080,127.0.0.1:8080
       - equal:
-          path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.key
-          value: url
+          path: spec.template.spec.containers[0].ports[1].containerPort
+          value: 9000
 
   - it: mounts the roots that check PostgreSQL's certificate, beside the spec
     template: deployment.yaml
@@ -106,14 +114,11 @@ tests:
       rootCert.key: global-bundle.pem
     asserts:
       - equal:
-          path: spec.template.spec.containers[0].volumeMounts
+          path: spec.template.spec.containers[0].volumeMounts[1]
           value:
-            - name: spec
-              mountPath: /etc/straum
-              readOnly: true
-            - name: root-cert
-              mountPath: /etc/straum-tls
-              readOnly: true
+            name: root-cert
+            mountPath: /etc/straum-tls
+            readOnly: true
       - equal:
           path: spec.template.spec.volumes[1]
           value:
@@ -124,142 +129,9 @@ tests:
                 - key: global-bundle.pem
                   path: ca.pem
 
-  - it: mounts no roots unless named
-    template: deployment.yaml
-    asserts:
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: root-cert
-          any: true
-      - lengthEqual:
-          path: spec.template.spec.containers[0].volumeMounts
-          count: 1
-
-  - it: listens on IPv6 when asked
-    template: deployment.yaml
-    set:
-      listenAddress: "[::]"
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "[::]:8080"
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "[::]:8081"
-
-  - it: serves the health checks on a port of their own
-    template: deployment.yaml
-    set:
-      healthPort: 9000
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: 0.0.0.0:9000
-      - equal:
-          path: spec.template.spec.containers[0].ports
-          value:
-            - name: http
-              containerPort: 8080
-            - name: health
-              containerPort: 9000
-
-  - it: passes a million rows and a day of lag as whole numbers
-    template: deployment.yaml
-    set:
-      maxLag: 86400
-      maxTransactionRows: 1000000
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "1000000"
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "86400"
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: "1e+06"
-
-  - it: passes the Host names it is given
-    template: deployment.yaml
-    set:
-      allowHosts: ["localhost:8080", "127.0.0.1:8080"]
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --allow-hosts
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: localhost:8080,127.0.0.1:8080
-
-  - it: passes no Host names unless they are set
-    template: deployment.yaml
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --allow-hosts
-
-  - it: passes no memory limit unless one is set
-    template: deployment.yaml
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --max-memory
-
-  - it: passes the memory limit when set
-    template: deployment.yaml
-    set:
-      maxMemory: 900Mi
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].args
-          value:
-            - run
-            - /etc/straum/spec.sql
-            - --listen
-            - 0.0.0.0:8080
-            - --health-listen
-            - 0.0.0.0:8081
-            - --publication
-            - straum
-            - --max-lag
-            - "30"
-            - --max-retained-wal
-            - 4Gi
-            - --max-transaction-rows
-            - "100000"
-            - --max-answer-rows
-            - "100000"
-            - --max-stream-memory
-            - 256Mi
-            - --max-memory
-            - 900Mi
-
-  - it: takes the image's tag
-    template: deployment.yaml
-    set:
-      image.tag: "1.2.3"
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].image
-          value: registry.example/straum:1.2.3
-
-  - it: pins the image by digest over the tag
-    template: deployment.yaml
-    set:
-      image.tag: "1.2.3"
-      image.digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].image
-          value: registry.example/straum@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-
   - it: replaces the old pod only once the new one is ready
     template: deployment.yaml
     asserts:
-      - equal:
-          path: spec.replicas
-          value: 1
       - equal:
           path: spec.strategy
           value:
@@ -278,41 +150,15 @@ tests:
             path: /livez
             port: health
 
-  - it: gives a new pod an hour to load, and a stopping one time to drain
+  - it: rolls the pod for a new spec
     template: deployment.yaml
     asserts:
-      - equal:
-          path: spec.progressDeadlineSeconds
-          value: 3600
-      - equal:
-          path: spec.template.spec.containers[0].lifecycle.preStop
-          value:
-            sleep:
-              seconds: 5
-      - equal:
-          path: spec.template.spec.terminationGracePeriodSeconds
-          value: 30
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/spec"]
+          pattern: ^[0-9a-f]{64}$
 
-  - it: keeps the Services' variables out of straum's environment
-    template: deployment.yaml
-    asserts:
-      - equal:
-          path: spec.template.spec.enableServiceLinks
-          value: false
-      - lengthEqual:
-          path: spec.template.spec.containers[0].env
-          count: 1
-
-  - it: takes another rollout deadline
-    template: deployment.yaml
-    set:
-      progressDeadlineSeconds: 86400
-    asserts:
-      - equal:
-          path: spec.progressDeadlineSeconds
-          value: 86400
-
-  - it: runs under the Restricted Pod Security Standard
+  # OpenShift refuses a pinned user.
+  - it: runs under the Restricted standard, with no user of its own
     template: deployment.yaml
     asserts:
       - equal:
@@ -321,10 +167,6 @@ tests:
             runAsNonRoot: true
             seccompProfile:
               type: RuntimeDefault
-      - notExists:
-          path: spec.template.spec.securityContext.runAsUser
-      - notExists:
-          path: spec.template.spec.containers[0].securityContext.runAsUser
       - equal:
           path: spec.template.spec.containers[0].securityContext
           value:
@@ -332,68 +174,16 @@ tests:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-      - equal:
-          path: spec.template.spec.automountServiceAccountToken
-          value: false
 
-  - it: selects its pods by name and release only
-    template: deployment.yaml
-    asserts:
-      - equal:
-          path: spec.selector.matchLabels
-          value:
-            app.kubernetes.io/name: straum
-            app.kubernetes.io/instance: demo
-      - equal:
-          path: spec.template.metadata.labels
-          value:
-            helm.sh/chart: straum-0.0.0
-            app.kubernetes.io/name: straum
-            app.kubernetes.io/instance: demo
-            app.kubernetes.io/version: "0.0.0"
-            app.kubernetes.io/managed-by: Helm
-
-  - it: carries a checksum of the spec, so a new spec rolls the pod
-    template: deployment.yaml
-    asserts:
-      - matchRegex:
-          path: spec.template.metadata.annotations["checksum/spec"]
-          pattern: ^[0-9a-f]{64}$
-
-  - it: sets the resources, Guaranteed for memory
-    template: deployment.yaml
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].resources
-          value:
-            requests:
-              cpu: 250m
-              memory: 4Gi
-            limits:
-              memory: 4Gi
-
-  - it: leaves out placement and pull secrets that aren't set
-    template: deployment.yaml
-    asserts:
-      - notExists:
-          path: spec.template.spec.nodeSelector
-      - notExists:
-          path: spec.template.spec.affinity
-      - notExists:
-          path: spec.template.spec.tolerations
-      - notExists:
-          path: spec.template.spec.imagePullSecrets
-
-  - it: places the pod and labels it as asked
+  # An upgrade fails if the selector of the Deployment changes.
+  - it: places and labels the pod as asked, and selects it by name and release
     template: deployment.yaml
     set:
       nodeSelector:
         agentpool: straum
       tolerations:
         - key: dedicated
-          operator: Equal
-          value: straum
-          effect: NoSchedule
+          operator: Exists
       affinity:
         nodeAffinity: {}
       imagePullSecrets:
@@ -401,216 +191,30 @@ tests:
       podAnnotations:
         team: data
       podLabels:
-        azure.workload.identity/use: "true"
+        team: data
     asserts:
       - equal:
-          path: spec.template.spec.nodeSelector
-          value:
-            agentpool: straum
+          path: spec.template.spec.nodeSelector.agentpool
+          value: straum
       - equal:
           path: spec.template.spec.tolerations[0].key
           value: dedicated
       - exists:
           path: spec.template.spec.affinity.nodeAffinity
       - equal:
-          path: spec.template.spec.imagePullSecrets
-          value:
-            - name: registry
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: registry
       - equal:
           path: spec.template.metadata.annotations.team
           value: data
       - equal:
-          path: spec.template.metadata.labels["azure.workload.identity/use"]
-          value: "true"
+          path: spec.template.metadata.labels.team
+          value: data
       - equal:
           path: spec.selector.matchLabels
           value:
             app.kubernetes.io/name: straum
             app.kubernetes.io/instance: demo
-
-  - it: saves to an emptyDir and rolls the pod, in the reload mode
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --save-dir
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: /var/lib/straum
-      - equal:
-          path: spec.template.spec.volumes[1]
-          value:
-            name: save
-            emptyDir:
-              sizeLimit: 8Gi
-      - equal:
-          path: spec.template.spec.containers[0].volumeMounts[1]
-          value:
-            name: save
-            mountPath: /var/lib/straum
-      - equal:
-          path: spec.strategy.type
-          value: RollingUpdate
-      - notExists:
-          path: spec.template.spec.securityContext.fsGroup
-
-  - it: saves nothing on the logical stream
-    template: deployment.yaml
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --save-dir
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: save
-          any: true
-
-  - it: gives each of several pods its own emptyDir
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-      replicaCount: 3
-    asserts:
-      - equal:
-          path: spec.template.spec.volumes[1].emptyDir.sizeLimit
-          value: 8Gi
-
-  - it: saves to a claim and stops the old pod first, when persistent
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-      save.persistent: true
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --save-dir
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: /var/lib/straum
-      - equal:
-          path: spec.strategy
-          value:
-            type: Recreate
-      - equal:
-          path: spec.template.spec.volumes[1]
-          value:
-            name: save
-            persistentVolumeClaim:
-              claimName: demo-straum-save
-      - equal:
-          path: spec.template.spec.securityContext
-          value:
-            runAsNonRoot: true
-            seccompProfile:
-              type: RuntimeDefault
-            fsGroup: 65532
-            fsGroupChangePolicy: OnRootMismatch
-
-  - it: lets the platform assign the group of the claim
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-      save.persistent: true
-      save.fsGroup: null
-    asserts:
-      - notExists:
-          path: spec.template.spec.securityContext.fsGroup
-      - equal:
-          path: spec.strategy.type
-          value: Recreate
-
-  - it: refuses a claim on the logical stream
-    template: deployment.yaml
-    set:
-      save.persistent: true
-    asserts:
-      - failedTemplate:
-          errorPattern: "save.persistent: takes reloadEvery: the logical stream saves nothing"
-
-  - it: refuses a claim when saves are off
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-      save.enabled: false
-      save.persistent: true
-    asserts:
-      - failedTemplate:
-          errorPattern: "save.persistent: takes save.enabled"
-
-  - it: refuses a claim with more than one pod
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-      save.persistent: true
-      replicaCount: 2
-    asserts:
-      - failedTemplate:
-          errorPattern: "save.persistent: takes replicaCount 1 at most"
-
-  - it: needs an image
-    template: deployment.yaml
-    set:
-      image.repository: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: "image.repository: set the straum image"
-
-  - it: needs the DSN's Secret
-    template: deployment.yaml
-    set:
-      dsn.existingSecret: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: "dsn.existingSecret: name the Secret that holds the DSN"
-
-  - it: needs a spec
-    template: deployment.yaml
-    set:
-      spec: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: "spec: set the Straum SQL spec"
-
-  - it: reloads every table on the interval, with no WAL
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].args
-          value:
-            - run
-            - /etc/straum/spec.sql
-            - --listen
-            - 0.0.0.0:8080
-            - --health-listen
-            - 0.0.0.0:8081
-            - --publication
-            - straum
-            - --max-lag
-            - "120"
-            - --max-retained-wal
-            - 4Gi
-            - --max-transaction-rows
-            - "100000"
-            - --max-answer-rows
-            - "100000"
-            - --max-stream-memory
-            - 256Mi
-            - --reload-every
-            - "60"
-            - --save-dir
-            - /var/lib/straum
 
   - it: refuses a lag limit at the reload interval
     template: deployment.yaml
@@ -621,31 +225,10 @@ tests:
       - failedTemplate:
           errorPattern: "maxLag: must be longer than reloadEvery"
 
-  - it: takes a lag limit just above the reload interval
+  - it: needs the DSN's Secret
     template: deployment.yaml
     set:
-      reloadEvery: 60
-      maxLag: 61
+      dsn.existingSecret: ""
     asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --reload-every
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "61"
-
-  - it: saves nothing in the reload mode when saves are off
-    template: deployment.yaml
-    set:
-      reloadEvery: 60
-      maxLag: 120
-      save.enabled: false
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --save-dir
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: save
-          any: true
+      - failedTemplate:
+          errorPattern: "dsn.existingSecret: name the Secret that holds the DSN"

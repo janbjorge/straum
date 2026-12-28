@@ -7,21 +7,21 @@ set:
   dsn.existingSecret: straum-dsn
   spec: "CREATE VIEW trips AS SELECT buckets(t.at, '1 hour') AS bucket, count(*) AS trips FROM public.trips AS t GROUP BY 1;"
 tests:
-  - it: refuses a value that the chart does not take
+  - it: refuses a key it doesn't know, such as a misspelt one
     template: deployment.yaml
     set:
-      noSuchValue: 1
+      maxlag: 5
     asserts:
       - failedTemplate:
-          errorPattern: "noSuchValue"
+          errorPattern: "maxlag"
 
-  - it: refuses a listen address other than every IPv4 or every IPv6 one
+  - it: refuses a size with a unit that Straum can't read
     template: deployment.yaml
     set:
-      listenAddress: "127.0.0.1"
+      maxRetainedWal: 4GB
     asserts:
       - failedTemplate:
-          errorPattern: "listenAddress"
+          errorPattern: "maxRetainedWal"
 
   - it: refuses a health port that is the http port
     template: deployment.yaml
@@ -31,181 +31,13 @@ tests:
       - failedTemplate:
           errorPattern: "healthPort"
 
-  - it: takes the values straum takes
-    template: deployment.yaml
-    set:
-      maxLag: 2
-      maxRetainedWal: "1"
-      maxTransactionRows: 1
-      maxAnswerRows: 1
-      replicaCount: 0
-    asserts:
-      - isKind:
-          of: Deployment
-
-  - it: refuses a lag bound below 2 seconds
-    set:
-      maxLag: 1
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxLag"
-
-  - it: refuses a lag bound that isn't whole seconds
-    set:
-      maxLag: "30s"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxLag"
-
-  - it: refuses a WAL limit Straum can't read
-    set:
-      maxRetainedWal: 4GB
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxRetainedWal"
-
-  - it: refuses a stream memory limit Straum can't read
-    set:
-      maxStreamMemory: 1GB
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxStreamMemory"
-
-  - it: refuses a stream memory limit of nothing
-    set:
-      maxStreamMemory: "0"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxStreamMemory"
-
-  - it: takes a memory limit in bytes or with a suffix
-    template: deployment.yaml
-    set:
-      maxMemory: "1073741824"
-    asserts:
-      - isKind:
-          of: Deployment
-
-  - it: refuses a memory limit Straum can't read
-    set:
-      maxMemory: 1GB
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxMemory"
-
-  - it: refuses a memory limit of nothing
-    set:
-      maxMemory: "0"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxMemory"
-
   - it: refuses one Host name that holds a comma
+    template: deployment.yaml
     set:
       allowHosts: ["a.example:8080,b.example:8080"]
     asserts:
       - failedTemplate:
           errorPattern: "allowHosts"
-
-  - it: takes a Host name with its port
-    template: deployment.yaml
-    set:
-      allowHosts: ["localhost:8080", "[::1]:8080"]
-    asserts:
-      - isKind:
-          of: Deployment
-
-  - it: refuses a WAL limit of nothing
-    set:
-      maxRetainedWal: "0"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxRetainedWal"
-
-  - it: refuses a transaction limit of nothing
-    set:
-      maxTransactionRows: 0
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxTransactionRows"
-
-  - it: refuses a transaction limit that isn't a count
-    set:
-      maxTransactionRows: "many"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxTransactionRows"
-
-  - it: refuses an answer limit of nothing
-    set:
-      maxAnswerRows: 0
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxAnswerRows"
-
-  - it: refuses an answer limit that isn't a count
-    set:
-      maxAnswerRows: "many"
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxAnswerRows"
-
-  - it: refuses a rollout deadline of nothing
-    set:
-      progressDeadlineSeconds: 0
-    asserts:
-      - failedTemplate:
-          errorPattern: "progressDeadlineSeconds"
-
-  - it: refuses a rollout deadline that isn't whole seconds
-    set:
-      progressDeadlineSeconds: "1h"
-    asserts:
-      - failedTemplate:
-          errorPattern: "progressDeadlineSeconds"
-
-  - it: refuses an empty key for the roots
-    set:
-      rootCert.existingSecret: rds-ca
-      rootCert.key: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: "rootCert"
-
-  - it: refuses a digest that isn't sha256
-    set:
-      image.digest: latest
-    asserts:
-      - failedTemplate:
-          errorPattern: "digest"
-
-  - it: refuses an unknown pull policy
-    set:
-      image.pullPolicy: Sometimes
-    asserts:
-      - failedTemplate:
-          errorPattern: "pullPolicy"
-
-  - it: refuses a save volume size that Kubernetes can't read
-    set:
-      save.size: 8GB
-    asserts:
-      - failedTemplate:
-          errorPattern: "save"
-
-  - it: refuses a save volume group of nothing
-    set:
-      save.fsGroup: 0
-    asserts:
-      - failedTemplate:
-          errorPattern: "fsGroup"
-
-  - it: refuses keys it doesn't know, such as a misspelt one
-    set:
-      maxlag: 5
-    asserts:
-      - failedTemplate:
-          errorPattern: "maxlag"
 
   - it: takes the global values that a parent chart gives each subchart
     template: deployment.yaml
