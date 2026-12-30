@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="578" viewBox="0 0 720 578" role="img" aria-labelledby="t d">
   <title id="t">What a spec declares</title>
-  <desc id="d">A spec holds dims and facts. A dim names a table, its key and the attributes views read. A fact, one view, holds refs in join order, one time with its widths, by keys, measures and conditions. A ref points at a dim by name, joins through one via per key column and reads attributes. A measure has an aggregate and a filter; conditions are the view's WHERE and each FILTER.</desc>
+  <desc id="d">A spec holds dims and facts. A dim names a table, its key and the attributes views read. A fact, one view, holds refs in join order, one time with its widths, by keys, measures and conditions. A ref points at a dim by name, names one fact column per key column and reads attributes. A measure has an aggregate and a filter; conditions are the view's WHERE and each FILTER.</desc>
   <style>
   text{font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;Noto Sans&quot;, Helvetica, Arial, sans-serif;font-size:15px}
   .mono{font-family:ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace;font-size:14px}
@@ -104,8 +104,8 @@
   <text x="420" y="101" class="h">Ref</text>
   <text x="420" y="122" class="s ink2">0 or more, in join order:</text>
   <text x="420" y="141" class="s ink2">alias; left, inner, semi or anti;</text>
-  <text x="420" y="160" class="s ink2">a Via per key column of the</text>
-  <text x="420" y="179" class="s ink2">Dim; the Attributes it reads</text>
+  <text x="420" y="160" class="s ink2">a fact column per key column of</text>
+  <text x="420" y="179" class="s ink2">the Dim; the Attributes it reads</text>
   <rect class="box" x="406" y="214" width="290" height="60" rx="8"/>
   <text x="420" y="239" class="h">Time</text>
   <text x="420" y="260" class="s ink2">one: name, column, widths</text>

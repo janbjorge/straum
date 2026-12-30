@@ -5,7 +5,7 @@
 
 use straum_domain::{
     Aggregate, Ask, AskError, AskKey, ByKey, Condition, Dim, Fact, Fraction, Instead, JoinError,
-    Key, Literal, Measure, Reads, Ref, RefIndex, RefKind, Spec, SpecError, Time, Via, Width,
+    Key, Literal, Measure, Reads, Ref, RefKind, Spec, SpecError, Time, Width,
 };
 
 mod common;
@@ -43,7 +43,7 @@ fn fact() -> Fact {
         refs: vec![Ref {
             alias: id("r"),
             dim: id("z"),
-            via: vec![Via::Fact(id("z_id"))],
+            via: vec![id("z_id")],
             kind: RefKind::Left,
             reads: vec![attribute("name", "name")],
         }],
@@ -292,28 +292,28 @@ fn bad_joins() -> Fact {
         Ref {
             alias: id("r"),
             dim: id("z"),
-            via: vec![Via::Fact(id("z_id")), Via::Fact(id("b"))],
+            via: vec![id("z_id"), id("b")],
             kind: RefKind::Left,
             reads: vec![attribute("r_name", "name")],
         },
         Ref {
             alias: id("s"),
             dim: id("z"),
-            via: vec![Via::Fact(id("a")), Via::Fact(id("a"))],
+            via: vec![id("a"), id("a")],
             kind: RefKind::Left,
             reads: vec![attribute("s_name", "name")],
         },
         Ref {
             alias: id("e"),
             dim: id("z"),
-            via: vec![Via::Fact(id("a"))],
+            via: vec![id("a")],
             kind: RefKind::Left,
             reads: vec![],
         },
         Ref {
             alias: id("q"),
             dim: id("z"),
-            via: vec![Via::Fact(id("b"))],
+            via: vec![id("b")],
             kind: RefKind::Left,
             reads: vec![
                 attribute("nope", "nope"),
@@ -374,44 +374,6 @@ fn every_error_is_reported_and_displayed() {
     ));
 }
 
-/// The errors of a spec whose ref `c` joins twice through `column` of
-/// join `through`.
-fn joined_twice_through(through: RefIndex, column: &str) -> Vec<String> {
-    let mut view = fact();
-    let chained = Via::Attribute {
-        through,
-        column: id(column),
-    };
-    view.refs.push(Ref {
-        alias: id("c"),
-        dim: id("z"),
-        via: vec![chained.clone(), chained],
-        kind: RefKind::Left,
-        reads: vec![attribute("c_name", "name")],
-    });
-    refused(view)
-}
-
-#[test]
-fn a_chained_via_used_twice_names_its_ref() {
-    let shown = joined_twice_through(RefIndex(0), "name");
-    assert!(
-        shown.contains(&"view t: join c joins on r.name twice".to_owned()),
-        "{shown:?}"
-    );
-}
-
-/// A join through a ref the view has not got: the message can't name
-/// that ref, and puts a question mark in its place.
-#[test]
-fn a_chained_via_through_no_ref_is_named_with_a_question_mark() {
-    let shown = joined_twice_through(RefIndex(9), "name");
-    assert!(
-        shown.contains(&"view t: join c joins on ?.name twice".to_owned()),
-        "{shown:?}"
-    );
-}
-
 /// Two refs under one alias, which Straum SQL refuses before the spec
 /// does; the spec refuses it too, for a spec built by hand.
 #[test]
@@ -425,17 +387,13 @@ fn a_ref_name_used_twice_is_refused() {
     );
 }
 
-/// A semi join that reads nothing, a join through a column the dim
-/// before it carries, and a `WHERE` on a key.
-fn chained() -> Fact {
+/// A semi join that reads nothing, and a `WHERE` on a key.
+fn semi_joined() -> Fact {
     let mut view = fact();
     view.refs.push(Ref {
-        alias: id("through"),
+        alias: id("known"),
         dim: id("z"),
-        via: vec![Via::Attribute {
-            through: RefIndex(0),
-            column: id("name"),
-        }],
+        via: vec![id("z_id")],
         kind: RefKind::Semi,
         reads: vec![],
     });
@@ -451,53 +409,28 @@ fn refused(view: Fact) -> Vec<String> {
     shown(vec![dim()], vec![view])
 }
 
-/// [`chained`], its second ref joined through `column` of join `through`.
-fn chained_through(through: RefIndex, column: &str) -> Fact {
-    let mut view = chained();
-    view.refs[1].via = vec![Via::Attribute {
-        through,
-        column: id(column),
-    }];
-    view
-}
-
-/// What Straum SQL refuses in its own words before the spec sees it: a
-/// semi or anti join that reads a column, a join through a column no
-/// join before it carries, and a `WHERE` on something that is no key.
+/// What Straum SQL refuses in its own words before the spec sees it. One
+/// is a semi or anti join that reads a column. The other is a `WHERE` on
+/// something that is no key.
 #[test]
 fn joins_and_filters_straum_sql_cannot_write_are_refused() {
-    assert!(Spec::new(vec![dim()], vec![chained()]).is_ok());
+    assert!(Spec::new(vec![dim()], vec![semi_joined()]).is_ok());
 
-    let reads = vec![attribute("through_name", "name")];
-    let mut semi_reading = chained();
+    let reads = vec![attribute("known_name", "name")];
+    let mut semi_reading = semi_joined();
     semi_reading.refs[1].reads.clone_from(&reads);
     assert_eq!(
         refused(semi_reading),
-        ["view t: join through is a semi join and reads columns, which it has none of"]
+        ["view t: join known is a semi join and reads columns, which it has none of"]
     );
-    let mut anti_reading = chained();
+    let mut anti_reading = semi_joined();
     anti_reading.refs[1].kind = RefKind::Anti;
     anti_reading.refs[1].reads.clone_from(&reads);
     assert_eq!(
         refused(anti_reading),
-        ["view t: join through is an anti join and reads columns, which it has none of"]
+        ["view t: join known is an anti join and reads columns, which it has none of"]
     );
-    // A column the dim before it doesn't carry, then the join itself
-    // and one that isn't there, named by its alias or a question mark.
-    assert_eq!(
-        refused(chained_through(RefIndex(0), "id")),
-        ["view t: join through joins through column r.id, which no join before it carries"]
-    );
-    for (not_before, alias) in [(RefIndex(1), "through"), (RefIndex(7), "?")] {
-        assert_eq!(
-            refused(chained_through(not_before, "name")),
-            [format!(
-                "view t: join through joins through column {alias}.name, \
-                 which no join before it carries"
-            )]
-        );
-    }
-    let mut unknown_filter = chained();
+    let mut unknown_filter = semi_joined();
     unknown_filter.filter[0].key = id("n");
     assert_eq!(
         refused(unknown_filter),
@@ -505,39 +438,16 @@ fn joins_and_filters_straum_sql_cannot_write_are_refused() {
     );
 }
 
-/// Two shapes no Straum SQL writes and the store can't answer: a ref that
-/// reads its dim's key column, of which the projection holds no value,
-/// and a chain through a semi join, which keeps no row to read through.
+/// A shape no Straum SQL writes and the store can't answer. The ref reads
+/// its dim's key column, but the projection holds no value of it.
 #[test]
-fn a_key_read_and_a_chain_through_exists_are_refused() {
+fn a_key_read_is_refused() {
     let mut key_read = fact();
     key_read.refs[0].reads = vec![attribute("name", "name"), attribute("zid", "id")];
     assert_eq!(
         refused(key_read),
         ["view t: join r reads key column id, which the column it joins on holds"]
     );
-
-    let mut through_semi = chained();
-    through_semi.refs.push(Ref {
-        alias: id("far"),
-        dim: id("z"),
-        via: vec![Via::Attribute {
-            through: RefIndex(1),
-            column: id("name"),
-        }],
-        kind: RefKind::Left,
-        reads: vec![attribute("far_name", "name")],
-    });
-    assert_eq!(
-        refused(through_semi.clone()),
-        ["view t: join far joins through join through, which is a semi join and keeps no row"]
-    );
-    // Through the left join before it, the same chain stands.
-    through_semi.refs[2].via = vec![Via::Attribute {
-        through: RefIndex(0),
-        column: id("name"),
-    }];
-    assert!(Spec::new(vec![dim()], vec![through_semi]).is_ok());
 }
 
 /// One day of `t` by every key form: by keys, an attribute a ref reads

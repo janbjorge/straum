@@ -1,8 +1,9 @@
-//! Bound cells: a second rollup of a fact whose joins all read fact
-//! columns, keyed by the dim columns' values instead of the join
-//! columns, so an ask reads no projection (ADR-0006). A fact
-//! row reaches them through its join rows: per join, the dim row its key
-//! finds now. A keyed bucket is poured in whole when a dim is replaced.
+//! Bound cells: a second rollup of a fact, kept when a join column is a
+//! rollup-key part that no `by` key is. Their keys are the dim columns'
+//! values and not the join columns, so an ask reads no projection
+//! (ADR-0006). A fact row reaches them through its join rows: per join,
+//! the dim row its key finds now. A keyed bucket is poured in whole when a
+//! dim is replaced.
 
 use std::slice;
 
@@ -10,7 +11,7 @@ use crate::direction::Direction;
 use crate::identifier::Identifier;
 use crate::projection::{AttributeIndex, Projection};
 use crate::rollup::{Cells, ColumnIndex, LevelBucket, PartIndex, Rollup};
-use crate::spec::{Fact, JoinRows, Ref, RefKind, Spec, Via};
+use crate::spec::{Fact, JoinRows, Ref, RefKind, Spec};
 use crate::value::Datum;
 
 use super::{CHECKED, DimIndex, dim_index, position_of};
@@ -94,9 +95,6 @@ impl BoundRef {
         let dim = dim_index(spec, reference.dim.as_str()).expect(CHECKED);
         let mut via = Vec::with_capacity(reference.via.len());
         for column in &reference.via {
-            let Via::Fact(column) = column else {
-                unreachable!("every ref is direct");
-            };
             via.push(ColumnIndex(position_of(columns, column)));
         }
         let mut via_parts = Vec::with_capacity(via.len());
@@ -165,7 +163,7 @@ impl KeyCodes {
 impl Bound {
     /// A fact's bound cells, when it should keep them.
     pub(super) fn new(spec: &Spec, fact: &Fact, keyed: &Rollup) -> Option<Bound> {
-        if fact.refs.is_empty() || !fact.is_direct() || !fact.vias_add_parts() {
+        if fact.refs.is_empty() || !fact.vias_add_parts() {
             return None;
         }
         let columns = fact.columns();

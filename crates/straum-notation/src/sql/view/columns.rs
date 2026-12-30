@@ -5,10 +5,10 @@
 //! column, as PostgreSQL reads the view. Literals are read here too.
 
 use sqlparser::ast as sql;
-use straum_domain::{Attribute, ByKey, Condition, Identifier, Literal, RefKind, Via};
+use straum_domain::{Attribute, ByKey, Condition, Identifier, Literal, RefKind};
 
 use super::joins::{key_position, ref_position};
-use super::{Cast, KeyForm, Qualified, Scope, ScopedKey, SelectedKeys};
+use super::{Cast, KeyForm, Qualified, Scope, ScopedKey, SelectedKeys, ViewColumn};
 use crate::sql::{Clause, NullTest, Reported, Walker, line, written_digits};
 
 /// `alias.column` and whether it is cast, before the alias is resolved.
@@ -21,14 +21,14 @@ struct Reference {
 /// What a key item reads: its column, the value or its null-ness, and
 /// how it is spelled.
 struct KeyRead {
-    column: Via,
+    column: ViewColumn,
     form: KeyForm,
     cast: Cast,
 }
 
 /// A column reference, resolved.
 struct ColumnRead {
-    column: Via,
+    column: ViewColumn,
     cast: Cast,
 }
 
@@ -48,7 +48,7 @@ enum KeyKind {
 /// What `alias.column` resolves to.
 pub(super) enum Resolved {
     /// A fact column, or a dim column through its ref.
-    Column(Via),
+    Column(ViewColumn),
     /// No table of the view goes by the alias.
     UnknownAlias(Identifier),
     Unreadable(Unreadable),
@@ -62,11 +62,11 @@ pub(super) enum Unreadable {
         column: Identifier,
         kind: RefKind,
     },
-    /// A key column of a `LEFT OUTER JOIN`, joined on `via`.
+    /// A key column of a `LEFT OUTER JOIN`, joined on `via` of the fact.
     LeftKey {
         alias: Identifier,
         column: Identifier,
-        via: Via,
+        via: Identifier,
     },
 }
 
@@ -134,7 +134,7 @@ impl Walker {
             let FactColumnRead { column, cast } =
                 self.fact_column(scope, column, "the IS NULL column")?;
             return Ok(KeyRead {
-                column: Via::Fact(column),
+                column: ViewColumn::Fact(column),
                 form: KeyForm::NullNess(test),
                 cast,
             });
@@ -149,7 +149,13 @@ impl Walker {
 
     /// A column is one spelling throughout a view: with `::text` or
     /// without, as its type decides.
-    fn same_spelling(&mut self, scope: &Scope, expression: &sql::Expr, column: &Via, cast: Cast) {
+    fn same_spelling(
+        &mut self,
+        scope: &Scope,
+        expression: &sql::Expr,
+        column: &ViewColumn,
+        cast: Cast,
+    ) {
         for other in &scope.keys {
             if other.column == *column && other.cast != cast {
                 self.error(
@@ -324,7 +330,7 @@ impl Walker {
                  which keeps no row to read"
             ),
             Unreadable::LeftKey { alias, column, via } => {
-                let near = written(scope, &via);
+                let near = format!("{}.{via}", scope.alias);
                 format!(
                     "{alias}.{column} is null where no {alias} row matches, and {near} is not; \
                      write {near}, or join {alias} with INNER JOIN"
@@ -341,7 +347,7 @@ impl Walker {
         what: &str,
     ) -> Result<FactColumnRead, Reported> {
         let ColumnRead { column, cast } = self.column(scope, expression)?;
-        let Via::Fact(column) = column else {
+        let ViewColumn::Fact(column) = column else {
             self.error(
                 line(expression),
                 format!("{what} must be a {} column", scope.alias),
@@ -389,7 +395,7 @@ impl Walker {
     ) -> Result<Condition, Reported> {
         let FactColumnRead { column, cast } =
             self.fact_column(scope, expression, "the IS NULL column")?;
-        let column = Via::Fact(column);
+        let column = ViewColumn::Fact(column);
         let Some(key) = filter_key(scope, &column, KeyKind::NullNess) else {
             let written = match clause {
                 Clause::Where => format!("WHERE {whole_test}"),
@@ -411,9 +417,9 @@ impl Walker {
 
 /// Adds a key item to the view's keys: a fact column or its null-ness to
 /// the rollup keys, a dim column to its ref's reads.
-fn record_key(selected: &mut SelectedKeys, name: &Identifier, column: &Via, form: KeyForm) {
+fn record_key(selected: &mut SelectedKeys, name: &Identifier, column: &ViewColumn, form: KeyForm) {
     match column {
-        Via::Fact(fact_column) => {
+        ViewColumn::Fact(fact_column) => {
             let by_key = match form {
                 KeyForm::Value => ByKey::Column {
                     column: fact_column.clone(),
@@ -427,7 +433,7 @@ fn record_key(selected: &mut SelectedKeys, name: &Identifier, column: &Via, form
             };
             selected.by_keys.push(by_key);
         }
-        Via::Attribute { through, column } => {
+        ViewColumn::Attribute { through, column } => {
             selected.attributes[through.0].push(Attribute {
                 name: name.clone(),
                 column: column.clone(),
@@ -436,23 +442,12 @@ fn record_key(selected: &mut SelectedKeys, name: &Identifier, column: &Via, form
     }
 }
 
-/// A resolved column as the view writes it, `alias.column`.
-fn written(scope: &Scope, column: &Via) -> String {
-    match column {
-        Via::Fact(column) => format!("{}.{column}", scope.alias),
-        Via::Attribute { through, column } => {
-            format!("{}.{column}", scope.refs[through.0].reference.alias)
-        }
-    }
-}
-
 /// What `alias.column` reads, resolved through the view's scope: a fact
-/// column, or a dim column through its ref, the near side of a join
-/// equality included.
+/// column, or a dim column through its ref.
 pub(super) fn resolve(scope: &Scope, reference: Qualified) -> Resolved {
     let Qualified { alias, column } = reference;
     if alias == scope.alias {
-        return Resolved::Column(Via::Fact(column));
+        return Resolved::Column(ViewColumn::Fact(column));
     }
     let Some(through) = ref_position(scope, &alias) else {
         return Resolved::UnknownAlias(alias);
@@ -469,18 +464,17 @@ pub(super) fn resolve(scope: &Scope, reference: Qualified) -> Resolved {
             });
         }
     }
-    // Under INNER JOIN a dim's key column reads the column it was joined
-    // on, the fact's or, in a chain, a dim's joined before. Under LEFT
-    // OUTER JOIN it is null where no dim row matches, and that column is
-    // not, so it is refused.
+    // Under INNER JOIN a dim's key column reads the fact column it was
+    // joined on. Under LEFT OUTER JOIN it is null where no dim row
+    // matches, and that column is not, so it is refused.
     let Some(position) = key_position(joined, &column) else {
-        return Resolved::Column(Via::Attribute { through, column });
+        return Resolved::Column(ViewColumn::Attribute { through, column });
     };
     let via = joined.reference.via[position].clone();
     if kind == RefKind::Left {
         return Resolved::Unreadable(Unreadable::LeftKey { alias, column, via });
     }
-    Resolved::Column(via)
+    Resolved::Column(ViewColumn::Fact(via))
 }
 
 /// The key over a FILTER's column, a null-ness key or not; `None` when
@@ -488,7 +482,7 @@ pub(super) fn resolve(scope: &Scope, reference: Qualified) -> Resolved {
 // Borrows the key from the scope, which outlives the condition read.
 fn filter_key<'scope>(
     scope: &'scope Scope,
-    column: &Via,
+    column: &ViewColumn,
     kind: KeyKind,
 ) -> Option<&'scope ScopedKey> {
     let wants_null_ness = matches!(kind, KeyKind::NullNess);

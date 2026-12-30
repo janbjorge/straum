@@ -15,9 +15,9 @@ use straum_domain::{AnswerRow, Ask, Condition, Datum, Literal, RefKind, Value};
 fn small_dims() -> Dims {
     let mut dims = Dims::new();
     for (dim, key, attributes) in [
-        ("customers", 1, vec![text("NO"), Datum::Int(10)]),
-        ("customers", 2, vec![text("SE"), Datum::Null]),
-        ("tiers", 10, vec![text("gold")]),
+        ("customers", 1, vec![text("NO")]),
+        ("customers", 2, vec![text("SE")]),
+        ("tiers", 1, vec![text("gold")]),
         ("tags", 1, vec![text("red")]),
         ("tags", 1, vec![text("big")]),
         ("promos", 1, vec![text("x")]),
@@ -33,7 +33,7 @@ fn small_dims() -> Dims {
 
 /// A store over [`small_dims`] and the orders given.
 fn small(kinds: Kinds, filter: Vec<Condition>, orders: &[Vec<Datum>]) -> Loaded {
-    load(spec(kinds, filter, Shape::Chained), small_dims(), orders)
+    load(spec(kinds, filter, Shape::ByKeys), small_dims(), orders)
 }
 
 /// [`small_dims`] with one row a key: product 1 has the one tag.
@@ -224,27 +224,27 @@ fn semi_counts_once_and_anti_counts_the_unmatched() {
     check(&loaded, &orders, &count);
 }
 
-/// A join through another dim reads the second dim by the first's column:
-/// a customer's tier label, null when the customer has no tier or no row.
+/// A left join reads its dim as it is now: a customer's tier label, null
+/// when the customer has no tier.
 #[test]
-fn a_chain_reads_through_the_first_dim() {
+fn a_label_follows_its_dim() {
     let orders = [order_of(1, 1, 5), order_of(2, 1, 7), order_of(3, 1, 9)];
     let mut kinds = with_left_promos_and_blocked();
     kinds[TAGS] = RefKind::Left;
     let mut loaded = small(kinds, vec![], &orders);
     let by_label = ask(&["q"], &["label"], vec![]);
-    // Customer 1 is gold; 2 has no tier; 3 has no row. Product 1 has two
-    // tags, so every order counts twice.
+    // Customer 1 is gold; 2 and 3 have no tier. Product 1 has two tags, so
+    // every order counts twice.
     assert_eq!(
         labels(&loaded, &by_label),
         [labelled(Datum::Null, 32), labelled(text("gold"), 10)]
     );
     check(&loaded, &orders, &by_label);
-    // The tier relabelled, then customer 2 moved into it, then the tier
-    // row gone: each moves the answer at once.
+    // The tier relabelled, then one for customer 2, then the first gone:
+    // each moves the answer at once.
     loaded.replace_dim(Replaced {
         dim: "tiers",
-        key: Datum::Int(10),
+        key: Datum::Int(1),
         old: vec![text("gold")],
         new: vec![text("vip")],
     });
@@ -252,23 +252,17 @@ fn a_chain_reads_through_the_first_dim() {
         labels(&loaded, &by_label),
         [labelled(Datum::Null, 32), labelled(text("vip"), 10)]
     );
-    loaded.replace_dim(Replaced {
-        dim: "customers",
-        key: Datum::Int(2),
-        old: vec![text("SE"), Datum::Null],
-        new: vec![text("SE"), Datum::Int(10)],
-    });
+    loaded.add_dim("tiers", vec![Datum::Int(2)], vec![text("vip")]);
     assert_eq!(
         labels(&loaded, &by_label),
         [labelled(Datum::Null, 18), labelled(text("vip"), 24)]
     );
     check(&loaded, &orders, &by_label);
-    loaded.remove_dim("tiers", &[Datum::Int(10)], &[text("vip")]);
-    assert_eq!(labels(&loaded, &by_label), [labelled(Datum::Null, 42)]);
-    // Filtered on the chained value too.
-    loaded.add_dim("tiers", vec![Datum::Int(10)], vec![text("vip")]);
+    // Filtered on the label too.
     let vip = ask(&["n"], &[], vec![condition("label", vec![lit("vip")])]);
     assert_eq!(values(&loaded, &vip), [Value::Int(4)]);
+    loaded.remove_dim("tiers", &[Datum::Int(1)], &[text("vip")]);
+    assert_eq!(values(&loaded, &vip), [Value::Int(2)]);
     check(&loaded, &orders, &vip);
 }
 
@@ -298,11 +292,7 @@ fn where_drops_rows_from_every_ask() {
     check(&loaded, &orders, &all);
     check(&loaded, &orders, &by_customer);
     // Customer 3 gets a row in NO: its order now passes.
-    loaded.add_dim(
-        "customers",
-        vec![Datum::Int(3)],
-        vec![text("NO"), Datum::Null],
-    );
+    loaded.add_dim("customers", vec![Datum::Int(3)], vec![text("NO")]);
     assert_eq!(values(&loaded, &all), [Value::Int(2), Value::Int(16)]);
     check(&loaded, &orders, &all);
     // Without the WHERE every order counts, the one with two tags twice.
@@ -311,8 +301,8 @@ fn where_drops_rows_from_every_ask() {
     check(&loaded, &orders, &all);
 }
 
-/// A chain's key or a semi join's key that is null joins nothing, and an
-/// inner join on a null key keeps nothing.
+/// A left or semi join's key that is null joins nothing, and an inner
+/// join on a null key keeps nothing.
 #[test]
 fn null_keys_join_nothing() {
     let orders = [
@@ -404,8 +394,8 @@ fn a_max_over_joined_keys_follows_deletes_and_dims() {
     loaded.replace_dim(Replaced {
         dim: "customers",
         key: Datum::Int(1),
-        old: vec![text("NO"), Datum::Int(10)],
-        new: vec![text("SE"), Datum::Int(10)],
+        old: vec![text("NO")],
+        new: vec![text("SE")],
     });
     assert_eq!(
         loaded.store.ask(&ends).unwrap().rows,

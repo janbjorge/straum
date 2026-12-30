@@ -518,6 +518,10 @@ GROUP BY 1, 2, 3, 4, 5
 ! line 12: p.x is read outside its EXISTS; p is a semi join, which keeps no row to read
 + NOT EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a) AND EXISTS (SELECT 1 FROM public.q AS q WHERE q.k = p.x)
 ! line 12: p.x is read outside its EXISTS; p is an anti join, which keeps no row to read
++ EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = z.name)
+! line 12: join p reads its key from z.name; a join reads its key from the fact table, so write f.<column>
++ NOT EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a AND p.j = z.name)
+! line 12: join p reads its key from z.name; a join reads its key from the fact table, so write f.<column>
 
 # FROM
 
@@ -622,6 +626,8 @@ GROUP BY 1, 2, 3, 4, 5
 ! line 11: join ON w.<key> = f.<column>, the joined table's column on the left, one or more joined by AND; found w.id = q.x
 + z.id = f.z_id LEFT OUTER JOIN public.w AS w ON w.id = z.id
 ! line 11: z.id is null where no z row matches, and f.z_id is not; write f.z_id, or join z with INNER JOIN
++ z.id = f.z_id LEFT OUTER JOIN public.w AS w ON w.id = z.name
+! line 11: join w reads its key from z.name; a join reads its key from the fact table, so write f.<column>
 + z.id = f.z_id INNER JOIN public.w AS w ON w.id = f.w_id
 ! view t: join w reads no column of its dim; a key column reads the column it is joined to, so select another
 

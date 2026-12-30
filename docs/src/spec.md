@@ -251,37 +251,30 @@ INNER JOIN public.accounts AS a ON a.id = e.account_id
 LEFT OUTER JOIN public.accounts AS referrer ON referrer.id = e.referrer_id
 ```
 
-A join points from a column of the fact, or of a dim already joined, to the
-key of a dim. The dim columns that the view selects, here `a.region AS
-region`, are keys. Straum reads them as the dim is now. If an account moves
-from `eu` to `us`, all its events move to `us` in the next answer
-([Dims](how-it-works.md#dims)). The join itself has no value: asks group and
-filter by `region` or `account_id`, never by `a`.
+A join points from a column of the fact to the key of a dim. The dim columns
+that the view selects, here `a.region AS region`, are keys. Straum reads them
+as the dim is now. If an account moves from `eu` to `us`, all its events move
+to `us` in the next answer ([Dims](how-it-works.md#dims)). The join itself has
+no value: asks group and filter by `region` or `account_id`, never by `a`.
 
 Straum refuses a `RIGHT` or `FULL` join, because it adds dim rows that no fact
 row points at. Write `INNER` or `LEFT OUTER`.
 
-In an `ON` equality, the column of the joined table goes on the left. Both
-columns have the same type, column for column. The right side names the alias
-of the fact or of a dim joined before it. This is a chain:
-
-```sql
-INNER JOIN public.accounts AS a ON a.id = e.account_id
-LEFT OUTER JOIN public.regions AS r ON r.name = a.region
-```
-
-Straum then holds `region` in its projection of `accounts` and reads `regions`
-through it. Straum refuses a chain through a semi or anti join, because those
-keep no row to read through.
+In an `ON` equality, the column of the joined table goes on the left, and a
+column of the fact goes on the right. Both columns have the same type, column
+for column. Straum refuses a join that reads its key from a column of another
+dim, such as `INNER JOIN public.regions AS r ON r.name = a.region`. The one
+exception is the key column of an `INNER JOIN` dim, such as `a.id`, because
+it reads the fact column joined to it. To select a column of `regions`, hold
+that column in `accounts`, the dim that the fact joins.
 
 Under `INNER JOIN`, a dim key column such as `a.id` reads the fact column
-joined to it, `e.account_id`, wherever you write it. In a chain, `r.name`
-reads `a.region`.
+joined to it, `e.account_id`, wherever you write it.
 
 Under `LEFT OUTER JOIN`, the dim key column is null where no dim row matches,
 but the column joined to it is not. So Straum refuses it as a key, a measure's
-column, a filter or the near side of a chain. Write the column joined to it,
-or join with `INNER JOIN`.
+column, a filter or the right side of another `ON`. Write the column joined to
+it, or join with `INNER JOIN`.
 
 A join selects at least one dim column besides its key columns. You can select
 a column under two names. Each name is a key. The fact column joined on,
@@ -311,8 +304,8 @@ WHERE EXISTS (SELECT 1 FROM public.accounts AS known WHERE known.id = e.account_
 ```
 
 `EXISTS` and `NOT EXISTS` take the equalities of `ON` and follow the dim as it
-is now. You cannot select, filter on or join through a column of the
-subquery's table.
+is now. You cannot select or filter on a column of the subquery's table, and
+no join can read its key from one.
 
 ## The view's WHERE
 

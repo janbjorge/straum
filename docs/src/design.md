@@ -106,8 +106,8 @@ The load puts rows into the store: one per process, mutable, owned by
 
 ![What the store holds](diagrams/store.svg)
 
-*One rollup per fact, a bound rollup for a fact whose joins all read
-fact columns, one projection per dim.*
+*One rollup per fact, one projection per dim. A fact also has a bound
+rollup when a join column is a rollup-key part that no by key is.*
 
 A `Rollup` is every cell of one fact. It keeps one `Level` per width and
 one `Codes` per key column. A level maps each bucket start to that
@@ -128,10 +128,9 @@ A `Projection` maps a dim's key values to the codes of the dim columns of
 every row under them. `Null` is code 0 in every dim column.
 
 `Bound` cells are the one place a cell keeps a dim value instead of the
-join column ([Dims](how-it-works.md#dims)). Some facts have joins that all
-read fact columns. If one join reads a column that no key reads, the fact
-gets a second rollup. This rollup is keyed by the keys and the dim values.
-Its cells are fewer, and an ask
+join column ([Dims](how-it-works.md#dims)). When a join column is a rollup-key
+part that no by key is, the fact gets a second rollup. This rollup is keyed
+by the keys and the dim values. Its cells are fewer, and an ask
 reads no projection (ADR-0006). The cost falls on writes: a fact row goes
 into both rollups, and a dim change moves the bound cells that name its
 key (`Store::retarget`).
@@ -308,12 +307,11 @@ A few types pass between these steps.
 
 *A spec is dims and facts. A fact is one view: its table, one time,
 by keys, refs in join order, measures and the view's WHERE. A ref
-joins through one `Via` per dim key column and reads dim columns.*
+names one fact column per dim key column and reads dim columns.*
 
 A spec never changes once `Spec::new` checks it. It holds dims and
 facts in one namespace. There is one `Dim` per table however many views
-join it. A `Fact` keeps its refs in join order, so a ref joined through
-another dim comes after it.
+join it. A `Fact` keeps its refs in join order.
 
 Within a view the time, keys, dim columns and
 measures share one namespace (`SpecError::Duplicate`), so an ask reaches
@@ -326,7 +324,6 @@ is a whole multiple of the one before (`SpecError::BadWidth`,
 | Rollup key | by parts, each join column once, bucket | `Fact::rollup_key` |
 | Row layout | time, by columns, join columns, inputs, each once | `Fact::columns` |
 | Dim row layout | dim key columns, then dim columns | `Dim::columns` |
-| Direct | every `Via` is a join column, no chain | `Fact::is_direct` |
 
 An `Ask` names one fact and, by name, its measures, keys, conditions and
 `HAVING`. `Spec::check_ask` resolves the names and refuses what the view

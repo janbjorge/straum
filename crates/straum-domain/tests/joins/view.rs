@@ -9,8 +9,8 @@ use crate::common::{
     attribute, by_key, condition, dim, dim_row, id, lit, measure, names, percentile, table,
 };
 use straum_domain::{
-    Aggregate, Ask, AskKey, Attribute, ColumnType, Condition, Datum, Fact, Measure, Ref, RefIndex,
-    RefKind, Spec, Store, Via, Width,
+    Aggregate, Ask, AskKey, Attribute, ColumnType, Condition, Datum, Fact, Identifier, Measure,
+    Ref, RefKind, Spec, Store, Width,
 };
 
 pub const HOUR: i64 = 3_600;
@@ -60,7 +60,7 @@ pub const MEASURES: [&str; 14] = [
 /// A measure with a filter of its own, over a column a join reads.
 pub const FILTERED: &str = "q_no";
 
-/// Left, left, inner, semi, anti: one of each kind, and the chain.
+/// Left, left, inner, semi, anti: each kind, and left twice.
 pub const KINDS: Kinds = [
     RefKind::Left,
     RefKind::Left,
@@ -77,23 +77,20 @@ pub type Dims = BTreeMap<&'static str, BTreeMap<Vec<Datum>, Vec<Vec<Datum>>>>;
 /// reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
-    /// Tiers are joined through the customers, so the fact keeps no bound
-    /// cells and an ask walks each keyed cell once per row its joins find.
-    Chained,
     /// Every ref joins on a `by` key, so bound cells would be as many as
-    /// the keyed cells: the fact keeps none, and an ask reads the keyed
-    /// cells through the projections.
+    /// the keyed cells. The fact keeps none, and an ask reads the keyed
+    /// cells through the projections. While a dim key holds several rows,
+    /// the ask walks each keyed cell once per row its joins find.
     ByKeys,
     /// The product is no `by` key, so the joins on it make the keyed cells
     /// finer than the `by` keys, and the fact keeps bound cells.
     Bound,
 }
 
-/// Orders by customer and product, joined to customers (and through them
-/// to tiers), to tags of any cardinality, and to promos and blocked
-/// customers which keep no column, each join of the kind given; `filter`
-/// is the view's `WHERE`. Unless the `shape` is chained, tiers are joined
-/// on the customer id itself, so every ref joins on a fact column.
+/// Orders by customer and product, with each join of the kind given. They
+/// join to customers and their tiers, and to tags of any cardinality. They
+/// also join to promos and blocked customers, which keep no column.
+/// `filter` is the view's `WHERE`.
 pub fn spec(kinds: Kinds, filter: Vec<Condition>, shape: Shape) -> Spec {
     let mut by_keys = Vec::new();
     for key in ["customer", "product"] {
@@ -114,13 +111,13 @@ pub fn spec(kinds: Kinds, filter: Vec<Condition>, shape: Shape) -> Spec {
             retained: Vec::new(),
             name: id("bucket"),
         },
-        refs: refs(kinds, shape),
+        refs: refs(kinds),
         by_keys,
         measures: measures(),
         filter,
     };
     let dims = vec![
-        dim("customers", &["id"], &["country", "tier_id"]),
+        dim("customers", &["id"], &["country"]),
         dim("tiers", &["id"], &["label"]),
         dim("tags", &["product"], &["tag"]),
         dim("promos", &["product"], &["note"]),
@@ -136,44 +133,36 @@ pub fn keyed(shape: Shape, key: &str) -> bool {
 }
 
 /// The refs in join order, each of its kind in `kinds`.
-fn refs(kinds: Kinds, shape: Shape) -> Vec<Ref> {
-    let tiers_via = if shape == Shape::Chained {
-        Via::Attribute {
-            through: RefIndex(CUSTOMERS),
-            column: id("tier_id"),
-        }
-    } else {
-        Via::Fact(id("customer"))
-    };
+fn refs(kinds: Kinds) -> Vec<Ref> {
     vec![
         join(
             kinds[CUSTOMERS],
             "customers",
-            Via::Fact(id("customer")),
+            id("customer"),
             vec![attribute("country", "country")],
         ),
         join(
             kinds[TIERS],
             "tiers",
-            tiers_via,
+            id("customer"),
             vec![attribute("label", "label")],
         ),
         join(
             kinds[TAGS],
             "tags",
-            Via::Fact(id("product")),
+            id("product"),
             vec![attribute("tag", "tag")],
         ),
         join(
             kinds[PROMOS],
             "promos",
-            Via::Fact(id("product")),
+            id("product"),
             vec![attribute("note", "note")],
         ),
         join(
             kinds[BLOCKED],
             "blocked",
-            Via::Fact(id("customer")),
+            id("customer"),
             vec![attribute("reason", "reason")],
         ),
     ]
@@ -181,7 +170,7 @@ fn refs(kinds: Kinds, shape: Shape) -> Vec<Ref> {
 
 /// A semi or anti join reads nothing; the same ref as a left or inner
 /// join reads the dim's one column.
-fn join(kind: RefKind, name: &str, via: Via, attributes: Vec<Attribute>) -> Ref {
+fn join(kind: RefKind, name: &str, via: Identifier, attributes: Vec<Attribute>) -> Ref {
     Ref {
         alias: id(name),
         dim: id(name),
@@ -235,7 +224,7 @@ pub fn typed(spec: &Spec) -> Store {
     let text = ColumnType::Text;
     let int = ColumnType::Int;
     for (dim, types) in [
-        ("customers", vec![int, text, int]),
+        ("customers", vec![int, text]),
         ("tiers", vec![int, text]),
         ("tags", vec![int, text]),
         ("promos", vec![int, text]),

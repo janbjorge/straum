@@ -8,7 +8,7 @@ use crate::random::trip;
 use crate::views::{spec, trips_by_pay, typed};
 use crate::{AT, DRO, FARE, PU, SHARED, START, VENDOR, WIDTH, first_values, trips_ask};
 use straum_domain::{
-    Aggregate, Ask, AskKey, ColumnType, Datum, Ref, RefKind, RowError, Spec, Store, Value, Via,
+    Aggregate, Ask, AskKey, ColumnType, Datum, Ref, RefKind, RowError, Spec, Store, Value,
 };
 
 fn trip_key_type(store: &Store, name: &str) -> Option<ColumnType> {
@@ -412,7 +412,7 @@ fn combos_on_by_keys_spec() -> Spec {
     trips.refs = vec![Ref {
         alias: id("combo"),
         dim: id("combos"),
-        via: vec![Via::Fact(id("pu")), Via::Fact(id("vendor"))],
+        via: vec![id("pu"), id("vendor")],
         kind: RefKind::Left,
         reads: vec![attribute("combo_label", "label")],
     }];
@@ -520,7 +520,7 @@ fn a_sparse_memo_reuses_single_column_join_keys_across_cells() {
     trips.refs = vec![Ref {
         alias: id("vend"),
         dim: id("vendors"),
-        via: vec![Via::Fact(id("vendor"))],
+        via: vec![id("vendor")],
         kind: RefKind::Left,
         reads: vec![attribute("vend_label", "label")],
     }];

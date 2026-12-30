@@ -41,8 +41,8 @@ pub(super) struct AttributeLookup<'s> {
 /// the cell's via codes.
 pub(super) struct Joined<'s> {
     pub(super) projection: &'s Projection,
-    /// The rollup-key parts of the ref's fact-side via columns, in the
-    /// dim's key order.
+    /// The rollup-key parts of the ref's via columns, in the dim's key
+    /// order.
     pub(super) via: Vec<PartIndex>,
     /// The key of one lookup, kept to spare an allocation per lookup.
     pub(super) key: Vec<Datum>,

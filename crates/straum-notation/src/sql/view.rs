@@ -13,7 +13,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use straum_domain::{
-    Attribute, ByKey, Condition, Dim, Fact, Identifier, Measure, Ref, Table, Time, Via,
+    Attribute, ByKey, Condition, Dim, Fact, Identifier, Measure, Ref, RefIndex, Table, Time,
 };
 
 use super::calls::{BUCKETS, is_call, other_bucket_call};
@@ -76,11 +76,22 @@ pub(super) struct Scope {
     keys: Vec<ScopedKey>,
 }
 
+/// A column of a table the view reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewColumn {
+    Fact(Identifier),
+    /// A dim column, read through the ref at `through`.
+    Attribute {
+        through: RefIndex,
+        column: Identifier,
+    },
+}
+
 /// A key the view selects, by what it reads: a fact column, a fact
 /// column's null-ness, or a dim column through its ref.
 struct ScopedKey {
     name: Identifier,
-    column: Via,
+    column: ViewColumn,
     form: KeyForm,
     cast: Cast,
     /// The column as written, so a second spelling can be named.
@@ -102,8 +113,7 @@ enum Cast {
     AsText,
 }
 
-/// A join: `reference.via[i]`, of the fact or of a dim joined before,
-/// meets `key[i]` of the dim.
+/// A join: `reference.via[i]` of the fact meets `key[i]` of the dim.
 struct JoinedRef {
     reference: Ref,
     table: Table,
@@ -485,8 +495,8 @@ fn cast_columns(scope: &mut Scope) -> Vec<Identifier> {
             continue;
         }
         match &key.column {
-            Via::Fact(column) => push_once(&mut as_text, column),
-            Via::Attribute { through, column } => {
+            ViewColumn::Fact(column) => push_once(&mut as_text, column),
+            ViewColumn::Attribute { through, column } => {
                 push_once(&mut scope.refs[through.0].as_text, column);
             }
         }

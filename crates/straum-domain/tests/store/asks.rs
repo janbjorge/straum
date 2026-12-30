@@ -267,7 +267,7 @@ fn conditions_on_one_key_hold_for_the_values_they_share() {
 fn wide_bucket_store() -> Store {
     use crate::WIDTH;
     use crate::common::{attribute, by_key, dim, measure, table, text};
-    use straum_domain::{Fact, Measure, Ref, RefKind, Spec, Time, Via, Width};
+    use straum_domain::{Fact, Measure, Ref, RefKind, Spec, Time, Width};
 
     let vendors = dim("vendors", &["id"], &["label"]);
     let fact = Fact {
@@ -284,7 +284,7 @@ fn wide_bucket_store() -> Store {
         refs: vec![Ref {
             alias: id("vend"),
             dim: id("vendors"),
-            via: vec![Via::Fact(id("vendor"))],
+            via: vec![id("vendor")],
             kind: RefKind::Left,
             reads: vec![attribute("vend_label", "label")],
         }],
@@ -584,7 +584,7 @@ fn offset_bound_zone_is_refused_on_wall_clock_time() {
 fn sparse_memo_filter_on_key_part_and_attribute() {
     use crate::WIDTH;
     use crate::common::{attribute, by_key, dim, measure, table, text};
-    use straum_domain::{Fact, Ref, RefKind, Spec, Time, Via, Width};
+    use straum_domain::{Fact, Ref, RefKind, Spec, Time, Width};
 
     let vendors = dim("vendors", &["id"], &["label"]);
     let fact = Fact {
@@ -601,7 +601,7 @@ fn sparse_memo_filter_on_key_part_and_attribute() {
         refs: vec![Ref {
             alias: id("vend"),
             dim: id("vendors"),
-            via: vec![Via::Fact(id("vendor"))],
+            via: vec![id("vendor")],
             kind: RefKind::Left,
             reads: vec![attribute("vend_label", "label")],
         }],

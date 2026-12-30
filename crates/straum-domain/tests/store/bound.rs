@@ -352,7 +352,7 @@ fn retarget_skips_unreferenced_key_and_prunes_narrow_levels() {
 #[test]
 fn reclaim_dim_skips_bound_facts_not_reading_that_dim() {
     use crate::common::{attribute, by_key, dim, measure, table};
-    use straum_domain::{Aggregate, Fact, Ref, Time, Via, Width};
+    use straum_domain::{Aggregate, Fact, Ref, Time, Width};
 
     let base = zones_spec(Some(RefKind::Left), Widths::Quarter);
     let mut dims = base.dims().to_vec();
@@ -372,7 +372,7 @@ fn reclaim_dim_skips_bound_facts_not_reading_that_dim() {
         refs: vec![Ref {
             alias: id("ext"),
             dim: id("extras"),
-            via: vec![Via::Fact(id("extra_id"))],
+            via: vec![id("extra_id")],
             kind: RefKind::Left,
             reads: vec![attribute("extra_note", "note")],
         }],

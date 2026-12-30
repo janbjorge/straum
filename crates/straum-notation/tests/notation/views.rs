@@ -1,8 +1,6 @@
 //! Specs that parse, compared with the dims and facts of the domain.
 
-use straum_domain::{
-    Aggregate, ByKey, Fraction, Literal, RefIndex, RefKind, Retention, Via, Width,
-};
+use straum_domain::{Aggregate, ByKey, Fraction, Literal, RefKind, Retention, Width};
 use straum_notation::parse;
 
 use crate::common::{BASE, attribute, base, by_key, condition, id, key_text};
@@ -55,7 +53,7 @@ fn base_parses() {
     assert_eq!(fact.table.schema, id("public"));
     assert_eq!(fact.by_keys, [by_key("a"), by_key("z_id")]);
     assert_eq!(fact.refs[0].alias, id("z"));
-    assert_eq!(fact.refs[0].via, [Via::Fact(id("z_id"))]);
+    assert_eq!(fact.refs[0].via, [id("z_id")]);
     assert_eq!(fact.refs[0].reads, [attribute("name", "name")]);
     assert_eq!(fact.time.name, id("bucket"));
     assert_eq!(fact.time.column, id("at"));
@@ -247,8 +245,7 @@ fn percentile_disc_takes_a_fraction_and_one_column() {
     );
 }
 
-/// Inner and left outer joins, a join through a dim, and both forms of
-/// EXISTS.
+/// Inner and left outer joins, and both forms of EXISTS.
 #[test]
 fn joins_of_every_kind_parse() {
     let spec = parse(
@@ -257,18 +254,14 @@ SELECT buckets(f.at, '1 hour') AS bucket,
        f.a AS a, z.name AS name, w.label AS label, count(*) AS n
 FROM public.t AS f
 INNER JOIN public.z AS z ON z.id = f.z_id
-LEFT OUTER JOIN public.w AS w ON w.id = z.w_id
+LEFT OUTER JOIN public.w AS w ON w.id = f.w_id
 WHERE EXISTS (SELECT 1 FROM public.p AS p WHERE p.k = f.a)
-  AND NOT EXISTS (SELECT 1 FROM public.b AS b WHERE b.x = f.a AND b.y = z.name)
+  AND NOT EXISTS (SELECT 1 FROM public.b AS b WHERE b.x = f.a AND b.y = f.z_id)
   AND f.a IN (1, 2) AND z.name = 'x'
 GROUP BY 1, 2, 3, 4",
     )
     .unwrap();
     let fact = spec.fact("t").unwrap();
-    let through_z = |column| Via::Attribute {
-        through: RefIndex(0),
-        column: id(column),
-    };
     let mut joins = Vec::new();
     for joined in &fact.refs {
         joins.push((joined.alias.as_str(), joined.kind, joined.via.clone()));
@@ -276,18 +269,13 @@ GROUP BY 1, 2, 3, 4",
     assert_eq!(
         joins,
         [
-            ("z", RefKind::Inner, vec![Via::Fact(id("z_id"))]),
-            ("w", RefKind::Left, vec![through_z("w_id")]),
-            ("p", RefKind::Semi, vec![Via::Fact(id("a"))]),
-            (
-                "b",
-                RefKind::Anti,
-                vec![Via::Fact(id("a")), through_z("name")]
-            ),
+            ("z", RefKind::Inner, vec![id("z_id")]),
+            ("w", RefKind::Left, vec![id("w_id")]),
+            ("p", RefKind::Semi, vec![id("a")]),
+            ("b", RefKind::Anti, vec![id("a"), id("z_id")]),
         ]
     );
-    // The dim that a join goes through has the column that the join reads.
-    assert_eq!(spec.dim("z").unwrap().attributes, [id("name"), id("w_id")]);
+    assert_eq!(spec.dim("z").unwrap().attributes, [id("name")]);
     assert_eq!(spec.dim("b").unwrap().key, [id("x"), id("y")]);
     assert_eq!(
         fact.filter,
@@ -297,7 +285,7 @@ GROUP BY 1, 2, 3, 4",
         ]
     );
     // Only the join columns of the fact key the cells.
-    assert_eq!(key_text(&spec, "t"), ["a", "z_id", "bucket"]);
+    assert_eq!(key_text(&spec, "t"), ["a", "z_id", "w_id", "bucket"]);
 }
 
 /// A view that reads a column as text writes `::text` at each place.

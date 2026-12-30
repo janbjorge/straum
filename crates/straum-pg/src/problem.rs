@@ -210,11 +210,11 @@ pub(crate) enum ColumnFix {
 /// What is wrong with a view's joins or filters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ViewProblem {
-    /// A join whose two sides read as different types. `via` is the column
-    /// the join reads its key from, `alias.column` for a chain.
+    /// A join whose two sides read as different types. `via` is the fact
+    /// column the join reads its key from.
     JoinTypes {
         join: Identifier,
-        via: String,
+        via: Identifier,
         via_type: ColumnType,
         key: Identifier,
         key_type: ColumnType,

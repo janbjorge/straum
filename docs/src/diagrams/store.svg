@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="448" viewBox="0 0 720 448" role="img" aria-labelledby="t d">
   <title id="t">What the store holds</title>
-  <desc id="d">The Store, one per process, holds a Rollup per fact, a Bound for a fact whose joins all read fact columns, and a Projection per dim. A Bound holds a Rollup of its own, keyed by dim values. A Rollup holds a Level per width, narrowest first, and Codes per key column; a Projection holds Codes per dim column. A Level maps each bucket start to its Cells, None for rows with no time. Cells hold the key codes, row counts, an Index and a State per input, columnar.</desc>
+  <desc id="d">The Store, one per process, holds a Rollup per fact and a Projection per dim. It holds a Bound for a fact when a join column is a rollup-key part that no by key is. A Bound holds a Rollup of its own, keyed by dim values. A Rollup holds a Level per width, narrowest first, and Codes per key column; a Projection holds Codes per dim column. A Level maps each bucket start to its Cells, None for rows with no time. Cells hold the key codes, row counts, an Index and a State per input, columnar.</desc>
   <style>
   text{font-family:-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;Noto Sans&quot;, Helvetica, Arial, sans-serif;font-size:15px}
   .mono{font-family:ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace;font-size:14px}

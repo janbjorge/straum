@@ -249,7 +249,7 @@ fn setup_problems_say_what_to_fix() {
     dim_role_problems(&pg);
     row_security_problems(&pg);
     pair_problems(&pg);
-    chain_problems(&pg);
+    semi_problems(&pg);
 }
 
 /// A column that compares unlike its bytes is refused as a key or as the
@@ -931,54 +931,36 @@ fn pair_problems(pg: &PostgresContainer) {
     expect_problems(pg, cases);
 }
 
-/// A chain joins a dim's column to the next dim's key, and a semi join's
-/// dim is published like any other.
-const CHAIN_SPEC: &str = "
+/// A view joining the fact to one dim, and to another in a semi join.
+const SEMI_SPEC: &str = "
         CREATE VIEW f AS
         SELECT buckets(t.at, '1 hour') AS bucket,
-               d.name AS name, e.label AS label, count(*) AS n
+               d.name AS name, count(*) AS n
         FROM $S.f AS t
         LEFT OUTER JOIN $S.d AS d ON d.k = t.d_id
-        LEFT OUTER JOIN $S.e AS e ON e.k = d.e_id
         WHERE EXISTS (SELECT 1 FROM $S.s AS s WHERE s.k = t.d_id)
-        GROUP BY 1, 2, 3;";
+        GROUP BY 1, 2;";
 
-/// The chain's tables, `e`'s key of `e_key`, `published` in the
-/// publication.
-fn chain_tables(e_key: &str, published: &str) -> String {
-    format!(
-        "CREATE TABLE $S.f (id int PRIMARY KEY, at timestamptz, d_id int);
-         CREATE TABLE $S.d (k int, name text, e_id int);
-         CREATE TABLE $S.e (k {e_key}, label text);
-         CREATE TABLE $S.s (k int);
-         ALTER TABLE $S.f REPLICA IDENTITY FULL;
-         ALTER TABLE $S.d REPLICA IDENTITY FULL;
-         ALTER TABLE $S.e REPLICA IDENTITY FULL;
-         ALTER TABLE $S.s REPLICA IDENTITY FULL;
-         CREATE PUBLICATION $S FOR TABLE {published};"
-    )
-}
-
-/// A chain whose far key is of another type, and a semi join's dim left
-/// out of the publication.
-fn chain_problems(pg: &PostgresContainer) {
-    let cases = vec![
-        case(
-            "chaintype",
-            chain_tables("text", "$S.f, $S.d, $S.e, $S.s"),
-            CHAIN_SPEC,
-            Some("view f: join e joins d.e_id (an integer) to k (text); they must read alike"),
-        ),
-        case(
-            "semiunpublished",
-            chain_tables("int", "$S.f, $S.d, $S.e"),
-            CHAIN_SPEC,
-            Some(
-                "s: publication semiunpublished leaves out semiunpublished.s: \
+/// A semi join's dim left out of the publication, which must have it like
+/// any other.
+fn semi_problems(pg: &PostgresContainer) {
+    let tables = "
+        CREATE TABLE $S.f (id int PRIMARY KEY, at timestamptz, d_id int);
+        CREATE TABLE $S.d (k int, name text);
+        CREATE TABLE $S.s (k int);
+        ALTER TABLE $S.f REPLICA IDENTITY FULL;
+        ALTER TABLE $S.d REPLICA IDENTITY FULL;
+        ALTER TABLE $S.s REPLICA IDENTITY FULL;
+        CREATE PUBLICATION $S FOR TABLE $S.f, $S.d;";
+    let cases = vec![case(
+        "semiunpublished",
+        tables.to_owned(),
+        SEMI_SPEC,
+        Some(
+            "s: publication semiunpublished leaves out semiunpublished.s: \
              ALTER PUBLICATION \"semiunpublished\" ADD TABLE \"semiunpublished\".\"s\"",
-            ),
         ),
-    ];
+    )];
     expect_problems(pg, cases);
 }
 

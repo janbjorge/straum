@@ -58,7 +58,7 @@ over the guide and this glossary.
   through the cell's join column at ask time. Also "attribute".
 - **Join**: how a view reaches a dim: `INNER JOIN`, `LEFT OUTER JOIN`,
   `EXISTS`, `NOT EXISTS` ([Joining a dim](spec.md#joining-a-dim)).
-- **Join column** (`Via::Fact`): the fact column a join reads its key
+- **Join column** (`Ref::via`): the fact column a join reads its key
   from; it keys the cells. Also "via", "join id".
 - **Projection** (`Projection`): a dim as Straum holds it: dim key to
   the coded columns of its rows ([Dims](how-it-works.md#dims)).
@@ -69,7 +69,6 @@ over the guide and this glossary.
   ([Null-ness keys](spec.md#null-ness-keys)).
 - **Ref** (`Ref`, `RefKind`): a join as the domain holds it: left, inner,
   semi or anti.
-- **Chain** (`Via::Attribute`): a join whose key comes from an earlier dim.
 - **Join row** (`JoinRow`): one way a cell's joins resolve: the dim row
   found per join, or none.
 

@@ -11,9 +11,9 @@ use crate::ask::{Ask, AskError, BoundZone, Comparison};
 use crate::hash::FastMap;
 use crate::identifier::Identifier;
 use crate::rollup::{Cover, CoveredBucket, Rollup};
-use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex, Via};
+use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex};
 
-use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, ViaFrom, finish};
+use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, finish};
 use super::groups::{Grouping, Groups};
 use super::lookup::{
     AttributeLookup, ConditionCheck, JoinCheck, Joined, Lookup, Memo, UNKNOWN, Wanted,
@@ -53,12 +53,12 @@ pub(super) struct Reading<'s> {
 
 impl Store {
     /// Every key is a part of the rollup key or a dim value reached
-    /// through the parts of a ref's via columns, so the cell loop only
+    /// through the parts of a ref's via columns. So the cell loop only
     /// looks up what each code maps to, once per code. A view whose joins
-    /// find one row a key at most walks the cells once each, passing over
-    /// those an inner, semi or anti join drops; one with a key of several
-    /// rows, or a join through another dim, walks each cell once per row
-    /// its joins find, as PostgreSQL repeats the fact row.
+    /// find one row a key at most walks the cells once each. It passes
+    /// over those that an inner, semi or anti join drops. A view with a
+    /// dim key of several rows walks each cell once per row that its joins
+    /// find. PostgreSQL repeats the fact row in the same way.
     pub fn ask(&self, ask: &Ask) -> Result<Answer, Vec<AskError>> {
         Ok(self.ask_window(ask, None)?.answer)
     }
@@ -278,9 +278,8 @@ impl Store {
     }
 
     /// How a cell's joins repeat it, when any can: a key with several rows
-    /// under a left or inner join, or a join through another dim. `None`
-    /// when every cell counts once or not at all, which
-    /// [`Store::join_checks`] tells apart.
+    /// under a left or inner join. `None` when every cell counts once or
+    /// not at all, which [`Store::join_checks`] tells apart.
     fn expander(&self, fact: &Fact) -> Option<Expander<'_>> {
         let mut plans = Vec::with_capacity(fact.refs.len());
         for reference in &fact.refs {
@@ -292,22 +291,12 @@ impl Store {
     fn ref_plan(&self, fact: &Fact, reference: &Ref) -> RefPlan<'_> {
         let mut via = Vec::with_capacity(reference.via.len());
         for column in &reference.via {
-            via.push(self.via_from(fact, column));
+            via.push(key_part_of(fact, KeyPart::Column(column)));
         }
         RefPlan {
             kind: reference.kind,
             projection: self.projection(reference.dim.as_str()),
             via,
-        }
-    }
-
-    fn via_from(&self, fact: &Fact, via: &Via) -> ViaFrom {
-        match via {
-            Via::Fact(column) => ViaFrom::KeyPart(key_part_of(fact, KeyPart::Column(column))),
-            Via::Attribute { through, column } => ViaFrom::Through {
-                reference: *through,
-                attribute: self.attribute_index(fact.reference(*through), column),
-            },
         }
     }
 
@@ -329,7 +318,7 @@ impl Store {
     }
 
     /// How a cell's key finds a ref's dim rows, through the rollup-key
-    /// parts of its fact-side via columns, for an ask of `cells` cells.
+    /// parts of its via columns, for an ask of `cells` cells.
     /// When `expanded`, the cell loop reads the join rows and not the memo.
     fn joined<'s>(
         &'s self,
@@ -341,9 +330,7 @@ impl Store {
     ) -> Joined<'s> {
         let mut via = Vec::with_capacity(reference.via.len());
         for column in &reference.via {
-            if let Via::Fact(column) = column {
-                via.push(key_part_of(fact, KeyPart::Column(column)));
-            }
+            via.push(key_part_of(fact, KeyPart::Column(column)));
         }
         // A memo of every code costs per id ever seen: only an ask that
         // reads as many cells as there are codes pays for one.

@@ -7,10 +7,10 @@
 use crate::aggregate::Partials;
 use crate::ask::Ask;
 use crate::hash::FastMap;
-use crate::projection::{AttributeIndex, Projection};
+use crate::projection::Projection;
 use crate::rollup::{Cells, Cover, InputIndex, PartIndex, Rollup, State};
-use crate::spec::{Measure, RefIndex, RefKind};
-use crate::value::{Datum, Value};
+use crate::spec::{Measure, RefKind};
+use crate::value::Value;
 
 use super::ask::{HavingCheck, buckets, meets};
 use super::bound::{JoinRow, keep};
@@ -274,8 +274,8 @@ fn remaining_hold(
 
 impl<'s> CellLoop<'s> {
     /// The loop for a view that counts each cell once or not at all:
-    /// one row a key at most, none joined through another dim. `joins` drop
-    /// the cells an inner, semi or anti join does.
+    /// one row a key at most. `joins` drop the cells an inner, semi or
+    /// anti join does.
     pub(super) fn ask_once(&mut self, joins: &mut [JoinCheck<'s>], ask: &Ask) {
         if has_impossible(&self.filter) {
             return;
@@ -584,35 +584,16 @@ pub(super) struct Expander<'s> {
 pub(super) struct RefPlan<'s> {
     pub(super) kind: RefKind,
     pub(super) projection: &'s Projection,
-    /// Where each column of the ref's key comes from.
-    pub(super) via: Vec<ViaFrom>,
+    /// The rollup-key part each column of the ref's key comes from.
+    pub(super) via: Vec<PartIndex>,
 }
 
 impl RefPlan<'_> {
     /// Whether the ref keeps or drops a cell without repeating it: its key
-    /// finds one row at most, or its join keeps no row, and its key comes
-    /// from the cell alone.
+    /// finds one row at most, or its join keeps no row.
     pub(super) fn counts_once(&self) -> bool {
-        if self.kind.repeats() && !self.projection.is_unique() {
-            return false;
-        }
-        for via in &self.via {
-            if let ViaFrom::Through { .. } = via {
-                return false;
-            }
-        }
-        true
+        !self.kind.repeats() || self.projection.is_unique()
     }
-}
-
-/// Where a ref's key column comes from: a cell's part, or an attribute
-/// of a ref before it.
-pub(super) enum ViaFrom {
-    KeyPart(PartIndex),
-    Through {
-        reference: RefIndex,
-        attribute: AttributeIndex,
-    },
 }
 
 impl<'s> Expander<'s> {
@@ -623,10 +604,8 @@ impl<'s> Expander<'s> {
         let mut every_once = true;
         for plan in &plans {
             every_once &= plan.counts_once();
-            for via in &plan.via {
-                if let ViaFrom::KeyPart(part) = via
-                    && !parts.contains(part)
-                {
+            for part in &plan.via {
+                if !parts.contains(part) {
                     parts.push(*part);
                 }
             }
@@ -660,9 +639,9 @@ impl<'s> Expander<'s> {
         &self.resolved[index]
     }
 
-    /// Every join row the refs resolve a cell to, in ref order: a ref's key
-    /// comes from the cell or from a ref before it, and its kind says what
-    /// of the rows matched goes on.
+    /// Every join row the refs resolve a cell to, in ref order. A ref's
+    /// key comes from the cell. The ref's kind says which of the matched
+    /// rows go on.
     fn resolve(&self, rollup: &Rollup, key: &[u32]) -> Vec<JoinRow<'s>> {
         let mut rows: Vec<JoinRow<'s>> = vec![Vec::new()];
         let mut dim_key = Vec::new();
@@ -670,34 +649,13 @@ impl<'s> Expander<'s> {
             let mut next = Vec::new();
             for row in &rows {
                 dim_key.clear();
-                for via in &plan.via {
-                    dim_key.push(self.via_value(rollup, key, row, via).clone());
+                for part in &plan.via {
+                    dim_key.push(rollup.value(*part, key[part.0]).clone());
                 }
                 keep(plan.kind, plan.projection.matches(&dim_key), row, &mut next);
             }
             rows = next;
         }
         rows
-    }
-
-    /// The value of one column of a ref's key, for the cell with `key`
-    /// under the join row `row` of the refs before it.
-    // The value borrows the rollup or a projection, so both share `'r`.
-    fn via_value<'r>(
-        &'r self,
-        rollup: &'r Rollup,
-        key: &[u32],
-        row: &JoinRow<'_>,
-        via: &ViaFrom,
-    ) -> &'r Datum {
-        match *via {
-            ViaFrom::KeyPart(part) => rollup.value(part, key[part.0]),
-            ViaFrom::Through {
-                reference,
-                attribute,
-            } => self.plans[reference.0]
-                .projection
-                .value_in(attribute, row[reference.0]),
-        }
     }
 }

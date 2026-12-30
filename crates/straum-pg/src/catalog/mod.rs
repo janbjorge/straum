@@ -9,9 +9,7 @@
 //! synchronous standbys could include Straum.
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_domain::{
-    ByKey, ColumnType, Dim, Fact, Identifier, Key, Literal, Reads, Spec, Via, decimal,
-};
+use straum_domain::{ByKey, ColumnType, Dim, Fact, Identifier, Key, Literal, Reads, Spec, decimal};
 
 use crate::error::Error;
 use crate::major::Major;
@@ -464,7 +462,7 @@ fn fact_uses(fact: &Fact) -> Vec<ColumnUse> {
             },
         });
     }
-    // A ref's fact-side via columns key the cells, selected or not.
+    // A ref's via columns key the cells, selected or not.
     for column in fact.fact_vias() {
         uses.push(ColumnUse {
             column: column.clone(),
@@ -751,21 +749,14 @@ fn check_joins(fact: &Fact, tables: &Tables, problems: &mut Vec<Problem>) {
     for reference in &fact.refs {
         let dim = tables.dim(&reference.dim);
         for (via, key) in reference.via.iter().zip(&dim.columns) {
-            let (via_name, via_type) = match via {
-                Via::Fact(column) => (column.to_string(), facts.column_type(column)),
-                Via::Attribute { through, column } => {
-                    let parent = fact.reference(*through);
-                    let name = format!("{}.{column}", parent.alias);
-                    (name, tables.dim(&parent.dim).column_type(column))
-                }
-            };
+            let via_type = facts.column_type(via);
             let key_type = dim.column_type(key);
             if via_type != key_type {
                 problems.push(Problem::View {
                     view: fact.name.clone(),
                     problem: ViewProblem::JoinTypes {
                         join: reference.alias.clone(),
-                        via: via_name,
+                        via: via.clone(),
                         via_type,
                         key: key.clone(),
                         key_type,

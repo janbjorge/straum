@@ -5,13 +5,14 @@
 use super::references::*;
 use super::support::*;
 
-/// A shop with every join kind at once: orders joined to customers, which
-/// may hold a key twice and lack a key, through them to tiers, kept by a
-/// promo on their sku and dropped by a block on their customer, under a
-/// standing `WHERE`; and a view of the same orders keeping every row.
+/// A shop with every join kind at once, under a standing `WHERE`. Orders
+/// join to customers, which may hold a key twice and lack a key, and to
+/// the tier of the customer. A promo on the sku keeps an order, and a block
+/// on the customer drops it. A second view of the same orders keeps every
+/// row.
 const SHOP: &str = "
-CREATE TABLE $S.customers (id int, country text, tier_id int);
-CREATE TABLE $S.tiers (id int, label text);
+CREATE TABLE $S.customers (id int, country text);
+CREATE TABLE $S.tiers (customer_id int, label text);
 CREATE TABLE $S.promos (sku int, note text);
 CREATE TABLE $S.blocked (id int, reason text);
 CREATE TABLE $S.orders (
@@ -31,11 +32,14 @@ ALTER TABLE $S.orders REPLICA IDENTITY FULL;
 CREATE PUBLICATION $S FOR TABLE $S.customers, $S.tiers, $S.promos, $S.blocked, $S.orders;
 ";
 
-/// `c.id`, the key of an inner-joined dim, reads `o.customer_id`.
+/// `c.id`, the key of an inner-joined dim, reads `o.customer_id`. Each
+/// join column is a key, so an ask reads the keyed cells, once per join row
+/// while a dim key holds several rows. The offers view has bound cells.
 const PAID_SPEC: &str = "
 CREATE VIEW paid AS
 SELECT buckets(o.at, '1 hour', '1 day') AS bucket,
        o.status AS status,
+       o.sku AS sku,
        c.id AS customer,
        c.country AS country,
        t.label AS label,
@@ -49,12 +53,12 @@ SELECT buckets(o.at, '1 hour', '1 day') AS bucket,
        bool_or(o.gift) AS any_gift
 FROM $S.orders AS o
 INNER JOIN $S.customers AS c ON c.id = o.customer_id
-LEFT OUTER JOIN $S.tiers AS t ON t.id = c.tier_id
+LEFT OUTER JOIN $S.tiers AS t ON t.customer_id = o.customer_id
 WHERE EXISTS (SELECT 1 FROM $S.promos AS p WHERE p.sku = o.sku)
   AND NOT EXISTS (SELECT 1 FROM $S.blocked AS b WHERE b.id = o.customer_id)
   AND o.status IN ('paid', 'shipped')
   AND c.country IN ('NO', 'SE', 'DK')
-GROUP BY 1, 2, 3, 4, 5;
+GROUP BY 1, 2, 3, 4, 5, 6;
 ";
 
 const OFFERS_SPEC: &str = "
@@ -89,17 +93,17 @@ fn shop_oracles() -> ShopReferences {
     ];
     let paid = Reference {
         sql: format!(
-            "SELECT extract(epoch FROM bucket)::int8, status, customer, country, label, orders,
-                    qty, qty_max, round(qty_avg, 6), sizes, norwegian, all_gifts, any_gift
+            "SELECT extract(epoch FROM bucket)::int8, status, sku, customer, country, label,
+                    orders, qty, qty_max, round(qty_avg, 6), sizes, norwegian, all_gifts, any_gift
                FROM ({}) v",
             body(PAID_SPEC, "paid")
         ),
         ask: ask(
             "paid",
             &PAID,
-            &["bucket", "status", "customer", "country", "label"],
+            &["bucket", "status", "sku", "customer", "country", "label"],
         ),
-        scales: vec![0; 13],
+        scales: vec![0; 14],
     };
     let offers = Reference {
         sql: format!(
@@ -122,7 +126,7 @@ fn shop_oracles() -> ShopReferences {
                     bool_and(o.gift), bool_or(o.gift)
                FROM $S.orders o
                JOIN $S.customers c ON c.id = o.customer_id
-               LEFT JOIN $S.tiers t ON t.id = c.tier_id
+               LEFT JOIN $S.tiers t ON t.customer_id = o.customer_id
               WHERE EXISTS (SELECT 1 FROM $S.promos p WHERE p.sku = o.sku)
                 AND NOT EXISTS (SELECT 1 FROM $S.blocked b WHERE b.id = o.customer_id)
                 AND o.status IN ('paid', 'shipped')
@@ -170,14 +174,14 @@ fn every_join_kind_matches_postgresql() {
     }
 }
 
-/// Customer 7 is held twice, 8 not at all; tier 4 and sku 5 have no row;
-/// customer 3 is blocked. Then 300 orders.
+/// Customer 7 is held twice, 8 not at all; customer 4 has no tier and
+/// sku 5 no promo; customer 3 is blocked. Then 300 orders.
 fn fill_the_shop(db: &mut Db, rng: &mut Rng) {
     db.run(
         "INSERT INTO $S.customers VALUES
-           (1, 'NO', 1), (2, 'SE', 2), (3, 'NO', 3), (4, 'DK', 4), (5, 'FI', 1),
-           (6, NULL, 2), (7, 'NO', 1), (7, 'SE', 3);
-         INSERT INTO $S.tiers VALUES (1, 'bronze'), (2, 'silver'), (3, 'gold');
+           (1, 'NO'), (2, 'SE'), (3, 'NO'), (4, 'DK'), (5, 'FI'), (6, NULL), (7, 'NO'),
+           (7, 'SE');
+         INSERT INTO $S.tiers VALUES (1, 'bronze'), (2, 'silver'), (3, 'gold'), (7, 'gold');
          INSERT INTO $S.promos VALUES (1, 'two for one'), (1, 'free shipping'), (2, 'sale'),
                                       (3, NULL), (4, 'sale');
          INSERT INTO $S.blocked VALUES (3, 'fraud')",
@@ -197,12 +201,13 @@ fn shop_changes(rng: &mut Rng) -> Vec<String> {
         // A dim row moves, under an inner join and a standing WHERE.
         "UPDATE $S.customers SET country = 'SE' WHERE id = 1",
         // A key held once is held twice, then once again.
-        "INSERT INTO $S.customers VALUES (2, 'DK', 3)",
+        "INSERT INTO $S.customers VALUES (2, 'DK')",
         "DELETE FROM $S.customers WHERE id = 7 AND country = 'SE'",
-        // The chain: the far dim changes, then the near dim's link.
-        "UPDATE $S.tiers SET label = 'platinum' WHERE id = 3",
-        "UPDATE $S.customers SET tier_id = 2 WHERE id = 4",
-        "DELETE FROM $S.tiers WHERE id = 1",
+        // Under a left join: a label changes, a tier moves to a customer
+        // without one, and a tier goes.
+        "UPDATE $S.tiers SET label = 'platinum' WHERE customer_id = 7",
+        "UPDATE $S.tiers SET customer_id = 4 WHERE customer_id = 2",
+        "DELETE FROM $S.tiers WHERE customer_id = 1",
         // Semi and anti: a promo for the sku without one, a doubled
         // promo gone whole, a customer blocked and one unblocked.
         "INSERT INTO $S.promos VALUES (5, 'late')",

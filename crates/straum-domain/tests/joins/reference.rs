@@ -15,7 +15,7 @@ use crate::view::{
 };
 use straum_domain::{
     Aggregate, Answer, AnswerColumn, AnswerRow, Ask, AskKey, Condition, Datum, Fact, Identifier,
-    Measure, RefKind, Spec, Value, Via,
+    Measure, RefKind, Spec, Value,
 };
 
 /// One way an order's joins resolve: per ref, the dim row matched.
@@ -31,13 +31,11 @@ struct ViewRow<'a> {
 /// Every way an order's joins resolve, each ref of the fact by its own
 /// kind, in ref order, as PostgreSQL would repeat the row.
 fn join_rows(row: &[Datum], dims: &Dims, fact: &Fact) -> Vec<JoinRow> {
-    let chained = matches!(fact.refs[TIERS].via[0], Via::Attribute { .. });
     let mut rows: Vec<JoinRow> = vec![Vec::new()];
     for (index, reference) in fact.refs.iter().enumerate() {
         let mut next = Vec::new();
         for joined in &rows {
             let key = match index {
-                TIERS if chained => joined_value(joined, CUSTOMERS, 1),
                 CUSTOMERS | TIERS | BLOCKED => row[CUSTOMER].clone(),
                 _ => row[PRODUCT].clone(),
             };
@@ -82,10 +80,10 @@ fn joined_with(joined: &JoinRow, matched: Option<Vec<Datum>>) -> JoinRow {
     joined
 }
 
-/// A column of the dim row a join matched, null if it matched none.
-fn joined_value(joined: &JoinRow, join: usize, column: usize) -> Datum {
+/// The one column of the dim row a join matched, null if it matched none.
+fn joined_value(joined: &JoinRow, join: usize) -> Datum {
     match &joined[join] {
-        Some(matched) => matched[column].clone(),
+        Some(matched) => matched[0].clone(),
         None => Datum::Null,
     }
 }
@@ -95,9 +93,9 @@ fn value(row: &[Datum], joined: &JoinRow, key: &Identifier) -> Datum {
     match key.as_str() {
         "customer" => row[CUSTOMER].clone(),
         "product" => row[PRODUCT].clone(),
-        "country" => joined_value(joined, CUSTOMERS, 0),
-        "label" => joined_value(joined, TIERS, 0),
-        "tag" => joined_value(joined, TAGS, 0),
+        "country" => joined_value(joined, CUSTOMERS),
+        "label" => joined_value(joined, TIERS),
+        "tag" => joined_value(joined, TAGS),
         other => panic!("no key {other}"),
     }
 }

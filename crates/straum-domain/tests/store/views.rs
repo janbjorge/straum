@@ -6,8 +6,7 @@
 use crate::common::{attribute, by_key, condition, dim, id, lit, measure, percentile, table};
 use crate::{DAY, DIM_TYPES, DIST, FARE, HOUR, ROW_COLUMNS, TIP, TRIP_SCALES, WEEK, WIDTH};
 use straum_domain::{
-    Aggregate, ByKey, ColumnType, Fact, Literal, Measure, Ref, RefKind, Spec, Store, Time, Via,
-    Width,
+    Aggregate, ByKey, ColumnType, Fact, Literal, Measure, Ref, RefKind, Spec, Store, Time, Width,
 };
 
 /// The trips view with every join a left one.
@@ -68,7 +67,7 @@ fn trip_refs(vend: RefKind) -> Vec<Ref> {
         Ref {
             alias: id("pickup"),
             dim: id("zones"),
-            via: vec![Via::Fact(id("pu"))],
+            via: vec![id("pu")],
             kind: RefKind::Left,
             reads: vec![
                 attribute("pickup_borough", "borough"),
@@ -78,7 +77,7 @@ fn trip_refs(vend: RefKind) -> Vec<Ref> {
         Ref {
             alias: id("dropoff"),
             dim: id("zones"),
-            via: vec![Via::Fact(id("dro"))],
+            via: vec![id("dro")],
             kind: RefKind::Left,
             reads: vec![
                 attribute("dropoff_borough", "borough"),
@@ -88,14 +87,14 @@ fn trip_refs(vend: RefKind) -> Vec<Ref> {
         Ref {
             alias: id("combo"),
             dim: id("combos"),
-            via: vec![Via::Fact(id("pu")), Via::Fact(id("vendor"))],
+            via: vec![id("pu"), id("vendor")],
             kind: RefKind::Left,
             reads: vec![attribute("combo_label", "label")],
         },
         Ref {
             alias: id("vend"),
             dim: id("vendors"),
-            via: vec![Via::Fact(id("vendor"))],
+            via: vec![id("vendor")],
             kind: vend,
             reads: vec![attribute("vend_label", "label")],
         },
@@ -105,7 +104,7 @@ fn trip_refs(vend: RefKind) -> Vec<Ref> {
         Ref {
             alias: id("home"),
             dim: id("zones"),
-            via: vec![Via::Fact(id("home"))],
+            via: vec![id("home")],
             kind: RefKind::Left,
             reads: vec![attribute("home_borough", "borough")],
         },
@@ -292,7 +291,7 @@ pub(crate) fn zones_spec(pickup: Option<RefKind>, widths: Widths) -> Spec {
         trips.refs.push(Ref {
             alias: id("pickup"),
             dim: id("zones"),
-            via: vec![Via::Fact(id("pu"))],
+            via: vec![id("pu")],
             kind,
             reads: vec![attribute("borough", "borough")],
         });

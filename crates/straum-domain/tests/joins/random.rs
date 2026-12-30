@@ -59,23 +59,19 @@ fn random_order(rng: &mut Rng) -> Vec<Datum> {
     order
 }
 
-/// A random dim row; tiers are keyed as the spec joins them. Now and then
-/// the key is null, which nothing joins.
-fn random_dim_row(rng: &mut Rng, shape: Shape) -> DimRow {
+/// A random dim row. Now and then the key is null, which nothing joins.
+fn random_dim_row(rng: &mut Rng) -> DimRow {
     let (dim, key, attributes) = match rng.below(5) {
         0 => (
             "customers",
             rng.maybe(1, 6, 5),
-            vec![text(rng.pick(&["NO", "SE", "DK"])), rng.maybe(10, 13, 30)],
+            vec![text(rng.pick(&["NO", "SE", "DK"]))],
         ),
-        1 => {
-            let key = if shape == Shape::Chained {
-                rng.maybe(10, 13, 5)
-            } else {
-                rng.maybe(1, 6, 5)
-            };
-            ("tiers", key, vec![text(rng.pick(&["gold", "silver"]))])
-        }
+        1 => (
+            "tiers",
+            rng.maybe(1, 6, 5),
+            vec![text(rng.pick(&["gold", "silver"]))],
+        ),
         2 => (
             "tags",
             rng.maybe(1, 5, 5),
@@ -204,9 +200,9 @@ const CHECK_EVERY: u32 = 50;
 const ASKS_A_CHECK: usize = 6;
 
 /// Random rows, dims and changes to both, checked against the reference
-/// every few steps. Only a
-/// [`Shape::Bound`] fact answers from bound cells; the others read the
-/// keyed cells through the projections.
+/// every few steps. A [`Shape::Bound`] fact answers from bound cells. A
+/// [`Shape::ByKeys`] fact answers from the keyed cells, through the
+/// projections.
 fn run(seed: u64, run: Run) {
     let mut walk = Walk::new(seed, run);
     for _ in 0..walk.rng.below(FIRST_DIM_ROWS) {
@@ -256,7 +252,7 @@ impl Walk {
             8..=11 => self.remove_random_dim_row(),
             // A dim or the orders truncated.
             12 if self.rng.chance(20) => {
-                let row = random_dim_row(&mut self.rng, self.run.shape);
+                let row = random_dim_row(&mut self.rng);
                 self.loaded.clear_dim(row.dim);
             }
             13 if self.rng.chance(10) => {
@@ -272,7 +268,7 @@ impl Walk {
     /// A random dim row, unless every key holds one row at most and its
     /// key holds one already.
     fn add_random_dim_row(&mut self) {
-        let row = random_dim_row(&mut self.rng, self.run.shape);
+        let row = random_dim_row(&mut self.rng);
         if self.run.rows_a_key == RowsAKey::One && self.holds_key(&row) {
             return;
         }
@@ -298,7 +294,7 @@ impl Walk {
 
     /// A random dim row removed, if it is held.
     fn remove_random_dim_row(&mut self) {
-        let row = random_dim_row(&mut self.rng, self.run.shape);
+        let row = random_dim_row(&mut self.rng);
         if self.holds_row(&row) {
             self.loaded.remove_dim(row.dim, &row.key, &row.attributes);
         }
@@ -394,11 +390,6 @@ fn runs(shape: Shape, rows_a_key: RowsAKey) {
             },
         );
     }
-}
-
-#[test]
-fn joins_match_the_naive_reference() {
-    runs(Shape::Chained, RowsAKey::Any);
 }
 
 #[test]

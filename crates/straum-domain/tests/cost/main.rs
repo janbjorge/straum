@@ -20,7 +20,7 @@ use std::time::Instant;
 use straum_domain::{
     Aggregate, Ask, AskError, AskKey, Attribute, ByKey, ColumnType, Comparison, Condition, Datum,
     Fact, Literal, Measure, MeasureCondition, Ref, RefKind, Retention, Spec, Start, Store, Time,
-    Via, Width, Window,
+    Width, Window,
 };
 
 #[path = "../common/mod.rs"]
@@ -145,7 +145,7 @@ fn spec_measuring(buckets: &[u32], zones: Zones, measures: Vec<Measure>) -> Spec
         refs.push(Ref {
             alias: id("pickup"),
             dim: id("zones"),
-            via: vec![Via::Fact(id("pu"))],
+            via: vec![id("pu")],
             kind: RefKind::Left,
             reads: vec![Attribute {
                 name: id("borough"),

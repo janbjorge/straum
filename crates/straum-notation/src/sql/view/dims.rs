@@ -3,7 +3,7 @@
 //! same key and spell each column alike. A view's refs come out with their
 //! via columns in the dim's key order.
 
-use straum_domain::{Dim, Identifier, Ref, Via};
+use straum_domain::{Dim, Identifier, Ref};
 
 use super::joins::key_position;
 use super::{Cast, JoinedRef, comma_list, push_once};
@@ -17,20 +17,9 @@ impl Walker {
         dims: &mut Vec<Dim>,
         refs: Vec<JoinedRef>,
     ) -> Vec<Ref> {
-        // A dim a later join reads its key from carries that column too.
-        // Taken before any join's via is put in key order, so the columns
-        // come in the order the view wrote them.
-        let mut carried = vec![Vec::new(); refs.len()];
-        for joined in &refs {
-            for via in &joined.reference.via {
-                if let Via::Attribute { through, column } = via {
-                    carried[through.0].push(column.clone());
-                }
-            }
-        }
         let mut fact_refs = Vec::new();
-        for (index, mut joined) in refs.into_iter().enumerate() {
-            self.add_dim(at, dims, &mut joined, &carried[index]);
+        for mut joined in refs {
+            self.add_dim(at, dims, &mut joined);
             fact_refs.push(joined.reference);
         }
         fact_refs
@@ -38,16 +27,9 @@ impl Walker {
 
     /// A dim is its table. Every view that joins it must join on the same
     /// key columns, in any order, and its attributes are every column any
-    /// view reads, a column another join reads its key from included. The
-    /// join's via columns are put in the dim's key order, so a ref's via
-    /// and its dim's key pair up by position.
-    fn add_dim(
-        &mut self,
-        at: u64,
-        dims: &mut Vec<Dim>,
-        joined: &mut JoinedRef,
-        carried: &[Identifier],
-    ) {
+    /// view reads. The join's via columns are put in the dim's key order,
+    /// so a ref's via and its dim's key pair up by position.
+    fn add_dim(&mut self, at: u64, dims: &mut Vec<Dim>, joined: &mut JoinedRef) {
         let mut found = None;
         for (index, dim) in dims.iter().enumerate() {
             if dim.table == joined.table {
@@ -56,9 +38,7 @@ impl Walker {
             }
         }
         let Some(index) = found else {
-            let mut dim = new_dim(joined);
-            add_attributes(&mut dim, carried);
-            dims.push(dim);
+            dims.push(new_dim(joined));
             return;
         };
         let dim = &mut dims[index];
@@ -78,7 +58,6 @@ impl Walker {
         joined.reference.via = via_in_key_order(&dim.key, joined);
         joined.key.clone_from(&dim.key);
         self.merge_reads(at, dim, joined);
-        add_attributes(dim, carried);
     }
 
     /// Adds the columns this join reads to the dim. A column is one
@@ -131,12 +110,6 @@ fn new_dim(joined: &JoinedRef) -> Dim {
     }
 }
 
-fn add_attributes(dim: &mut Dim, columns: &[Identifier]) {
-    for column in columns {
-        push_once(&mut dim.attributes, column);
-    }
-}
-
 /// The same columns, in any order.
 fn same_columns(first: &[Identifier], second: &[Identifier]) -> bool {
     if first.len() != second.len() {
@@ -151,7 +124,7 @@ fn same_columns(first: &[Identifier], second: &[Identifier]) -> bool {
 }
 
 /// The join's via columns, reordered to pair with the dim's key.
-fn via_in_key_order(key: &[Identifier], joined: &JoinedRef) -> Vec<Via> {
+fn via_in_key_order(key: &[Identifier], joined: &JoinedRef) -> Vec<Identifier> {
     let mut via = Vec::new();
     for column in key {
         if let Some(position) = key_position(joined, column) {

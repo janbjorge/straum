@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::aggregate::Aggregate;
 use crate::identifier::Identifier;
-use crate::spec_error::{JoinError, SpecError, ViaColumn};
+use crate::spec_error::{JoinError, SpecError};
 use crate::width::Width;
 
 /// Seconds per day. The narrowest width divides it, so its buckets lie
@@ -59,7 +59,7 @@ pub struct Fact {
     pub name: Identifier,
     pub table: Table,
     pub time: Time,
-    /// In join order: a ref joined through another comes after it.
+    /// In join order.
     pub refs: Vec<Ref>,
     pub by_keys: Vec<ByKey>,
     pub measures: Vec<Measure>,
@@ -146,20 +146,20 @@ pub struct Retention {
     pub kept_for: Width,
 }
 
-/// A join from the fact, or from a dim already joined, to a dim's key,
-/// column for column, of any cardinality. The fact-side via columns are
-/// rollup keys, so a cell is keyed by the dim rows it points at; the
-/// dim's values are read from its projection when asked, as the dim is
-/// then, so a dim change moves every answer at once. A key with several
-/// rows repeats the cell once per row, as PostgreSQL repeats the fact
-/// row.
+/// A join from the fact to a dim's key, column for column, of any
+/// cardinality. The via columns are rollup keys, so a cell is keyed by
+/// the dim rows it points at. An ask reads the dim's values from its
+/// projection, as the dim is then. So a dim change moves every answer at
+/// once. A key with several rows repeats the cell once per row, as
+/// PostgreSQL repeats the fact row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ref {
     pub alias: Identifier,
     pub dim: Identifier,
     pub kind: RefKind,
-    /// In the dim's key order.
-    pub via: Vec<Via>,
+    /// The fact columns the join reads its key from, in the dim's key
+    /// order.
+    pub via: Vec<Identifier>,
     /// The dim columns this ref reads, each under the name asks use;
     /// none for a semi or anti join.
     pub reads: Vec<Attribute>,
@@ -215,20 +215,8 @@ impl RefKind {
     }
 }
 
-/// A column a join reads its key from: the fact's, or a column of a dim
-/// joined before, which that dim's projection then carries.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Via {
-    Fact(Identifier),
-    Attribute {
-        /// A ref before this one.
-        through: RefIndex,
-        column: Identifier,
-    },
-}
-
 /// A position among [`Fact::refs`], in join order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefIndex(pub usize);
 
 /// `alias.column AS name`: a dim column a ref reads, and what asks call
@@ -294,13 +282,8 @@ pub enum KeyPart<'a> {
 }
 
 impl Fact {
-    /// The ref at `index`.
-    pub fn reference(&self, index: RefIndex) -> &Ref {
-        &self.refs[index.0]
-    }
-
-    /// The `by` keys, then every ref's fact-side via columns in ref
-    /// order, each part once, then the time bucket.
+    /// The `by` keys, then every ref's via columns in ref order, each
+    /// part once, then the time bucket.
     pub fn rollup_key(&self) -> Vec<KeyPart<'_>> {
         let mut parts = self.by_parts();
         for column in self.fact_vias() {
@@ -325,18 +308,6 @@ impl Fact {
         parts
     }
 
-    /// Whether every ref joins on fact columns, none through another dim.
-    pub(crate) fn is_direct(&self) -> bool {
-        for join in &self.refs {
-            for via in &join.via {
-                if let Via::Attribute { .. } = via {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     /// Whether a ref's via column is a part of the rollup key that no
     /// `by` key is. Only then are the cells finer than the `by` keys, and
     /// cells keyed by the dim columns fewer (ADR-0006).
@@ -349,11 +320,7 @@ impl Fact {
     pub fn fact_vias(&self) -> Vec<&Identifier> {
         let mut columns = Vec::new();
         for join in &self.refs {
-            for via in &join.via {
-                if let Via::Fact(column) = via {
-                    columns.push(column);
-                }
-            }
+            columns.extend(&join.via);
         }
         columns
     }
@@ -589,14 +556,14 @@ fn check_fact(fact: &Fact, dims: &[Dim], errors: &mut Vec<SpecError>) {
     keys.insert(&fact.time.name);
     check_by(fact, &mut keys, errors);
     let mut ref_names = HashSet::new();
-    for (position, join) in fact.refs.iter().enumerate() {
+    for join in &fact.refs {
         if !ref_names.insert(&join.alias) {
             errors.push(SpecError::Duplicate {
                 scope: Some(fact.name.clone()),
                 name: join.alias.clone(),
             });
         }
-        check_ref(fact, RefIndex(position), dims, &mut keys, errors);
+        check_ref(fact, join, dims, &mut keys, errors);
     }
     check_measures(fact, &mut keys, errors);
 }
@@ -721,64 +688,27 @@ fn join_error(fact: &Fact, join: &Ref, error: JoinError) -> SpecError {
 
 fn check_ref<'a>(
     fact: &'a Fact,
-    position: RefIndex,
+    join: &'a Ref,
     dims: &[Dim],
     keys: &mut HashSet<&'a Identifier>,
     errors: &mut Vec<SpecError>,
 ) {
-    check_vias(fact, position, dims, errors);
-    let join = fact.reference(position);
+    check_vias(fact, join, errors);
     let dim = check_ref_dim(fact, join, dims, errors);
     check_ref_kind(fact, join, errors);
     check_reads(fact, join, dim, keys, errors);
 }
 
-fn check_vias(fact: &Fact, position: RefIndex, dims: &[Dim], errors: &mut Vec<SpecError>) {
-    let join = fact.reference(position);
+fn check_vias(fact: &Fact, join: &Ref, errors: &mut Vec<SpecError>) {
     let mut seen = HashSet::new();
-    for via in &join.via {
-        if !seen.insert(via) {
-            let column = ViaColumn::new(via, &fact.refs);
-            errors.push(join_error(fact, join, JoinError::ViaReused { column }));
-        }
-        let Via::Attribute { through, column } = via else {
-            continue;
-        };
-        if let Some(parent) = fact.refs.get(through.0)
-            && *through < position
-            && let RefKind::Semi | RefKind::Anti = parent.kind
-        {
-            let error = JoinError::ThroughExists {
-                through: parent.alias.clone(),
-                kind: parent.kind,
-            };
-            errors.push(join_error(fact, join, error));
-        } else if !carried_before(fact, position, dims, *through, column) {
-            let error = JoinError::ChainColumn {
-                column: ViaColumn::new(via, &fact.refs),
+    for column in &join.via {
+        if !seen.insert(column) {
+            let error = JoinError::ViaReused {
+                column: column.clone(),
             };
             errors.push(join_error(fact, join, error));
         }
     }
-}
-
-// A chain reads its key from a ref joined before it, whose dim must have
-// the column.
-fn carried_before(
-    fact: &Fact,
-    position: RefIndex,
-    dims: &[Dim],
-    through: RefIndex,
-    column: &Identifier,
-) -> bool {
-    if through >= position {
-        return false;
-    }
-    let parent = fact.reference(through);
-    let Some(dim) = find_dim(dims, parent.dim.as_str()) else {
-        return false;
-    };
-    dim.attributes.contains(column)
 }
 
 fn find_dim<'d>(dims: &'d [Dim], name: &str) -> Option<&'d Dim> {

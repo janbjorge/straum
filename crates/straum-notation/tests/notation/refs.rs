@@ -1,6 +1,6 @@
 //! Joins and the keys that read through them.
 
-use straum_domain::{ByKey, Literal, RefIndex, Spec, Via};
+use straum_domain::{ByKey, Literal, Spec};
 use straum_notation::{parse, parse_ask};
 
 use crate::common::{
@@ -30,10 +30,7 @@ fn a_ref_on_two_columns() {
     for view in ["t", "u"] {
         let fact = spec.fact(view).unwrap();
         assert_eq!(fact.by_keys, [by_key("org"), by_key("grp")]);
-        assert_eq!(
-            fact.refs[0].via,
-            [Via::Fact(id("org")), Via::Fact(id("grp"))]
-        );
+        assert_eq!(fact.refs[0].via, [id("org"), id("grp")]);
     }
     // The key column of an inner-joined dim is the fact column joined to it.
     let inner = GROUPED.replace("LEFT OUTER JOIN", "INNER JOIN");
@@ -167,13 +164,13 @@ GROUP BY 1, 3, 4",
     );
 }
 
-/// The guide's chain: `regions` joined through `accounts`.
-const CHAIN: &str = "CREATE VIEW usage AS
+/// Events joined to two dims, one inner and one left.
+const USAGE: &str = "CREATE VIEW usage AS
 SELECT buckets(e.at, '1 hour') AS bucket,
        a.region AS region, r.code AS code, count(*) AS n
 FROM public.events AS e
 INNER JOIN public.accounts AS a ON a.id = e.account_id
-LEFT OUTER JOIN public.regions AS r ON r.name = a.region
+LEFT OUTER JOIN public.regions AS r ON r.name = e.region
 GROUP BY 1, 2, 3";
 
 /// The key column of a dim is the column that the dim is joined to, for a
@@ -182,7 +179,7 @@ GROUP BY 1, 2, 3";
 #[test]
 fn a_dim_key_reads_the_column_it_is_joined_to() {
     let through = edit(
-        CHAIN,
+        USAGE,
         "r.code AS code",
         "r.code AS code, r.name AS region_name, w.label AS label",
     );
@@ -191,8 +188,8 @@ fn a_dim_key_reads_the_column_it_is_joined_to() {
         "GROUP BY 1, 2, 3",
         "LEFT OUTER JOIN public.w AS w ON w.id = r.name AND w.account = a.id\nGROUP BY 1, 2, 3, 4, 5",
     );
-    let refused = "r.name is null where no r row matches, and a.region is not; \
-                   write a.region, or join r with INNER JOIN";
+    let refused = "r.name is null where no r row matches, and e.region is not; \
+                   write e.region, or join r with INNER JOIN";
     assert_eq!(
         parse(&through).unwrap_err().to_string(),
         format!("line 7: {refused}\nline 3: {refused}\nline 3: unknown table alias w")
@@ -203,25 +200,19 @@ fn a_dim_key_reads_the_column_it_is_joined_to() {
         "INNER JOIN public.r",
     ))
     .unwrap();
-    let refs = &spec.fact("usage").unwrap().refs;
-    assert_eq!(
-        refs[0].reads,
-        [
-            attribute("region", "region"),
-            attribute("region_name", "region")
-        ]
-    );
-    let region = Via::Attribute {
-        through: RefIndex(0),
+    let fact = spec.fact("usage").unwrap();
+    let region_name = ByKey::Column {
         column: id("region"),
+        name: id("region_name"),
     };
-    assert_eq!(refs[2].via, [region, Via::Fact(id("account_id"))]);
+    assert_eq!(fact.by_keys, [region_name]);
+    assert_eq!(fact.refs[2].via, [id("region"), id("account_id")]);
 }
 
 /// One dim column under two names is two keys. The dim has the column once.
 #[test]
 fn a_dim_column_may_be_selected_twice() {
-    let twice = edit(CHAIN, "r.code AS code", "r.code AS code, r.code AS again");
+    let twice = edit(USAGE, "r.code AS code", "r.code AS code, r.code AS again");
     let twice = edit(&twice, "GROUP BY 1, 2, 3", "GROUP BY 1, 2, 3, 4");
     let spec = parse(&twice).unwrap();
     assert_eq!(spec.dim("regions").unwrap().attributes, [id("code")]);
@@ -234,7 +225,7 @@ fn a_dim_column_may_be_selected_twice() {
 /// A dim goes by the name of its table, without the schema.
 #[test]
 fn two_dims_of_one_table_name_clash() {
-    let two = edit(CHAIN, "public.regions", "billing.accounts");
+    let two = edit(USAGE, "public.regions", "billing.accounts");
     let refused = parse(&two).unwrap_err().to_string();
     assert!(
         refused.starts_with(

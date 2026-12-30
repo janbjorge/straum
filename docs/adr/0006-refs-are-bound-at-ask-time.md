@@ -1,6 +1,6 @@
 # ADR-0006: Refs are bound at ask time
 
-Status: Accepted 2026-11-11; revised 2026-11-19
+Status: Accepted 2026-11-11; revised 2026-12-30
 
 ## Context
 
@@ -14,13 +14,18 @@ columns read (Quass et al. 1996; `research/JOINS.md`).
 
 ## Decision
 
-A view is a tree of refs rooted at the fact. A ref joins columns of
-the fact, or of a dim joined before it, to a dim's key, as `INNER
-JOIN`, `LEFT OUTER JOIN`, `EXISTS` or `NOT EXISTS`. `RIGHT` and `FULL`
+A view is a fact and its refs. A ref joins columns of the fact to a
+dim's key, as `INNER JOIN`, `LEFT OUTER JOIN`, `EXISTS` or `NOT
+EXISTS`. So a join is a lookup from a fact column. `RIGHT` and `FULL`
 add dim rows no fact points at, in no bucket, so the walker names the
 kind to write instead.
 
-Keyed cells are keyed by the fact-side join columns. Each dim is held
+A ref could once read its key from a column of a dim joined before it: a
+chain. We dropped chains to keep a dim simple enough for one sentence.
+No measurement settled this. The dim that the fact joins can hold the
+column. The walker refuses a chain and names the column.
+
+Keyed cells are keyed by the join columns. Each dim is held
 projected to its key and the columns views read, fed from the stream
 like a fact. Nothing is looked up after the load. Any number of dim
 rows may match a key, and a cell counts once per match as PostgreSQL's
@@ -35,8 +40,7 @@ is a rollup-key part no `by` key is. They are keyed by the `by` keys,
 every column its refs read and the bucket, with the same widths and
 measures. A fact row goes into both rollups, into the bound cells under
 the dim rows it matches now. Asks read bound cells. Every other fact
-with refs, and any ref joined through another dim, binds keyed cells at
-ask time.
+with refs binds keyed cells at ask time.
 
 A dim row is applied as it comes. When the rows under a key change,
 the store walks each reading fact's hot keyed cells and moves those
@@ -47,8 +51,8 @@ batched pass per commit was dropped: it held changed keys until it ran.
 ## Consequences
 
 - A dim change is seen by the next answer, and Straum doesn't stop.
-- Every join kind is exact, chains included; a dim needs no unique
-  index, only `REPLICA IDENTITY FULL` (ADR-0007).
+- Every join kind is exact; a dim needs no unique index, only `REPLICA
+  IDENTITY FULL` (ADR-0007).
 - Memory follows distinct join ids plus projections: the warehouse
   holds 12 million cells a width and 2 GiB, where M12 held 312 thousand
   and 84 MiB, because answering the join needs that memory.

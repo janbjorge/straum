@@ -60,9 +60,9 @@ pub use identifier::Identifier;
 pub use rollup::{KeptFrom, RowError};
 pub use spec::{
     Attribute, ByKey, Condition, Definition, Dim, Fact, Key, KeyPart, Literal, Measure, Ref,
-    RefIndex, RefKind, Retention, Spec, Table, Time, Via,
+    RefIndex, RefKind, Retention, Spec, Table, Time,
 };
-pub use spec_error::{JoinError, SpecError, ViaColumn};
+pub use spec_error::{JoinError, SpecError};
 pub use store::{Answer, AnswerColumn, AnswerRow, Cut, Start, Store, Window, WindowAnswer};
 pub use uuid::{format_uuid, parse_uuid, push_uuid};
 pub use value::{ColumnType, Datum, MAX_SCALE, Value, decimal, push_decimal, push_wide_decimal};

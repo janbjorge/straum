@@ -1,9 +1,9 @@
 //! The store: where rows land and asks read. It holds each fact's rollup
 //! (its cells, per bucket and width) and each dim's projection (its rows
 //! by dim key), and nothing else. Rows come in through `change.rs`, asks
-//! are answered in `ask.rs`. A fact whose joins read only fact columns
-//! also keeps bound cells, keyed by the dim columns themselves
-//! (`bound.rs`).
+//! are answered in `ask.rs`. When a join column is a rollup-key part that
+//! no `by` key is, the fact also keeps bound cells. Their keys are the dim
+//! columns themselves (`bound.rs`).
 
 mod ask;
 mod bound;
@@ -56,10 +56,9 @@ pub struct Store {
     rollups: Vec<Rollup>,
     /// One per dim, in the spec's order.
     projections: Vec<Projection>,
-    /// Per fact. None for a fact without refs, whose keyed cells are
-    /// bound already, for one whose refs all join on `by` keys, whose
-    /// bound cells would be as many as its keyed cells, and for one with
-    /// a ref through another dim.
+    /// Per fact. A fact without refs has `None`, because its keyed cells
+    /// are bound already. A fact whose refs all join on `by` keys also has
+    /// `None`: its bound cells would be as many as its keyed cells.
     bound: Vec<Option<Bound>>,
 }
 

@@ -1,6 +1,6 @@
 # ADR-0004: Specs are a strict PostgreSQL CREATE VIEW subset
 
-Status: Accepted 2026-11-10; revised 2026-12-19
+Status: Accepted 2026-11-10; revised 2026-12-30
 
 ## Context
 
@@ -108,10 +108,10 @@ PeerDB do, was rejected as inference.
   refused, naming where it goes. An ask past a horizon is refused,
   naming the width and the time its buckets are kept from.
 - Refused where PostgreSQL accepts: bare `JOIN`, `LEFT JOIN` without
-  `OUTER`, `USING`, `NATURAL`, `IN (SELECT ...)`, `count(1)`, `GROUP
-  BY` by name or expression, an item without `AS`, a bare column, a
-  table without schema or alias, any expression. Each refusal has a
-  negative test.
+  `OUTER`, `USING`, `NATURAL`, `IN (SELECT ...)`, a join key read from
+  another dim (ADR-0006), `count(1)`, `GROUP BY` by name or expression,
+  an item without `AS`, a bare column, a table without schema or alias,
+  any expression. Each refusal has a negative test.
 - A `sqlparser` upgrade that adds a field fails to compile until the
   walker handles it.
 - Calendar grains, custom origins, sub-second widths and ask-time

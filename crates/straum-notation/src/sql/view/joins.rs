@@ -4,10 +4,10 @@
 //! rest of WHERE is handed back, to be read once the keys are known.
 
 use sqlparser::ast as sql;
-use straum_domain::{Identifier, Ref, RefIndex, RefKind, Table, Via};
+use straum_domain::{Identifier, Ref, RefIndex, RefKind, Table};
 
 use super::columns::{Resolved, resolve};
-use super::{JoinedRef, Scope};
+use super::{JoinedRef, Scope, ViewColumn};
 use crate::sql::{NamedTable, Reported, Walker, and_parts, line, written_digits};
 
 /// `schema.table AS alias`, as read.
@@ -19,13 +19,13 @@ struct AliasedTable {
 /// A join's key columns and the via columns they meet, pair by pair.
 struct Equalities {
     key: Vec<Identifier>,
-    via: Vec<Via>,
+    via: Vec<Identifier>,
 }
 
-/// One `alias.key = near.column` of a join.
+/// One `alias.key = fact.column` of a join.
 struct Equality {
     key: Identifier,
-    via: Via,
+    via: Identifier,
 }
 
 /// Why one part of a join's ON gives no key equality.
@@ -105,8 +105,8 @@ impl Walker {
     }
 
     /// `EXISTS (SELECT 1 FROM schema.dim AS alias WHERE alias.key =
-    /// near.column AND ...)`, or `NOT EXISTS`: a semi or anti join, which
-    /// keeps or drops the fact row and reads nothing of the dim.
+    /// fact.column AND ...)`, or `NOT EXISTS`. This is a semi or anti join:
+    /// it keeps or drops the fact row and reads nothing of the dim.
     fn exists(
         &mut self,
         scope: &Scope,
@@ -166,9 +166,8 @@ impl Walker {
         })
     }
 
-    /// The key equalities of a join: `alias.key = near.column` joined by
-    /// `AND`, the joined table's column on the left, the other the fact's
-    /// or a column of a dim joined before.
+    /// The key equalities of a join: `alias.key = fact.column` joined by
+    /// `AND`, the joined table's column on the left.
     fn equalities(
         &mut self,
         scope: &Scope,
@@ -234,7 +233,18 @@ impl Walker {
             return Err(NotEquality::Shape);
         }
         let via = match resolve(scope, near_side) {
-            Resolved::Column(via) => via,
+            Resolved::Column(ViewColumn::Fact(via)) => via,
+            Resolved::Column(ViewColumn::Attribute { .. }) => {
+                self.error(
+                    line(right.as_ref()),
+                    format!(
+                        "join {alias} reads its key from {right}; a join reads its key from \
+                         the fact table, so write {}.<column>",
+                        scope.alias
+                    ),
+                );
+                return Err(NotEquality::Reported);
+            }
             Resolved::UnknownAlias(_) => return Err(NotEquality::Shape),
             Resolved::Unreadable(unreadable) => {
                 self.report_unreadable(line(right.as_ref()), scope, unreadable);
@@ -275,10 +285,10 @@ impl Walker {
         })
     }
 
-    /// `LEFT OUTER JOIN schema.dim AS alias ON alias.key = near.column` or
-    /// `INNER JOIN ...`, spelled whole, with more such equalities joined by
-    /// `AND` for a key of several columns, the dim's column on the left of
-    /// each; `near` is the fact or a dim joined before.
+    /// `LEFT OUTER JOIN schema.dim AS alias ON alias.key = fact.column` or
+    /// `INNER JOIN ...`, spelled whole. A key of several columns has more
+    /// such equalities, joined by `AND`. The dim's column is on the left of
+    /// each.
     fn join(&mut self, scope: &Scope, join: &sql::Join) -> Result<JoinedRef, Reported> {
         let sql::Join {
             relation,

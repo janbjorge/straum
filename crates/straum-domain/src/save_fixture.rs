@@ -6,7 +6,7 @@
 use crate::aggregate::Aggregate;
 use crate::identifier::Identifier;
 use crate::spec::{
-    Attribute, ByKey, Dim, Fact, Measure, Ref, RefKind, Retention, Spec, Table, Time, Via,
+    Attribute, ByKey, Dim, Fact, Measure, Ref, RefKind, Retention, Spec, Table, Time,
 };
 use crate::value::Datum;
 use crate::width::Width;
@@ -74,7 +74,7 @@ pub(crate) fn trips(retained: Vec<Retention>, measures: Vec<Measure>) -> Fact {
             alias: id("home"),
             dim: id("zones"),
             kind: RefKind::Left,
-            via: vec![Via::Fact(id("home"))],
+            via: vec![id("home")],
             reads: vec![Attribute {
                 name: id("borough"),
                 column: id("borough"),
