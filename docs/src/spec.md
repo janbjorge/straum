@@ -251,40 +251,20 @@ INNER JOIN public.accounts AS a ON a.id = e.account_id
 LEFT OUTER JOIN public.accounts AS referrer ON referrer.id = e.referrer_id
 ```
 
-A join points from a column of the fact to the key of a dim. The dim columns
+A join is a lookup: each fact row finds one dim row or none. The dim columns
 that the view selects, here `a.region AS region`, are keys. Straum reads them
 as the dim is now. If an account moves from `eu` to `us`, all its events move
 to `us` in the next answer ([Dims](how-it-works.md#dims)). The join itself has
 no value: asks group and filter by `region` or `account_id`, never by `a`.
 
-Straum refuses a `RIGHT` or `FULL` join, because it adds dim rows that no fact
-row points at. Write `INNER` or `LEFT OUTER`.
+A join points from a column of the fact to the key of a dim. In an `ON`
+equality, the column of the joined table goes on the left, and a column of the
+fact goes on the right. Both columns have the same type, column for column.
 
-In an `ON` equality, the column of the joined table goes on the left, and a
-column of the fact goes on the right. Both columns have the same type, column
-for column. Straum refuses a join that reads its key from a column of another
-dim, such as `INNER JOIN public.regions AS r ON r.name = a.region`. The one
-exception is the key column of an `INNER JOIN` dim, such as `a.id`, because
-it reads the fact column joined to it. To select a column of `regions`, hold
-that column in `accounts`, the dim that the fact joins.
-
-Under `INNER JOIN`, a dim key column such as `a.id` reads the fact column
-joined to it, `e.account_id`, wherever you write it.
-
-Under `LEFT OUTER JOIN`, the dim key column is null where no dim row matches,
-but the column joined to it is not. So Straum refuses it as a key, a measure's
-column, a filter or the right side of another `ON`. Write the column joined to
-it, or join with `INNER JOIN`.
-
-A join selects at least one dim column besides its key columns. You can select
-a column under two names. Each name is a key. The fact column joined on,
-`e.account_id`, keys the cells if you select it or not, so a dim with many
-rows gives many cells.
-
-A join is a lookup: each fact row finds one dim row or none. So a dim needs
-a primary key or a unique index on its key, or on some of the key columns.
-The index must not be partial or deferrable. Straum refuses any other dim
-at its [start](postgresql.md#what-straum-checks-at-start):
+Each fact row must find one dim row at most. So a dim needs a primary key or a
+unique index on its key, or on some of the key columns. The index must not be
+partial or deferrable. Straum refuses any other dim at its
+[start](postgresql.md#what-straum-checks-at-start):
 
 ```text
 dim accounts: Straum needs a unique index on the key (id) of public.accounts, not partial and not deferrable: ALTER TABLE "public"."accounts" ADD PRIMARY KEY ("id"), or CREATE UNIQUE INDEX ON "public"."accounts" ("id")
@@ -292,6 +272,33 @@ dim accounts: Straum needs a unique index on the key (id) of public.accounts, no
 
 A unique index permits many rows with a null in the key. Such a dim row
 matches no fact row, as in PostgreSQL's join.
+
+A join has one of two kinds:
+
+- `LEFT OUTER JOIN` keeps each fact row. The dim columns are null where no
+  dim row matches. The dim key column, such as `referrer.id`, is then null
+  too, but the fact column joined to it keeps its value. So Straum refuses the
+  dim key column as a key, a measure's column, a filter or the right side of
+  another `ON`. Write the fact column joined to it, or join with
+  `INNER JOIN`.
+- `INNER JOIN` drops a fact row that no dim row matches. A dim key column such
+  as `a.id` reads the fact column joined to it, `e.account_id`, wherever you
+  write it.
+
+Straum refuses these joins:
+
+- A `RIGHT` or `FULL` join, because it adds dim rows that no fact row points
+  at. Write `INNER` or `LEFT OUTER`.
+- A join that reads its key from a column of another dim, such as
+  `INNER JOIN public.regions AS r ON r.name = a.region`. To select a column of
+  `regions`, hold that column in `accounts`, the dim that the fact joins. The
+  one exception is the key column of an `INNER JOIN` dim, such as `a.id`,
+  because it reads the fact column joined to it.
+
+A join selects at least one dim column besides its key columns. You can select
+a column under two names. Each name is a key. The fact column joined on,
+`e.account_id`, keys the cells if you select it or not, so a dim with many
+rows gives many cells.
 
 Two joins can point at one dim table, each reading its own columns.
 A dim table is one dim however many views join it, and all must join
@@ -305,9 +312,10 @@ schema, in one namespace with the views: `crm.accounts` and
 WHERE EXISTS (SELECT 1 FROM public.accounts AS known WHERE known.id = e.account_id)
 ```
 
-`EXISTS` and `NOT EXISTS` take the equalities of `ON` and follow the dim as it
-is now. You cannot select or filter on a column of the subquery's table, and
-no join can read its key from one.
+`EXISTS` keeps a fact row that a dim row matches. `NOT EXISTS` keeps a fact
+row that no dim row matches. Both follow the dim as it is now, and both take
+the equalities of `ON`. You cannot select or filter on a column of the
+subquery's table, and no join can read its key from one.
 
 ## The view's WHERE
 

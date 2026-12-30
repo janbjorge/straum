@@ -35,8 +35,8 @@ over the guide and this glossary.
 - **Dim** (`Dim`): a table a view joins, held as a projection and
   followed like a fact ([Dims](how-it-works.md#dims)). Also "joined
   table", "dimension".
-- **Dim key** (`Dim::key`): the dim's columns a join equals; not a view
-  key ([Joining a dim](spec.md#joining-a-dim)).
+- **Dim key** (`Dim::key`): the dim's columns a join equals, unique in the
+  dim; not a view key ([Joining a dim](spec.md#joining-a-dim)).
 - **Spec table** (`Member`): a fact or a dim, when the role doesn't
   matter; what a load copies and the publication holds. Also "every
   table the spec names".
@@ -54,12 +54,13 @@ over the guide and this glossary.
 
 - **Key**: a selected column that is not a measure
   ([Keys](spec.md#keys)).
-- **Dim column** (`Attribute`): a dim's column a view selects, read
-  through the cell's join column at ask time. Also "attribute".
+- **Dim column** (`Attribute`): a dim's column a view selects, read as the
+  dim is now. Also "attribute".
 - **Join**: how a view reaches a dim: `INNER JOIN`, `LEFT OUTER JOIN`,
   `EXISTS`, `NOT EXISTS` ([Joining a dim](spec.md#joining-a-dim)).
 - **Join column** (`Ref::via`): the fact column a join reads its key
-  from; it keys the cells. Also "via", "join id".
+  from; it keys the cells, but not the **bound cells**. Also "via",
+  "join id".
 - **Projection** (`Projection`): a dim as Straum holds it: dim key to
   the coded columns of its row ([Dims](how-it-works.md#dims)).
 
@@ -136,10 +137,11 @@ over the guide and this glossary.
 - **Sketch**: an approximate summary that merges; Straum has none.
 - **Rollup key** (`Fact::rollup_key`): keys, join columns, bucket; the guide
   says "cell key".
-- **Bound cells** (`Bound`): a second rollup keyed by dim column values,
-  beside the **keyed cells** ([Dims](how-it-works.md#dims)).
-- **Pour** (`Bound::pour`): moving keyed cells into the bound cells their
-  join rows now resolve to.
+- **Bound cells** (`Bound`): a second rollup beside the **keyed cells**. Its
+  key holds the by keys and the dim column values, so an ask reads fewer
+  cells ([Dims](how-it-works.md#dims)).
+- **Pour** (`Bound::pour`): adding keyed cells to the bound cells their join
+  rows now resolve to; the keyed cells stay.
 - **Overlay** (`Overlay`): a dim key's row before a change, so bound cells
   drop what that row joined.
 

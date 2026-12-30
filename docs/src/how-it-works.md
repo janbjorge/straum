@@ -54,6 +54,10 @@ recent buckets.
 
 ## Dims
 
+A dim is a lookup table. For each event, a view reads a column of the dim
+row that the event points at, as that row is now. For example, an event
+holds the id of its account, and the row of that account holds the region.
+
 The `usage` view groups events by `region`, but `events` has no
 `region`. It is a column of `accounts`, which the view joins:
 
@@ -64,27 +68,34 @@ LEFT OUTER JOIN public.accounts AS a ON a.id = e.account_id
 
 The `FROM` table, `events`, is the fact table: each row is something
 that happened. A joined table, `accounts`, is a dim: each row describes
-something the fact rows point at.
+something the fact rows point at. Each event finds one dim row or none,
+because a dim key is unique.
 
 A cell keeps the join column, `account_id`, not `region`. Beside the
 cells, Straum keeps a projection of each dim: its key and the columns the
 views read, here `id` and `region`. An ask by region looks up each cell's
-`account_id` in the projection, and finds one row or none:
+`account_id` in the projection:
 
 ![Cells keep the join column; an ask reads the dim through it](diagrams/dims.svg)
 
-*A dim change moves no cell. The next ask reads the new region.*
+*A dim change moves none of these cells. The next ask reads the new region.*
 
-Moving account 7 from `eu` to `us` changes one projection row, and the
-next answer counts its events under `us`. The cost is that a join column
-with many distinct values means many cells. [Joining a
-dim](spec.md#joining-a-dim) has the rules for writing a join.
+If account 7 moves from `eu` to `us`, one projection row changes. The next
+answer counts all its events under `us`, the old events too. The cost is
+that a join column with many distinct values means many cells. [Joining a
+dim](spec.md#joining-a-dim) has the rules for a join.
 
 Straum holds every row of a dim in memory, so a dim is a small table, not
 a log. A dim past `--max-dim-rows` rows stops the load
-([`straum run`](cli.md#straum-run)). A view that selects `a.region` but
-not `e.account_id` keeps bound cells instead, keyed by the dim columns'
-values ([ADR-0006](../adr/0006-refs-are-bound-at-ask-time.md)).
+([`straum run`](cli.md#straum-run)).
+
+Bound cells are a copy of the counts and sums that only makes asks fast. If a
+view selects `a.region` but not `e.account_id`, an ask by region would have
+to merge one cell for each account. So Straum also keeps the same counts by
+the values of the dim columns, here `region`, and an ask reads those. When a
+dim row changes, Straum moves the counts of that key from the old values to
+the new values. The answers are the same with or without bound cells
+([ADR-0006](../adr/0006-refs-are-bound-at-ask-time.md)).
 
 ## Following
 
