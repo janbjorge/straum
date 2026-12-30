@@ -16,7 +16,7 @@ ask](deploy.md#who-can-ask)).
 
 | Field | Required | Value |
 | --- | --- | --- |
-| `query` | yes | One `SELECT` over a view, in the subset below. |
+| `query` | yes | One `SELECT` over a view, in Straum SQL. |
 | `parameters` | no | The values for `$1`, `$2` and on, in order. |
 
 Straum refuses any other field. When a body gives a field twice, the last one
@@ -40,7 +40,7 @@ condition   key = $n
 comparison  measure { = | <> | < | <= | > | >= } $n
 ```
 
-The notation is the [spec's synopsis](spec.md#synopsis); `time` is the name
+Straum SQL is the [spec's synopsis](spec.md#synopsis); `time` is the name
 the view gives its [time](spec.md#time). Anything the synopsis does not show
 is an error that names the construct and says what to write. The shortest ask
 reads every bucket Straum holds:

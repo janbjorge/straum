@@ -4,7 +4,7 @@ Runs straum on Kubernetes: a Deployment, the spec in a ConfigMap, a
 ClusterIP Service and a ServiceAccount. straum keeps everything in
 memory. With `reloadEvery` it keeps a save file too, so that a
 restart of the container skips the full load.
-The [user guide](https://janbjorge.github.io/straum/deploy.html#kubernetes)
+The [guide](https://janbjorge.github.io/straum/deploy.html#kubernetes)
 says what that means. `values.yaml` documents every value, and
 `values.schema.json` refuses what straum can't take. It takes the
 `global` values that Helm gives a subchart, so another chart can

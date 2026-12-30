@@ -165,7 +165,7 @@ a replica or a cache, and answers only what its spec declares.
 
 ## Documentation
 
-The [user guide](https://janbjorge.github.io/straum/) is built from
+The [guide](https://janbjorge.github.io/straum/) is built from
 `docs/`, and [llms.txt](https://janbjorge.github.io/straum/llms.txt)
 indexes it for agents. Decisions are in [docs/adr/](docs/adr/).
 Research: [Straum and PostgreSQL](research/POSTGRESQL.md),
