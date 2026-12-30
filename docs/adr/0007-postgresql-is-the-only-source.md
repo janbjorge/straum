@@ -1,6 +1,6 @@
 # ADR-0007: PostgreSQL is the only source
 
-Status: Accepted 2026-11-10; revised 2026-12-28
+Status: Accepted 2026-11-10; revised 2026-12-30
 
 ## Context
 
@@ -70,8 +70,9 @@ snapshot commits right after the last load.
 Every table a spec names, fact or dim, has `REPLICA IDENTITY FULL` and
 is named in the publication, `FOR TABLE`; `straum plan` prints both and every
 start checks them, naming the fix. Updates and deletes apply from the old row the
-WAL carries; truncate empties the cells or the projection. No table
-needs a primary key, and there is no `key` or `append` option.
+WAL carries; truncate empties the cells or the projection. A fact table
+needs no primary key, and a dim needs a unique index on its key
+(ADR-0006). There is no `key` or `append` option.
 
 A publication `FOR TABLES IN SCHEMA` or `FOR ALL TABLES` is refused. `SET
 UNLOGGED` or `SET SCHEMA` takes a table out of it and back with no write
@@ -140,7 +141,7 @@ parser for the physical stream (ADR-0008).
   role's `CONNECTION LIMIT` must leave room for. The stream confirms
   all the WAL it reads during the load, the commits held in memory.
 - `FULL` adds WAL on `UPDATE` and `DELETE` only. A row's identity is
-  the whole row, so a dim row held twice comes out once per delete.
+  the whole row, so a fact table needs no key.
 - From 19 a logical slot turns on decoding under `wal_level = replica`
   (PostgreSQL `67c20979ce7`); the start check reads
   `server_version_num` and accepts `replica` there.

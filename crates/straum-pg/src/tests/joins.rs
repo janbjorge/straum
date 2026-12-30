@@ -1,20 +1,20 @@
 //! Every join kind at once, inner, left, semi (`EXISTS`) and anti (`NOT
-//! EXISTS`), over a shop's orders: dim rows come, move, double and go,
-//! and each view still equals PostgreSQL's.
+//! EXISTS`), over a shop's orders: dim rows come, move and go, and each
+//! view still equals PostgreSQL's.
 
 use super::references::*;
 use super::support::*;
 
 /// A shop with every join kind at once, under a standing `WHERE`. Orders
-/// join to customers, which may hold a key twice and lack a key, and to
-/// the tier of the customer. A promo on the sku keeps an order, and a block
-/// on the customer drops it. A second view of the same orders keeps every
-/// row.
+/// join to customers, which may lack a key, and to the tier of the
+/// customer. A promo on the sku keeps an order, and a block on the customer
+/// drops it. A second view of the same orders keeps every row. Each dim key
+/// is unique, and can be null.
 const SHOP: &str = "
-CREATE TABLE $S.customers (id int, country text);
-CREATE TABLE $S.tiers (customer_id int, label text);
-CREATE TABLE $S.promos (sku int, note text);
-CREATE TABLE $S.blocked (id int, reason text);
+CREATE TABLE $S.customers (id int UNIQUE, country text);
+CREATE TABLE $S.tiers (customer_id int UNIQUE, label text);
+CREATE TABLE $S.promos (sku int UNIQUE, note text);
+CREATE TABLE $S.blocked (id int UNIQUE, reason text);
 CREATE TABLE $S.orders (
     id int PRIMARY KEY,
     at timestamptz,
@@ -33,8 +33,8 @@ CREATE PUBLICATION $S FOR TABLE $S.customers, $S.tiers, $S.promos, $S.blocked, $
 ";
 
 /// `c.id`, the key of an inner-joined dim, reads `o.customer_id`. Each
-/// join column is a key, so an ask reads the keyed cells, once per join row
-/// while a dim key holds several rows. The offers view has bound cells.
+/// join column is a key, so an ask reads the keyed cells. The offers view
+/// has bound cells.
 const PAID_SPEC: &str = "
 CREATE VIEW paid AS
 SELECT buckets(o.at, '1 hour', '1 day') AS bucket,
@@ -150,7 +150,7 @@ struct ShopReferences {
 }
 
 /// Every join kind answers as PostgreSQL's view does, through dim rows
-/// that come, move, double and go.
+/// that come, move and go.
 #[test]
 fn every_join_kind_matches_postgresql() {
     let pg = postgres();
@@ -174,17 +174,42 @@ fn every_join_kind_matches_postgresql() {
     }
 }
 
-/// Customer 7 is held twice, 8 not at all; customer 4 has no tier and
-/// sku 5 no promo; customer 3 is blocked. Then 300 orders.
+/// The unique index of a dim goes while Straum follows it. The row that
+/// repeats a key stops Straum, and the next start asks for the index.
+#[test]
+fn a_repeated_dim_key_stops_straum() {
+    let pg = postgres();
+    let mut db = Db::new(&pg, "repeated", SHOP);
+    db.run("INSERT INTO $S.customers VALUES (1, 'NO')");
+    let mut writer = db.writer(OFFERS_SPEC);
+    started(&mut writer);
+    db.run("ALTER TABLE $S.customers DROP CONSTRAINT customers_id_key");
+    db.run("INSERT INTO $S.customers VALUES (1, 'SE')");
+    assert_eq!(
+        writer.step().unwrap_err().to_string(),
+        "a change no longer fits customers: row has a key that dim customers already holds; \
+         the key needs a unique index"
+    );
+    let error = db.writer(OFFERS_SPEC).step().unwrap_err().to_string();
+    assert!(
+        error.contains("dim customers: Straum needs a unique index on the key (id)"),
+        "{error}"
+    );
+}
+
+/// Customer 8 has no row; customer 4 has no tier and sku 5 no promo;
+/// customer 3 is blocked. Each dim holds a null key, which joins no order.
+/// Then 300 orders, some with no customer or no sku.
 fn fill_the_shop(db: &mut Db, rng: &mut Rng) {
     db.run(
         "INSERT INTO $S.customers VALUES
            (1, 'NO'), (2, 'SE'), (3, 'NO'), (4, 'DK'), (5, 'FI'), (6, NULL), (7, 'NO'),
-           (7, 'SE');
-         INSERT INTO $S.tiers VALUES (1, 'bronze'), (2, 'silver'), (3, 'gold'), (7, 'gold');
-         INSERT INTO $S.promos VALUES (1, 'two for one'), (1, 'free shipping'), (2, 'sale'),
-                                      (3, NULL), (4, 'sale');
-         INSERT INTO $S.blocked VALUES (3, 'fraud')",
+           (NULL, 'NO'), (NULL, 'SE');
+         INSERT INTO $S.tiers VALUES (1, 'bronze'), (2, 'silver'), (3, 'gold'), (7, 'gold'),
+                                     (NULL, 'gold');
+         INSERT INTO $S.promos VALUES (1, 'two for one'), (2, 'sale'), (3, NULL), (4, 'sale'),
+                                      (NULL, 'sale');
+         INSERT INTO $S.blocked VALUES (3, 'fraud'), (NULL, 'fraud')",
     );
     for id in 0..300 {
         db.run(&rng.order(id));
@@ -200,16 +225,24 @@ fn shop_changes(rng: &mut Rng) -> Vec<String> {
     let statements = [
         // A dim row moves, under an inner join and a standing WHERE.
         "UPDATE $S.customers SET country = 'SE' WHERE id = 1",
-        // A key held once is held twice, then once again.
-        "INSERT INTO $S.customers VALUES (2, 'DK')",
-        "DELETE FROM $S.customers WHERE id = 7 AND country = 'SE'",
+        // A row comes for a customer without one, one goes, and one
+        // commit puts another row under a key.
+        "INSERT INTO $S.customers VALUES (8, 'DK')",
+        "DELETE FROM $S.customers WHERE id = 7",
+        "DELETE FROM $S.customers WHERE id = 4; INSERT INTO $S.customers VALUES (4, 'NO')",
+        // One more null key, a key that comes to be null, and null keys
+        // that go or come to be a key.
+        "INSERT INTO $S.customers VALUES (NULL, 'DK')",
+        "UPDATE $S.customers SET id = NULL WHERE id = 2",
+        "DELETE FROM $S.customers WHERE id IS NULL AND country = 'NO'",
+        "UPDATE $S.customers SET id = 2 WHERE id IS NULL AND country = 'DK'",
         // Under a left join: a label changes, a tier moves to a customer
         // without one, and a tier goes.
         "UPDATE $S.tiers SET label = 'platinum' WHERE customer_id = 7",
         "UPDATE $S.tiers SET customer_id = 4 WHERE customer_id = 2",
         "DELETE FROM $S.tiers WHERE customer_id = 1",
-        // Semi and anti: a promo for the sku without one, a doubled
-        // promo gone whole, a customer blocked and one unblocked.
+        // Semi and anti: a promo for the sku without one, a promo gone, a
+        // customer blocked and one unblocked.
         "INSERT INTO $S.promos VALUES (5, 'late')",
         "DELETE FROM $S.promos WHERE sku = 1",
         "INSERT INTO $S.blocked VALUES (1, 'chargeback')",
@@ -223,9 +256,9 @@ fn shop_changes(rng: &mut Rng) -> Vec<String> {
         "UPDATE $S.orders SET sku = 1 WHERE id % 5 = 0",
         "DELETE FROM $S.orders WHERE id % 11 = 0",
         // A dim key moves, a dim is emptied and filled again.
-        "UPDATE $S.customers SET id = 8 WHERE id = 5",
+        "UPDATE $S.customers SET id = 7 WHERE id = 5",
         "TRUNCATE $S.tiers",
-        "INSERT INTO $S.tiers VALUES (1, 'bronze'), (2, 'silver'), (2, 'silver again')",
+        "INSERT INTO $S.tiers VALUES (1, 'bronze'), (2, 'silver'), (NULL, 'silver again')",
     ];
     for statement in statements {
         changes.push(statement.to_owned());

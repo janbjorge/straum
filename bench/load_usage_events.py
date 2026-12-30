@@ -411,10 +411,15 @@ def region(owner: str) -> str:
 
 
 def write_accounts(path: pathlib.Path, regions: dict[str, str]) -> None:
+    """One row for each owner. It stops if two owners have the same id,
+    because `accounts` is a dim and its key is unique."""
     owners = sorted(regions)
+    ids = [account_id(owner) for owner in owners]
+    if len(set(ids)) < len(ids):
+        raise SystemExit("two owners of the trace have the same account id")
     table = pyarrow.table(
         {
-            "id": [account_id(owner) for owner in owners],
+            "id": ids,
             "region": [regions[owner] for owner in owners],
         }
     )

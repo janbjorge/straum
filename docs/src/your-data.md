@@ -6,6 +6,8 @@ Straum only reads your database.
 
 You need Docker with Compose and a role that can `SELECT` the spec's
 tables. The server needs no setup ([Reload mode](postgresql.md#reload-mode)).
+Each dim needs a unique index on its key ([Joining a
+dim](spec.md#joining-a-dim)).
 
 ## 1. Write a spec
 

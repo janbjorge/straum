@@ -1,7 +1,8 @@
 //! Reading PostgreSQL's catalog (its system tables: `pg_class`,
-//! `pg_attribute`, `pg_type`, `pg_enum`, `pg_publication_tables`) into a
-//! `Catalog` for the setup check: the server's settings, then the spec's
-//! tables, their columns and their enums' labels, a query each. Also,
+//! `pg_attribute`, `pg_index`, `pg_type`, `pg_enum`,
+//! `pg_publication_tables`) into a `Catalog` for the setup check: the
+//! server's settings, then the spec's tables, their columns, their unique
+//! indexes and their enums' labels, a query each. Also,
 //! from `pg_locks`, the spec tables and the tables of the publication
 //! that another session locks against a read.
 
@@ -13,7 +14,7 @@ use crate::error::Error;
 use crate::wire::Connection;
 
 /// Reads what the setup check needs from the catalog: settings, the spec's
-/// tables, their columns and their enums' labels.
+/// tables, their columns, their unique indexes and their enums' labels.
 pub(crate) fn query(
     connection: &mut Connection,
     spec: &Spec,
@@ -24,6 +25,7 @@ pub(crate) fn query(
     let mut catalog = settings(connection, &publication)?;
     catalog.classes = classes(connection, &publication, &tables)?;
     read_columns(connection, &publication, &tables, &mut catalog.classes)?;
+    read_unique_keys(connection, &tables, &mut catalog.classes)?;
     catalog.labels = labels(connection, &tables)?;
     Ok(catalog)
 }
@@ -180,6 +182,7 @@ fn classes(
             row_filter: row_filter.as_deref() == Some("t"),
             named: named.as_deref() == Some("t"),
             columns: Vec::new(),
+            unique_keys: Vec::new(),
         });
     }
     Ok(classes)
@@ -258,7 +261,45 @@ fn read_columns(
     Ok(())
 }
 
-/// The class of `classes` that is `schema.table`, to add columns to.
+/// Adds to each class the key columns of each index that keeps them
+/// unique for each row. PostgreSQL checks a deferrable constraint at the
+/// end of the statement, or at the commit when it is `INITIALLY DEFERRED`.
+/// So the stream can send a key two times.
+fn read_unique_keys(
+    connection: &mut Connection,
+    tables: &str,
+    classes: &mut [Class],
+) -> Result<(), Error> {
+    let rows = connection.rows(&format!(
+        "SELECT n.nspname, c.relname, i.indexrelid, a.attname
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN unnest(i.indkey) WITH ORDINALITY AS k (attnum, place)
+           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+          WHERE i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+            AND i.indpred IS NULL AND i.indexprs IS NULL AND k.place <= i.indnkeyatts
+            AND (n.nspname, c.relname) IN (VALUES {tables})
+          ORDER BY i.indexrelid"
+    ))?;
+    let mut last_index = String::new();
+    for row in rows {
+        let [schema, table, index, column] = <[Option<String>; 4]>::try_from(row)
+            .map_err(|_| shape("indexes"))?
+            .map(Option::unwrap_or_default);
+        let Some(class) = class_mut(classes, &schema, &table) else {
+            return Err(shape("indexes"));
+        };
+        match class.unique_keys.last_mut() {
+            Some(key) if index == last_index => key.push(column),
+            _ => class.unique_keys.push(vec![column]),
+        }
+        last_index = index;
+    }
+    Ok(())
+}
+
+/// The class of `classes` that is `schema.table`, to add to.
 // 'a: the class found is borrowed from `classes`, not from the names.
 fn class_mut<'a>(classes: &'a mut [Class], schema: &str, table: &str) -> Option<&'a mut Class> {
     for class in classes {

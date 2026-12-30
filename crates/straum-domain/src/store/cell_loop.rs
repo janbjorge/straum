@@ -1,21 +1,17 @@
 //! The cell loop: the pass an ask makes over the cells it reads, bucket by
-//! bucket, dropping the cells its filter and joins fail and merging the
-//! rest into their groups. A view whose joins find one dim row a key at
-//! most walks each cell once; one whose joins can repeat a cell walks it
-//! once per join row, as PostgreSQL repeats the fact row.
+//! bucket. It drops the cells its filter and joins fail and merges the
+//! rest into their groups. It walks each cell once, because a join finds
+//! one dim row or none.
 
 use crate::aggregate::Partials;
 use crate::ask::Ask;
-use crate::hash::FastMap;
-use crate::projection::Projection;
-use crate::rollup::{Cells, Cover, InputIndex, PartIndex, Rollup, State};
-use crate::spec::{Measure, RefKind};
+use crate::rollup::{Cells, Cover, InputIndex, Rollup, State};
+use crate::spec::Measure;
 use crate::value::Value;
 
 use super::ask::{HavingCheck, buckets, meets};
-use super::bound::{JoinRow, keep};
 use super::groups::{Grouping, Groups, group_number};
-use super::lookup::{ConditionCheck, JoinCheck, all_hold, all_hold_cell, has_impossible};
+use super::lookup::{ConditionCheck, JoinCheck, all_hold_cell, has_impossible};
 use super::{AnswerRow, Cut, Window};
 
 /// What the cell loop fills in: per by key its grouping, the groups met,
@@ -273,9 +269,8 @@ fn remaining_hold(
 }
 
 impl<'s> CellLoop<'s> {
-    /// The loop for a view that counts each cell once or not at all:
-    /// one row a key at most. `joins` drop the cells an inner, semi or
-    /// anti join does.
+    /// Merges each cell once or not at all. `joins` drop the cells that an
+    /// inner, semi or anti join does.
     pub(super) fn ask_once(&mut self, joins: &mut [JoinCheck<'s>], ask: &Ask) {
         if has_impossible(&self.filter) {
             return;
@@ -438,53 +433,6 @@ impl<'s> CellLoop<'s> {
         }
     }
 
-    /// The loop for a view whose joins repeat a cell: each cell once per
-    /// join row its joins resolve it to.
-    pub(super) fn ask_expanded(&mut self, ask: &Ask, expander: &mut Expander<'s>) {
-        if has_impossible(&self.filter) {
-            return;
-        }
-        let rollup = self.rollup;
-        for covered in buckets(rollup, ask, self.cover) {
-            if self.merging.refused() {
-                return;
-            }
-            let cells = covered.cells;
-            self.groups.enter(&mut self.by, covered.id.start);
-            for cell in 0..cells.len() {
-                for row in expander.expand(rollup, cells.key(cell)) {
-                    if all_hold(&mut self.filter, rollup, cells, cell, row) {
-                        self.merge_row(cells, cell, row);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Merges `cell` under one join row into its group.
-    fn merge_row(&mut self, cells: &'s Cells, cell: usize, row: &JoinRow<'_>) {
-        let rollup = self.rollup;
-        let groups = &mut self.groups;
-        groups.numbers.clear();
-        for grouping in &self.by {
-            groups.numbers.push(grouping.number_in(cells, cell, row));
-        }
-        let mut group = [groups.insert()];
-        let Some(held) = self.merging.held(groups.len(), &mut group) else {
-            return;
-        };
-        for measure in &mut self.measures {
-            if measure.shares.is_some() || has_impossible(&measure.filter) {
-                continue;
-            }
-            measure.partials.grow(held);
-            if all_hold(&mut measure.filter, rollup, cells, cell, row) {
-                let state = state_in(cells, measure.state);
-                (measure.partials).merge_cell(group[0], cell, cells.rows(), state);
-            }
-        }
-    }
-
     /// One row per group met that meets every HAVING check, in the order
     /// of its keys; with a window, only the rows it shows.
     // Benchmark: `bench/taxi.py`'s ask by hour and zone over six months,
@@ -564,98 +512,4 @@ pub(super) fn finish(measures: &mut [Asked<'_>], position: usize, place: usize) 
     let distinct = measures[position].partials.distinct_finish();
     let distinct = distinct.expect("only a distinct or a gathering measure shares");
     measures[source].partials.finish_as(place, distinct)
-}
-
-/// Enumerates how each cell's joins resolve, once per distinct tuple of
-/// its join codes.
-pub(super) struct Expander<'s> {
-    plans: Vec<RefPlan<'s>>,
-    /// The rollup-key parts the refs read, each once.
-    parts: Vec<PartIndex>,
-    /// The codes of `parts` of the cell at hand, kept to spare an
-    /// allocation per cell.
-    tuple: Vec<u32>,
-    /// Each tuple's place in `resolved`.
-    memo: FastMap<Box<[u32]>, usize>,
-    resolved: Vec<Vec<JoinRow<'s>>>,
-}
-
-/// One ref, as the expander resolves it.
-pub(super) struct RefPlan<'s> {
-    pub(super) kind: RefKind,
-    pub(super) projection: &'s Projection,
-    /// The rollup-key part each column of the ref's key comes from.
-    pub(super) via: Vec<PartIndex>,
-}
-
-impl RefPlan<'_> {
-    /// Whether the ref keeps or drops a cell without repeating it: its key
-    /// finds one row at most, or its join keeps no row.
-    pub(super) fn counts_once(&self) -> bool {
-        !self.kind.repeats() || self.projection.is_unique()
-    }
-}
-
-impl<'s> Expander<'s> {
-    /// The expander for `plans`, one per ref; none when each counts a
-    /// cell once.
-    pub(super) fn new(plans: Vec<RefPlan<'s>>) -> Option<Expander<'s>> {
-        let mut parts = Vec::new();
-        let mut every_once = true;
-        for plan in &plans {
-            every_once &= plan.counts_once();
-            for part in &plan.via {
-                if !parts.contains(part) {
-                    parts.push(*part);
-                }
-            }
-        }
-        if every_once {
-            return None;
-        }
-        Some(Expander {
-            plans,
-            parts,
-            tuple: Vec::new(),
-            memo: FastMap::default(),
-            resolved: Vec::new(),
-        })
-    }
-
-    fn expand(&mut self, rollup: &Rollup, key: &[u32]) -> &[JoinRow<'s>] {
-        self.tuple.clear();
-        for part in &self.parts {
-            self.tuple.push(key[part.0]);
-        }
-        let index = if let Some(&index) = self.memo.get(self.tuple.as_slice()) {
-            index
-        } else {
-            let rows = self.resolve(rollup, key);
-            let index = self.resolved.len();
-            self.resolved.push(rows);
-            self.memo.insert(self.tuple.as_slice().into(), index);
-            index
-        };
-        &self.resolved[index]
-    }
-
-    /// Every join row the refs resolve a cell to, in ref order. A ref's
-    /// key comes from the cell. The ref's kind says which of the matched
-    /// rows go on.
-    fn resolve(&self, rollup: &Rollup, key: &[u32]) -> Vec<JoinRow<'s>> {
-        let mut rows: Vec<JoinRow<'s>> = vec![Vec::new()];
-        let mut dim_key = Vec::new();
-        for plan in &self.plans {
-            let mut next = Vec::new();
-            for row in &rows {
-                dim_key.clear();
-                for part in &plan.via {
-                    dim_key.push(rollup.value(*part, key[part.0]).clone());
-                }
-                keep(plan.kind, plan.projection.matches(&dim_key), row, &mut next);
-            }
-            rows = next;
-        }
-        rows
-    }
 }

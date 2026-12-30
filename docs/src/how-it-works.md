@@ -69,7 +69,7 @@ something the fact rows point at.
 A cell keeps the join column, `account_id`, not `region`. Beside the
 cells, Straum keeps a projection of each dim: its key and the columns the
 views read, here `id` and `region`. An ask by region looks up each cell's
-`account_id` in the projection:
+`account_id` in the projection, and finds one row or none:
 
 ![Cells keep the join column; an ask reads the dim through it](diagrams/dims.svg)
 
@@ -106,13 +106,13 @@ that is less. It confirms them, so PostgreSQL can recycle write-ahead log
 `--max-stream-memory` bytes. So the WAL that the server keeps does not grow
 with the load ([What Straum costs the server](postgresql.md)).
 
-Straum stops with exit 1 when a change does not fit what it holds. An
-example is an update whose old row is missing. The next start loads from
-a new slot. Straum also stops on a transaction above
-`--max-transaction-rows` or `--max-stream-memory`. The new snapshot
-brings those rows in through the bulk `COPY`
-([benchmark](performance.md#transactions)). A lost connection and each
-limit in [States](deploy.md#states) stop Straum too.
+Straum stops with exit 1 when a change does not fit what it holds.
+Examples are an update whose old row is missing and a dim row whose key
+the dim already holds. The next start loads from a new slot. Straum also
+stops on a transaction above `--max-transaction-rows` or
+`--max-stream-memory`. The new snapshot brings those rows in through the
+bulk `COPY` ([benchmark](performance.md#transactions)). A lost connection
+and each limit in [States](deploy.md#states) stop Straum too.
 
 Straum checks the schema once a second. The check waits for no lock on a
 table.

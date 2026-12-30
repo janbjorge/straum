@@ -362,15 +362,11 @@ fn dim_row_errors() {
     assert_eq!(store.add_rows("zones", &row[1..]), short);
     assert_eq!(store.set_types("zones", &[ColumnType::Int; 2]), short);
     store.add_row("zones", &row).unwrap();
-    // The same row again is a second row under the key, as a join finds.
-    store.add_row("zones", &row).unwrap();
-    assert_eq!(store.dim_rows("zones"), Some(2));
     let other = [Datum::Int(1), text("q"), text("a")];
     assert_eq!(store.remove_row("zones", &other), Err(RowError::Missing));
     store.remove_row("zones", &row).unwrap();
-    store.remove_row("zones", &row).unwrap();
     assert_eq!(store.remove_row("zones", &row), Err(RowError::Missing));
-    // A batch is all or nothing.
+    // A batch that does not split into whole rows adds none.
     let bad = [row.to_vec(), vec![Datum::Int(2)]].concat();
     assert_eq!(
         store.add_rows("zones", &bad),
@@ -383,16 +379,45 @@ fn dim_row_errors() {
     assert_eq!(store.dim_rows("trips"), None);
 }
 
+/// The dim holds the key already, so the unique index of the dim is gone
+/// or wrong. An insert of the same row or of another row is refused. So
+/// are two rows of one key in a load, and an update that changes the key.
+#[test]
+fn a_dim_row_with_a_held_key_is_refused() {
+    let mut store = typed(&spec());
+    let repeated = Err(RowError::RepeatedKey { dim: id("vendors") });
+    let first = [Datum::Int(1), text("v1")];
+    let second = [Datum::Int(2), text("v2")];
+    store
+        .add_rows("vendors", &[first.clone(), second.clone()].concat())
+        .unwrap();
+    let relabelled = [Datum::Int(1), text("v2")];
+    for again in [&first, &relabelled] {
+        assert_eq!(store.add_row("vendors", again), repeated);
+        assert_eq!(store.add_rows("vendors", again), repeated);
+        assert_eq!(store.dim_rows("vendors"), Some(2));
+    }
+    assert_eq!(
+        store.update_row("vendors", &second, &[Datum::Int(1), text("v2")]),
+        repeated
+    );
+    let twice = [Datum::Int(3), text("v3"), Datum::Int(3), text("v4")];
+    assert_eq!(store.add_rows("vendors", &twice), repeated);
+}
+
 /// A dim row with a null in its key joins nothing, so it is never held:
-/// its insert and its delete are nothing, and neither is an error. An
-/// update that fills the key in adds the row; one that nulls it takes
-/// the row out.
+/// its insert and its delete are nothing, and neither is an error. A
+/// second row with the same nulls is no repeated key. An update that fills
+/// the key in adds the row; one that nulls it takes the row out.
 #[test]
 fn a_dim_row_with_a_null_key_is_never_held() {
     let mut store = typed(&spec());
     let unkeyed = [Datum::Null, Datum::Int(2), text("z")];
     let keyed = [Datum::Int(1), Datum::Int(2), text("z")];
     store.add_row("combos", &unkeyed).unwrap();
+    store.add_row("combos", &unkeyed).unwrap();
+    let both = [unkeyed.clone(), unkeyed.clone()].concat();
+    store.add_rows("combos", &both).unwrap();
     assert_eq!(store.dim_rows("combos"), Some(0));
     store.update_row("combos", &unkeyed, &keyed).unwrap();
     assert_eq!(store.dim_rows("combos"), Some(1));

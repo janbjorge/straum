@@ -22,12 +22,14 @@ pub struct CopyScripts {
 }
 
 /// One table to copy: every column the specs read of it, once each, in
-/// the order first read, and the file its rows go in.
+/// the order first read, and the file its rows go in. A dim also has the
+/// keys that the specs join it by.
 struct Copied {
     schema: Identifier,
     name: Identifier,
     columns: Vec<Identifier>,
     file: String,
+    dim_keys: Vec<Vec<Identifier>>,
 }
 
 /// How long the export waits for a lock on a table before it fails.
@@ -48,22 +50,34 @@ pub fn copy_scripts(specs: &[Spec], dir: &str) -> CopyScripts {
     }
 }
 
-/// The tables of every spec, each once, with the columns read of it.
+/// The tables of every spec, each once, with the columns read of it. The
+/// dims come first, so a key that repeats stops the load before a fact.
 fn copied_tables(specs: &[Spec]) -> Vec<Copied> {
     let mut copied: Vec<Copied> = Vec::new();
     for spec in specs {
-        for fact in spec.facts() {
-            add_columns(&mut copied, &fact.table, &fact.columns());
-        }
         for dim in spec.dims() {
             let columns: Vec<Identifier> = dim.columns().cloned().collect();
-            add_columns(&mut copied, &dim.table, &columns);
+            let copied_table = add_columns(&mut copied, &dim.table, &columns);
+            if !copied_table.dim_keys.contains(&dim.key) {
+                copied_table.dim_keys.push(dim.key.clone());
+            }
+        }
+    }
+    for spec in specs {
+        for fact in spec.facts() {
+            add_columns(&mut copied, &fact.table, &fact.columns());
         }
     }
     copied
 }
 
-fn add_columns(copied: &mut Vec<Copied>, table: &Table, columns: &[Identifier]) {
+/// Adds `columns` to the copy of `table`, and gives that copy.
+// 'a: the copy is borrowed from `copied`, not from the names.
+fn add_columns<'a>(
+    copied: &'a mut Vec<Copied>,
+    table: &Table,
+    columns: &[Identifier],
+) -> &'a mut Copied {
     let mut index = copied.len();
     for (at, have) in copied.iter().enumerate() {
         if have.schema == table.schema && have.name == table.name {
@@ -79,6 +93,7 @@ fn add_columns(copied: &mut Vec<Copied>, table: &Table, columns: &[Identifier]) 
             name: table.name.clone(),
             columns: Vec::new(),
             file,
+            dim_keys: Vec::new(),
         });
     }
     let copied_table = &mut copied[index];
@@ -87,6 +102,7 @@ fn add_columns(copied: &mut Vec<Copied>, table: &Table, columns: &[Identifier]) 
             copied_table.columns.push(column.clone());
         }
     }
+    copied_table
 }
 
 /// The columns as SQL rows `(schema, table, column, order)`, which the
@@ -140,7 +156,7 @@ fn export_script(copied: &[Copied], needed: &str, dir: &str) -> String {
         script.push(progress("exporting", &qualified, index, copied.len()));
         script.push(format!(
             "\\copy (SELECT {} FROM {qualified}) TO {} WITH (FORMAT csv, HEADER)",
-            column_list(table),
+            column_list(&table.columns),
             psql_string(&table.file)
         ));
     }
@@ -166,9 +182,16 @@ fn load_script(copied: &[Copied], dir: &str) -> String {
         script.push(progress("loading", &qualified, index, copied.len()));
         script.push(format!(
             "\\copy {qualified} ({}) FROM {} WITH (FORMAT csv, HEADER)",
-            column_list(table),
+            column_list(&table.columns),
             psql_string(&table.file)
         ));
+        // Straum refuses a dim with no unique index on its key.
+        for key in &table.dim_keys {
+            script.push(format!(
+                "CREATE UNIQUE INDEX ON {qualified} ({});",
+                column_list(key)
+            ));
+        }
         tables.push(qualified);
     }
     script.push("COMMIT;".to_owned());
@@ -205,9 +228,9 @@ fn progress(verb: &str, qualified: &str, index: usize, count: usize) -> String {
     format!("\\echo {}", psql_string(&line))
 }
 
-fn column_list(table: &Copied) -> String {
+fn column_list(columns: &[Identifier]) -> String {
     let mut names = Vec::new();
-    for column in &table.columns {
+    for column in columns {
         names.push(escape_identifier(column.as_str()));
     }
     names.join(", ")
@@ -368,6 +391,32 @@ mod tests {
             "{}",
             scripts.load
         );
+    }
+
+    /// Straum refuses a dim with no unique index on its key, so the load
+    /// makes one for each key the specs join the dim by.
+    #[test]
+    fn the_load_makes_the_unique_index_of_each_dim_key() {
+        let mut specs = Vec::new();
+        for on in ["d.x = f.x", "d.x = f.x", "d.x = f.x AND d.y = f.y"] {
+            specs.push(spec(&format!(
+                "CREATE VIEW v AS
+                 SELECT buckets(f.at, '1 hour') AS bucket, d.name AS name, count(*) AS n
+                 FROM public.f AS f LEFT OUTER JOIN public.d AS d ON {on}
+                 GROUP BY 1, 2;"
+            )));
+        }
+        let load = copy_scripts(&specs, "/tmp/copy").load;
+        assert!(
+            load.contains(
+                "FROM 'public.d.csv' WITH (FORMAT csv, HEADER)\n\
+                 CREATE UNIQUE INDEX ON \"public\".\"d\" (\"x\");\n\
+                 CREATE UNIQUE INDEX ON \"public\".\"d\" (\"x\", \"y\");\n\
+                 \\echo 'loading \"public\".\"f\", table 2 of 2'\n"
+            ),
+            "{load}"
+        );
+        assert_eq!(load.matches("CREATE UNIQUE INDEX").count(), 2, "{load}");
     }
 
     /// The export reads one snapshot and stops at its first error; the

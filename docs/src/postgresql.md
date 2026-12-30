@@ -73,7 +73,7 @@ GRANT SELECT ON "public"."accounts", "public"."events" TO "straum";
 -- ALTER ROLE "straum" BYPASSRLS;
 -- fact usage: Straum needs the old row of every update and delete; inserts cost no more.
 ALTER TABLE "public"."events" REPLICA IDENTITY FULL;
--- dim accounts: Straum holds its key and the columns the views read, and follows it.
+-- dim accounts: Straum holds its key and the columns the views read, and follows it. The key (id) needs a unique index.
 ALTER TABLE "public"."accounts" REPLICA IDENTITY FULL;
 CREATE PUBLICATION "straum" FOR TABLE "public"."accounts", "public"."events";
 ```
@@ -218,8 +218,10 @@ refuses a partitioned table, a view and a TimescaleDB hypertable. A table
 that inherits from a spec table after the start stops Straum too
 ([Following](how-it-works.md#following)). The role needs `SELECT`, and no
 row-level security policy may hide rows. A float column, an enum column
-and a join of columns of different types are errors. A database with
-`SQL_ASCII` encoding is an error too.
+and a join of columns of different types are errors. A dim whose key no
+index proves unique is an error ([Joining a
+dim](spec.md#joining-a-dim)). A database with `SQL_ASCII` encoding is an
+error too.
 
 Logical decoding adds checks of `wal_level`, of the publication and of
 `REPLICA IDENTITY FULL` on each spec table. It also checks that the

@@ -125,7 +125,8 @@ fn follows_the_task_tables() {
     ));
     let spec = db.spec(TASKS_SPEC);
     assert!(crate::plan(&spec, "p", "r", None, Replication::Logical).contains(
-        "-- dim taskgroups: Straum holds its key and the columns the views read, and follows it."
+        "-- dim taskgroups: Straum holds its key and the columns the views read, and follows it. \
+         The key (organization_id, taskgroup_id) needs a unique index.\n"
     ));
     let mut writer = db.writer(TASKS_SPEC);
     started(&mut writer);

@@ -61,7 +61,7 @@ over the guide and this glossary.
 - **Join column** (`Ref::via`): the fact column a join reads its key
   from; it keys the cells. Also "via", "join id".
 - **Projection** (`Projection`): a dim as Straum holds it: dim key to
-  the coded columns of its rows ([Dims](how-it-works.md#dims)).
+  the coded columns of its row ([Dims](how-it-works.md#dims)).
 
 - **By key** (`ByKey`): a key read from a fact column or its null-ness; the
   guide says key.
@@ -69,7 +69,7 @@ over the guide and this glossary.
   ([Null-ness keys](spec.md#null-ness-keys)).
 - **Ref** (`Ref`, `RefKind`): a join as the domain holds it: left, inner,
   semi or anti.
-- **Join row** (`JoinRow`): one way a cell's joins resolve: the dim row
+- **Join row** (`JoinRow`): what a cell's joins resolve to: the dim row
   found per join, or none.
 
 ## Time
@@ -140,8 +140,8 @@ over the guide and this glossary.
   beside the **keyed cells** ([Dims](how-it-works.md#dims)).
 - **Pour** (`Bound::pour`): moving keyed cells into the bound cells their
   join rows now resolve to.
-- **Overlay** (`Overlay`): a dim key's rows before a change, so bound cells
-  drop what those rows joined.
+- **Overlay** (`Overlay`): a dim key's row before a change, so bound cells
+  drop what that row joined.
 
 ## Asks and answers
 

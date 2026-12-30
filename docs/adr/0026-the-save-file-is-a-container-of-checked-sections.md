@@ -1,6 +1,6 @@
 # ADR-0026: The save file is one stream with one check
 
-Status: Accepted 2026-12-07; revised 2026-12-27
+Status: Accepted 2026-12-07; revised 2026-12-30
 
 ## Context
 
@@ -158,7 +158,7 @@ bucket  a time flag u8 and the start i64, cells u64, a flag u8 for
 cell    a code u32 for each key part, rows u64, an entry for each state
 dim     types, key columns u64, attributes u64, the codes of each
         attribute, keys u64, then for each key in ascending order: the
-        key values, rows u64, a code u32 for each attribute of each row
+        key values, a code u32 for each attribute of its row
 value   a tag u8, then nothing (null), a u8 (bool), an i64 (int),
         length u64 and UTF-8 (text), an i32 (date) or 16 bytes (uuid)
 ```

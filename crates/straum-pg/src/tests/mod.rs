@@ -6,6 +6,7 @@
 
 mod between_loads;
 pub(crate) mod compose;
+mod copy;
 mod decoding;
 mod followed;
 mod hosts;

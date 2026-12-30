@@ -167,8 +167,11 @@ Then it writes `schema.sql` and one CSV per table. A table locked for more
 than 5 s stops it.
 
 `load.sql` creates the tables, loads the CSVs in one transaction and
-runs `ANALYZE`. Indexes, keys and defaults stay behind. It runs
-`schema.sql` with `\i`, and a `\!` line there runs a shell command on
+runs `ANALYZE`. It makes a unique index on each dim key, which Straum
+needs. If a dim key repeats in the source, psql prints
+`could not create unique index` with the key and stops. The destination
+then does not change. Other indexes, keys and defaults stay behind. It
+runs `schema.sql` with `\i`, and a `\!` line there runs a shell command on
 the loading host. Run `load.sql` only with a source that you trust. The
 first error stops either script, and psql exits with 3. `-v dir=PATH`
 points them at another directory.

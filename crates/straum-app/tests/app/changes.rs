@@ -165,40 +165,31 @@ fn dim_changes_show_at_once() {
     assert_eq!(by_borough(writer.app(), "trips"), [row(Datum::Null, 3)]);
 }
 
-/// A second dim row under a key Straum holds is a change like any other:
-/// the join finds both, so the trips count once under each borough, as
-/// PostgreSQL's join would repeat them.
+/// A second dim row under a key that Straum holds stops the writer: the
+/// unique index of the dim is gone or wrong. No ask reads that state.
 #[test]
-fn a_dim_key_held_twice_joins_twice() {
+fn a_dim_row_with_a_held_key_stops_straum() {
     let Harness {
         database,
         mut writer,
     } = setup();
     database
         .borrow_mut()
-        .commit(vec![zone(1, "Bronx"), trip(1, 1, 1, 10), trip(2, 1, 1, 20)]);
+        .commit(vec![zone(1, "Bronx"), trip(1, 1, 1, 10)]);
     writer.step().unwrap();
-    assert_eq!(by_borough(writer.app(), "trips"), [row(text("Bronx"), 2)]);
+    assert_eq!(by_borough(writer.app(), "trips"), [row(text("Bronx"), 1)]);
 
-    let lsn = database.borrow_mut().send(vec![Change::Insert {
+    database.borrow_mut().send(vec![Change::Insert {
         table: id("zones"),
         row: vec![int(1), text("Staten Island")],
     }]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
+    let error = writer.step().unwrap_err();
     assert_eq!(
-        by_borough(writer.app(), "trips"),
-        [row(text("Bronx"), 2), row(text("Staten Island"), 2)]
+        error.to_string(),
+        "a change no longer fits zones: \
+         row has a key that dim zones already holds; the key needs a unique index"
     );
-    let lsn = database.borrow_mut().send(vec![Change::Delete {
-        table: id("zones"),
-        old: vec![int(1), text("Bronx")],
-    }]);
-    assert_eq!(writer.step().unwrap(), Step::Applied(lsn));
-    assert_eq!(
-        by_borough(writer.app(), "trips"),
-        [row(text("Staten Island"), 2)]
-    );
-    assert_eq!(database.borrow().loads.len(), 3, "no reload");
+    assert_eq!(count(writer.app(), "trips"), Err(AnswerError::NotReady));
 }
 
 /// A row whose dim row does not exist reads null, as the view's `LEFT

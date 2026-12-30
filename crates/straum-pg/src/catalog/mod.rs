@@ -1,15 +1,17 @@
 //! The setup check: does PostgreSQL hold the spec's tables in a shape
-//! Straum can read and follow? `query` reads PostgreSQL's catalog (its
-//! system tables: `pg_class`, `pg_attribute`, `pg_type`, `pg_enum`,
-//! `pg_publication_tables`) on the connection that loads, so it sees the
-//! tables as the load does; `check` compares that with the spec and gives
-//! `source.rs` the tables ready to load, or every `Problem` found.
-//! `query.rs` holds the reading, `followed.rs` what a running stream
-//! checks of its tables again, `standby.rs` whether the server's
-//! synchronous standbys could include Straum.
+//! Straum can read and follow? `query` reads PostgreSQL's catalog on the
+//! connection that loads, so it sees the tables as the load does. The
+//! catalog is the system tables `pg_class`, `pg_attribute`, `pg_index`,
+//! `pg_type`, `pg_enum` and `pg_publication_tables`. `check` compares it
+//! with the spec, and gives `source.rs` the tables ready to load, or every
+//! `Problem` found. `query.rs` holds the reading. `followed.rs` holds what
+//! a running stream checks of its tables again. `standby.rs` holds whether
+//! the server's synchronous standbys could include Straum.
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use straum_domain::{ByKey, ColumnType, Dim, Fact, Identifier, Key, Literal, Reads, Spec, decimal};
+use straum_domain::{
+    ByKey, ColumnType, Dim, Fact, Identifier, Key, Literal, Reads, Spec, Table, decimal,
+};
 
 use crate::error::Error;
 use crate::major::Major;
@@ -219,6 +221,8 @@ pub(crate) struct Class {
     /// schema or by `FOR ALL TABLES`.
     pub(crate) named: bool,
     pub(crate) columns: Vec<Column>,
+    /// The key columns of each index that proves them unique.
+    pub(crate) unique_keys: Vec<Vec<String>>,
 }
 
 /// Where a query of a table and the stream of its changes part: rows a
@@ -333,6 +337,7 @@ pub(crate) fn check(
         };
         let checked = check_table(member, catalog, publication, replication, &mut problems);
         tables.dims.extend(checked);
+        problems.extend(repeatable_key(dim, catalog));
     }
     for fact in spec.facts() {
         let member = Member {
@@ -580,6 +585,24 @@ fn check_table(
         types: read.types,
         enums: read.enums,
     })
+}
+
+/// The problem of a dim whose table can hold a key two times: a join finds
+/// one dim row or none.
+fn repeatable_key(dim: &Dim, catalog: &Catalog) -> Option<Problem> {
+    let Table { schema, name } = &dim.table;
+    let class = catalog.class(schema.as_str(), name.as_str())?;
+    // `check_table` refuses each other kind of table.
+    if class.relkind != "r" || class.is_unique(&dim.key) {
+        return None;
+    }
+    let names = TableNames {
+        name: dim.name.clone(),
+        qualified: qualified(schema, name),
+    };
+    Some(names.table_problem(TableProblem::RepeatableKey {
+        key: dim.key.clone(),
+    }))
 }
 
 /// Whether the load and the stream read the plain table's rows alike: no
@@ -896,6 +919,21 @@ impl Class {
             }
         }
         None
+    }
+
+    /// Whether an index proves that no two rows hold the same `key`. An
+    /// index on some of its columns proves it too.
+    fn is_unique(&self, key: &[Identifier]) -> bool {
+        for columns in &self.unique_keys {
+            let mut is_in_key = true;
+            for column in columns {
+                is_in_key &= key.iter().any(|part| part.as_str() == column);
+            }
+            if is_in_key {
+                return true;
+            }
+        }
+        false
     }
 }
 

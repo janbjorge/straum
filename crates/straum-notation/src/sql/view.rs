@@ -13,7 +13,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use straum_domain::{
-    Attribute, ByKey, Condition, Dim, Fact, Identifier, Measure, Ref, RefIndex, Table, Time,
+    Attribute, ByKey, Condition, Dim, Fact, Identifier, Measure, Ref, Table, Time,
 };
 
 use super::calls::{BUCKETS, is_call, other_bucket_call};
@@ -75,6 +75,10 @@ pub(super) struct Scope {
     refs: Vec<JoinedRef>,
     keys: Vec<ScopedKey>,
 }
+
+/// A position among [`Scope::refs`], in join order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefIndex(usize);
 
 /// A column of a table the view reads.
 #[derive(Debug, Clone, PartialEq, Eq)]

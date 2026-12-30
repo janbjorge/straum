@@ -98,9 +98,15 @@ fn replica_identities(spec: &Spec) -> Vec<String> {
         ));
     }
     for dim in spec.dims() {
+        let mut key = Vec::new();
+        for column in &dim.key {
+            key.push(column.as_str());
+        }
         sql.push(format!(
-            "-- dim {}: Straum holds its key and the columns the views read, and follows it.",
-            dim.name
+            "-- dim {}: Straum holds its key and the columns the views read, and follows it. \
+             The key ({}) needs a unique index.",
+            dim.name,
+            key.join(", ")
         ));
         sql.push(format!(
             "ALTER TABLE {} REPLICA IDENTITY FULL;",

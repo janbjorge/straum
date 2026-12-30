@@ -69,9 +69,10 @@ pub const KINDS: Kinds = [
     RefKind::Anti,
 ];
 
-/// The dims as the projections key them: dim name to key to its rows'
-/// attributes, several rows a key allowed.
-pub type Dims = BTreeMap<&'static str, BTreeMap<Vec<Datum>, Vec<Vec<Datum>>>>;
+/// The dims as the projections key them: dim name to key to the
+/// attributes of its row. A dim may have many rows under a null key, and
+/// this map keeps the last one, because no order joins them.
+pub type Dims = BTreeMap<&'static str, BTreeMap<Vec<Datum>, Vec<Datum>>>;
 
 /// How the orders are keyed and joined, which sets the cells an ask
 /// reads.
@@ -79,8 +80,7 @@ pub type Dims = BTreeMap<&'static str, BTreeMap<Vec<Datum>, Vec<Vec<Datum>>>>;
 pub enum Shape {
     /// Every ref joins on a `by` key, so bound cells would be as many as
     /// the keyed cells. The fact keeps none, and an ask reads the keyed
-    /// cells through the projections. While a dim key holds several rows,
-    /// the ask walks each keyed cell once per row its joins find.
+    /// cells through the projections.
     ByKeys,
     /// The product is no `by` key, so the joins on it make the keyed cells
     /// finer than the `by` keys, and the fact keeps bound cells.
@@ -88,7 +88,7 @@ pub enum Shape {
 }
 
 /// Orders by customer and product, with each join of the kind given. They
-/// join to customers and their tiers, and to tags of any cardinality. They
+/// join to customers and their tiers, and to the tag of the product. They
 /// also join to promos and blocked customers, which keep no column.
 /// `filter` is the view's `WHERE`.
 pub fn spec(kinds: Kinds, filter: Vec<Condition>, shape: Shape) -> Spec {
@@ -237,10 +237,8 @@ pub fn typed(spec: &Spec) -> Store {
 
 fn load_dims(store: &mut Store, dims: &Dims) {
     for (dim, rows) in dims {
-        for (key, each) in rows {
-            for attributes in each {
-                store.add_row(dim, &dim_row(key, attributes)).unwrap();
-            }
+        for (key, attributes) in rows {
+            store.add_row(dim, &dim_row(key, attributes)).unwrap();
         }
     }
 }
@@ -289,12 +287,7 @@ impl Loaded {
         self.store
             .add_row(dim, &dim_row(&key, &attributes))
             .unwrap();
-        self.dims
-            .entry(dim)
-            .or_default()
-            .entry(key)
-            .or_default()
-            .push(attributes);
+        self.dims.entry(dim).or_default().insert(key, attributes);
     }
 
     /// Removes a dim row from the store and from the reference's dims.
@@ -302,23 +295,27 @@ impl Loaded {
         self.store
             .remove_row(dim, &dim_row(key, attributes))
             .unwrap();
-        let by_key = self.dims.get_mut(dim).unwrap();
-        let rows = by_key.get_mut(key).unwrap();
-        let mut position = 0;
-        while rows[position] != attributes {
-            position += 1;
-        }
-        rows.remove(position);
-        if rows.is_empty() {
-            by_key.remove(key);
-        }
+        let removed = self.dims.get_mut(dim).unwrap().remove(key);
+        assert_eq!(removed.as_deref(), Some(attributes));
     }
 
-    /// Replaces the one dim row under a key of one column.
+    /// Replaces the dim row under a key of one column, which it keeps.
     pub fn replace_dim(&mut self, replaced: Replaced) {
-        let key = vec![replaced.key];
-        self.remove_dim(replaced.dim, &key, &replaced.old);
-        self.add_dim(replaced.dim, key, replaced.new);
+        let to = replaced.key.clone();
+        self.move_dim(replaced, to);
+    }
+
+    /// Replaces the dim row under a key of one column and puts the new row
+    /// under the key `to`, in one update.
+    pub fn move_dim(&mut self, replaced: Replaced, to: Datum) {
+        let Replaced { dim, key, old, new } = replaced;
+        let (from, to) = (vec![key], vec![to]);
+        self.store
+            .update_row(dim, &dim_row(&from, &old), &dim_row(&to, &new))
+            .unwrap();
+        let rows = self.dims.get_mut(dim).unwrap();
+        assert_eq!(rows.remove(&from), Some(old));
+        rows.insert(to, new);
     }
 
     /// Clears a dim in the store and in the reference.

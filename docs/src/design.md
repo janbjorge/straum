@@ -125,7 +125,7 @@ count distinct moves to a hash map per cell at its first value that is
 not a number (ADR-0003).
 
 A `Projection` maps a dim's key values to the codes of the dim columns of
-every row under them. `Null` is code 0 in every dim column.
+the one row that holds them. `Null` is code 0 in every dim column.
 
 `Bound` cells are the one place a cell keeps a dim value instead of the
 join column ([Dims](how-it-works.md#dims)). When a join column is a rollup-key
@@ -362,9 +362,10 @@ property test.
 | No commit is missed or applied twice. | The snapshot is at the consistent point L of the slot, and the stream starts at L (`Source::open`). |
 | Only the writer writes. | Asks reach the store through `App::read`, the writer alone through `App::write`. |
 | A row removed was added. | `RowError::Missing` ends the step, and Straum exits (`Rollup::remove`). |
-| A row turned away changes nothing. | Each row is checked before a cell changes (`Rollup::check`, `Store::update_row`). |
+| A row turned away changes nothing, except with `RowError::Missing` and `RowError::RepeatedKey`. | Each row is checked before a cell changes (`Rollup::check`, `Store::update_row`). The two exceptions fail the step (ADR-0009). An update to a held key has then removed the old row, and a load has added the rows before the repeated key. |
 | Types come from the catalog only. | The load sets them (`Store::set_types`), and a Relation message that changes them is `Unfit`. |
 | Null joins nothing. | A dim row with a null key is never held (`Projection::add`). |
+| A dim key finds one row or none. | The setup check asks for a unique index. A row with a held key gives `RowError::RepeatedKey` (`Projection::add`), and the step fails (ADR-0009). |
 | A row with no time is kept, never answered. | `Level::bucket` puts it under `None`, which no ask reads. |
 | An ask never reads part of a bucket. | Widths nest (`SpecError::BadWidth`), and every bound is on an edge of a kept width (`AskError::RangeUnaligned`). |
 | Levels agree. | Every row goes into one cell per width (`Rollup::add`), and `Rollup::cover` reads each instant from one level. |

@@ -11,9 +11,9 @@ use crate::ask::{Ask, AskError, BoundZone, Comparison};
 use crate::hash::FastMap;
 use crate::identifier::Identifier;
 use crate::rollup::{Cover, CoveredBucket, Rollup};
-use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref, RefIndex};
+use crate::spec::{Condition, Fact, Key, KeyPart, Measure, Ref};
 
-use super::cell_loop::{Asked, CellLoop, Expander, Merging, RefPlan, Rows, finish};
+use super::cell_loop::{Asked, CellLoop, Merging, Rows, finish};
 use super::groups::{Grouping, Groups};
 use super::lookup::{
     AttributeLookup, ConditionCheck, JoinCheck, Joined, Lookup, Memo, UNKNOWN, Wanted,
@@ -54,11 +54,9 @@ pub(super) struct Reading<'s> {
 impl Store {
     /// Every key is a part of the rollup key or a dim value reached
     /// through the parts of a ref's via columns. So the cell loop only
-    /// looks up what each code maps to, once per code. A view whose joins
-    /// find one row a key at most walks the cells once each. It passes
-    /// over those that an inner, semi or anti join drops. A view with a
-    /// dim key of several rows walks each cell once per row that its joins
-    /// find. PostgreSQL repeats the fact row in the same way.
+    /// looks up what each code maps to, once per code. It walks the cells
+    /// once each, and passes over those that an inner, semi or anti join
+    /// drops.
     pub fn ask(&self, ask: &Ask) -> Result<Answer, Vec<AskError>> {
         Ok(self.ask_window(ask, None)?.answer)
     }
@@ -91,10 +89,6 @@ impl Store {
         for name in &ask.measures {
             asked.push(fact.measure(name.as_str()).expect(CHECKED));
         }
-        let mut expander = match read {
-            Read::Bound(_) => None,
-            Read::Keyed(_) => self.expander(fact),
-        };
         // Without HAVING, a group past the window's rows needs no partials
         // to count; a window that shows fewer rows than the groups reads
         // the cells again for the groups it shows.
@@ -118,7 +112,7 @@ impl Store {
         } else {
             Merging::AtMost(most)
         };
-        let cell_loop = self.cell_loop(fact, read, ask, &asked, &mut expander, merging);
+        let cell_loop = self.cell_loop(fact, read, ask, &asked, merging);
         if let Merging::Held {
             refused: Some(needs),
             ..
@@ -133,7 +127,7 @@ impl Store {
             let (shown, cut) = cell_loop.shown(window);
             let merging = Merging::shown(&shown, cell_loop.groups.len());
             drop(cell_loop);
-            let again = self.cell_loop(fact, read, ask, &asked, &mut expander, merging);
+            let again = self.cell_loop(fact, read, ask, &asked, merging);
             again.shown_rows(&shown, cut)
         };
         Ok(WindowAnswer {
@@ -171,38 +165,34 @@ impl Store {
     }
 
     /// The cell loop of an ask after it met every cell, merging as
-    /// `merging` says. `expander` repeats a cell for joins that can.
+    /// `merging` says.
     fn cell_loop<'s>(
         &'s self,
         fact: &Fact,
         read: Read<'s>,
         ask: &Ask,
         asked: &[&Measure],
-        expander: &mut Option<Expander<'s>>,
         merging: Merging<'s>,
     ) -> CellLoop<'s> {
-        let mut cell_loop = self.new_cell_loop(fact, read, ask, asked, expander.is_some());
+        let mut cell_loop = self.new_cell_loop(fact, read, ask, asked);
         cell_loop.merging = merging;
-        match (read, expander) {
+        let mut joins = match read {
             // The bound cells hold only what the joins keep.
-            (Read::Bound(_), _) => cell_loop.ask_once(&mut Vec::new(), ask),
-            (Read::Keyed(_), Some(expander)) => cell_loop.ask_expanded(ask, expander),
-            (Read::Keyed(rollup), None) => {
-                cell_loop.ask_once(&mut self.join_checks(fact, rollup, cell_loop.cells), ask);
-            }
-        }
+            Read::Bound(_) => Vec::new(),
+            Read::Keyed(rollup) => self.join_checks(fact, rollup, cell_loop.cells),
+        };
+        cell_loop.ask_once(&mut joins, ask);
         cell_loop
     }
 
     /// The cell loop of an ask before it meets a cell: its groupings,
-    /// filters and measures. `expanded` tells that the joins repeat a cell.
+    /// filters and measures.
     fn new_cell_loop<'s>(
         &'s self,
         fact: &Fact,
         read: Read<'s>,
         ask: &Ask,
         asked: &[&Measure],
-        expanded: bool,
     ) -> CellLoop<'s> {
         let rollup = read.rollup();
         let cover = cover_of(fact, ask);
@@ -211,20 +201,17 @@ impl Store {
         for key in &ask.keys {
             by.push(match fact.time_width(key) {
                 Some(width) => Grouping::time(width),
-                None => {
-                    Grouping::lookup(self.lookup(fact, read, key.name(), cells, expanded), rollup)
-                }
+                None => Grouping::lookup(self.lookup(fact, read, key.name(), cells), rollup),
             });
         }
         let groups = Groups::new(&by, cells);
-        let filter =
-            self.condition_checks(fact, read, &[&fact.filter, &ask.filter], cells, expanded);
+        let filter = self.condition_checks(fact, read, &[&fact.filter, &ask.filter], cells);
         let mut measures = Vec::with_capacity(asked.len());
         for (position, measure) in asked.iter().enumerate() {
             let mut next = Asked {
                 partials: Partials::new(&measure.aggregate),
                 state: rollup.state_of(&measure.aggregate),
-                filter: self.condition_checks(fact, read, &[&measure.filter], cells, expanded),
+                filter: self.condition_checks(fact, read, &[&measure.filter], cells),
                 shares: None,
             };
             next.share_tally(&mut measures, asked, position);
@@ -277,32 +264,8 @@ impl Store {
         self.keyed_key_type(fact, rollup, fact.resolve(name).expect(CHECKED))
     }
 
-    /// How a cell's joins repeat it, when any can: a key with several rows
-    /// under a left or inner join. `None` when every cell counts once or
-    /// not at all, which [`Store::join_checks`] tells apart.
-    fn expander(&self, fact: &Fact) -> Option<Expander<'_>> {
-        let mut plans = Vec::with_capacity(fact.refs.len());
-        for reference in &fact.refs {
-            plans.push(self.ref_plan(fact, reference));
-        }
-        Expander::new(plans)
-    }
-
-    fn ref_plan(&self, fact: &Fact, reference: &Ref) -> RefPlan<'_> {
-        let mut via = Vec::with_capacity(reference.via.len());
-        for column in &reference.via {
-            via.push(key_part_of(fact, KeyPart::Column(column)));
-        }
-        RefPlan {
-            kind: reference.kind,
-            projection: self.projection(reference.dim.as_str()),
-            via,
-        }
-    }
-
-    /// The joins that keep or drop a whole cell, for a view that counts
-    /// each cell once: every ref but the left ones, which keep them all.
-    /// The ask reads `cells` cells.
+    /// The joins that can drop a cell: every ref but the left ones, which
+    /// keep them all. The ask reads `cells` cells.
     fn join_checks<'s>(&'s self, fact: &Fact, rollup: &Rollup, cells: usize) -> Vec<JoinCheck<'s>> {
         let mut checks = Vec::new();
         for reference in &fact.refs {
@@ -310,23 +273,21 @@ impl Store {
                 continue;
             }
             checks.push(JoinCheck {
-                joined: self.joined(fact, reference, rollup, cells, false),
+                joined: self.joined(fact, reference, rollup, cells),
                 kind: reference.kind,
             });
         }
         checks
     }
 
-    /// How a cell's key finds a ref's dim rows, through the rollup-key
+    /// How a cell's key finds a ref's dim row, through the rollup-key
     /// parts of its via columns, for an ask of `cells` cells.
-    /// When `expanded`, the cell loop reads the join rows and not the memo.
     fn joined<'s>(
         &'s self,
         fact: &Fact,
         reference: &Ref,
         rollup: &Rollup,
         cells: usize,
-        expanded: bool,
     ) -> Joined<'s> {
         let mut via = Vec::with_capacity(reference.via.len());
         for column in &reference.via {
@@ -335,9 +296,7 @@ impl Store {
         // A memo of every code costs per id ever seen: only an ask that
         // reads as many cells as there are codes pays for one.
         let memo = match via[..] {
-            [part] if !expanded && rollup.codes(part) <= cells => {
-                Memo::Dense(vec![UNKNOWN; rollup.codes(part)])
-            }
+            [part] if rollup.codes(part) <= cells => Memo::Dense(vec![UNKNOWN; rollup.codes(part)]),
             _ => Memo::Sparse(FastMap::default()),
         };
         Joined {
@@ -351,14 +310,13 @@ impl Store {
 
     /// Where a key's values come from: a part of the cells read, or a
     /// dim's projection reached through a ref, for an ask of `cells`
-    /// cells, `expanded` as [`Store::joined`] says.
+    /// cells.
     fn lookup<'s>(
         &'s self,
         fact: &Fact,
         read: Read<'s>,
         name: &Identifier,
         cells: usize,
-        expanded: bool,
     ) -> Lookup<'s> {
         let rollup = match read {
             Read::Bound(_) => return Lookup::KeyPart(bound_part_of(fact, name)),
@@ -367,9 +325,8 @@ impl Store {
         match fact.resolve(name).expect(CHECKED) {
             Key::ByKey(by) => Lookup::KeyPart(key_part_of(fact, by.key_part())),
             Key::Attribute(reference, attribute) => Lookup::Attribute(AttributeLookup {
-                reference: ref_position(fact, reference),
                 attribute: self.attribute_index(reference, &attribute.column),
-                joined: self.joined(fact, reference, rollup, cells, expanded),
+                joined: self.joined(fact, reference, rollup, cells),
             }),
         }
     }
@@ -380,7 +337,6 @@ impl Store {
         read: Read<'s>,
         filters: &[&[Condition]],
         cells: usize,
-        expanded: bool,
     ) -> Vec<ConditionCheck<'s>> {
         // Conditions on one key fold into one check, of the values they
         // share: each check keeps a memo of its key's codes, and
@@ -401,7 +357,7 @@ impl Store {
         let rollup = read.rollup();
         let mut checks = Vec::with_capacity(keys.len());
         for (key, wanted) in keys.into_iter().zip(wanted_by_key) {
-            let lookup = self.lookup(fact, read, key, cells, expanded);
+            let lookup = self.lookup(fact, read, key, cells);
             checks.push(ConditionCheck::new(lookup, wanted, rollup, cells));
         }
         checks
@@ -416,16 +372,6 @@ fn position_of_key(keys: &[&Identifier], key: &Identifier) -> Option<usize> {
         }
     }
     None
-}
-
-/// Where `reference` is among the fact's refs.
-fn ref_position(fact: &Fact, reference: &Ref) -> RefIndex {
-    for (position, other) in fact.refs.iter().enumerate() {
-        if other.alias == reference.alias {
-            return RefIndex(position);
-        }
-    }
-    panic!("{CHECKED}")
 }
 
 /// The buckets an ask reads: the widest that fit, none wider than its row

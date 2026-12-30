@@ -6,8 +6,8 @@
 use crate::common::{Rng, condition, id, lit, text, windows_match};
 use crate::reference::reference;
 use crate::view::{
-    AT, DIM_NAMES, Dims, FILTERED, HOUR, KEYS, Kinds, Loaded, MEASURES, START, Shape, ask, keyed,
-    load, order, spec,
+    AT, DIM_NAMES, Dims, FILTERED, HOUR, KEYS, Kinds, Loaded, MEASURES, Replaced, START, Shape,
+    ask, keyed, load, order, spec,
 };
 use straum_domain::{Ask, AskKey, Datum, Literal, RefKind, Width};
 
@@ -167,9 +167,9 @@ fn held(dims: &Dims, dim: &str) -> usize {
         return 0;
     };
     let mut held = 0;
-    for (key, rows) in by_key {
+    for key in by_key.keys() {
         if !key.contains(&Datum::Null) {
-            held += rows.len();
+            held += 1;
         }
     }
     held
@@ -180,14 +180,6 @@ fn held(dims: &Dims, dim: &str) -> usize {
 struct Run {
     kinds: Kinds,
     shape: Shape,
-    rows_a_key: RowsAKey,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowsAKey {
-    Any,
-    /// No dim key holds a second row, so no join repeats a cell.
-    One,
 }
 
 /// Seeds a test runs, each with the kinds [`kinds_of`] gives it.
@@ -261,41 +253,58 @@ impl Walk {
             }
             14..=17 if !self.rows.is_empty() => self.remove_random_order(),
             18..=21 if !self.rows.is_empty() => self.update_random_order(),
+            22..=25 => self.move_random_dim_row(),
             _ => self.add_random_order(),
         }
     }
 
-    /// A random dim row, unless every key holds one row at most and its
-    /// key holds one already.
+    /// A random dim row added. It takes the place of the row that its key
+    /// holds, if any. A null key holds no row.
     fn add_random_dim_row(&mut self) {
         let row = random_dim_row(&mut self.rng);
-        if self.run.rows_a_key == RowsAKey::One && self.holds_key(&row) {
+        match self.held_attributes(&row) {
+            Some(old) if row.key[0] != Datum::Null => self.loaded.replace_dim(Replaced {
+                dim: row.dim,
+                key: row.key[0].clone(),
+                old,
+                new: row.attributes,
+            }),
+            _ => self.loaded.add_dim(row.dim, row.key, row.attributes),
+        }
+    }
+
+    /// A dim row, if one is held under a random key, moved by an update to
+    /// another random key, if that one is free. One key in five is null. A
+    /// null key is always free, because the store holds no row under it.
+    fn move_random_dim_row(&mut self) {
+        let mut row = random_dim_row(&mut self.rng);
+        row.key = vec![self.rng.maybe(1, 6, 20)];
+        let to = self.rng.maybe(1, 6, 20);
+        let Some(old) = self.held_attributes(&row) else {
+            return;
+        };
+        let rows = &self.loaded.dims[row.dim];
+        if to != Datum::Null && rows.contains_key(std::slice::from_ref(&to)) {
             return;
         }
-        self.loaded.add_dim(row.dim, row.key, row.attributes);
-    }
-
-    fn holds_key(&self, row: &DimRow) -> bool {
-        match self.loaded.dims.get(row.dim) {
-            Some(by_key) => by_key.contains_key(&row.key),
-            None => false,
-        }
-    }
-
-    fn holds_row(&self, row: &DimRow) -> bool {
-        let Some(by_key) = self.loaded.dims.get(row.dim) else {
-            return false;
+        let moved = Replaced {
+            dim: row.dim,
+            key: row.key[0].clone(),
+            old,
+            new: row.attributes,
         };
-        match by_key.get(&row.key) {
-            Some(rows) => rows.contains(&row.attributes),
-            None => false,
-        }
+        self.loaded.move_dim(moved, to);
+    }
+
+    /// The attributes that the dim of `row` has under the key of `row`.
+    fn held_attributes(&self, row: &DimRow) -> Option<Vec<Datum>> {
+        self.loaded.dims.get(row.dim)?.get(&row.key).cloned()
     }
 
     /// A random dim row removed, if it is held.
     fn remove_random_dim_row(&mut self) {
         let row = random_dim_row(&mut self.rng);
-        if self.holds_row(&row) {
+        if self.held_attributes(&row).as_ref() == Some(&row.attributes) {
             self.loaded.remove_dim(row.dim, &row.key, &row.attributes);
         }
     }
@@ -324,7 +333,7 @@ impl Walk {
     /// The cells the store keeps, the dim rows it holds, and random asks
     /// against the reference.
     fn check(&mut self, step: u32) {
-        let Run { kinds, shape, .. } = self.run;
+        let Run { kinds, shape } = self.run;
         let seed = self.seed;
         let store = &self.loaded.store;
         let bound = store.bound_cells("orders").is_some();
@@ -378,47 +387,30 @@ impl Walk {
 }
 
 /// [`SEEDS`] seeds of [`run`], each with the kinds [`kinds_of`] gives it.
-fn runs(shape: Shape, rows_a_key: RowsAKey) {
+fn runs(shape: Shape) {
     for seed in 0..SEEDS {
         let kinds = kinds_of(seed);
-        run(
-            seed,
-            Run {
-                kinds,
-                shape,
-                rows_a_key,
-            },
-        );
+        run(seed, Run { kinds, shape });
     }
 }
 
 #[test]
 fn by_key_joins_match_the_naive_reference() {
-    runs(Shape::ByKeys, RowsAKey::Any);
-}
-
-/// With one row a key no join repeats a cell, so an ask over the keyed
-/// cells walks them once each and passes over those an inner, semi or
-/// anti join drops.
-#[test]
-fn one_row_a_key_joins_match_the_naive_reference() {
-    runs(Shape::ByKeys, RowsAKey::One);
+    runs(Shape::ByKeys);
 }
 
 #[test]
 fn bound_joins_match_the_naive_reference() {
-    runs(Shape::Bound, RowsAKey::Any);
+    runs(Shape::Bound);
 }
 
-/// Left joins alone count a cell once while every dim key holds one
-/// row. A key with several rows repeats the cell in the bound cells.
+/// Left joins alone drop no order, so each keyed cell has a bound cell.
 #[test]
 fn left_joins_match_the_naive_reference() {
     for seed in 0..SEEDS {
         let left = Run {
             kinds: [RefKind::Left; 5],
             shape: Shape::Bound,
-            rows_a_key: RowsAKey::Any,
         };
         run(seed, left);
     }

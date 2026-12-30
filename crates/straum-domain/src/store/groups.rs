@@ -12,7 +12,6 @@ use crate::rollup::{Cells, Rollup};
 use crate::value::{ColumnType, Datum};
 use crate::width::Width;
 
-use super::bound::JoinRow;
 use super::lookup::Lookup;
 
 /// A cell's group while [`Groups::assign`] has yet to look it up. Groups
@@ -111,14 +110,6 @@ impl<'s> Grouping<'s> {
     pub(super) fn number(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> u32 {
         match self {
             Grouping::Lookup { lookup, .. } => lookup.code(rollup, cells, cell),
-            Grouping::Time { bucket_starts, .. } => current(bucket_starts),
-        }
-    }
-
-    /// The key's number for `cell` under one join row.
-    pub(super) fn number_in(&self, cells: &Cells, cell: usize, row: &JoinRow<'_>) -> u32 {
-        match self {
-            Grouping::Lookup { lookup, .. } => lookup.code_in(cells, cell, row),
             Grouping::Time { bucket_starts, .. } => current(bucket_starts),
         }
     }

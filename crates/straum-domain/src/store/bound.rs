@@ -1,7 +1,7 @@
 //! Bound cells: a second rollup of a fact, kept when a join column is a
 //! rollup-key part that no `by` key is. Their keys are the dim columns'
 //! values and not the join columns, so an ask reads no projection
-//! (ADR-0006). A fact row reaches them through its join rows: per join,
+//! (ADR-0006). A fact row reaches them through its join row: per join,
 //! the dim row its key finds now. A keyed bucket is poured in whole when a
 //! dim is replaced.
 
@@ -11,7 +11,7 @@ use crate::direction::Direction;
 use crate::identifier::Identifier;
 use crate::projection::{AttributeIndex, Projection};
 use crate::rollup::{Cells, ColumnIndex, LevelBucket, PartIndex, Rollup};
-use crate::spec::{Fact, JoinRows, Ref, RefKind, Spec};
+use crate::spec::{Fact, Ref, RefKind, Spec};
 use crate::value::Datum;
 
 use super::{CHECKED, DimIndex, dim_index, position_of};
@@ -23,11 +23,9 @@ use super::{CHECKED, DimIndex, dim_index, position_of};
 pub(super) struct Bound {
     pub(super) rollup: Rollup,
     pub(super) refs: Vec<BoundRef>,
-    /// Columns of a bound row: the fact's, then the attributes.
-    pub(super) width: usize,
     /// Leading parts of the bound key: the `by` keys, before the attributes.
     by_parts: usize,
-    /// The bound rows of one streamed row, kept between rows to spare
+    /// The bound row of one streamed row, kept between rows to spare
     /// an allocation a row; `Store::bind` takes it for the length of a row.
     pub(super) scratch: Vec<Datum>,
 }
@@ -46,20 +44,19 @@ pub(super) struct BoundRef {
     pub(super) attributes: Vec<AttributeIndex>,
 }
 
-/// A join row: one way a cell's joins resolve, per ref the dim row
-/// matched, or none for a left join with no match and for a semi or anti
-/// join, which keep no row.
-// Borrows the projections' rows: an ask makes many join rows, and a copy
-// of each dim row would cost more than the ask.
-pub(super) type JoinRow<'s> = Vec<Option<&'s [u32]>>;
+/// A join row: how a cell's joins resolve, per ref the dim row found, or
+/// none.
+// Borrows the projections' rows: a pour makes a join row for each cell, and
+// needs no copy of a dim row.
+type JoinRow<'s> = Vec<Option<&'s [u32]>>;
 
-/// The attribute rows one dim key held, used in place of the projection.
-// Borrows the key and the rows of the change at hand, for that change only.
+/// The attribute row one dim key held, used in place of the projection.
+// Borrows the key and the row of the change at hand, for that change only.
 #[derive(Clone, Copy)]
 pub(super) struct Overlay<'a> {
     pub(super) dim: DimIndex,
     pub(super) key: &'a [Datum],
-    pub(super) rows: &'a [Box<[u32]>],
+    pub(super) row: Option<&'a [u32]>,
 }
 
 /// One dim key as the codes a keyed cell holds it by, through one ref:
@@ -115,22 +112,22 @@ impl BoundRef {
         }
     }
 
-    /// The rows of this ref's dim under `via`, or the overlay's rows when
-    /// it stands in for that key.
-    // The rows borrow the projections or the overlay, so both share `'a`.
+    /// The row of this ref's dim under `via`, or the overlay's row when it
+    /// stands in for that key.
+    // The row borrows the projections or the overlay, so both share `'a`.
     fn matched<'a>(
         &self,
         projections: &'a [Projection],
         via: &[Datum],
         overlay: Option<Overlay<'a>>,
-    ) -> &'a [Box<[u32]>] {
+    ) -> Option<&'a [u32]> {
         if let Some(overlay) = overlay
             && overlay.dim == self.dim
             && overlay.key == via
         {
-            return overlay.rows;
+            return overlay.row;
         }
-        projections[self.dim.0].matches(via)
+        projections[self.dim.0].find(via)
     }
 
     /// The codes `key` goes by in this ref's via parts, or `None` if a
@@ -174,94 +171,67 @@ impl Bound {
         Some(Bound {
             rollup: Rollup::bound(fact),
             refs,
-            width: columns.len() + fact.attributes().len(),
             by_parts: fact.by_parts().len(),
             scratch: Vec::new(),
         })
     }
 
-    /// Appends to `out` one bound row per join row the refs resolve `row` to
-    /// through the projections as they are now: the row, then the
-    /// attributes read, null where a left join finds none. Every ref reads
-    /// the fact row alone, so the rows are each combination of the dim rows
-    /// that the refs find.
-    pub(super) fn rows(&self, projections: &[Projection], row: &[Datum], out: &mut Vec<Datum>) {
-        let mut found: Vec<&[Box<[u32]>]> = Vec::with_capacity(self.refs.len());
-        let mut count = 1;
+    /// Appends to `out` the bound row of `row` through the projections as
+    /// they are now: the row, then the attributes read, null where a left
+    /// join finds no dim row. Appends nothing when a join drops the row.
+    pub(super) fn push_row(&self, projections: &[Projection], row: &[Datum], out: &mut Vec<Datum>) {
+        let start = out.len();
+        out.extend_from_slice(row);
         let mut via_key = Vec::new();
         for reference in &self.refs {
             let projection = &projections[reference.dim.0];
             // Benchmark: a row with one join takes 255 ns when a lone column
             // is read in place, against 290 ns through `via_key`.
-            let matches = if let [column] = reference.via.as_slice() {
-                projection.matches(slice::from_ref(&row[column.0]))
+            let found = if let [column] = reference.via.as_slice() {
+                projection.find(slice::from_ref(&row[column.0]))
             } else {
                 via_key.clear();
                 for column in &reference.via {
                     via_key.push(row[column.0].clone());
                 }
-                projection.matches(&via_key)
+                projection.find(&via_key)
             };
-            match reference.kind.rows(!matches.is_empty()) {
-                JoinRows::Dropped => return,
-                JoinRows::Once => found.push(&[]),
-                JoinRows::Each => {
-                    count *= matches.len();
-                    found.push(matches);
-                }
+            if !reference.kind.keeps(found.is_some()) {
+                out.truncate(start);
+                return;
             }
-        }
-        for combination in 0..count {
-            out.extend_from_slice(row);
-            let mut rest = combination;
-            for (reference, matches) in self.refs.iter().zip(&found) {
-                let mut dim_row = None;
-                if !matches.is_empty() {
-                    dim_row = Some(&*matches[rest % matches.len()]);
-                    rest /= matches.len();
-                }
-                for &attribute in &reference.attributes {
-                    let value = projections[reference.dim.0].value_in(attribute, dim_row);
-                    out.push(value.clone());
-                }
+            for &attribute in &reference.attributes {
+                out.push(projection.value_in(attribute, found).clone());
             }
         }
     }
 
-    /// Each ref's via key, as `cell` holds it.
-    fn via_keys(&self, keyed: &Rollup, cell: KeyedCell<'_>) -> Vec<Vec<Datum>> {
-        let mut via_keys = Vec::with_capacity(self.refs.len());
+    /// The join row of `cell`, or none when a join drops the cell.
+    /// `overlay` stands in for one dim key, so a change can find the row
+    /// that the key held before the projection moved.
+    // The join row borrows from the projections or the overlay, whichever
+    // each dim row came from, so both share one lifetime.
+    fn join_row<'a>(
+        &self,
+        keyed: &Rollup,
+        cell: KeyedCell<'_>,
+        projections: &'a [Projection],
+        overlay: Option<Overlay<'a>>,
+    ) -> Option<JoinRow<'a>> {
+        let mut join_row = Vec::with_capacity(self.refs.len());
+        let mut via_key = Vec::new();
         for reference in &self.refs {
-            let mut via_key = Vec::with_capacity(reference.via_parts.len());
+            via_key.clear();
             for &part in &reference.via_parts {
                 via_key.push(keyed.value(part, cell.cells.code(cell.cell, part)).clone());
             }
-            via_keys.push(via_key);
-        }
-        via_keys
-    }
-
-    /// The join rows the refs resolve `via_keys` to. `overlay` stands in
-    /// for one dim key, so a change can expand the rows it held before the
-    /// projection moved.
-    // The join rows borrow from the projections or the overlay, whichever
-    // they came from, so both share one lifetime.
-    fn join_rows<'a>(
-        &self,
-        projections: &'a [Projection],
-        via_keys: &[Vec<Datum>],
-        overlay: Option<Overlay<'a>>,
-    ) -> Vec<JoinRow<'a>> {
-        let mut joined: Vec<JoinRow<'a>> = vec![Vec::new()];
-        for (reference, via) in self.refs.iter().zip(via_keys) {
-            let matches = reference.matched(projections, via, overlay);
-            let mut next = Vec::new();
-            for join_row in &joined {
-                keep(reference.kind, matches, join_row, &mut next);
+            let found = reference.matched(projections, &via_key, overlay);
+            if !reference.kind.keeps(found.is_some()) {
+                return None;
             }
-            joined = next;
+            join_row.push(found);
         }
-        joined
+        Some(join_row)
     }
 
     /// Whether a ref reads `dim`.
@@ -300,39 +270,24 @@ impl Bound {
     ) {
         for cell in 0..cells.len() {
             let keyed_cell = KeyedCell { cells, cell };
-            for key in &self.keys(keyed, keyed_cell, projections, None) {
-                (self.rollup).adjust(at, key, cells, cell, Direction::Add);
+            if let Some(key) = self.key(keyed, keyed_cell, projections, None) {
+                (self.rollup).adjust(at, &key, cells, cell, Direction::Add);
             }
         }
     }
 
-    /// The bound-key codes of each join row `cell` resolves to. `overlay`
-    /// supplies one key's rows; `None` reads the projections as they are.
-    pub(super) fn keys(
+    /// The bound-key codes of `cell`: its `by` key values, then the
+    /// attributes its join row found. None when a join drops the cell.
+    /// `overlay` supplies one key's row; `None` reads the projections as
+    /// they are.
+    pub(super) fn key(
         &mut self,
         keyed: &Rollup,
         cell: KeyedCell<'_>,
         projections: &[Projection],
         overlay: Option<Overlay<'_>>,
-    ) -> Vec<Vec<u32>> {
-        let via_keys = self.via_keys(keyed, cell);
-        let join_rows = self.join_rows(projections, &via_keys, overlay);
-        let mut keys = Vec::with_capacity(join_rows.len());
-        for join_row in &join_rows {
-            keys.push(self.key(keyed, cell, projections, join_row));
-        }
-        keys
-    }
-
-    /// The bound-key codes of one join row of `cell`: its `by` key
-    /// values, then the attributes the join row found.
-    fn key(
-        &mut self,
-        keyed: &Rollup,
-        cell: KeyedCell<'_>,
-        projections: &[Projection],
-        join_row: &JoinRow<'_>,
-    ) -> Vec<u32> {
+    ) -> Option<Vec<u32>> {
+        let join_row = self.join_row(keyed, cell, projections, overlay)?;
         let mut key = Vec::with_capacity(self.by_parts + join_row.len());
         for part in 0..self.by_parts {
             let part = PartIndex(part);
@@ -342,40 +297,11 @@ impl Bound {
         let mut part = self.by_parts;
         for (reference, found) in self.refs.iter().zip(join_row) {
             for &attribute in &reference.attributes {
-                let datum = projections[reference.dim.0].value_in(attribute, *found);
+                let datum = projections[reference.dim.0].value_in(attribute, found);
                 key.push(self.rollup.code_part(PartIndex(part), datum));
                 part += 1;
             }
         }
-        key
+        Some(key)
     }
-}
-
-/// What a join of `kind` keeps of `row`, a join row the refs before it
-/// resolved, given the dim rows `matches` under its key: pushed onto
-/// `next` once per row kept, as SQL's join kinds repeat or drop a row.
-// The rows kept borrow what `row` and `matches` borrow, hence one lifetime.
-pub(super) fn keep<'s>(
-    kind: RefKind,
-    matches: &'s [Box<[u32]>],
-    row: &JoinRow<'s>,
-    next: &mut Vec<JoinRow<'s>>,
-) {
-    match kind.rows(!matches.is_empty()) {
-        JoinRows::Dropped => {}
-        JoinRows::Once => next.push(extended(row, None)),
-        JoinRows::Each => {
-            for found in matches {
-                next.push(extended(row, Some(found)));
-            }
-        }
-    }
-}
-
-/// `row` with one more ref's dim row, or none.
-// The new row borrows what `row` and `found` borrow, hence one lifetime.
-fn extended<'s>(row: &JoinRow<'s>, found: Option<&'s [u32]>) -> JoinRow<'s> {
-    let mut row = row.clone();
-    row.push(found);
-    row
 }

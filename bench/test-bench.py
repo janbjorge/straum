@@ -13,6 +13,7 @@ the shape of the trace (bench/load_usage_events.py). They need no Docker."""
 import datetime
 import decimal
 import hashlib
+import pathlib
 import sys
 import unittest
 import uuid
@@ -106,6 +107,12 @@ class UsageEvents(unittest.TestCase):
         account = usage_events.account_id(owner)
         self.assertEqual(str(uuid.UUID(account)), account)
         self.assertEqual(account.replace("-", ""), owner[:32])
+
+    def test_two_owners_with_one_account_id_are_refused(self):
+        # The same first 32 digits, which are the account id.
+        regions = {"a" * 64: "eu", "a" * 32 + "b" * 32: "us"}
+        with self.assertRaisesRegex(SystemExit, "same account id"):
+            usage_events.write_accounts(pathlib.Path("/dev/null"), regions)
 
     def test_a_duration_lies_between_the_percentiles_of_its_function(self):
         trace = usage_trace()

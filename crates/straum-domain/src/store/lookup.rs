@@ -10,11 +10,9 @@ use crate::date::parse_date;
 use crate::hash::{FastMap, FastSet};
 use crate::projection::{AttributeIndex, NULL, Projection};
 use crate::rollup::{Cells, PartIndex, Rollup};
-use crate::spec::{JoinRows, Literal, RefIndex, RefKind};
+use crate::spec::{Literal, RefKind};
 use crate::uuid::parse_uuid;
 use crate::value::{ColumnType, Datum};
-
-use super::bound::JoinRow;
 
 /// A via code not looked up yet.
 pub(super) const UNKNOWN: u32 = u32::MAX;
@@ -31,14 +29,12 @@ pub(super) enum Lookup<'s> {
 
 /// A dim value read through a ref.
 pub(super) struct AttributeLookup<'s> {
-    pub(super) reference: RefIndex,
     pub(super) attribute: AttributeIndex,
     pub(super) joined: Joined<'s>,
 }
 
-/// A ref's dim rows as a cell's key finds them, in a view that counts
-/// each cell once: what is read of them is worked out once per tuple of
-/// the cell's via codes.
+/// A ref's dim row as a cell's key finds it. What is read of it is worked
+/// out once per tuple of the cell's via codes.
 pub(super) struct Joined<'s> {
     pub(super) projection: &'s Projection,
     /// The rollup-key parts of the ref's via columns, in the dim's key
@@ -58,26 +54,26 @@ pub(super) enum Memo {
     Sparse(FastMap<Box<[u32]>, u32>),
 }
 
-/// What [`Joined::read`] makes of the dim rows under a cell's key.
+/// What [`Joined::read`] makes of the dim row under a cell's key.
 #[derive(Debug, Clone, Copy)]
 enum JoinRead {
     /// 1 when the join keeps the cell, 0 when it drops it.
     Kept(RefKind),
-    /// The code of an attribute of the first row, or [`NULL`].
+    /// The code of an attribute of the row, or [`NULL`].
     Attribute(AttributeIndex),
 }
 
-fn read_rows(read: JoinRead, rows: &[Box<[u32]>]) -> u32 {
+fn read_row(read: JoinRead, row: Option<&[u32]>) -> u32 {
     match read {
-        JoinRead::Kept(kind) => u32::from(kind.rows(!rows.is_empty()) != JoinRows::Dropped),
-        JoinRead::Attribute(attribute) => match rows.first() {
+        JoinRead::Kept(kind) => u32::from(kind.keeps(row.is_some())),
+        JoinRead::Attribute(attribute) => match row {
             Some(row) => row[attribute.0],
             None => NULL,
         },
     }
 }
 
-fn resolve_rows(
+fn resolve_row(
     via: &[PartIndex],
     projection: &Projection,
     values: &mut Vec<Datum>,
@@ -89,11 +85,11 @@ fn resolve_rows(
     for &part in via {
         values.push(rollup.value(part, key[part.0]).clone());
     }
-    read_rows(read, projection.matches(values))
+    read_row(read, projection.find(values))
 }
 
 impl Joined<'_> {
-    /// What `read` makes of the rows under the key of the cell with
+    /// What `read` makes of the row under the key of the cell with
     /// `key`, below [`UNKNOWN`].
     // Benchmark: see `Lookup::code`.
     #[inline]
@@ -103,7 +99,7 @@ impl Joined<'_> {
                 let known = &mut codes[key[self.via[0].0] as usize];
                 if *known == UNKNOWN {
                     *known =
-                        resolve_rows(&self.via, self.projection, &mut self.key, rollup, key, read);
+                        resolve_row(&self.via, self.projection, &mut self.key, rollup, key, read);
                 }
                 *known
             }
@@ -116,7 +112,7 @@ impl Joined<'_> {
                     return known;
                 }
                 let value =
-                    resolve_rows(&self.via, self.projection, &mut self.key, rollup, key, read);
+                    resolve_row(&self.via, self.projection, &mut self.key, rollup, key, read);
                 map.insert(self.tuple.as_slice().into(), value);
                 value
             }
@@ -124,8 +120,7 @@ impl Joined<'_> {
     }
 }
 
-/// A join that keeps or drops a whole cell, in a view that counts each
-/// cell once.
+/// A join that keeps or drops a cell.
 pub(super) struct JoinCheck<'s> {
     pub(super) joined: Joined<'s>,
     pub(super) kind: RefKind,
@@ -166,19 +161,10 @@ impl AttributeLookup<'_> {
         let read = JoinRead::Attribute(self.attribute);
         self.joined.read(rollup, key, read)
     }
-
-    /// The attribute's code under one join row.
-    fn code_in(&self, row: &JoinRow<'_>) -> u32 {
-        match row[self.reference.0] {
-            Some(found) => found[self.attribute.0],
-            None => NULL,
-        }
-    }
 }
 
 impl<'s> Lookup<'s> {
-    /// The code of the key's value for `cell`, in a view that counts each
-    /// cell once.
+    /// The code of the key's value for `cell`.
     // Benchmark: tests/cost/main.rs an_ask_stays_within_its_time_per_cell, by
     // borough, least of 6 runs: 10.0 ns a cell without `#[inline]` on
     // this, `AttributeLookup::code`, `Joined::read` and
@@ -189,14 +175,6 @@ impl<'s> Lookup<'s> {
         match self {
             Lookup::KeyPart(part) => cells.code(cell, *part),
             Lookup::Attribute(lookup) => lookup.code(rollup, cells.key(cell)),
-        }
-    }
-
-    /// The code of the key's value for `cell` under one join row.
-    pub(super) fn code_in(&self, cells: &Cells, cell: usize, row: &JoinRow<'_>) -> u32 {
-        match self {
-            Lookup::KeyPart(part) => cells.code(cell, *part),
-            Lookup::Attribute(lookup) => lookup.code_in(row),
         }
     }
 
@@ -369,28 +347,11 @@ impl<'s> ConditionCheck<'s> {
         }
     }
 
-    /// Whether `cell` passes in a view that counts each cell once.
+    /// Whether `cell` passes.
     pub(super) fn holds_cell(&mut self, rollup: &Rollup, cells: &Cells, cell: usize) -> bool {
         match self {
             ConditionCheck::Memo(state) => {
                 let code = state.lookup.code(rollup, cells, cell);
-                memo_holds(&state.lookup, &state.wanted, &mut state.memo, rollup, code)
-            }
-            ConditionCheck::Codes { part, codes } => codes.contains(&cells.code(cell, *part)),
-        }
-    }
-
-    /// Whether `cell` passes under one join row.
-    pub(super) fn holds(
-        &mut self,
-        rollup: &Rollup,
-        cells: &Cells,
-        cell: usize,
-        row: &JoinRow<'_>,
-    ) -> bool {
-        match self {
-            ConditionCheck::Memo(state) => {
-                let code = state.lookup.code_in(cells, cell, row);
                 memo_holds(&state.lookup, &state.wanted, &mut state.memo, rollup, code)
             }
             ConditionCheck::Codes { part, codes } => codes.contains(&cells.code(cell, *part)),
@@ -584,7 +545,7 @@ pub(super) fn has_impossible(checks: &[ConditionCheck<'_>]) -> bool {
     false
 }
 
-/// Whether `cell` passes every check in a view that counts each cell once.
+/// Whether `cell` passes every check.
 pub(super) fn all_hold_cell(
     checks: &mut [ConditionCheck<'_>],
     rollup: &Rollup,
@@ -593,22 +554,6 @@ pub(super) fn all_hold_cell(
 ) -> bool {
     for check in checks {
         if !check.holds_cell(rollup, cells, cell) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Whether `cell` passes every check under one join row.
-pub(super) fn all_hold(
-    checks: &mut [ConditionCheck<'_>],
-    rollup: &Rollup,
-    cells: &Cells,
-    cell: usize,
-    row: &JoinRow<'_>,
-) -> bool {
-    for check in checks {
-        if !check.holds(rollup, cells, cell, row) {
             return false;
         }
     }
@@ -729,7 +674,6 @@ mod tests {
             .get(&Some(0))
             .unwrap();
         let part = PartIndex(0);
-        let empty_row: JoinRow<'_> = Vec::new();
 
         // A check with no code clears all groups and rejects every cell.
         let mut impossible = ConditionCheck::new(
@@ -743,9 +687,8 @@ mod tests {
         assert!(!impossible.pass(&rollup, cells, &mut groups));
         assert!(groups.iter().all(|&group| group == 0));
         assert!(!impossible.holds_cell(&rollup, cells, 0));
-        assert!(!impossible.holds(&rollup, cells, 0, &empty_row));
 
-        // The checks by codes and by memo agree across holds_cell and holds.
+        // The checks by codes and by memo each pass one cell per literal.
         let cases = [
             vec![Literal::Int(3)],
             vec![Literal::Int(1), Literal::Int(5), Literal::Int(9)],
@@ -761,10 +704,7 @@ mod tests {
             );
             let mut matched = 0;
             for cell in 0..cells.len() {
-                let once = check.holds_cell(&rollup, cells, cell);
-                let joined = check.holds(&rollup, cells, cell, &empty_row);
-                assert_eq!(once, joined);
-                matched += usize::from(once);
+                matched += usize::from(check.holds_cell(&rollup, cells, cell));
             }
             assert_eq!(matched, literals.len());
         }

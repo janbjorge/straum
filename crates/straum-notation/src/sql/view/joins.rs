@@ -4,10 +4,10 @@
 //! rest of WHERE is handed back, to be read once the keys are known.
 
 use sqlparser::ast as sql;
-use straum_domain::{Identifier, Ref, RefIndex, RefKind, Table};
+use straum_domain::{Identifier, Ref, RefKind, Table};
 
 use super::columns::{Resolved, resolve};
-use super::{JoinedRef, Scope, ViewColumn};
+use super::{JoinedRef, RefIndex, Scope, ViewColumn};
 use crate::sql::{NamedTable, Reported, Walker, and_parts, line, written_digits};
 
 /// `schema.table AS alias`, as read.

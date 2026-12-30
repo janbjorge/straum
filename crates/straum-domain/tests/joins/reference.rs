@@ -1,8 +1,8 @@
-//! The reference the store is checked against: an ask answered from the
-//! raw order rows and the dims as they are now, joined as PostgreSQL
-//! would. Each order expands into one view row per way its joins resolve;
-//! the rows are grouped by the ask's keys and every measure is worked out
-//! from the group's rows directly.
+//! The reference that the store is checked against. It answers an ask from
+//! the raw order rows and the dims as they are now, joined as PostgreSQL
+//! would. Each order gives one view row, or none when a join drops it.
+//! The rows are grouped by the ask's keys. Every measure is worked out from
+//! the group's rows directly.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -18,66 +18,45 @@ use straum_domain::{
     Measure, RefKind, Spec, Value,
 };
 
-/// One way an order's joins resolve: per ref, the dim row matched.
+/// How an order's joins resolve: per ref, the dim row matched.
 type JoinRow = Vec<Option<Vec<Datum>>>;
 
-/// One row of the view: an order and one way its joins resolve.
+/// One row of the view: an order and how its joins resolve.
 struct ViewRow<'a> {
     // Borrowed: the reference reads every order once per check.
     order: &'a [Datum],
     joined: JoinRow,
 }
 
-/// Every way an order's joins resolve, each ref of the fact by its own
-/// kind, in ref order, as PostgreSQL would repeat the row.
-fn join_rows(row: &[Datum], dims: &Dims, fact: &Fact) -> Vec<JoinRow> {
-    let mut rows: Vec<JoinRow> = vec![Vec::new()];
+/// How an order's joins resolve, each ref of the fact by its own kind, in
+/// ref order. None when a join drops the order.
+fn join_row(row: &[Datum], dims: &Dims, fact: &Fact) -> Option<JoinRow> {
+    let mut joined = Vec::with_capacity(fact.refs.len());
     for (index, reference) in fact.refs.iter().enumerate() {
-        let mut next = Vec::new();
-        for joined in &rows {
-            let key = match index {
-                CUSTOMERS | TIERS | BLOCKED => row[CUSTOMER].clone(),
-                _ => row[PRODUCT].clone(),
-            };
-            let found = matching_rows(dims, reference.dim.as_str(), &key);
-            // A left join keeps a row no dim row matches, once; a semi
-            // join keeps a matched row once, an anti join an unmatched one.
-            let kept_once = match reference.kind {
-                RefKind::Left | RefKind::Anti => found.is_empty(),
-                RefKind::Semi => !found.is_empty(),
-                RefKind::Inner => false,
-            };
-            if kept_once {
-                next.push(joined_with(joined, None));
-            } else if matches!(reference.kind, RefKind::Left | RefKind::Inner) {
-                for matched in found {
-                    next.push(joined_with(joined, Some(matched)));
-                }
-            }
+        let key = match index {
+            CUSTOMERS | TIERS | BLOCKED => &row[CUSTOMER],
+            _ => &row[PRODUCT],
+        };
+        let found = matching_row(dims, reference.dim.as_str(), key);
+        let kept = match reference.kind {
+            RefKind::Left => true,
+            RefKind::Inner | RefKind::Semi => found.is_some(),
+            RefKind::Anti => found.is_none(),
+        };
+        if !kept {
+            return None;
         }
-        rows = next;
+        joined.push(found);
     }
-    rows
+    Some(joined)
 }
 
-/// The dim rows under `key`: none for a null key, which joins nothing.
-fn matching_rows(dims: &Dims, dim: &str, key: &Datum) -> Vec<Vec<Datum>> {
+/// The dim row under `key`: none for a null key, which joins nothing.
+fn matching_row(dims: &Dims, dim: &str, key: &Datum) -> Option<Vec<Datum>> {
     if *key == Datum::Null {
-        return Vec::new();
+        return None;
     }
-    let Some(by_key) = dims.get(dim) else {
-        return Vec::new();
-    };
-    let Some(rows) = by_key.get(std::slice::from_ref(key)) else {
-        return Vec::new();
-    };
-    rows.clone()
-}
-
-fn joined_with(joined: &JoinRow, matched: Option<Vec<Datum>>) -> JoinRow {
-    let mut joined = joined.clone();
-    joined.push(matched);
-    joined
+    dims.get(dim)?.get(std::slice::from_ref(key)).cloned()
 }
 
 /// The one column of the dim row a join matched, null if it matched none.
@@ -88,7 +67,7 @@ fn joined_value(joined: &JoinRow, join: usize) -> Datum {
     }
 }
 
-/// A key's value for one order under one way its joins resolved.
+/// A key's value for one order and its join row.
 fn value(row: &[Datum], joined: &JoinRow, key: &Identifier) -> Datum {
     match key.as_str() {
         "customer" => row[CUSTOMER].clone(),
@@ -123,8 +102,7 @@ fn group_key(ask: &Ask, row: &[Datum], joined: &JoinRow, at: i64) -> Vec<Datum> 
 }
 
 /// The reference answer: the ask over the raw rows joined as the dims
-/// are: every way each row's joins resolve is one row of the view, as it
-/// would be in PostgreSQL.
+/// are.
 pub fn reference(spec: &Spec, ask: &Ask, rows: &[Vec<Datum>], dims: &Dims) -> Answer {
     let fact = spec.fact("orders").unwrap();
     let mut groups: BTreeMap<Vec<Datum>, Vec<ViewRow<'_>>> = BTreeMap::new();
@@ -136,16 +114,17 @@ pub fn reference(spec: &Spec, ask: &Ask, rows: &[Vec<Datum>], dims: &Dims) -> An
         if !in_range(ask, at) {
             continue;
         }
-        for joined in join_rows(row, dims, fact) {
-            if !passes(row, &joined, &fact.filter) || !passes(row, &joined, &ask.filter) {
-                continue;
-            }
-            let key = group_key(ask, row, &joined, at);
-            groups
-                .entry(key)
-                .or_default()
-                .push(ViewRow { order: row, joined });
+        let Some(joined) = join_row(row, dims, fact) else {
+            continue;
+        };
+        if !passes(row, &joined, &fact.filter) || !passes(row, &joined, &ask.filter) {
+            continue;
         }
+        let key = group_key(ask, row, &joined, at);
+        groups
+            .entry(key)
+            .or_default()
+            .push(ViewRow { order: row, joined });
     }
     let mut answer_rows = Vec::with_capacity(groups.len());
     for (keys, group) in groups {

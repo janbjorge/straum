@@ -759,35 +759,12 @@ fn tip_distinct() -> Measure {
     measure("tip_distinct", Aggregate::CountDistinct(id("tip")))
 }
 
-/// A zone held twice repeats its trips through the join; once the second
-/// row goes, every key holds one row again and an ask walks each cell
-/// once, allocating per group as before.
-#[test]
-fn a_dim_key_back_to_one_row_counts_each_cell_once_again() {
-    let mut store = store(8_000);
-    let before = allocations(&store, &["borough"]);
-    let twice = [Datum::Int(3), borough(3)];
-    store.add_row("zones", &twice).unwrap();
-    let repeating = allocations(&store, &["borough"]);
-    store.remove_row("zones", &twice).unwrap();
-    let after = allocations(&store, &["borough"]);
-    eprintln!("{before} allocations, {repeating} with a zone twice, {after} after");
-    assert!(repeating > before, "{repeating} against {before}");
-    assert_eq!(after, before);
-}
-
 /// A HAVING ask past its bytes stops at the bucket where `hold` says no:
-/// it makes no more groups, however many cells its range holds. With a
-/// zone held twice, its joins repeat the cells, and it stops as well.
+/// it makes no more groups, however many cells its range holds.
 #[test]
 fn a_having_ask_past_its_bytes_reads_no_more_buckets() {
-    let refused = |cells: i64, twice: bool| {
-        let mut store = store(cells);
-        if twice {
-            store
-                .add_row("zones", &[Datum::Int(3), borough(3)])
-                .unwrap();
-        }
+    let refused = |cells: i64| {
+        let store = store(cells);
         let mut by_every_key = ask(&["bucket", "pay", "pu"], 0, 1000);
         by_every_key.having = vec![MeasureCondition {
             measure: id("trips"),
@@ -802,13 +779,8 @@ fn a_having_ask_past_its_bytes_reads_no_more_buckets() {
             assert!(matches!(errors[..], [AskError::GroupsPastBytes { .. }]));
         })
     };
-    for twice in [false, true] {
-        let (small, big) = (refused(1_000, twice), refused(8_000, twice));
-        assert_eq!(
-            small, big,
-            "zone twice {twice}: {small} then {big} allocations"
-        );
-    }
+    let (small, big) = (refused(1_000), refused(8_000));
+    assert_eq!(small, big, "{small} then {big} allocations");
 }
 
 /// As [`store_of`] with 40 tips a cell and the distinct tips measured,

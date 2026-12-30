@@ -61,7 +61,7 @@ configs:
   setup:
     content: |
       CREATE TABLE events (at timestamptz, kind text, account_id uuid, device_id bigint, amount numeric(12, 2));
-      CREATE TABLE accounts (id uuid, region text);
+      CREATE TABLE accounts (id uuid PRIMARY KEY, region text);
       COPY events FROM '/events/events.csv' WITH (FORMAT csv, HEADER);
       COPY accounts FROM '/events/accounts.csv' WITH (FORMAT csv, HEADER);
       -- As straum plan bench/usage.sql prints it, with the replication role.

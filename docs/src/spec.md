@@ -281,15 +281,17 @@ a column under two names. Each name is a key. The fact column joined on,
 `e.account_id`, keys the cells if you select it or not, so a dim with many
 rows gives many cells.
 
-A dim needs no index on its key, and any number of dim rows may match
-one. A dim key the dim holds twice counts the fact row twice, as
-PostgreSQL's join does:
+A join is a lookup: each fact row finds one dim row or none. So a dim needs
+a primary key or a unique index on its key, or on some of the key columns.
+The index must not be partial or deferrable. Straum refuses any other dim
+at its [start](postgresql.md#what-straum-checks-at-start):
 
-| Measures | Under a doubled row |
-| --- | --- |
-| `count(*)`, `count(c)`, `sum` | double |
-| `min`, `max`, `count(DISTINCT ...)`, `sum(DISTINCT ...)`, `avg(DISTINCT ...)`, `bool_and`, `bool_or` | stay |
-| `avg`, `percentile_disc`, `mode`, the variances, the standard deviations | count the row's value twice |
+```text
+dim accounts: Straum needs a unique index on the key (id) of public.accounts, not partial and not deferrable: ALTER TABLE "public"."accounts" ADD PRIMARY KEY ("id"), or CREATE UNIQUE INDEX ON "public"."accounts" ("id")
+```
+
+A unique index permits many rows with a null in the key. Such a dim row
+matches no fact row, as in PostgreSQL's join.
 
 Two joins can point at one dim table, each reading its own columns.
 A dim table is one dim however many views join it, and all must join

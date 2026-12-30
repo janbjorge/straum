@@ -10,7 +10,7 @@ use crate::identifier::Identifier;
 use crate::value::Datum;
 
 /// Why a row was turned away. The store is left as it was, except after
-/// `Missing`: the rows held then no longer match the table's.
+/// `Missing` and `RepeatedKey`: the rows held then do not match the table's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowError {
     Arity {
@@ -33,6 +33,10 @@ pub enum RowError {
     },
     /// A removed row was never added.
     Missing,
+    /// An added dim row has a key that the dim already holds.
+    RepeatedKey {
+        dim: Identifier,
+    },
 }
 
 impl fmt::Display for RowError {
@@ -54,6 +58,10 @@ impl fmt::Display for RowError {
                 )
             }
             RowError::Missing => formatter.write_str("removed row was never added"),
+            RowError::RepeatedKey { dim } => write!(
+                formatter,
+                "row has a key that dim {dim} already holds; the key needs a unique index"
+            ),
         }
     }
 }

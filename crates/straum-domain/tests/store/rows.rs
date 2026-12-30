@@ -350,6 +350,10 @@ fn row_error_display() {
             "column at is outside the times a bucket can hold",
         ),
         (RowError::Missing, "removed row was never added"),
+        (
+            RowError::RepeatedKey { dim: id("zones") },
+            "row has a key that dim zones already holds; the key needs a unique index",
+        ),
     ];
     for (error, message) in cases {
         assert_eq!(error.to_string(), message);

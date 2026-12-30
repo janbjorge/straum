@@ -153,6 +153,10 @@ pub(crate) enum TableProblem {
     ReplicaIdentity {
         kind: TableKind,
     },
+    /// No index proves that a dim holds each `key` one time.
+    RepeatableKey {
+        key: Vec<Identifier>,
+    },
 }
 
 /// Which of the spec's two kinds of table a table is.
@@ -392,7 +396,31 @@ fn write_table(
              ALTER TABLE {} REPLICA IDENTITY FULL",
             table.sql()
         ),
+        TableProblem::RepeatableKey { key } => write_repeatable_key(table, key, formatter),
     }
+}
+
+fn write_repeatable_key(
+    table: &TableNames,
+    key: &[Identifier],
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let TableNames { name, qualified } = table;
+    let mut names = Vec::new();
+    let mut quoted = Vec::new();
+    for column in key {
+        names.push(column.as_str());
+        quoted.push(escape_identifier(column.as_str()));
+    }
+    write!(
+        formatter,
+        "dim {name}: Straum needs a unique index on the key ({}) of {qualified}, not partial \
+         and not deferrable: ALTER TABLE {table} ADD PRIMARY KEY ({key}), or CREATE UNIQUE \
+         INDEX ON {table} ({key})",
+        names.join(", "),
+        table = table.sql(),
+        key = quoted.join(", ")
+    )
 }
 
 fn write_column(

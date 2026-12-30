@@ -70,8 +70,8 @@ and every answer is exact. A float sum differs by the order of the
 additions, and Straum can't subtract it exactly. So sums are integers, and
 Straum refuses float columns.
 
-A spec's author sees two effects. The first is memory. The first four rows
-of the table cost a few numbers a cell. `min`, `max`, `percentile_disc` and
+A spec's author sees the effect in memory. The first four rows of the
+table cost a few numbers a cell. `min`, `max`, `percentile_disc` and
 `count(DISTINCT c)` cost by the distinct values in each cell. A percentile,
 a mode or a distinct count of numbers beside a `min` or `max` on its
 column costs nothing more.
@@ -81,10 +81,6 @@ dropoff zone keeps 14,943,826 fares of the [taxi trips](performance.md) in
 76 MiB, 5.3 bytes a fare. A column of `text`, `uuid`, `date` or `boolean`
 keeps a hash map per cell. In a test of 40 values a cell, it used over 15
 times as many bytes.
-
-The second is rows counted twice: a dim that holds a key twice adds the
-fact row twice ([Joining a dim](spec.md#joining-a-dim)). A sum of counts
-doubles. A count per value keeps the same `min`, `max` and distinct values.
 
 ## Variance and standard deviation
 

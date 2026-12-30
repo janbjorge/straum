@@ -76,7 +76,7 @@ impl Store {
                 let row_width = self.rollups[fact.0].column_count();
                 let mut bound_rows = Vec::new();
                 for row in rows.chunks_exact(row_width) {
-                    bound.rows(&self.projections, row, &mut bound_rows);
+                    bound.push_row(&self.projections, row, &mut bound_rows);
                 }
                 bound.rollup.add_rows(&bound_rows)
             }
@@ -227,24 +227,23 @@ impl Store {
     ) -> Result<(), RowError> {
         let key_columns = self.projections[dim.0].key_column_count();
         let key = first.row.get(..key_columns).unwrap_or(&[]);
-        // Owned, so the bound cells can leave the rows the key held after
+        // Owned, so the bound cells can leave the row the key held after
         // the projection has moved on.
-        let old = self.projections[dim.0].matches(key).to_vec();
+        let old: Option<Box<[u32]>> = self.projections[dim.0].find(key).map(Box::from);
         self.projections[dim.0].shift(first.row, first.direction)?;
         if let Some(second) = second {
             self.projections[dim.0].shift(second.row, second.direction)?;
         }
-        if old == self.projections[dim.0].matches(key) {
+        if old.as_deref() == self.projections[dim.0].find(key) {
             return Ok(());
         }
         for fact in self.facts_reading(dim) {
-            self.retarget(fact, dim, key, &old);
+            self.retarget(fact, dim, key, old.as_deref());
         }
         Ok(())
     }
 
-    /// Adds or removes a fact row's bound rows, as the refs resolve it
-    /// now.
+    /// Adds or removes a fact row's bound row, as the refs resolve it now.
     fn bind(
         &mut self,
         fact: FactIndex,
@@ -254,18 +253,16 @@ impl Store {
         let Some(bound) = &mut self.bound[fact.0] else {
             return Ok(());
         };
-        let mut bound_rows = std::mem::take(&mut bound.scratch);
-        bound.rows(&self.projections, row, &mut bound_rows);
+        let mut bound_row = std::mem::take(&mut bound.scratch);
+        bound.push_row(&self.projections, row, &mut bound_row);
         let mut result = Ok(());
-        for row in bound_rows.chunks_exact(bound.width) {
-            result = bound.rollup.shift(row, direction);
-            if result.is_err() {
-                break;
-            }
+        // Empty when a join drops the fact row.
+        if !bound_row.is_empty() {
+            result = bound.rollup.shift(&bound_row, direction);
         }
         // Clear it, so that no dim value stays held until the next row.
-        bound_rows.clear();
-        bound.scratch = bound_rows;
+        bound_row.clear();
+        bound.scratch = bound_row;
         result
     }
 
@@ -282,11 +279,11 @@ impl Store {
         facts
     }
 
-    /// `dim`'s `key` held the `old` attribute rows before it changed.
+    /// `dim`'s `key` held the `old` attribute row before it changed.
     /// Bound cells whose join columns name `key` move; the rest stay.
     /// Scans the widest level first and visits only overlapping buckets in
     /// narrower levels.
-    fn retarget(&mut self, fact: FactIndex, dim: DimIndex, key: &[Datum], old: &[Box<[u32]>]) {
+    fn retarget(&mut self, fact: FactIndex, dim: DimIndex, key: &[Datum], old: Option<&[u32]>) {
         let bound = self.bound[fact.0]
             .as_mut()
             .expect("bound fact has bound cells");
@@ -295,11 +292,7 @@ impl Store {
         if codes.is_empty() {
             return;
         }
-        let overlay = Overlay {
-            dim,
-            key,
-            rows: old,
-        };
+        let overlay = Overlay { dim, key, row: old };
         let widest = LevelIndex(keyed.level_count() - 1);
         let widest_seconds = i64::from(keyed.level_width(widest).seconds);
         let mut matched_null = false;
@@ -391,9 +384,9 @@ fn retarget_bucket(
     matched
 }
 
-/// Moves a keyed cell's share of the bound cells from the join rows it
-/// resolved to under `overlay`, the dim key as it was, to those it
-/// resolves to now.
+/// Moves a keyed cell's share of the bound cells to the join row that it
+/// resolves to now. The share leaves the join row that the cell resolved to
+/// under `overlay`, the dim key as it was.
 fn move_cell(
     bound: &mut Bound,
     keyed: &Rollup,
@@ -402,16 +395,16 @@ fn move_cell(
     cell: KeyedCell<'_>,
     overlay: Overlay<'_>,
 ) {
-    let old_keys = bound.keys(keyed, cell, projections, Some(overlay));
-    let new_keys = bound.keys(keyed, cell, projections, None);
-    if old_keys == new_keys {
+    let old_key = bound.key(keyed, cell, projections, Some(overlay));
+    let new_key = bound.key(keyed, cell, projections, None);
+    if old_key == new_key {
         return;
     }
     let KeyedCell { cells, cell } = cell;
-    for key in &old_keys {
+    if let Some(key) = &old_key {
         (bound.rollup).adjust(at, key, cells, cell, Direction::Remove);
     }
-    for key in &new_keys {
+    if let Some(key) = &new_key {
         (bound.rollup).adjust(at, key, cells, cell, Direction::Add);
     }
 }

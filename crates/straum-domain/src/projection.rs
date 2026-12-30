@@ -1,24 +1,28 @@
 //! A projection: one dim as the store holds it, a map from the dim's key
-//! to the coded columns the views read of each row under it. A dim row
-//! comes in or goes out through here; an ask or a pour looks a cell's
-//! join columns up here to find the dim's rows as they are now.
+//! to the coded columns that the views read of its row. A dim row
+//! comes in or goes out through here. An ask or a pour looks a cell's
+//! join columns up here to find the dim's row as it is now.
+
+use std::collections::hash_map::Entry;
 
 use crate::codes::{Codes, worth_recoding};
 use crate::direction::Direction;
 use crate::encoding::{Problem, Reader, Writer};
 use crate::hash::{FastMap, give_back_room};
+use crate::identifier::Identifier;
 use crate::rollup::{RowError, arity, split_rows};
 use crate::spec::Dim;
 use crate::value::{ColumnType, Datum};
 
 /// A dim projected to its key and the columns the views read: what a join
 /// needs of it and nothing more. Cells are keyed by the fact's join
-/// columns; an ask maps a cell's key through here to the dim's rows as
-/// they are now, so a dim change is one entry here and the next ask sees
-/// it. A key may hold several rows, as a join of any cardinality may
-/// find.
+/// columns. An ask maps a cell's key through here to the dim's row as
+/// it is now. So a dim change is one entry here, and the next ask sees
+/// it. A key holds one row at most.
 #[derive(Debug)]
 pub(crate) struct Projection {
+    /// The dim, which the error for a held key names.
+    dim: Identifier,
     /// How many of a row's columns are its key, which comes first.
     key_columns: usize,
     /// In [`Dim::columns`] order: the key, then the attributes. Integers
@@ -27,13 +31,8 @@ pub(crate) struct Projection {
     /// One per attribute, with `Null` under code 0, so a key with no row
     /// and a null value read alike without a lookup.
     codes: Vec<Codes>,
-    /// Per dim key: the attribute codes of each row under it, in no
-    /// order: a removal moves the last row into the gap.
-    rows: FastMap<Box<[Datum]>, Vec<Box<[u32]>>>,
-    /// Rows held, over every key.
-    held: usize,
-    /// Keys holding more than one row.
-    many: usize,
+    /// Per dim key: the attribute codes of its row.
+    rows: FastMap<Box<[Datum]>, Box<[u32]>>,
 }
 
 /// A position among a dim's attributes, the columns the views read
@@ -50,12 +49,11 @@ impl Projection {
         let mut codes = Vec::with_capacity(dim.attributes.len());
         codes.resize_with(dim.attributes.len(), Codes::default);
         let mut projection = Projection {
+            dim: dim.name.clone(),
             key_columns: dim.key.len(),
             types: vec![ColumnType::Int; dim.columns().count()],
             codes,
             rows: FastMap::default(),
-            held: 0,
-            many: 0,
         };
         projection.code_null();
         projection
@@ -82,7 +80,7 @@ impl Projection {
     /// Rows held; one with a null in its key is never held, since a join
     /// on null matches nothing.
     pub(crate) fn len(&self) -> usize {
-        self.held
+        self.rows.len()
     }
 
     /// How many of a row's columns are its key, which comes first.
@@ -90,17 +88,9 @@ impl Projection {
         self.key_columns
     }
 
-    /// Every key holds one row at most, so a join through it never
-    /// repeats a cell.
-    pub(crate) fn is_unique(&self) -> bool {
-        self.many == 0
-    }
-
     /// Drops every row and code; the types stay.
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
-        self.held = 0;
-        self.many = 0;
         for codes in &mut self.codes {
             *codes = Codes::default();
         }
@@ -113,48 +103,41 @@ impl Projection {
     pub(crate) fn reclaim_codes(&mut self) {
         for attribute in 0..self.codes.len() {
             // Each row holds one code of the attribute, and `Null` one more.
-            if !worth_recoding(self.codes[attribute].len(), self.held + 1) {
+            if !worth_recoding(self.codes[attribute].len(), self.rows.len() + 1) {
                 continue;
             }
             let mut live = vec![false; self.codes[attribute].len()];
             live[NULL as usize] = true;
-            for rows in self.rows.values() {
-                for row in rows {
-                    live[row[attribute] as usize] = true;
-                }
+            for row in self.rows.values() {
+                live[row[attribute] as usize] = true;
             }
             let map = self.codes[attribute].keep(&live);
-            for rows in self.rows.values_mut() {
-                for row in rows {
-                    row[attribute] = map[row[attribute] as usize];
-                }
+            for row in self.rows.values_mut() {
+                row[attribute] = map[row[attribute] as usize];
             }
         }
     }
 
-    /// Adds one row, [`Dim::columns`] wide. A row equal to one held counts
-    /// twice, as PostgreSQL's join would.
+    /// Adds one row, [`Dim::columns`] wide. After [`RowError::RepeatedKey`]
+    /// the projection does not match the table.
     pub(crate) fn add(&mut self, row: &[Datum]) -> Result<(), RowError> {
         self.check(row)?;
-        self.add_checked(row);
-        Ok(())
-    }
-
-    fn add_checked(&mut self, row: &[Datum]) {
         let (key, attributes) = row.split_at(self.key_columns);
+        // A unique index permits many rows with a null in the key.
         if key.contains(&Datum::Null) {
-            return;
+            return Ok(());
         }
+        let Entry::Vacant(free) = self.rows.entry(key.into()) else {
+            return Err(RowError::RepeatedKey {
+                dim: self.dim.clone(),
+            });
+        };
         let mut codes = Vec::with_capacity(attributes.len());
         for (value, attribute_codes) in attributes.iter().zip(&mut self.codes) {
             codes.push(attribute_codes.code(value));
         }
-        let rows = self.rows.entry(key.into()).or_default();
-        rows.push(codes.into_boxed_slice());
-        self.held += 1;
-        if rows.len() == 2 {
-            self.many += 1;
-        }
+        free.insert(codes.into_boxed_slice());
+        Ok(())
     }
 
     /// Adds one row, or removes one equal to it.
@@ -165,15 +148,11 @@ impl Projection {
         }
     }
 
-    /// Adds whole rows laid end to end, as a load reads them. If a row
-    /// fails the checks, none is added.
+    /// Adds whole rows laid end to end, as a load reads them. If they do
+    /// not split into whole rows, none is added.
     pub(crate) fn add_rows(&mut self, rows: &[Datum]) -> Result<(), RowError> {
-        let rows = split_rows(rows, self.column_count())?;
-        for row in rows.clone() {
-            self.check(row)?;
-        }
-        for row in rows {
-            self.add_checked(row);
+        for row in split_rows(rows, self.column_count())? {
+            self.add(row)?;
         }
         Ok(())
     }
@@ -186,34 +165,21 @@ impl Projection {
         if key.contains(&Datum::Null) {
             return Ok(());
         }
-        let Some(held) = self.rows.get_mut(key) else {
+        let Some(held) = self.rows.get(key) else {
             return Err(RowError::Missing);
         };
-        let Some(position) = position_of(held, &self.codes, attributes) else {
+        if !codes_match(&self.codes, attributes, held) {
             return Err(RowError::Missing);
-        };
-        held.swap_remove(position);
-        self.held -= 1;
-        if held.len() == 1 {
-            self.many -= 1;
         }
-        if held.is_empty() {
-            self.rows.remove(key);
-            give_back_room(&mut self.rows);
-        }
+        self.rows.remove(key);
+        give_back_room(&mut self.rows);
         Ok(())
     }
 
-    /// The rows under `key`, each as its attribute codes: none when no row
-    /// is held under it, or when the key has a null, which joins nothing.
-    pub(crate) fn matches(&self, key: &[Datum]) -> &[Box<[u32]>] {
-        if key.contains(&Datum::Null) {
-            return &[];
-        }
-        match self.rows.get(key) {
-            Some(rows) => rows,
-            None => &[],
-        }
+    /// The attribute codes of the row under `key`. A key with a null finds
+    /// none, because no row is held under one.
+    pub(crate) fn find(&self, key: &[Datum]) -> Option<&[u32]> {
+        self.rows.get(key).map(AsRef::as_ref)
     }
 
     /// The value an attribute's code stands for.
@@ -251,7 +217,7 @@ impl Projection {
     }
 
     /// The codes of each attribute, then each key in ascending order with
-    /// its rows. A key's rows keep their order.
+    /// its row.
     pub(crate) fn encode(&self, writer: &mut Writer<'_>) {
         writer.count(self.key_columns);
         writer.count(self.codes.len());
@@ -269,9 +235,7 @@ impl Projection {
             for datum in key {
                 writer.datum(datum);
             }
-            let rows = &self.rows[key];
-            writer.count(rows.len());
-            for &code in rows.iter().flatten() {
+            for &code in &self.rows[key] {
                 writer.u32(code);
             }
         }
@@ -291,33 +255,15 @@ impl Projection {
             for _ in 0..self.key_columns {
                 key.push(reader.datum()?);
             }
-            let mut rows = Vec::new();
-            for _ in 0..reader.count()? {
-                let mut row = Vec::with_capacity(self.codes.len());
-                for _ in &self.codes {
-                    row.push(reader.u32()?);
-                }
-                rows.push(row.into_boxed_slice());
+            let mut row = Vec::with_capacity(self.codes.len());
+            for _ in &self.codes {
+                row.push(reader.u32()?);
             }
-            self.held += rows.len();
-            if rows.len() > 1 {
-                self.many += 1;
-            }
-            self.rows.insert(key.into_boxed_slice(), rows);
+            self.rows
+                .insert(key.into_boxed_slice(), row.into_boxed_slice());
         }
         Ok(())
     }
-}
-
-/// Where among `held` the row of these attribute values lies, if any
-/// does.
-fn position_of(held: &[Box<[u32]>], known: &[Codes], attributes: &[Datum]) -> Option<usize> {
-    for (position, codes) in held.iter().enumerate() {
-        if codes_match(known, attributes, codes) {
-            return Some(position);
-        }
-    }
-    None
 }
 
 /// Whether `codes` are the codes of `attributes`.
@@ -371,24 +317,28 @@ mod tests {
         [Datum::Int(key), Datum::Text(borough.into())]
     }
 
-    /// The boroughs the projection holds under `key`, sorted.
-    fn boroughs(projection: &Projection, key: &Datum) -> Vec<Datum> {
-        let mut found = Vec::new();
-        for codes in projection.matches(std::slice::from_ref(key)) {
-            found.push(
-                projection
-                    .attribute_value(AttributeIndex(0), codes[0])
-                    .clone(),
-            );
+    /// The borough that the projection holds under `key`.
+    // Borrows from the projection, not from the key.
+    fn borough<'p>(projection: &'p Projection, key: &Datum) -> Option<&'p Datum> {
+        let codes = projection.find(std::slice::from_ref(key))?;
+        Some(projection.attribute_value(AttributeIndex(0), codes[0]))
+    }
+
+    /// The borough of the row under `key` in a list of rows.
+    // Borrows from the list, not from the key.
+    fn listed<'r>(rows: &'r [[Datum; 2]], key: &Datum) -> Option<&'r Datum> {
+        for [held, borough] in rows {
+            if held == key {
+                return Some(borough);
+            }
         }
-        found.sort();
-        found
+        None
     }
 
     /// Dim rows added and removed at random, in waves that fill most keys
     /// and then empty most, give what a list of every row gives. A row
-    /// never added is not found. The projection keeps no more room than
-    /// its rows need.
+    /// whose key is held is refused and changes nothing. A row never added
+    /// is not found. The projection keeps no more room than its rows need.
     #[test]
     fn a_projection_follows_a_list_of_every_row() {
         let mut rng = Rng::new(5);
@@ -402,8 +352,13 @@ mod tests {
             };
             if reference.is_empty() || rng.below(10) < adds {
                 let row = random_row(&mut rng);
-                projection.add(&row).unwrap();
-                reference.push(row);
+                if listed(&reference, &row[0]).is_some() {
+                    let refused = Err(RowError::RepeatedKey { dim: id("zones") });
+                    assert_eq!(projection.add(&row), refused, "step {step}");
+                } else {
+                    projection.add(&row).unwrap();
+                    reference.push(row);
+                }
             } else if rng.below(20) == 0 {
                 let never = [Datum::Int(-1), Datum::Text("m".into())];
                 assert_eq!(projection.remove(&never), Err(RowError::Missing));
@@ -421,14 +376,8 @@ mod tests {
             if step % 100 == 0 {
                 for key in 0..KEYS {
                     let key = Datum::Int(i64::try_from(key).unwrap());
-                    let mut expected = Vec::new();
-                    for [held, borough] in &reference {
-                        if *held == key {
-                            expected.push(borough.clone());
-                        }
-                    }
-                    expected.sort();
-                    assert_eq!(boroughs(&projection, &key), expected, "step {step}");
+                    let expected = listed(&reference, &key);
+                    assert_eq!(borough(&projection, &key), expected, "step {step}");
                 }
             }
         }

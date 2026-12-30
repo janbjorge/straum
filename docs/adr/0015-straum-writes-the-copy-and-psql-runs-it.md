@@ -1,6 +1,6 @@
 # ADR-0015: Straum writes the copy and psql runs it
 
-Status: Accepted 2026-11-19; revised 2026-12-28
+Status: Accepted 2026-11-19; revised 2026-12-30
 
 ## Context
 
@@ -59,4 +59,6 @@ install.
 - The CSVs open in any tool, not only PostgreSQL.
 - A copy takes two commands and psql where `straum copy` took one.
 - Progress is a line per table and psql's row count, not a percentage.
-- Indexes, keys and defaults stay behind, as before.
+- Indexes, keys and defaults stay behind, as before. `load.sql` makes
+  one unique index on each dim key, because Straum refuses a dim without
+  one (ADR-0006).

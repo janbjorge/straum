@@ -7,11 +7,11 @@ use straum_domain::Literal;
 use super::references::*;
 use super::support::*;
 
-/// Riders keyed by uuid, one held twice and one never; rides by date and
-/// rider. A boolean before each date and uuid moves them off their
-/// alignment.
+/// Riders keyed by uuid, one with a null key and one not held; rides by
+/// date and rider. A boolean before each date and uuid moves them off
+/// their alignment.
 const TABLES: &str = "
-CREATE TABLE $S.riders (id uuid, joined date);
+CREATE TABLE $S.riders (id uuid UNIQUE, joined date);
 CREATE TABLE $S.rides (
     id int PRIMARY KEY,
     at timestamptz,
@@ -108,7 +108,6 @@ fn oracles() -> Vec<Reference> {
         scales: vec![0; 11],
     };
     let by_day = Reference {
-        // Over the view body: the rider held twice counts twice.
         sql: format!(
             "SELECT day, sum(rides)::int8 FROM ({}) v WHERE day = '2024-01-15' GROUP BY 1",
             body(SPEC, "rides")
@@ -162,8 +161,8 @@ fn changes() -> Vec<String> {
         "DELETE FROM $S.rides WHERE id % 11 = 0",
         "INSERT INTO $S.riders VALUES ('deadbeef-dead-beef-dead-beefdeadbeef', '2024-01-16')",
         "UPDATE $S.riders SET joined = 'infinity' WHERE joined = '2000-02-29'",
-        "DELETE FROM $S.riders WHERE id = '00000000-0000-0000-0000-000000000000' \
-         AND joined IS NULL",
+        "UPDATE $S.riders SET joined = NULL WHERE joined = '0044-03-15 BC'",
+        "DELETE FROM $S.riders WHERE id = '00000000-0000-0000-0000-000000000000'",
     ];
     for statement in statements {
         changes.push(statement.to_owned());
@@ -179,8 +178,8 @@ fn dates_and_uuids_match_postgresql() {
     let mut db = Db::new(&pg, "typed", TABLES);
     db.run(&format!(
         "INSERT INTO $S.riders VALUES ('{}', '2024-01-15'), ('{}', '0044-03-15 BC'),
-                                      ('{}', NULL), ('{}', '2000-02-29'), ('{}', 'infinity')",
-        RIDERS[0], RIDERS[1], RIDERS[1], RIDERS[2], RIDERS[3]
+                                      (NULL, NULL), ('{}', '2000-02-29'), ('{}', 'infinity')",
+        RIDERS[0], RIDERS[1], RIDERS[2], RIDERS[3]
     ));
     for id in 0..200 {
         db.run(&ride(id));

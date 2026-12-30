@@ -17,7 +17,7 @@ impl Store {
     /// The format fingerprint: a hash of the encoding of the golden store
     /// in `save/tests.rs`. A change of the encoding changes it, and that
     /// test fails until this holds the new value.
-    pub const FORMAT_FINGERPRINT: u64 = 0x078a_c45a_c9ab_579e;
+    pub const FORMAT_FINGERPRINT: u64 = 0xc717_8946_55c7_72a7;
 
     /// Gives the encoding of the store to `put` in pieces of 1 to
     /// `piece_max` bytes. Pass the most of a save frame. After an error

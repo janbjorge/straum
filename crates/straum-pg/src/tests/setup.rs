@@ -38,7 +38,8 @@ GRANT SELECT ON \"plan\".\"zones\", \"plan\".\"trips\", \"plan\".\"logins\" TO \
 ALTER TABLE \"plan\".\"trips\" REPLICA IDENTITY FULL;
 -- fact logins: Straum needs the old row of every update and delete; inserts cost no more.
 ALTER TABLE \"plan\".\"logins\" REPLICA IDENTITY FULL;
--- dim zones: Straum holds its key and the columns the views read, and follows it.
+-- dim zones: Straum holds its key and the columns the views read, and follows it. \
+The key (id) needs a unique index.
 ALTER TABLE \"plan\".\"zones\" REPLICA IDENTITY FULL;
 CREATE PUBLICATION \"plan\" FOR TABLE \"plan\".\"zones\", \"plan\".\"trips\", \"plan\".\"logins\";
 "
@@ -246,6 +247,7 @@ fn setup_problems_say_what_to_fix() {
     filter_problems(&pg);
     enum_problems(&pg);
     dim_problems(&pg);
+    dim_key_problems(&pg);
     dim_role_problems(&pg);
     row_security_problems(&pg);
     pair_problems(&pg);
@@ -797,7 +799,7 @@ fn dim_tables(dim: &str, via: &str) -> String {
 }
 
 /// A dim unpublished, published without its whole old row, filtered or
-/// cut, without a key of its own, or of a type its join can't read.
+/// cut, or of a type its join can't read.
 fn dim_problems(pg: &PostgresContainer) {
     let keyed = dim_tables("CREATE TABLE $S.d (k int PRIMARY KEY, name text);", "int");
     let cases = vec![
@@ -835,15 +837,6 @@ fn dim_problems(pg: &PostgresContainer) {
             Some("d: publication dimlisted leaves out column name of dimlisted.d"),
         ),
         case(
-            "dimnounique",
-            dim_tables(
-                "CREATE TABLE $S.d (k int, name text); ALTER TABLE $S.d REPLICA IDENTITY FULL;",
-                "int",
-            ),
-            DIM_SPEC,
-            None,
-        ),
-        case(
             "dimtype",
             dim_tables("CREATE TABLE $S.d (k text PRIMARY KEY, name text);", "int"),
             DIM_SPEC,
@@ -851,6 +844,65 @@ fn dim_problems(pg: &PostgresContainer) {
         ),
     ];
     expect_problems(pg, cases);
+}
+
+/// The indexes of a dim that prove its key `k` unique, and those that do
+/// not.
+fn dim_key_problems(pg: &PostgresContainer) {
+    let refused = [
+        ("keynone", ""),
+        ("keyplain", "CREATE INDEX ON $S.d (k);"),
+        (
+            "keydeferrable",
+            "ALTER TABLE $S.d ADD UNIQUE (k) DEFERRABLE;",
+        ),
+        ("keypartial", "CREATE UNIQUE INDEX ON $S.d (k) WHERE k > 0;"),
+        ("keyexpression", "CREATE UNIQUE INDEX ON $S.d (abs(k));"),
+        ("keywider", "CREATE UNIQUE INDEX ON $S.d (k, name);"),
+        (
+            "keyinvalid",
+            "CREATE UNIQUE INDEX broken ON $S.d (k);
+             UPDATE pg_index SET indisvalid = false WHERE indexrelid = '$S.broken'::regclass;",
+        ),
+    ];
+    for (name, index) in refused {
+        assert_eq!(
+            key_problems(pg, name, index),
+            [format!(
+                "dim d: Straum needs a unique index on the key (k) of {name}.d, not partial and \
+                 not deferrable: ALTER TABLE \"{name}\".\"d\" ADD PRIMARY KEY (\"k\"), or \
+                 CREATE UNIQUE INDEX ON \"{name}\".\"d\" (\"k\")"
+            )],
+            "{name}"
+        );
+    }
+    let proofs = [
+        ("keyprimary", "ALTER TABLE $S.d ADD PRIMARY KEY (k);"),
+        ("keyunique", "CREATE UNIQUE INDEX ON $S.d (k);"),
+        (
+            "keyinclude",
+            "CREATE UNIQUE INDEX ON $S.d (k) INCLUDE (name);",
+        ),
+        // One index of two is enough.
+        (
+            "keysecond",
+            "CREATE UNIQUE INDEX ON $S.d (k, name); CREATE UNIQUE INDEX ON $S.d (k);",
+        ),
+    ];
+    for (name, index) in proofs {
+        assert_eq!(
+            key_problems(pg, name, index),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
+}
+
+/// The setup problems of a dim with no key but what `index` makes.
+fn key_problems(pg: &PostgresContainer, name: &str, index: &str) -> Vec<String> {
+    let dim = format!("CREATE TABLE $S.d (k int, name text); {index}");
+    let db = Db::new(pg, name, &dim_tables(&dim, "int"));
+    setup_problems(name, db.pg().open(&db.spec(DIM_SPEC)))
 }
 
 /// A dim Straum's role may not read.
@@ -913,8 +965,9 @@ const PAIR_SPEC: &str = "
         FROM $S.f AS t LEFT OUTER JOIN $S.d AS d ON d.x = t.a AND d.y = t.b
         GROUP BY 1, 2, 3, 4;";
 
-/// A dim keyed by two columns, the second of a type that its join can't
-/// read.
+/// A dim keyed by two columns. The second is of a type that its join can't
+/// read, or no index proves the key unique. An index on one of the two
+/// proves it.
 fn pair_problems(pg: &PostgresContainer) {
     let tables = "
         CREATE TABLE $S.f (id int PRIMARY KEY, at timestamptz, a int, b int);
@@ -922,12 +975,31 @@ fn pair_problems(pg: &PostgresContainer) {
         CREATE TABLE $S.d (x int, y text, name text, PRIMARY KEY (x, y));
         ALTER TABLE $S.d REPLICA IDENTITY FULL;
         CREATE PUBLICATION $S FOR TABLE $S.f, $S.d;";
-    let cases = vec![case(
-        "pairtype",
-        tables.to_owned(),
-        PAIR_SPEC,
-        Some("view f: join d joins b (an integer) to y (text); they must read alike"),
-    )];
+    let columns = "x int, y text, name text, PRIMARY KEY (x, y)";
+    let cases = vec![
+        case(
+            "pairtype",
+            tables.to_owned(),
+            PAIR_SPEC,
+            Some("view f: join d joins b (an integer) to y (text); they must read alike"),
+        ),
+        case(
+            "pairnone",
+            tables.replace(columns, "x int, y int, name text"),
+            PAIR_SPEC,
+            Some(
+                "dim d: Straum needs a unique index on the key (x, y) of pairnone.d, not partial \
+                 and not deferrable: ALTER TABLE \"pairnone\".\"d\" ADD PRIMARY KEY (\"x\", \
+                 \"y\"), or CREATE UNIQUE INDEX ON \"pairnone\".\"d\" (\"x\", \"y\")",
+            ),
+        ),
+        case(
+            "pairpart",
+            tables.replace(columns, "x int, y int UNIQUE, name text"),
+            PAIR_SPEC,
+            None,
+        ),
+    ];
     expect_problems(pg, cases);
 }
 
@@ -946,8 +1018,8 @@ const SEMI_SPEC: &str = "
 fn semi_problems(pg: &PostgresContainer) {
     let tables = "
         CREATE TABLE $S.f (id int PRIMARY KEY, at timestamptz, d_id int);
-        CREATE TABLE $S.d (k int, name text);
-        CREATE TABLE $S.s (k int);
+        CREATE TABLE $S.d (k int PRIMARY KEY, name text);
+        CREATE TABLE $S.s (k int PRIMARY KEY);
         ALTER TABLE $S.f REPLICA IDENTITY FULL;
         ALTER TABLE $S.d REPLICA IDENTITY FULL;
         ALTER TABLE $S.s REPLICA IDENTITY FULL;
@@ -985,7 +1057,8 @@ fn the_role_must_read_every_table() {
 /// A role with `SELECT` on each table is all that a reload needs: no
 /// publication, no replica identity and no `REPLICATION`. The check names
 /// a table that the role may not read, and a policy that would filter the
-/// rows of a reload with no error.
+/// rows of a reload with no error. It also names a dim key that no index
+/// proves unique.
 #[test]
 fn a_reload_needs_select_and_every_row() {
     let pg = postgres();
@@ -1012,4 +1085,8 @@ fn a_reload_needs_select_and_every_row() {
     assert!(error.contains(filtered), "{error}");
     db.run("ALTER ROLE reloaded BYPASSRLS");
     assert_eq!(check(), None);
+    db.run("ALTER TABLE $S.zones DROP CONSTRAINT zones_pkey");
+    let error = check().unwrap();
+    let repeatable = "dim zones: Straum needs a unique index on the key (id) of reloaded.zones";
+    assert!(error.contains(repeatable), "{error}");
 }

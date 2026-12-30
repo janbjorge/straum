@@ -5,12 +5,12 @@
 use crate::common::{condition, lit, text};
 use crate::reference::check;
 use crate::view::{
-    BLOCKED, Dims, HOUR, KINDS, Kinds, Loaded, MEASURES, PROMOS, Replaced, START, Shape, TAGS, ask,
-    load, order, spec,
+    BLOCKED, Dims, HOUR, KINDS, Kinds, Loaded, PROMOS, Replaced, START, Shape, TAGS, ask, load,
+    order, spec,
 };
 use straum_domain::{AnswerRow, Ask, Condition, Datum, Literal, RefKind, Value};
 
-/// Two customers, one in a tier and one not; product 1 with two tags, 2
+/// Two customers, one in a tier and one not; product 1 with a tag, 2
 /// with none; product 1 on promo; customer 2 blocked.
 fn small_dims() -> Dims {
     let mut dims = Dims::new();
@@ -19,14 +19,11 @@ fn small_dims() -> Dims {
         ("customers", 2, vec![text("SE")]),
         ("tiers", 1, vec![text("gold")]),
         ("tags", 1, vec![text("red")]),
-        ("tags", 1, vec![text("big")]),
         ("promos", 1, vec![text("x")]),
         ("blocked", 2, vec![text("y")]),
     ] {
         let rows = dims.entry(dim).or_default();
-        rows.entry(vec![Datum::Int(key)])
-            .or_default()
-            .push(attributes);
+        rows.insert(vec![Datum::Int(key)], attributes);
     }
     dims
 }
@@ -34,14 +31,6 @@ fn small_dims() -> Dims {
 /// A store over [`small_dims`] and the orders given.
 fn small(kinds: Kinds, filter: Vec<Condition>, orders: &[Vec<Datum>]) -> Loaded {
     load(spec(kinds, filter, Shape::ByKeys), small_dims(), orders)
-}
-
-/// [`small_dims`] with one row a key: product 1 has the one tag.
-fn one_row_dims() -> Dims {
-    let mut dims = small_dims();
-    let tags = dims.get_mut("tags").unwrap();
-    tags.get_mut(&vec![Datum::Int(1)]).unwrap().truncate(1);
-    dims
 }
 
 /// An order at [`START`] of customer, product and quantity, all present.
@@ -110,22 +99,22 @@ fn with_left_promos_and_blocked() -> Kinds {
     kinds
 }
 
-/// An inner join keeps the orders with a tag, once per tag; a left join
-/// keeps every order, those without a tag once under null.
+/// An inner join keeps the orders with a tag; a left join keeps every
+/// order, those without a tag under null.
 #[test]
 fn inner_keeps_matched_rows_and_left_keeps_all() {
     let orders = [order_of(1, 1, 5), order_of(1, 2, 7)];
     let mut kinds = with_left_promos_and_blocked();
     let loaded = small(kinds, vec![], &orders);
-    // Product 1 has two tags: its order counts twice; product 2 has none.
+    // Product 1 has a tag; product 2 has none.
     let by_tag = ask(&["n", "q"], &["tag"], vec![]);
     assert_eq!(
         loaded.store.ask(&by_tag).unwrap().rows,
-        [text_row("big", 1, 5), text_row("red", 1, 5)]
+        [text_row("red", 1, 5)]
     );
     assert_eq!(
         values(&loaded, &ask(&["n", "q"], &[], vec![])),
-        [Value::Int(2), Value::Int(10)]
+        [Value::Int(1), Value::Int(5)]
     );
     check(&loaded, &orders, &by_tag);
 
@@ -138,63 +127,20 @@ fn inner_keeps_matched_rows_and_left_keeps_all() {
                 keys: vec![Datum::Null],
                 values: vec![Value::Int(1), Value::Int(7)]
             },
-            text_row("big", 1, 5),
             text_row("red", 1, 5),
         ]
     );
     assert_eq!(
         values(&loaded, &ask(&["n", "q"], &[], vec![])),
-        [Value::Int(3), Value::Int(17)]
+        [Value::Int(2), Value::Int(12)]
     );
     check(&loaded, &orders, &by_tag);
 }
 
-/// Every measure of one order of quantity 5, counted `rows` times. The
-/// copies are alike, so they spread by nothing, 5 is their mode and their
-/// one distinct value; a sample of one has no variance.
-fn every_measure_of_five(rows: i128) -> Vec<Value> {
-    let variance = if rows > 1 { Value::Int(0) } else { Value::Null };
-    vec![
-        Value::Int(rows),
-        Value::Int(5 * rows),
-        Value::Int(5),
-        Value::Int(5),
-        Value::Int(5),
-        Value::Int(1),
-        Value::Int(rows),
-        Value::Bool(false),
-        Value::Bool(false),
-        variance,
-        Value::Int(0),
-        Value::Int(5),
-        Value::Int(5),
-        Value::Avg { sum: 5, count: 1 },
-    ]
-}
-
-/// Several dim rows under one key multiply a count and a sum, and leave a
-/// min, a max, a median of one value and a count distinct as they were.
+/// A semi join keeps an order when a row matches, and drops it when none
+/// does; an anti join is the opposite.
 #[test]
-fn many_matches_multiply_counts_and_sums_only() {
-    let orders = [order_of(1, 1, 5)];
-    let kinds = with_left_promos_and_blocked();
-    let mut loaded = small(kinds, vec![], &orders);
-    let all = ask(&MEASURES, &[], vec![]);
-    assert_eq!(values(&loaded, &all), every_measure_of_five(2));
-    check(&loaded, &orders, &all);
-    // A third tag, then one gone: the multiplicity follows the dim.
-    loaded.add_dim("tags", vec![Datum::Int(1)], vec![text("new")]);
-    assert_eq!(values(&loaded, &all)[0], Value::Int(3));
-    loaded.remove_dim("tags", &[Datum::Int(1)], &[text("red")]);
-    loaded.remove_dim("tags", &[Datum::Int(1)], &[text("big")]);
-    assert_eq!(values(&loaded, &all), every_measure_of_five(1));
-    check(&loaded, &orders, &all);
-}
-
-/// A semi join counts an order once however many rows match, and not at
-/// all when none does; an anti join is the opposite.
-#[test]
-fn semi_counts_once_and_anti_counts_the_unmatched() {
+fn semi_keeps_the_matched_and_anti_the_unmatched() {
     let orders = [order_of(1, 1, 5), order_of(2, 2, 7)];
     // Only semi and anti join, so the counts are theirs alone.
     let mut kinds = KINDS;
@@ -202,12 +148,10 @@ fn semi_counts_once_and_anti_counts_the_unmatched() {
     let mut loaded = small(kinds, vec![], &orders);
     let count = ask(&["n", "q"], &[], vec![]);
     // Order 1: on promo, customer not blocked. Order 2: no promo.
-    assert_eq!(values(&loaded, &count), [Value::Int(2), Value::Int(10)]);
+    assert_eq!(values(&loaded, &count), [Value::Int(1), Value::Int(5)]);
     check(&loaded, &orders, &count);
-    // A second promo row for product 1 changes nothing; blocking customer
-    // 1 drops the order; unblocking customer 2 still leaves it off promo.
-    loaded.add_dim("promos", vec![Datum::Int(1)], vec![text("x2")]);
-    assert_eq!(values(&loaded, &count), [Value::Int(2), Value::Int(10)]);
+    // Blocking customer 1 drops the order; unblocking customer 2 still
+    // leaves order 2 off promo.
     loaded.add_dim("blocked", vec![Datum::Int(1)], vec![text("y")]);
     assert_eq!(values(&loaded, &count), [Value::Int(0), Value::Null]);
     loaded.remove_dim("blocked", &[Datum::Int(2)], &[text("y")]);
@@ -233,11 +177,10 @@ fn a_label_follows_its_dim() {
     kinds[TAGS] = RefKind::Left;
     let mut loaded = small(kinds, vec![], &orders);
     let by_label = ask(&["q"], &["label"], vec![]);
-    // Customer 1 is gold; 2 and 3 have no tier. Product 1 has two tags, so
-    // every order counts twice.
+    // Customer 1 is gold; 2 and 3 have no tier.
     assert_eq!(
         labels(&loaded, &by_label),
-        [labelled(Datum::Null, 32), labelled(text("gold"), 10)]
+        [labelled(Datum::Null, 16), labelled(text("gold"), 5)]
     );
     check(&loaded, &orders, &by_label);
     // The tier relabelled, then one for customer 2, then the first gone:
@@ -250,19 +193,19 @@ fn a_label_follows_its_dim() {
     });
     assert_eq!(
         labels(&loaded, &by_label),
-        [labelled(Datum::Null, 32), labelled(text("vip"), 10)]
+        [labelled(Datum::Null, 16), labelled(text("vip"), 5)]
     );
     loaded.add_dim("tiers", vec![Datum::Int(2)], vec![text("vip")]);
     assert_eq!(
         labels(&loaded, &by_label),
-        [labelled(Datum::Null, 18), labelled(text("vip"), 24)]
+        [labelled(Datum::Null, 9), labelled(text("vip"), 12)]
     );
     check(&loaded, &orders, &by_label);
     // Filtered on the label too.
     let vip = ask(&["n"], &[], vec![condition("label", vec![lit("vip")])]);
-    assert_eq!(values(&loaded, &vip), [Value::Int(4)]);
-    loaded.remove_dim("tiers", &[Datum::Int(1)], &[text("vip")]);
     assert_eq!(values(&loaded, &vip), [Value::Int(2)]);
+    loaded.remove_dim("tiers", &[Datum::Int(1)], &[text("vip")]);
+    assert_eq!(values(&loaded, &vip), [Value::Int(1)]);
     check(&loaded, &orders, &vip);
 }
 
@@ -295,14 +238,15 @@ fn where_drops_rows_from_every_ask() {
     loaded.add_dim("customers", vec![Datum::Int(3)], vec![text("NO")]);
     assert_eq!(values(&loaded, &all), [Value::Int(2), Value::Int(16)]);
     check(&loaded, &orders, &all);
-    // Without the WHERE every order counts, the one with two tags twice.
+    // Without the WHERE every order counts.
     let loaded = small(kinds, vec![], &orders);
-    assert_eq!(values(&loaded, &all), [Value::Int(4), Value::Int(26)]);
+    assert_eq!(values(&loaded, &all), [Value::Int(3), Value::Int(21)]);
     check(&loaded, &orders, &all);
 }
 
-/// A left or semi join's key that is null joins nothing, and an inner
-/// join on a null key keeps nothing.
+/// A null key joins nothing, on the side of the order and on the side of
+/// the dim: a left join reads null, and an inner or semi join keeps
+/// nothing.
 #[test]
 fn null_keys_join_nothing() {
     let orders = [
@@ -310,31 +254,37 @@ fn null_keys_join_nothing() {
         order(START, Datum::Int(1), Datum::Null, Datum::Int(7)),
     ];
     let mut kinds = with_left_promos_and_blocked();
-    let loaded = small(kinds, vec![], &orders);
+    let mut loaded = small(kinds, vec![], &orders);
+    for tag in ["lost", "gone"] {
+        loaded.add_dim("tags", vec![Datum::Null], vec![text(tag)]);
+    }
     // Inner on tags: the null product keeps nothing; the null customer's
-    // order has two tags.
+    // order has a tag.
     let all = ask(&["n"], &[], vec![]);
-    assert_eq!(values(&loaded, &all), [Value::Int(2)]);
+    assert_eq!(values(&loaded, &all), [Value::Int(1)]);
     check(&loaded, &orders, &all);
     let by = ask(&["n"], &["country", "label", "tag"], vec![]);
     check(&loaded, &orders, &by);
 
     kinds[TAGS] = RefKind::Left;
     kinds[PROMOS] = RefKind::Semi;
-    let loaded = small(kinds, vec![], &orders);
-    assert_eq!(values(&loaded, &all), [Value::Int(2)]);
+    let mut loaded = small(kinds, vec![], &orders);
+    for note in ["x", "y"] {
+        loaded.add_dim("promos", vec![Datum::Null], vec![text(note)]);
+    }
+    assert_eq!(values(&loaded, &all), [Value::Int(1)]);
     check(&loaded, &orders, &all);
 }
 
 /// Joined on its `by` keys alone, a fact keeps no bound cells: they
 /// would be as many as its keyed cells. An ask reads the keyed cells
-/// through the dims as they are, once each while every key holds one row,
-/// passing over the cells an inner, semi or anti join drops.
+/// through the dims as they are, once each, passing over the cells an
+/// inner, semi or anti join drops.
 #[test]
 fn joins_on_by_keys_keep_no_bound_cells() {
     let orders = [order_of(1, 1, 5), order_of(1, 2, 7), order_of(2, 1, 9)];
     let spec = spec(KINDS, vec![], Shape::ByKeys);
-    let mut loaded = load(spec, one_row_dims(), &orders);
+    let mut loaded = load(spec, small_dims(), &orders);
     assert_eq!(loaded.store.cells("orders"), Some(3));
     assert_eq!(loaded.store.bound_cells("orders"), None);
     // Product 2 has no tag and is on no promo; customer 2 is blocked.
@@ -374,7 +324,7 @@ fn a_max_over_joined_keys_follows_deletes_and_dims() {
     ];
     let kinds = [RefKind::Left; 5];
     let spec = spec(kinds, vec![], Shape::ByKeys);
-    let mut loaded = load(spec, one_row_dims(), &orders);
+    let mut loaded = load(spec, small_dims(), &orders);
     assert_eq!(loaded.store.bound_cells("orders"), None);
     let ends = ask(&["q_max", "q_min"], &["country"], vec![]);
     assert_eq!(
@@ -410,10 +360,10 @@ fn a_max_over_joined_keys_follows_deletes_and_dims() {
 fn a_join_off_the_by_keys_keeps_fewer_bound_cells() {
     let orders = [order_of(1, 1, 5), order_of(1, 2, 5), order_of(1, 3, 5)];
     let kinds = [RefKind::Left; 5];
-    let mut dims = one_row_dims();
+    let mut dims = small_dims();
     for (product, tag) in [(2, "red"), (3, "big")] {
         let tags = dims.get_mut("tags").unwrap();
-        tags.insert(vec![Datum::Int(product)], vec![vec![text(tag)]]);
+        tags.insert(vec![Datum::Int(product)], vec![text(tag)]);
     }
     dims.remove("promos");
     let spec = spec(kinds, vec![], Shape::Bound);
@@ -429,12 +379,12 @@ fn a_join_off_the_by_keys_keeps_fewer_bound_cells() {
     check(&loaded, &orders, &by_tag);
 }
 
-/// The expander reuses its resolved join rows when later cells repeat
-/// the same join codes, for matched keys and unmatched keys alike.
+/// A join reads its dim once per join code. Later cells of the same code
+/// read alike, for matched keys and unmatched keys.
 #[test]
-fn an_expander_reuses_matched_and_unmatched_join_codes_across_cells() {
+fn later_cells_of_a_join_code_read_the_same_dim_row() {
     // Separate hour buckets put each `(customer, product)` pair in
-    // distinct cells, so later buckets hit the expander memo.
+    // distinct cells, so later buckets hit the memo of the join.
     let orders = [
         order(START, Datum::Int(1), Datum::Int(1), Datum::Int(2)),
         order(START + HOUR, Datum::Int(1), Datum::Int(1), Datum::Int(3)),
@@ -458,7 +408,6 @@ fn an_expander_reuses_matched_and_unmatched_join_codes_across_cells() {
                 keys: vec![Datum::Null],
                 values: vec![Value::Int(4), Value::Int(26)],
             },
-            text_row("big", 3, 9),
             text_row("red", 3, 9),
         ]
     );
@@ -466,7 +415,7 @@ fn an_expander_reuses_matched_and_unmatched_join_codes_across_cells() {
     let by_tier = ask(&["n"], &["label"], vec![]);
     assert_eq!(
         left.store.ask(&by_tier).unwrap().rows,
-        [key_row(Datum::Null, 4), key_row(text("gold"), 6)]
+        [key_row(Datum::Null, 4), key_row(text("gold"), 3)]
     );
     check(&left, &orders, &by_tier);
 
@@ -475,7 +424,7 @@ fn an_expander_reuses_matched_and_unmatched_join_codes_across_cells() {
     let inner = small(inner_kinds, vec![], &orders);
     assert_eq!(
         inner.store.ask(&by_tag).unwrap().rows,
-        [text_row("big", 3, 9), text_row("red", 3, 9)]
+        [text_row("red", 3, 9)]
     );
     check(&inner, &orders, &by_tag);
 }

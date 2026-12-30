@@ -25,10 +25,10 @@ pub struct Table {
     pub name: Identifier,
 }
 
-/// A table facts join to by key, any number of rows per key. Straum holds
-/// it projected to its key and the columns the views read, kept current
-/// from the stream, and an ask reads a dim's values through a cell's join
-/// columns.
+/// A table facts join to by key, with one row or none for each key. Straum
+/// holds it projected to its key and the columns the views read, and the
+/// stream keeps it current. An ask reads a dim's values through a cell's
+/// join columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dim {
     pub name: Identifier,
@@ -146,12 +146,11 @@ pub struct Retention {
     pub kept_for: Width,
 }
 
-/// A join from the fact to a dim's key, column for column, of any
-/// cardinality. The via columns are rollup keys, so a cell is keyed by
-/// the dim rows it points at. An ask reads the dim's values from its
+/// A join from the fact to a dim's key, column for column: a lookup that
+/// finds one dim row or none. The via columns are rollup keys, so a cell is
+/// keyed by the dim row it points at. An ask reads the dim's values from its
 /// projection, as the dim is then. So a dim change moves every answer at
-/// once. A key with several rows repeats the cell once per row, as
-/// PostgreSQL repeats the fact row.
+/// once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ref {
     pub alias: Identifier,
@@ -165,47 +164,30 @@ pub struct Ref {
     pub reads: Vec<Attribute>,
 }
 
-/// What the join keeps of a fact row, as SQL's join kinds do.
+/// Which fact rows the join keeps, as SQL's join kinds do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefKind {
-    /// Every row, once per dim row matched, with null dim values when
-    /// none is: `LEFT OUTER JOIN`.
+    /// Every row, with null dim values when it has no match:
+    /// `LEFT OUTER JOIN`.
     Left,
-    /// Rows with a match, once per dim row matched: `INNER JOIN`.
+    /// Rows with a match: `INNER JOIN`.
     Inner,
-    /// Rows with a match, once: `WHERE EXISTS (...)`.
+    /// Rows with a match: `WHERE EXISTS (...)`.
     Semi,
-    /// Rows without a match, once: `WHERE NOT EXISTS (...)`.
+    /// Rows without a match: `WHERE NOT EXISTS (...)`.
     Anti,
 }
 
-/// What a join makes of one fact row, given whether its key finds a dim row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum JoinRows {
-    /// No row.
-    Dropped,
-    /// One row, with no dim row.
-    Once,
-    /// One row for each dim row found.
-    Each,
-}
-
 impl RefKind {
-    /// What a join of this kind makes of a row whose key finds a dim row
+    /// Whether a join of this kind keeps a row whose key finds a dim row
     /// when `found`, and none when not.
     #[inline]
-    pub(crate) fn rows(self, found: bool) -> JoinRows {
-        match (self, found) {
-            (RefKind::Left | RefKind::Anti, false) | (RefKind::Semi, true) => JoinRows::Once,
-            (RefKind::Left | RefKind::Inner, true) => JoinRows::Each,
-            (RefKind::Inner | RefKind::Semi, false) | (RefKind::Anti, true) => JoinRows::Dropped,
+    pub(crate) fn keeps(self, found: bool) -> bool {
+        match self {
+            RefKind::Left => true,
+            RefKind::Inner | RefKind::Semi => found,
+            RefKind::Anti => !found,
         }
-    }
-
-    /// Whether a row can stay once per dim row it finds, so more than once.
-    #[inline]
-    pub(crate) fn repeats(self) -> bool {
-        matches!(self, RefKind::Left | RefKind::Inner)
     }
 
     /// Whether the join keeps each row, whatever its key finds.
@@ -214,10 +196,6 @@ impl RefKind {
         matches!(self, RefKind::Left)
     }
 }
-
-/// A position among [`Fact::refs`], in join order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RefIndex(pub usize);
 
 /// `alias.column AS name`: a dim column a ref reads, and what asks call
 /// it.
