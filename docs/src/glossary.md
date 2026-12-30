@@ -236,9 +236,9 @@ over the guide and this glossary.
   every commit, WAL with nothing for Straum included. The lag counts to
   it. In the **reload mode**, the server's insert position read before the
   snapshot of the served store, at or below the applied position.
-- **Snapshot** (`Snapshot`, `TransactionSnapshot`): the database at the
+- **Snapshot** (`Snapshot`): the database at the
   consistent point, which the load reads.
-- **Consistent point** (`Snapshot::at`, `Consistency`): where the
+- **Consistent point**: where the
   database takes the snapshot and the stream starts. The design page
   writes it L.
 - **Stream** (`Stream`): the commits after the consistent point;
@@ -251,7 +251,7 @@ over the guide and this glossary.
   ([The reload mode](how-it-works.md#the-reload-mode)).
 - **Commit** (`Commit`): the changes of one transaction, which Straum
   applies whole. "Transaction" only where PostgreSQL's word is needed.
-- **Change** (`Change`, `HeapChange`): one insert, update, delete or
+- **Change** (`Change`): one insert, update, delete or
   truncate of a spec table.
 - **Unfit** (`Change::Unfit`): a change the store can't take, which
   stops Straum ([Following](how-it-works.md#following)).
